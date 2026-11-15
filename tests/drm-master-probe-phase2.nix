@@ -53,7 +53,7 @@ pkgs.testers.runNixOSTest {
   };
 
   nodes.machine =
-    { config, lib, pkgs, ... }:
+    { config, lib, options, pkgs, ... }:
     {
       imports = [ ./lib/test-user.nix ];
 
@@ -67,7 +67,7 @@ pkgs.testers.runNixOSTest {
         ];
       };
 
-      boot.initrd.systemd.enable = true;
+      boot.initrd.systemd.enable = lib.mkIf (options.boot.initrd.systemd.enable.visible or true) true;
       boot.initrd.availableKernelModules = [ "virtio_gpu" ];
       boot.initrd.kernelModules = [ "virtio_gpu" ];
 

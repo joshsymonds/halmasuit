@@ -135,7 +135,7 @@ pkgs.testers.runNixOSTest {
   name = "lab-vkms-crc";
 
   nodes.machine =
-    { ... }:
+    { lib, options, ... }:
     {
       imports = [
         labModule
@@ -150,7 +150,7 @@ pkgs.testers.runNixOSTest {
       };
 
       # systemd-in-initramfs is required for boot.initrd.systemd.services.
-      boot.initrd.systemd.enable = true;
+      boot.initrd.systemd.enable = lib.mkIf (options.boot.initrd.systemd.enable.visible or true) true;
 
       # vkms loads in stage 1 so the initrd unit can find it; it stays loaded
       # across switch-root.

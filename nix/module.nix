@@ -15,7 +15,7 @@
 # owns the one pam_handle_t and forks-then-drops the session leader in
 # a non-setuid child. There is no setuid binary on the closure.
 
-{ config, lib, pkgs, ... }:
+{ config, lib, options, pkgs, ... }:
 
 let
   cfg = config.services.halmasuit;
@@ -1793,10 +1793,13 @@ in
        '')
      ];
 
-     # `boot.initrd.systemd.enable = true` is required for
-     # `boot.initrd.systemd.services.*` to take effect. NixOS's older
-     # initramfs (without systemd) can't host a long-running unit.
-     boot.initrd.systemd.enable = true;
+     # The initramfs has to be systemd's for `boot.initrd.systemd.services.*`
+     # to take effect; the scripted one can't host a long-running unit.
+     # nixpkgs from late October 2026 removed the scripted initrd and made
+     # `boot.initrd.systemd.enable` a removed option that must not be set,
+     # so set it only while the option is still visible (older nixpkgs,
+     # where it defaults to false).
+     boot.initrd.systemd.enable = lib.mkIf (options.boot.initrd.systemd.enable.visible or true) true;
      # virtio_gpu for the VM test; real-hardware deployments add
      # nvidia-drm / amdgpu / i915 themselves outside this option.
      #

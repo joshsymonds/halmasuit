@@ -132,7 +132,7 @@ in
 pkgs.testers.runNixOSTest {
   name = "lab-probe-kbd";
   nodes.machine =
-    { lib, ... }:
+    { lib, options, ... }:
     {
       imports = [ labModule ];
       virtualisation = {
@@ -140,7 +140,7 @@ pkgs.testers.runNixOSTest {
         cores = 1;
       };
       # systemd-in-initramfs is required for boot.initrd.systemd.services.
-      boot.initrd.systemd.enable = true;
+      boot.initrd.systemd.enable = lib.mkIf (options.boot.initrd.systemd.enable.visible or true) true;
       # The fixture has no LUKS root. The lab module's crypttab options name
       # cryptroot, so the device set is emptied as the EC2 class does.
       boot.initrd.luks.devices = lib.mkForce { };

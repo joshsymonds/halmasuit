@@ -37,8 +37,8 @@ let
   # Synthetic gnomon-like host: systemd stage 1, LUKS root `cryptroot`
   # unlocked through FIDO2/TPM2 with `fido2-device=auto`. The stubs exist
   # only to satisfy NixOS's required-option assertions.
-  gnomonLike = lab: { ... }: {
-    boot.initrd.systemd.enable = true;
+  gnomonLike = lab: { lib, options, ... }: {
+    boot.initrd.systemd.enable = lib.mkIf (options.boot.initrd.systemd.enable.visible or true) true;
     boot.initrd.luks.devices.cryptroot = {
       device = "/dev/disk/by-partlabel/cryptroot";
       crypttabExtraOpts = [ "fido2-device=auto" ];
