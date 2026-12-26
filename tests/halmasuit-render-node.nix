@@ -8,6 +8,8 @@
 #
 # Asserts, all live:
 #
+#   * Bootstrap completed the drop before the first render. Every
+#     renderer thread runs as the compositor without capabilities.
 #   * The journal names the resolved render node, and the output was bound
 #     through the CPU-copy presenter (`copy_scanout` true).
 #   * The vkms CRTC is active, and the framebuffer it scans out is XRGB8888
@@ -276,12 +278,6 @@ pkgs.testers.runNixOSTest {
       };
       users.groups.halmasuit-greeter.gid = 999;
 
-      users.users.halmasuit-compositor = {
-        isSystemUser = true;
-        uid          = 998;
-        group        = "halmasuit-greeter";
-      };
-
       virtualisation = {
         memorySize = 1024;
         cores      = 2;
@@ -302,6 +298,7 @@ pkgs.testers.runNixOSTest {
     sys.path.insert(0, "${./lib}")
     os.environ["PATH"] = "${ssimulacra2-cli}/bin:" + os.environ.get("PATH", "")
 
+    import phase_b_testscript as boot
     import visual
 
     def write_png_rgba(path, width, height, rgba):
@@ -344,6 +341,7 @@ pkgs.testers.runNixOSTest {
         "journalctl -u halmasuit | grep -qF 'scanout_active'",
         timeout=30,
     )
+    boot.check_renderer_start(machine, from_initrd=False, frame_audit=True)
     machine.wait_until_succeeds(
         "busctl --system status org.halmasuit",
         timeout=30,

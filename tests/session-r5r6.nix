@@ -8,7 +8,7 @@
 #   R6  No standing root when idle: before any connection the .socket
 #       is active but the .service is dead and no `halmasuit-session`
 #       process exists.
-#   R6  On-demand activation: one greeter connection activates the
+#   R6  On-demand activation: one relay connection activates the
 #       service; the broker drives REAL pam_unix far enough to emit a
 #       conversation prompt (auth genuinely in flight).
 #   R6  Idle-exit + lossless re-activation: with nothing in flight the
@@ -16,7 +16,7 @@
 #       again), and the NEXT connection re-activates it.
 #   R5  Evict-old reachable FROM THE BROKER PROCESS: with auth A in
 #       flight (worker blocked in real pam_authenticate), a second
-#       connection B from the SO_PEERCRED greeter uid is observed by
+#       connection B from the SO_PEERCRED relay uid is observed by
 #       the event loop and EVICTS A's worker — the property the
 #       pre-Amendment-A2 serial accept loop structurally could not
 #       satisfy — while B's own auth proceeds.
@@ -89,16 +89,9 @@ pkgs.testers.runNixOSTest {
         enable  = true;
         package = halmasuit-session;
       };
-      # The broker's SO_PEERCRED gate authorizes exactly this uid; the
-      # test user is uid 1000 (tests/lib/test-user.nix).
+      # Standalone mode takes its relay UID from greeterUid. The PAM
+      # service needs no greeter account, group or launch configuration.
       services.halmasuit.greeterUid = 1000;
-      # The module's broker env resolves HALMASUIT_GREETER_GID from this
-      # group; a broker-only deployment must point it at a group that
-      # exists. Use the test user's group (gid 1000) rather than the
-      # default `halmasuit-greeter` (which this broker-only test, with no
-      # compositor, never creates). This test exercises the PAM
-      # lifecycle, not greeter spawning, so the value is only for eval.
-      services.halmasuit.greeterGroup = "test";
       services.halmasuit.pamService = "halmasuit-pam-test";
 
       environment.systemPackages = [ pkgs.python3 ];
@@ -111,26 +104,45 @@ pkgs.testers.runNixOSTest {
     };
 
   testScript = ''
+    # The broker name exceeds the 15-byte comm limit. Match argv[0] for
+    # both the broker and its forked workers, and verify the same match
+    # catches the live process during each activation.
+    broker_processes = "pgrep -f '^([^ ]*/)?halmasuit-session( |$)'"
+
+    def assert_idle():
+        machine.succeed("systemctl is-active halmasuit-session.socket")
+        machine.succeed("test $(systemctl show -P ActiveState halmasuit-session.service) = inactive")
+        machine.succeed("test $(systemctl show -P MainPID halmasuit-session.service) = 0")
+        rc, output = machine.execute(broker_processes)
+        assert rc == 1, f"expected no broker processes, pgrep returned {rc}: {output}"
+
+    def active_broker():
+        pid = machine.succeed("systemctl show -P MainPID halmasuit-session.service").strip()
+        assert int(pid) > 1 and pid in machine.succeed(broker_processes).split(), pid
+        return pid
+
     machine.wait_for_unit("sockets.target")
-    machine.wait_until_succeeds(
-        "systemctl is-active halmasuit-session.socket"
-    )
+    machine.wait_until_succeeds("systemctl is-active halmasuit-session.socket")
 
     # ── R6: no standing root when idle ──
-    machine.fail("pgrep -x halmasuit-session")
-    machine.succeed(
-        '[ "$(systemctl is-active halmasuit-session.service)" != active ]'
-    )
+    assert_idle()
+    machine.succeed("test $(stat -c %u /run/halmasuit-session.sock) = 1000")
+    machine.succeed("test $(stat -c %a /run/halmasuit-session.sock) = 600")
+    environment = machine.succeed("systemctl show -P Environment halmasuit-session.service")
+    assert "HALMASUIT_BROKER_PEER_UID=1000" in environment.split()
+    assert "HALMASUIT_GREETER_" not in environment, environment
 
     # ── R6: on-demand activation; REAL pam_unix prompts ──
-    # Run as the greeter uid (1000) so the SO_PEERCRED gate admits it.
+    # Run as the standalone relay uid (1000) so the SO_PEERCRED gate admits it.
     machine.succeed(
         "runuser -u test -- python3 ${client} hold > /tmp/a.out 2>&1 &"
     )
     machine.wait_until_succeeds("systemctl is-active halmasuit-session.service")
     machine.wait_until_succeeds("grep -q 'FRAME conv_prompt' /tmp/a.out")
 
-    # ── R5: a second greeter connection EVICTS the in-flight worker ──
+    first_pid = active_broker()
+
+    # ── R5: a second relay connection EVICTS the in-flight worker ──
     # (the event-loop property the serial accept loop could not reach).
     machine.succeed(
         "runuser -u test -- python3 ${client} hold > /tmp/b.out 2>&1 &"
@@ -141,6 +153,8 @@ pkgs.testers.runNixOSTest {
     # held connection is torn down (broker drop_active → socket EOF).
     machine.wait_until_succeeds("grep -q 'EOF' /tmp/a.out")
 
+    assert active_broker() == first_pid, "eviction restarted the broker"
+
     # Tear B down; nothing left in flight.
     machine.succeed("pkill -f '[b]roker-client.py' || true")
 
@@ -148,10 +162,13 @@ pkgs.testers.runNixOSTest {
     # The broker idle window is 30s; poll generously (state-based, not
     # a sleep — we assert the END state, however long it takes).
     machine.wait_until_succeeds(
-        '[ "$(systemctl is-active halmasuit-session.service)" != active ]',
+        "test $(systemctl show -P ActiveState halmasuit-session.service) = inactive",
         timeout=120,
     )
-    machine.fail("pgrep -x halmasuit-session")
+    assert_idle()
+    machine.succeed(f"test ! -d /proc/{first_pid}")
+    machine.succeed("test $(systemctl show -P Result halmasuit-session.service) = success")
+    machine.succeed("test $(systemctl show -P ExecMainStatus halmasuit-session.service) = 0")
 
     # ── R6: lossless re-activation by the retained socket ──
     machine.succeed(
@@ -159,6 +176,7 @@ pkgs.testers.runNixOSTest {
     )
     machine.wait_until_succeeds("systemctl is-active halmasuit-session.service")
     machine.wait_until_succeeds("grep -q 'FRAME conv_prompt' /tmp/c.out")
+    assert active_broker() != first_pid, "expected fresh broker on reactivation"
     machine.succeed("pkill -f '[b]roker-client.py' || true")
 
     print(
@@ -166,7 +184,7 @@ pkgs.testers.runNixOSTest {
         "Amendment-A2 posture — no standing root when idle, on-demand "
         "activation driving REAL pam_unix, idle-exit + lossless "
         "re-activation, and evict-old reachable from the broker event "
-        "loop (a second greeter connection SIGKILLs the in-flight "
+        "loop (a second relay connection SIGKILLs the in-flight "
         "worker)."
     )
   '';

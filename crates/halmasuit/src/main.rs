@@ -41,6 +41,7 @@ mod diagnostic;
 mod drm;
 #[cfg(feature = "frame_audit")]
 mod frame_audit;
+mod greeter;
 mod input_hotplug;
 mod kernel_log;
 mod layer_focus;
@@ -50,22 +51,19 @@ mod offscreen;
 mod preview;
 #[cfg(feature = "frame_audit")]
 mod recorder;
-mod render_node;
+mod session_endpoint;
 mod session_env;
 mod swap_gate;
-mod task_caps;
-mod vt_switch;
+use halmasuit::task_caps;
 mod wallpaper;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
-use std::ffi::OsStr;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use calloop::generic::Generic;
@@ -78,9 +76,11 @@ use calloop::{
 };
 use std::os::fd::{AsRawFd, OwnedFd};
 
+use halmasuit::vt_switch::{self, home_vt_from_env};
 use halmasuit_greetd::server::{SpawnRequest, bind_socket, peer_credentials};
 
 use crate::broker_session::{BrokerEpisode, EpisodeOutcome, connect_broker};
+use crate::session_endpoint::{SessionEndpoint, WaylandListener};
 use halmasuit_introspect::{Event, Foreground, Phase, ShutdownReason, emit};
 use smithay::backend::input::{
     AbsolutePositionEvent, Axis, AxisRelativeDirection, AxisSource, ButtonState,
@@ -324,21 +324,9 @@ struct HalmasuitState {
     /// will go through `PopupManager::grab_popup` and a `PopupGrab`
     /// installed on the seat's pointer.
     popups: PopupManager,
-    /// Which client is the foreground, driven by the greetd lifecycle
-    /// (req 17): `Greeter` until both swap keys arrive, then
-    /// `Session`. Gates keyboard focus (greeter layer vs session
-    /// toplevel) so focus follows the lifecycle, not connection order.
-    foreground: halmasuit_introspect::Foreground,
-    /// The direct-open libinput context. halmasuit
-    /// opens `/dev/input/event*` directly (no libseat brokerage; R2.3)
-    /// while still root via `setup_libinput_direct`; libinput holds
-    /// the OwnedFds across the subsequent privilege drop. Set in BOTH
-    /// deployments: the rootfs path enumerates at startup, and the
-    /// initramfs path enumerates too (the interactive LUKS prompt is a
-    /// `wl_keyboard` client and needs seat input pre-pivot). `None` only
-    /// on the SKIP (no-DRM/dev) path or if initramfs enumeration found no
-    /// devices. `graceful_shutdown` removes its sources so the calloop
-    /// loop stops dispatching against the input subsystem during shutdown.
+    /// The path-based libinput context survives switch-root so the LUKS
+    /// prompt and greeter can use the same keyboard. None on the SKIP path
+    /// or if the initramfs could not attach the backend.
     libinput: Option<DirectInput>,
 
     // ── greetd I/O ──────────────────────────────────────────────────────
@@ -358,34 +346,12 @@ struct HalmasuitState {
     /// (`SOCK_SEQPACKET`). Each greeter episode `connect`s a fresh
     /// channel here and owns it for the whole episode (Amendment A6).
     broker_socket: PathBuf,
-    /// Absolute path of halmasuit's Wayland socket, handed to every
-    /// session it relays as `WAYLAND_DISPLAY` (see `session_env`).
-    wayland_socket: PathBuf,
     /// Authorised greeter UID; connections from any other uid are
     /// dropped by `handle_listener_ready`.
     greeter_uid: u32,
-    /// Epic #47 R2.1 + Task #21: gates the SIGTERM handler. False until
-    /// halmasuit is fully booted past the boot-pivot kill-spree window;
-    /// true thereafter (when a SIGTERM is a genuine stop/shutdown, not
-    /// the pivot spree).
-    ///
-    /// In the fromInitrd deployment, `systemd-shutdown --switch-root`
-    /// SIGTERMs every initramfs process during the boot pivot. halmasuit
-    /// MUST survive that (the whole point of the fromInitrd shape). The
-    /// subtlety (Task #21): that spree SIGTERM is SENT while we are still
-    /// in the initramfs, but our calloop can PROCESS it shortly after
-    /// `Phase::RootfsReady` — so arming at RootfsReady is too early (the
-    /// spree SIGTERM would be misread as a post-boot stop). The flag is
-    /// therefore flipped true at `Phase::Deprivileged` in
-    /// `run_post_pivot_setup`, which is reached only after the broker
-    /// handshake and privilege drop — comfortably past the
-    /// spree window. A SIGTERM with this flag false is the boot spree
-    /// (ignored; survival is carried by `SurviveFinalKillSignal` and the
-    /// broker root-fd handoff).
-    ///
-    /// In rootfs-only mode (`services.halmasuit.enable=true`, no
-    /// fromInitrd) there is no boot pivot, so the flag starts true at
-    /// construction.
+    /// Ignore boot-pivot stop signals until rootfs seat setup completes
+    /// and calloop has dispatched the other events in that batch.
+    /// Rootfs-only launches accept stop signals from the start.
     shutdown_armed: bool,
     /// Pair intercepted presses with their releases even if focus or
     /// the modifier state changes while the key is down.
@@ -454,18 +420,16 @@ struct HalmasuitState {
     /// Whether halmasuit is running in the Phase-B initramfs. Drives the
     /// LUKS-prompt path: `new_toplevel` emits `LuksPromptShown` and
     /// configures the toplevel as a centered self-sized window (vs the
-    /// rootfs greeter/session, which is fullscreened). Cached from
-    /// `context::is_initramfs()` at construction so the per-map handler
-    /// needn't stat `/etc/initrd-release`.
+    /// rootfs greeter/session, which is fullscreened). Set at launch
+    /// and cleared once rootfs systemd publishes seat readiness.
     in_initramfs: bool,
     /// Held so the registered listener token survives for the lifetime
     /// of the compositor; calloop drops the source on shutdown.
     greetd_listener_token: Option<RegistrationToken>,
 
-    /// The GLES + GBM + DrmCompositor stack. Constructed in `main()`
-    /// while still root via [`drm::setup_drm_direct`]; the underlying
-    /// DRM fd's master designation survives the subsequent `setresuid`
-    /// to the compositor user (drm-master-probe Phase 1).
+    /// The GLES + GBM + DrmCompositor stack. [`drm::setup_drm_direct`]
+    /// builds it on the card fd that survived bootstrap's credential
+    /// drop and exec, or a locally opened fd for a dev launch.
     ///
     /// Mutated from the calloop callback for `DrmEvent::VBlank` —
     /// each vblank acks the previous frame and (currently) re-renders
@@ -481,27 +445,19 @@ struct HalmasuitState {
     /// loop; dropping it would silently unregister vblank handling.
     _drm_token: Option<RegistrationToken>,
 
-    /// Greeter we spawned at startup, held as a pid + pidfd pair.
-    /// The pidfd is the kernel-anchored signal target (race-free
-    /// across pid recycling — `pidfd_send_signal(2)`); the pid is
-    /// retained for the introspection event field. SIGKILLed by the
-    /// Amendment-A5 swap gate (`apply_swap_action`) when BOTH keys are
-    /// in (`SessionOpened` + the session client's first non-empty
-    /// frame) — the greeter stays visible underneath until then, then
-    /// releases halmasuit's foreground slot as the session takes it
-    /// (no flash). The broker reaps the child. The slot is empty while
-    /// the spawn reply is pending, on failure and after the swap.
-    greeter: Option<GreeterHandle>,
+    /// The calloop source owns the greeter lease, including while the
+    /// supervisor's PID announcement is pending. Retire it on the
+    /// two-key swap or shutdown. Peer EOF clears it on natural exit.
+    greeter: Option<greeter::GreeterHandle>,
 
-    /// One swap gate per broker-launched session. Its keys and
-    /// authorisation expire together, even on a pre-swap disconnect.
-    session: Option<ActiveSession>,
+    /// Owns the current login and determines which clients can take focus.
+    session: SessionState,
     /// Epic #35 R1: two-key gate for the wallpaper→greeter visible
     /// swap, symmetric with the session gate (greeter→session). The renderer-
     /// visible foreground is `Wallpaper` until BOTH
     /// (`greeter_spawned`, `greeter_first_frame`) arrive. Reset to a
     /// fresh gate before each request so a first frame arriving
-    /// before the broker reply still counts.
+    /// before the supervisor reply still counts.
     greeter_swap: swap_gate::GreeterSwapGate,
     /// Compositor-monotonic baseline for `wl_callback.done(uint time)`.
     /// `start_time.elapsed()` is `CLOCK_MONOTONIC`-by-construction, so
@@ -510,15 +466,6 @@ struct HalmasuitState {
     /// Appendix A). Truncated to u32 ms at the call site (~49.7-day
     /// wrap, per the protocol wire format).
     start_time: std::time::Instant,
-}
-
-/// Greeter identity post-spawn. The pidfd is the load-bearing
-/// authoritative reference to the greeter process — sending
-/// signals through it is immune to the pid-reuse race that
-/// raw `kill(pid, …)` exhibits after SIGCHLD reaps the entry.
-struct GreeterHandle {
-    pid: u32,
-    pidfd: std::os::fd::OwnedFd,
 }
 
 /// Per-client metadata. smithay's `CompositorHandler` requires us to
@@ -554,19 +501,16 @@ impl ClientState {
 
     fn owns_foreground(
         &self,
-        foreground: Foreground,
+        session: &SessionState,
         in_initramfs: bool,
         greeter_uid: u32,
-        session: Option<&ActiveSession>,
     ) -> bool {
-        match (foreground, self.session_connection) {
-            (Foreground::Greeter, None) => {
+        match (session, self.session_connection) {
+            (SessionState::Greeter | SessionState::Starting(_), None) => {
                 self.in_initramfs == in_initramfs && self.uid == greeter_uid
             }
-            (Foreground::Session, Some(id)) => {
-                !self.in_initramfs
-                    && !in_initramfs
-                    && session.is_some_and(|s| s.admit(self.uid) == Some(id))
+            (SessionState::Visible(active), Some(id)) => {
+                !self.in_initramfs && !in_initramfs && active.admit(self.uid) == Some(id)
             }
             _ => false,
         }
@@ -588,12 +532,7 @@ struct PendingLayer {
 impl HalmasuitState {
     fn active_client(&self, client: &ClientState) -> bool {
         !self.shutting_down
-            && client.owns_foreground(
-                self.foreground,
-                self.in_initramfs,
-                self.greeter_uid,
-                self.session.as_ref(),
-            )
+            && client.owns_foreground(&self.session, self.in_initramfs, self.greeter_uid)
     }
 
     fn active_surface(&self, surface: &WlSurface) -> bool {
@@ -1253,7 +1192,7 @@ impl HalmasuitState {
                 map.unmap_layer(layer);
             }
         }
-        if self.foreground == Foreground::Session {
+        if self.session.foreground() == Foreground::Session {
             for layer in self.layer_shell_state.layer_surfaces() {
                 if !layer.alive() || !self.active_surface(layer.wl_surface()) {
                     continue;
@@ -1299,9 +1238,8 @@ impl HalmasuitState {
     }
 
     /// Apply the Amendment-A5 two-key swap-gate decision to the
-    /// visible scene. `Swap` (both keys in): SIGKILL the greeter (its
-    /// wl_client must release halmasuit's slot before the session
-    /// takes it — req 17), flip `foreground` to `Session`, focus the
+    /// visible scene. On swap release the greeter lease, promote the
+    /// starting session and focus the
     /// session toplevel, re-composite. `Revert` (`SessionEnded` or
     /// session-client disconnect, post-swap): foreground back to
     /// `Greeter`, clear focus, re-composite — on logout the splash is
@@ -1324,32 +1262,13 @@ impl HalmasuitState {
                 return;
             }
             swap_gate::SwapAction::Swap => {
-                self.foreground_toplevel = self.session.as_mut().and_then(|s| s.pending.take());
-                if let Some(g) = self.greeter.take() {
-                    let pid = g.pid;
-                    match pidfd_send_signal(&g.pidfd, libc::SIGKILL) {
-                        Ok(()) => emit(&Event::GreeterTerminated { pid }),
-                        Err(e) => {
-                            let error = format!("{e}");
-                            // A greetd client exits by itself once
-                            // `start_session` succeeds, and the broker
-                            // reaps it, so ESRCH is the normal case.
-                            if e.raw_os_error() == Some(libc::ESRCH) {
-                                tracing::debug!(greeter_pid = pid, "greeter already exited");
-                            } else {
-                                tracing::warn!(
-                                    %error,
-                                    greeter_pid = pid,
-                                    "pidfd_send_signal greeter SIGKILL failed; session proceeds"
-                                );
-                            }
-                            emit(&Event::GreeterKillFailed { pid, error });
-                        }
-                    }
-                }
-                self.foreground = halmasuit_introspect::Foreground::Session;
+                let Some(session) = self.session.promote() else {
+                    return;
+                };
+                self.foreground_toplevel = session.pending.take();
+                self.retire_greeter();
                 emit(&Event::ForegroundChanged {
-                    to: halmasuit_introspect::Foreground::Session,
+                    to: self.session.foreground(),
                 });
                 let focus = self
                     .foreground_toplevel
@@ -1363,9 +1282,8 @@ impl HalmasuitState {
                 self.set_keyboard_focus(focus);
             }
             swap_gate::SwapAction::Revert => {
-                self.foreground = halmasuit_introspect::Foreground::Greeter;
                 emit(&Event::ForegroundChanged {
-                    to: halmasuit_introspect::Foreground::Greeter,
+                    to: self.session.foreground(),
                 });
                 self.set_keyboard_focus(None);
                 if let Some(t) = self.foreground_toplevel.take() {
@@ -1376,7 +1294,8 @@ impl HalmasuitState {
                 // Epic #35 R1: fresh wallpaper→greeter gate for the
                 // respawned greeter's episode.
                 self.greeter_swap = swap_gate::GreeterSwapGate::new();
-                if let Err(e) = self.respawn_greeter() {
+                // Revert already announced the foreground change.
+                if let Err(e) = self.spawn_greeter(false) {
                     tracing::error!(error = %e, "could not request a greeter after logout");
                 }
             }
@@ -1402,57 +1321,12 @@ impl HalmasuitState {
         }
     }
 
-    fn respawn_greeter(&self) -> io::Result<()> {
-        // Logout already announced the foreground change on Revert.
-        self.spawn_greeter(false)
-    }
-
-    /// Keep presenting while the broker forks. At startup the reply
-    /// also announces the initial greeter foreground.
-    fn spawn_greeter(&self, announce_foreground: bool) -> io::Result<()> {
-        let channel = request_greeter()?;
-        self.loop_handle
-            .insert_source(
-                Generic::new(channel, Interest::READ, CalloopMode::Level),
-                move |_, channel, state| {
-                    match receive_greeter(channel) {
-                        Ok(handle) if state.shutting_down || state.should_exit => {
-                            let _ = pidfd_send_signal(&handle.pidfd, libc::SIGKILL);
-                        }
-                        Ok(handle) => {
-                            emit(&Event::GreeterSpawned { pid: handle.pid });
-                            if announce_foreground {
-                                emit(&Event::ForegroundChanged {
-                                    to: halmasuit_introspect::Foreground::Greeter,
-                                });
-                            }
-                            let _ = state.greeter_swap.greeter_spawned();
-                            state.greeter = Some(handle);
-                        }
-                        Err(e) => tracing::error!(error = %e, "greeter spawn failed"),
-                    }
-                    Ok(PostAction::Remove)
-                },
-            )
-            .map_err(|e| io::Error::other(e.error))?;
-        Ok(())
-    }
-
     /// The primary output (leftmost, at x=0). `outputs` is always
     /// non-empty — both the DRM path and the SKIP path push at least
     /// one. Used as the default target for layer surfaces that name no
     /// output and as the anchor for single-output-era call sites.
     fn primary_output(&self) -> &Output {
         &self.outputs[0]
-    }
-
-    /// The env halmasuit sets on a session it relays: its Wayland
-    /// socket, and seat0 on the VT it scans out over.
-    fn session_env(&self) -> Vec<String> {
-        session_env::entries(
-            &self.wayland_socket,
-            session_env::session_vt(home_vt_from_env()),
-        )
     }
 
     /// Plain-stop graceful close: ask the session client's toplevel to
@@ -1465,7 +1339,7 @@ impl HalmasuitState {
     /// flood that can starve our own exit. Track the connection even
     /// after the client destroys its last toplevel.
     fn begin_graceful_session_close(&mut self) -> Option<ClientId> {
-        if self.foreground != halmasuit_introspect::Foreground::Session {
+        if self.session.foreground() != Foreground::Session {
             return None;
         }
         let toplevel = self.foreground_toplevel.as_ref()?;
@@ -1666,7 +1540,7 @@ impl HalmasuitState {
             has_buffer,
             buffer_w = buffer_size.map(|s| s.w),
             buffer_h = buffer_size.map(|s| s.h),
-            foreground = ?self.foreground,
+            foreground = ?self.session.foreground(),
             "layer-shell commit",
         );
         let interactive = layer.can_receive_keyboard_focus();
@@ -1694,13 +1568,13 @@ impl HalmasuitState {
         // The audit marker is once per role, but every respawn has a
         // fresh gate. Only the active greeter's overlay supplies key 2.
         if role == halmasuit_introspect::LayerRole::Overlay
-            && self.foreground == Foreground::Greeter
+            && self.session.foreground() == Foreground::Greeter
         {
             let _ = self.greeter_swap.greeter_first_frame();
         }
         // Only greeter layers compete for focus. During the session
         // input stays with the nested compositor's toplevel.
-        if self.foreground == Foreground::Greeter && interactive {
+        if self.session.foreground() == Foreground::Greeter && interactive {
             let on_primary = self.outputs.first() == Some(&output);
             if layer_focus::takes_focus(on_primary, self.keyboard_focus_holder()) {
                 self.set_keyboard_focus(Some(surface.clone()));
@@ -1735,12 +1609,10 @@ impl HalmasuitState {
     /// Keep it out of rendering, focus and presentation callbacks until
     /// the broker's SessionOpened has arrived too.
     fn maybe_emit_session_first_frame(&mut self, surface: &WlSurface) {
-        let Some(session) = self.session.as_mut() else {
+        let SessionState::Starting(session) = &mut self.session else {
             return;
         };
-        if self.foreground == halmasuit_introspect::Foreground::Session
-            || surface_session(surface) != Some(session.connection)
-        {
+        if surface_session(surface) != Some(session.connection) {
             return;
         }
         let mapped = smithay::backend::renderer::utils::with_renderer_surface_state(surface, |s| {
@@ -1763,6 +1635,14 @@ impl HalmasuitState {
         else {
             return;
         };
+        // The backend can remove a disconnected client before running
+        // its resource destructors. Preserve the admitted login on the
+        // exact toplevel that can become foreground.
+        smithay::wayland::compositor::with_states(surface, |states| {
+            states
+                .data_map
+                .insert_if_missing(|| SurfaceLogin(session.connection));
+        });
         session.pending = Some(toplevel);
         emit(&Event::SessionClientFirstFrame);
         let a = session.swap.session_first_frame();
@@ -2049,7 +1929,9 @@ impl XdgShellHandler for HalmasuitState {
         }
         // Creating an xdg role is not mapping it. A session toplevel
         // enters the visible scene in apply_swap_action.
-        if self.foreground != Foreground::Greeter || !self.active_surface(surface.wl_surface()) {
+        if self.session.foreground() != Foreground::Greeter
+            || !self.active_surface(surface.wl_surface())
+        {
             self.refresh_window_snapshot();
             return;
         }
@@ -2072,7 +1954,7 @@ impl XdgShellHandler for HalmasuitState {
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
-        if let Some(session) = self.session.as_mut() {
+        if let SessionState::Starting(session) = &mut self.session {
             session.withdraw(surface.wl_surface());
         }
         // R6 (convergence epic): mirror of the `enter` in
@@ -2085,20 +1967,12 @@ impl XdgShellHandler for HalmasuitState {
         }
 
         if self.foreground_toplevel.as_ref() == Some(&surface) {
-            // The destroyed toplevel was the foreground. If it
-            // belongs to the SESSION client (matched via SO_PEERCRED
-            // uid == session_uid), it's the A5.5 revert trigger —
-            // the session Wayland client disconnected, and the
-            // authoritative signal (broker's `SessionEnded`) will
-            // arrive too (whichever first reverts, the gate makes
-            // the other inert). If the surface belongs to the
-            // greeter (different uid), this is just the greeter
-            // exiting at the swap point — already-paired with
-            // session_first_frame elsewhere; do NOT call
-            // session_client_gone (which would inappropriately
-            // disarm the swap gate while session_opened or
-            // session_first_frame is still pending).
-            let connection = surface_session(surface.wl_surface());
+            // Only a staged session toplevel carries a login id. Greeter
+            // teardown cannot disarm the session, even for the same uid.
+            let connection =
+                smithay::wayland::compositor::with_states(surface.wl_surface(), |states| {
+                    states.data_map.get::<SurfaceLogin>().map(|login| login.0)
+                });
             self.foreground_toplevel = None;
             // The foreground is gone — clear keyboard focus and
             // re-composite so the layers beneath (splash) reappear
@@ -2111,10 +1985,9 @@ impl XdgShellHandler for HalmasuitState {
             }
             if !self.should_exit
                 && let Some(id) = connection
-                && let Some(mut session) = ActiveSession::take_for(&mut self.session, id)
+                && let Some(mut gate) = self.session.take_gate_for(id)
             {
-                let a = session.swap.session_client_gone();
-                self.apply_swap_action(a);
+                self.apply_swap_action(gate.session_client_gone());
             }
             // On a plain stop (`should_exit`) the session client closing
             // is the EXPECTED end of the graceful-exit handshake — do NOT
@@ -2431,6 +2304,9 @@ type GreeterSource = calloop::Dispatcher<'static, Generic<UnixStream>, Halmasuit
 /// before dropping their owners (A6/A8.2).
 struct ConnState {
     episode: Option<BrokerEpisode>,
+    /// Reserved before BrokerEpisode can send StartSession. Transferred
+    /// to the login on launch, released on cancellation or broker EOF.
+    endpoint: Option<SessionEndpoint>,
     /// Both sources queue replies. Only the greeter source writes them.
     write_buf: VecDeque<u8>,
     broker_token: Option<RegistrationToken>,
@@ -2560,6 +2436,7 @@ impl ConnState {
         if let Some(t) = self.leader_pidfd_token.take() {
             handle.remove(t);
         }
+        self.endpoint = None;
         self.episode = None;
         self.leader_pidfd = None;
     }
@@ -2623,7 +2500,7 @@ fn apply_episode_outcome(id: usize, out: EpisodeOutcome, state: &mut HalmasuitSt
             return;
         };
         cs.spawned = true;
-        record_session_started(id, &spawn, &mut state.session);
+        record_session_started(id, &spawn, cs.endpoint.take(), &mut state.session);
         let others: Vec<_> = state
             .connections
             .iter()
@@ -2712,6 +2589,7 @@ fn handle_listener_ready(
             id,
             ConnState {
                 episode: None,
+                endpoint: None,
                 write_buf: VecDeque::new(),
                 broker_token: None,
                 greeter: Some((token, source)),
@@ -2729,7 +2607,9 @@ fn handle_listener_ready(
 /// Connect lazily and check again before forwarding any bytes. A
 /// Wayland revert can precede actual broker cleanup.
 fn begin_episode(id: usize, state: &mut HalmasuitState) -> io::Result<()> {
-    if state.session.is_some()
+    if state.shutting_down
+        || state.should_exit
+        || state.session.is_some()
         || state
             .connections
             .values()
@@ -2738,7 +2618,8 @@ fn begin_episode(id: usize, state: &mut HalmasuitState) -> io::Result<()> {
         return Err(io::ErrorKind::AlreadyExists.into());
     }
     let chan = connect_broker(&state.broker_socket).map_err(io::Error::other)?;
-    let episode = BrokerEpisode::new(chan, state.pam_service.clone(), state.session_env());
+    let endpoint = SessionEndpoint::bind(&state.loop_handle, id)?;
+    let episode = BrokerEpisode::new(chan, state.pam_service.clone(), endpoint.session_env());
     let Some(cs) = state.connections.get_mut(&id) else {
         return Err(io::ErrorKind::NotConnected.into());
     };
@@ -2755,6 +2636,7 @@ fn begin_episode(id: usize, state: &mut HalmasuitState) -> io::Result<()> {
             )
             .map_err(io::Error::other)?,
     );
+    cs.endpoint = Some(endpoint);
     cs.episode = Some(episode);
     Ok(())
 }
@@ -2836,12 +2718,17 @@ fn sync_connection(id: usize, state: &mut HalmasuitState) {
         }
     }
     if cs.terminate {
-        ActiveSession::discard_pending(&mut state.session, id);
+        let discarded = state.session.discard_pending(id);
         // Stop broker EOF readiness even while a last reply is draining.
         // Both borrowed sources go away before their owned fds (A8.2).
         cs.unregister_broker(&state.loop_handle);
         if cs.write_buf.is_empty() {
             state.connections.remove(&id);
+        }
+        if discarded {
+            // A failed launch can already have a client and a staged
+            // frame. Keep the greeter and revoke the failed login.
+            state.revoke_stale_clients(swap_gate::SwapAction::None);
         }
     }
 }
@@ -2882,8 +2769,8 @@ fn handle_broker_ready(id: usize, readiness: calloop::Readiness, state: &mut Hal
         emit(&Event::SessionEnded {
             outcome: session_exit_of(outcome),
         });
-        if let Some(mut session) = ActiveSession::take_for(&mut state.session, id) {
-            state.apply_swap_action(session.swap.session_ended());
+        if let Some(mut gate) = state.session.take_gate_for(id) {
+            state.apply_swap_action(gate.session_ended());
         }
     }
 
@@ -2973,13 +2860,15 @@ fn handle_leader_pidfd_ready(
         cs.leader_pidfd_token = None;
     }
     emit(&Event::SessionLeaderExitedViaPidfd);
-    if let Some(mut session) = ActiveSession::take_for(&mut state.session, id) {
-        state.apply_swap_action(session.swap.session_client_gone());
+    if let Some(mut gate) = state.session.take_gate_for(id) {
+        state.apply_swap_action(gate.session_client_gone());
     }
     // Deregister at end-of-dispatch; `ConnState` keeps the `OwnedFd`
     // (closed at its own teardown, AFTER this deregister — A8.2).
     Ok(PostAction::Remove)
 }
+
+struct SurfaceLogin(usize);
 
 fn surface_session(surface: &WlSurface) -> Option<usize> {
     let client = surface.client()?;
@@ -3003,11 +2892,87 @@ const fn session_exit_of(
     }
 }
 
-/// The leader pidfd, Wayland disconnect and SessionEnded can arrive
-/// in any order. A late broker event belongs only to its own connection.
+/// A starting login can connect and paint, but the greeter keeps input
+/// and the screen until both keys of that login's swap gate arrive.
+#[derive(Default)]
+enum SessionState {
+    #[default]
+    Greeter,
+    Starting(ActiveSession),
+    Visible(ActiveSession),
+}
+
+impl SessionState {
+    const fn foreground(&self) -> Foreground {
+        match self {
+            Self::Greeter | Self::Starting(_) => Foreground::Greeter,
+            Self::Visible(_) => Foreground::Session,
+        }
+    }
+
+    const fn as_ref(&self) -> Option<&ActiveSession> {
+        match self {
+            Self::Greeter => None,
+            Self::Starting(s) | Self::Visible(s) => Some(s),
+        }
+    }
+
+    const fn as_mut(&mut self) -> Option<&mut ActiveSession> {
+        match self {
+            Self::Greeter => None,
+            Self::Starting(s) | Self::Visible(s) => Some(s),
+        }
+    }
+
+    const fn is_none(&self) -> bool {
+        matches!(self, Self::Greeter)
+    }
+
+    const fn is_some(&self) -> bool {
+        !self.is_none()
+    }
+
+    fn promote(&mut self) -> Option<&mut ActiveSession> {
+        match std::mem::take(self) {
+            Self::Starting(s) if s.swap.swapped() => {
+                *self = Self::Visible(s);
+                self.as_mut()
+            }
+            other => {
+                *self = other;
+                None
+            }
+        }
+    }
+
+    /// The leader pidfd, Wayland disconnect and SessionEnded can arrive
+    /// in any order. A late event belongs only to its own connection.
+    /// Drop the login before applying the gate's final scene action.
+    fn take_gate_for(&mut self, id: usize) -> Option<swap_gate::SwapGate> {
+        let gate = self.as_ref().filter(|s| s.connection == id)?.swap;
+        *self = Self::Greeter;
+        Some(gate)
+    }
+
+    /// A failed start can close the episode without SessionEnded.
+    /// Once opened, the login has its own end and disconnect signals.
+    fn discard_pending(&mut self, id: usize) -> bool {
+        if let Self::Starting(s) = self
+            && s.connection == id
+            && s.swap.awaiting_open()
+        {
+            *self = Self::Greeter;
+            return true;
+        }
+        false
+    }
+}
+
 struct ActiveSession {
     connection: usize,
     uid: u32,
+    /// Dropping this login deregisters its listener and unlinks the socket.
+    endpoint: Option<SessionEndpoint>,
     swap: swap_gate::SwapGate,
     pending: Option<ToplevelSurface>,
 }
@@ -3026,19 +2991,16 @@ impl ActiveSession {
     fn admit(&self, uid: u32) -> Option<usize> {
         (uid == self.uid).then_some(self.connection)
     }
-
-    fn take_for(slot: &mut Option<Self>, id: usize) -> Option<Self> {
-        slot.take_if(|s| s.connection == id)
-    }
-
-    fn discard_pending(slot: &mut Option<Self>, id: usize) {
-        slot.take_if(|s| s.connection == id && s.swap.awaiting_open());
-    }
 }
 
 /// Accept the session's Wayland connections now. Visibility still needs
 /// both SessionOpened and this session's first nonempty surface.
-fn record_session_started(id: usize, spawn: &SpawnRequest, session: &mut Option<ActiveSession>) {
+fn record_session_started(
+    id: usize,
+    spawn: &SpawnRequest,
+    endpoint: Option<SessionEndpoint>,
+    session: &mut SessionState,
+) {
     if session.is_some() {
         return;
     }
@@ -3046,25 +3008,31 @@ fn record_session_started(id: usize, spawn: &SpawnRequest, session: &mut Option<
         uid: spawn.uid,
         gid: spawn.gid,
     });
-    *session = Some(ActiveSession {
+    *session = SessionState::Starting(ActiveSession {
         connection: id,
         uid: spawn.uid,
+        endpoint,
         swap: swap_gate::SwapGate::new(),
         pending: None,
     });
 }
 
-/// Phase B post-pivot setup AFTER the process-root migration has
-/// already chrooted halmasuit into rootfs's filesystem view. The
-/// migration runs as its own calloop-driven phase (see
-/// `PivotPhase::Connecting` / `AwaitingReply` in the pivot-poll timer
-/// in `main` below); this function is invoked from the final
-/// `PivotPhase::Setup` tick once the chroot is in place.
-///
-/// Bind greetd and set up input while privileged, then drop privileges
-/// before requesting a greeter. Identity and privilege errors are fatal.
-/// Listener, input and greeter failures can degrade in place after the drop.
+/// Switch the live renderer to the rootfs seat. Credential and identity
+/// failures are fatal. Listener, input and greeter failures degrade in place.
 fn run_post_pivot_setup(state: &mut HalmasuitState, compositor_uid: Option<u32>) -> io::Result<()> {
+    audit_renderer()?;
+    // The capability-free root prompt needed other-write in the initrd.
+    // Restrict the socket before authorizing the greeter instead of uid 0.
+    std::fs::set_permissions(
+        "/run/halmasuit/wayland-0",
+        std::os::unix::fs::PermissionsExt::from_mode(0o660),
+    )?;
+    emit_phase(Phase::RootfsReady);
+    state.in_initramfs = false;
+    if let Some(backend) = state.drm_backend.as_mut() {
+        backend.set_in_initramfs(false);
+    }
+
     let mut step_errors: Vec<String> = Vec::new();
 
     // Replace the initramfs identity even if binding greetd fails.
@@ -3080,64 +3048,17 @@ fn run_post_pivot_setup(state: &mut HalmasuitState, compositor_uid: Option<u32>)
         }
     }
 
-    // libinput — post-pivot input wiring, only if the initramfs phase
-    // didn't already enumerate. halmasuit enumerates `/dev/input/event*`
-    // in BOTH phases (the initramfs interactive LUKS prompt is a
-    // `wl_keyboard` client and needs seat input pre-pivot); this
-    // post-pivot call is the rootfs-only deployment's first enumeration,
-    // and a fromInitrd fallback if no input devices existed pre-pivot.
-    // Direct opens (R2.3: no libseat / no seatd anywhere in the runtime
-    // closure); halmasuit is still root at this point — `drop_privileges`
-    // runs further down — so the opens succeed.
-    //
-    // Errors are degraded-state recoverable (same posture as
-    // setup_greetd_listener above): if /dev/input is
-    // missing or libinput rejects every device, log + continue without
-    // input. The visible surface still composites; only interactive
-    // greeters lose input. The `is_none()` guard skips this when the
-    // initramfs phase already registered a context.
+    // Keep the prompt's input context and its keyboard descriptors.
+    // Only attach a context here if the initramfs had none.
     if state.libinput.is_none() {
         step_errors.extend(setup_post_pivot_input(state));
     }
-    // The hotplug watch starts here in fromInitrd, after the context exists
-    // and before the privilege drop below: devices created after
-    // switch-root (keyd's virtual keyboard, late USB devices) are the ones
-    // stage 1 never saw. Guarded by `hotplug.is_none()` so it starts once.
+    // Start watching for late devices, including keyd's virtual keyboard.
     if let Some(direct) = state.libinput.as_mut().filter(|d| d.hotplug.is_none())
         && let Err(e) = start_input_hotplug(&state.loop_handle, direct)
     {
         tracing::error!(error = %e, "post-pivot: input hotplug watch failed to start");
         step_errors.push(format!("post-pivot start_input_hotplug: {e}"));
-    }
-
-    match compositor_uid {
-        Some(uid) => {
-            if let Err(e) = drop_privileges(uid) {
-                return Err(io::Error::other(format!(
-                    "drop_privileges({uid}): {e}; \
-                     prior step errors: {step_errors:?}"
-                )));
-            }
-            emit_phase(Phase::Deprivileged);
-            // Task #21: arm shutdown handling now — past the boot-pivot
-            // kill-spree window (the spree SIGTERM is processed shortly
-            // after RootfsReady, well before this point). From here a
-            // SIGTERM is a genuine stop: clean-exit on a plain stop, or
-            // (once PrepareForShutdown has latched `shutting_down`)
-            // paint-until-halt for a real shutdown.
-            state.shutdown_armed = true;
-        }
-        None if nix::unistd::geteuid().is_root() => {
-            return Err(io::Error::other(format!(
-                "post-pivot: refusing to stay as root without \
-                 HALMASUIT_COMPOSITOR_UID; set \
-                 services.halmasuit.compositorUid in the fromInitrd \
-                 deployment. Prior step errors: {step_errors:?}"
-            )));
-        }
-        None => {
-            tracing::warn!("HALMASUIT_COMPOSITOR_UID unset post-pivot; staying as current user");
-        }
     }
 
     state.greeter_swap = swap_gate::GreeterSwapGate::new();
@@ -3146,28 +3067,27 @@ fn run_post_pivot_setup(state: &mut HalmasuitState, compositor_uid: Option<u32>)
         step_errors.push(format!("spawn_greeter: {e}"));
     }
 
-    // The initrd system bus disappears during switch-root. Subscribe
-    // once, from the final filesystem and under the compositor UID.
+    // Subscribe once the rootfs bus replaces the initrd bus.
     spawn_bus_servers(state);
     spawn_prepare_for_shutdown_watcher(&state.loop_handle);
 
     if !step_errors.is_empty() {
-        // We dropped successfully but with prior step failures.
-        // Surface the aggregate so the journal carries a single
-        // grep-able "degraded" marker; halmasuit stays alive.
         tracing::error!(
             errors = ?step_errors,
-            "post-pivot setup completed in DEGRADED state \
-             (privilege drop succeeded; auth-surface setup failed)"
+            "post-pivot setup completed in DEGRADED state"
         );
     }
 
+    // A boot SIGTERM can be ready in the same dispatch as the timer.
+    // Let the signal source consume it before accepting genuine stops.
+    state
+        .loop_handle
+        .insert_idle(|state| state.shutdown_armed = true);
     Ok(())
 }
 
-/// Start after the UID change, once the rootfs bus is reachable. Its
-/// socket can accept connections well before the daemon is ready to
-/// authenticate them. Keep that wait off the render thread.
+/// The rootfs bus socket can accept connections well before the daemon
+/// is ready to authenticate them. Keep that wait off the render thread.
 fn spawn_bus_servers(state: &HalmasuitState) {
     let observability = state.dbus_state.clone();
     #[cfg(feature = "frame_audit")]
@@ -3178,11 +3098,6 @@ fn spawn_bus_servers(state: &HalmasuitState) {
     let result = std::thread::Builder::new()
         .name("halmasuit-dbus".to_owned())
         .spawn(move || {
-            // Do not pass the main thread's CAP_KILL to zbus workers.
-            if let Err(e) = caps::clear(None, caps::CapSet::Permitted) {
-                tracing::error!(error = %e, "cannot clear D-Bus worker capabilities");
-                return;
-            }
             // zbus runs each executor. The holder keeps both connections
             // alive independently if just one name was available.
             let compositor = dbus_compositor1::serve(observability);
@@ -3201,92 +3116,11 @@ fn spawn_bus_servers(state: &HalmasuitState) {
     }
 }
 
-/// Phase B v2 process-root migration helpers — one non-blocking
-/// step each, driven from the pivot-poll calloop timer
-/// (`PivotPhase::Connecting` / `AwaitingReply` in `main` below).
-///
-/// The cross-pivot migration: halmasuit's surviving process-root
-/// references the initramfs's filesystem, leaving /etc/passwd,
-/// /nix/store, /run/systemd unreachable. The broker (rootfs systemd
-/// unit, rootfs process-root) sends its `/proc/self/root` fd via
-/// SCM_RIGHTS on receipt of `CompositorToBroker::RequestRootFd`;
-/// halmasuit `fchdir + chroot`s into it.
-///
-/// Hard rule (CLAUDE.md): "The compositor never blocks the render/
-/// calloop thread on broker IPC. ... No blocking recv/send-then-recv,
-/// with or without a timeout." So this migration runs as a calloop
-/// state machine across multiple timer ticks: each tick performs at
-/// most one non-blocking syscall (connect attempt, recv attempt) and
-/// either transitions phase or re-arms the timer.
-///
-/// `try_connect_and_request_root_fd` — one non-blocking attempt at
-/// connecting to the broker socket and sending the `RequestRootFd`
-/// frame. Returns the channel on success so the caller can park it
-/// in the `AwaitingReply` phase state; returns the connect/send
-/// error otherwise so the caller can decide to retry or fail.
-fn try_connect_and_request_root_fd(
-    broker_socket: &Path,
-) -> Result<crate::broker_session::SeqpacketChannel, io::Error> {
-    use halmasuit_session_ipc::CompositorToBroker;
-
-    let chan = connect_broker(broker_socket)
-        .map_err(|e| io::Error::other(format!("connect_broker: {e:?}")))?;
-    chan.send(&CompositorToBroker::RequestRootFd)
-        .map_err(|e| io::Error::other(format!("send RequestRootFd: {e:?}")))?;
-    Ok(chan)
-}
-
-/// `try_recv_root_fd` — one non-blocking attempt at receiving the
-/// broker's `RootFd` reply on an established channel. `Ok(Some(fd))`
-/// = broker has replied; `Ok(None)` = no datagram pending yet
-/// (caller re-arms the timer); `Err(e)` = transport error or the
-/// broker refused (e.g., SO_PEERCRED gate rejected the peer).
-fn try_recv_root_fd(
-    chan: &crate::broker_session::SeqpacketChannel,
-) -> io::Result<Option<std::os::fd::OwnedFd>> {
-    let Some((_frame, root_fd)) = chan
-        .recv_with_fd()
-        .map_err(|e| io::Error::other(format!("recv RootFd: {e:?}")))?
-    else {
-        return Ok(None);
-    };
-    let root_fd = root_fd
-        .ok_or_else(|| io::Error::other("broker sent RootFd without SCM_RIGHTS fd attachment"))?;
-    Ok(Some(root_fd))
-}
-
-/// `apply_chroot_to_root_fd` — fchdir + chroot to the broker's
-/// `/proc/self/root`. Both syscalls land via nix's safe wrappers
-/// (no unsafe block). Requires `CAP_SYS_CHROOT`; halmasuit has it
-/// as root pre-drop. After this returns Ok, halmasuit's
-/// process-root IS rootfs's process-root.
-fn apply_chroot_to_root_fd(root_fd: &std::os::fd::OwnedFd) -> io::Result<()> {
-    nix::unistd::fchdir(root_fd)
-        .map_err(|e| io::Error::other(format!("fchdir(broker root fd): {e}")))?;
-    nix::unistd::chroot(".").map_err(|e| io::Error::other(format!("chroot(\".\"): {e}")))?;
-    Ok(())
-}
-
-/// Post-pivot libinput attach fallback (Phase B fromInitrd path only).
-///
-/// The initramfs phase normally enumerates input itself (the interactive
-/// LUKS prompt — `halmasuit-luks`, a `wl_keyboard` client — needs the
-/// seat to receive keys pre-pivot; `/dev/input/event*` lives on devtmpfs,
-/// which the kernel mounts before the rootfs is selected). This
-/// post-pivot call is the fallback for when no input devices were present
-/// pre-pivot: it re-enumerates via the same direct-open path the rootfs
-/// deployment uses (see `setup_libinput_direct`), guarded by
-/// `libinput.is_none()` so it never double-registers. No libseat,
-/// no seatd, no brokerage: the compositor is still root at this point
-/// (privilege drop happens later in `run_post_pivot_setup`'s sequence).
-///
-/// Each step is degraded-state recoverable (same posture as
-/// `setup_greetd_listener` / `spawn_greeter` in `run_post_pivot_setup`):
-/// errors are returned as strings for the caller's `step_errors`
-/// aggregate; the function never panics or returns Err.
+/// Post-pivot libinput fallback when the initramfs had no input context.
+/// Return any errors for the caller's degraded-state report.
 fn setup_post_pivot_input(state: &mut HalmasuitState) -> Vec<String> {
     let mut errs: Vec<String> = Vec::new();
-    match setup_libinput_direct(&state.loop_handle) {
+    match setup_libinput_direct(&state.loop_handle, Vec::new()) {
         Ok(direct) => {
             state.libinput = Some(direct);
             tracing::info!("post-pivot: libinput backend attached (direct, no libseat)");
@@ -3299,60 +3133,17 @@ fn setup_post_pivot_input(state: &mut HalmasuitState) -> Vec<String> {
     errs
 }
 
-/// Direct-open `LibinputInterface` impl: no libseat / seatd brokerage.
-///
-/// `setup_libinput_direct` calls into this while halmasuit is still
-/// root, so the O_RDWR opens against `/dev/input/event*` succeed against
-/// the kernel's uaccess-tagged ACL the same way they would for any other
-/// root opener. libinput stashes the resulting OwnedFds; after
-/// `drop_privileges` the compositor runs as the compositor user, but the
-/// fds remain valid — Linux checks file permissions at `open(2)`, not
-/// at subsequent `read(2)` / `write(2)`.
-///
-/// `input_gid` is the `input` group from `HALMASUIT_INPUT_GID`. After
-/// `drop_privileges` the compositor's gids are compositor/compositor/
-/// input/compositor (real/effective/saved/fs), so `input` is not in the
-/// filesystem gid and an `open(2)` of an `input`-group event node would
-/// be refused. Each open therefore runs with the thread's fsgid set to
-/// `input_gid` and restores the previous fsgid afterwards, on success
-/// and failure alike. `setfsgid` is per-thread and is legal here because
-/// `input_gid` is the saved set-gid. Unset means no bracket.
-///
-/// `held` counts the fds libinput holds per device number: an open
-/// counts the device, a close releases it. The hotplug watch reads it to
-/// skip devices that are already held.
+/// The synchronous libinput callback consumes only the descriptor staged
+/// for this path. It never opens a node or waits on the device service.
 struct DirectInputInterface {
-    input_gid: Option<u32>,
     held: Rc<RefCell<input_hotplug::HeldDevices>>,
 }
+
 impl smithay::reexports::input::LibinputInterface for DirectInputInterface {
-    fn open_restricted(
-        &mut self,
-        path: &std::path::Path,
-        flags: i32,
-    ) -> Result<std::os::fd::OwnedFd, i32> {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        let accmode = flags & libc::O_ACCMODE;
-        let open = || {
-            std::fs::OpenOptions::new()
-                .custom_flags(flags)
-                .read(accmode == libc::O_RDONLY || accmode == libc::O_RDWR)
-                .write(accmode == libc::O_WRONLY || accmode == libc::O_RDWR)
-                .open(path)
-        };
-        let file = self
-            .input_gid
-            .map_or_else(open, |gid| {
-                with_fsgid(nix::unistd::Gid::from_raw(gid), nix::unistd::setfsgid, open)
-            })
-            .map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))?;
-        let rdev = file
-            .metadata()
-            .map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))?
-            .rdev();
-        self.held.borrow_mut().open(rdev);
-        Ok(std::os::fd::OwnedFd::from(file))
+    fn open_restricted(&mut self, path: &Path, _flags: i32) -> Result<OwnedFd, i32> {
+        self.held.borrow_mut().take(path)
     }
+
     fn close_restricted(&mut self, fd: std::os::fd::OwnedFd) {
         let file = std::fs::File::from(fd);
         match file.metadata() {
@@ -3365,22 +3156,7 @@ impl smithay::reexports::input::LibinputInterface for DirectInputInterface {
     }
 }
 
-/// Run `f` with the calling thread's fsgid set to `gid` through
-/// `setfsgid`, then restore the fsgid `setfsgid` reported as previous,
-/// whatever `f` returned.
-fn with_fsgid<T>(
-    gid: nix::unistd::Gid,
-    setfsgid: impl Fn(nix::unistd::Gid) -> nix::unistd::Gid,
-    f: impl FnOnce() -> T,
-) -> T {
-    let previous = setfsgid(gid);
-    let result = f();
-    setfsgid(previous);
-    result
-}
-
-/// The direct-open libinput context and the handles `graceful_shutdown`
-/// removes. Built by `setup_libinput_direct`.
+/// The libinput context and the handles removed by graceful_shutdown.
 struct DirectInput {
     /// Calloop source that dispatches the context's events.
     token: RegistrationToken,
@@ -3394,65 +3170,17 @@ struct DirectInput {
     hotplug: Option<RegistrationToken>,
 }
 
-/// Build the direct-open libinput context and attach its calloop source,
-/// which dispatches events to `HalmasuitState::dispatch_libinput`.
-///
-/// Each `/dev/input/eventN` open happens via `DirectInputInterface` while
-/// halmasuit is still root. libinput retains the OwnedFds; subsequent
-/// reads work after `drop_privileges` because the kernel checks file
-/// permissions at `open()`, not on later I/O.
-///
-/// The nodes present at this call are added without the udev gate (the
-/// units start after udev has settled). Nodes that appear later are
-/// added by the watch that `start_input_hotplug` starts.
+/// Attach the startup devices before dispatch so the initramfs password
+/// prompt has keyboard input even when the opener service is unavailable.
 fn setup_libinput_direct(
     loop_handle: &LoopHandle<'static, HalmasuitState>,
+    initial: Vec<OwnedFd>,
 ) -> io::Result<DirectInput> {
     let held = Rc::new(RefCell::new(input_hotplug::HeldDevices::default()));
     let mut libinput = smithay::reexports::input::Libinput::new_from_path(DirectInputInterface {
-        input_gid: input_gid_from(std::env::var_os("HALMASUIT_INPUT_GID").as_deref())?,
         held: Rc::clone(&held),
     });
-    match std::fs::read_dir("/dev/input") {
-        Ok(entries) => {
-            let mut device_count = 0u32;
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                    continue;
-                };
-                if !name.starts_with("event") {
-                    continue;
-                }
-                let Some(path_str) = path.to_str() else {
-                    continue;
-                };
-                // `path_add_device` calls back into `DirectInputInterface::
-                // open_restricted`. `None` means libinput rejected the device
-                // (e.g., kernel reported no input-class capability). Log +
-                // skip; not fatal.
-                if libinput.path_add_device(path_str).is_none() {
-                    tracing::debug!(path = %path.display(), "libinput.path_add_device refused");
-                    continue;
-                }
-                device_count += 1;
-            }
-            tracing::info!(
-                device_count,
-                "libinput direct: enumerated /dev/input/event* devices"
-            );
-        }
-        Err(e) => {
-            // Test / SKIP-DRM environments may have no /dev/input. Log
-            // and proceed with a libinput context that has no devices;
-            // the calloop source still drives correctly (it just never
-            // produces events).
-            tracing::warn!(
-                error = %e,
-                "/dev/input: read_dir failed; no input devices will be enumerated"
-            );
-        }
-    }
+    input_hotplug::enumerate(&mut libinput, &held, initial);
     let token = loop_handle
         .insert_source(
             LibinputInputBackend::new(libinput.clone()),
@@ -3478,28 +3206,20 @@ fn start_input_hotplug(
     Ok(())
 }
 
-/// Apply the Phase B initramfs group-ownership convention to a freshly
-/// bound socket inode.
-///
-/// The rootfs `enable` deployment lets systemd's
-/// `Group = cfg.greeterGroup` directive set the process's egid before
-/// each socket bind, so the bound file inherits the right gid. The
-/// initramfs Phase B unit can't use `Group=` (no NSS pre-pivot;
-/// `Group=halmasuit-greeter` fails 216/GROUP), so we read the
-/// operator-supplied `HALMASUIT_WAYLAND_GROUP_GID` and `fchown` the
-/// inode to that gid. Without this the bound file ends up `root:root`
-/// and any greeter-group member (the spawned greeter, niri-as-session)
-/// hits EACCES on `connect(2)`. No-op when the env is unset
-/// (rootfs path).
-fn apply_wayland_group_gid(path: &Path) -> io::Result<()> {
-    let Ok(gid_str) = std::env::var("HALMASUIT_WAYLAND_GROUP_GID") else {
-        return Ok(());
-    };
-    let Ok(gid) = gid_str.parse::<u32>() else {
-        return Ok(());
-    };
-    nix::unistd::chown(path, None, Some(nix::unistd::Gid::from_raw(gid)))
-        .map_err(|e| io::Error::other(format!("chgrp {} -> {gid}: {e}", path.display())))
+/// Both deployments inherit the greeter group from the setgid runtime
+/// directory. If the unit supplies its numeric gid, verify the inheritance
+/// without requiring the renderer to change socket ownership.
+fn check_wayland_group_gid(path: &Path) -> io::Result<()> {
+    if let Ok(value) = std::env::var("HALMASUIT_WAYLAND_GROUP_GID") {
+        let gid = value.parse::<u32>().map_err(io::Error::other)?;
+        if std::fs::metadata(path)?.gid() != gid {
+            return Err(io::Error::other(format!(
+                "{} did not inherit greeter gid {gid}",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Bind the greetd socket, register it as a calloop source, and emit
@@ -3527,7 +3247,7 @@ fn setup_greetd_listener(
     let greetd_listener = bind_socket(&greetd_path, 0o660)
         .map_err(|e| io::Error::other(format!("bind greetd socket: {e}")))?;
     greetd_listener.set_nonblocking(true)?;
-    apply_wayland_group_gid(&greetd_path)?;
+    check_wayland_group_gid(&greetd_path)?;
     tracing::info!(socket = ?greetd_path, "greetd socket bound");
 
     let pam_service = pam_service_from_env();
@@ -3545,7 +3265,7 @@ fn setup_greetd_listener(
     Ok((token, pam_service))
 }
 
-/// Only an unprivileged dev launch with no configured drop target
+/// Only an unprivileged dev launch with no configured compositor UID
 /// may default to its own uid. A malformed setting is always fatal.
 fn greeter_uid_from_env(compositor_uid: Option<u32>) -> io::Result<u32> {
     let uid = match std::env::var("HALMASUIT_GREETER_UID") {
@@ -3639,59 +3359,6 @@ fn watchdog_interval() -> Option<Duration> {
     (usec > 0).then(|| Duration::from_micros(usec / 2))
 }
 
-/// Explicit home VT. The deployment must keep its getty disabled.
-fn home_vt_from_env() -> Option<u8> {
-    std::env::var("HALMASUIT_HOME_VT")
-        .ok()
-        .and_then(|s| s.parse::<u8>().ok())
-        .filter(|n| (1..=63).contains(n))
-}
-
-/// With no explicit home, the module reserves only tty1. Verify that
-/// it is foreground before claiming it. Never activate an inferred VT
-/// or take over a recovery console on a compositor restart.
-fn open_home_vt(home: Option<u8>) -> io::Result<vt_switch::VtController> {
-    use std::os::fd::AsFd as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
-    let vt = match home {
-        Some(vt) => vt,
-        None if std::env::var_os("HALMASUIT_HOME_VT").is_some() => {
-            return Err(io::Error::other("invalid home VT"));
-        }
-        None => {
-            if compositor_uid_from_env()?.is_none() || session_env::session_vt(None) != Some(1) {
-                return Err(io::Error::other("cannot confirm tty1 is the compositor VT"));
-            }
-            1
-        }
-    };
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(libc::O_NOCTTY)
-        .open(format!("/dev/tty{vt}"))?;
-    if home.is_none() && session_env::session_vt(None) != Some(vt) {
-        return Err(io::Error::other("foreground VT changed during open"));
-    }
-    let mut controller = vt_switch::setup_home_vt_controller(file.into())?;
-    if let Err(e) = controller.mute() {
-        tracing::error!(vt, error = %e, "could not mute VT keyboard at startup");
-    }
-    if let Some(target) = home
-        && let Err(e) = vt_switch::vt_activate(controller.as_fd(), target)
-    {
-        // Keep servicing the registered VT_PROCESS signals even if
-        // initial activation failed. A later acqsig will mute again.
-        controller.restore();
-        tracing::warn!(vt, error = %e, "home VT activation failed");
-    }
-    tracing::info!(
-        home_vt = vt,
-        "home VT opened; halmasuit is its VT_PROCESS controller"
-    );
-    Ok(controller)
-}
-
 /// The transient GL clear color in XRGB8888 little-endian, derived
 /// from [`drm::CLEAR_RGB`]. Under epic amendment G1/R6 it is never
 /// visible: the wallpaper plane covers the entire output on every
@@ -3709,91 +3376,6 @@ fn open_home_vt(home: Option<u8>) -> io::Result<vt_switch::VtController> {
 const HALMASUIT_BRAND_CLEAR: [u8; 4] =
     drm::xrgb_le(drm::CLEAR_RGB[0], drm::CLEAR_RGB[1], drm::CLEAR_RGB[2]);
 
-/// Resolve the DRM device path to use, honoring overrides and the
-/// `HALMASUIT_SKIP_DRM_MASTER` dev/test bypass. Returns `Ok(None)` only
-/// when the bypass is set under non-root euid (a tracked, warned-about
-/// dev launch); returns the path otherwise.
-///
-/// Fail-closed under euid 0 if the bypass is requested — the SKIP path
-/// disarms a core architectural invariant and must not be honored from
-/// the production systemd unit.
-///
-/// `HALMASUIT_DRM_DEVICE` accepts three shapes (see [`drm::DrmDeviceSpec`]):
-///   * empty / unset — auto-discover by iterating `/dev/dri/card*` and
-///     picking the first card with a connected connector
-///   * `/dev/dri/cardN` — use that path directly
-///   * `pci:DDDD:BB:DD.F` — resolve the BDF via `/sys/class/drm`
-///
-/// The resolver retries on `NotFound`-class errors for up to
-/// [`DRM_RESOLVE_DEADLINE`] (10 s) to absorb the initramfs-side race
-/// where halmasuit's unit may fire before udev finishes creating the
-/// device node for a freshly-loaded `nvidia_drm` module.
-fn drm_device_path_from_env() -> io::Result<Option<PathBuf>> {
-    if std::env::var_os("HALMASUIT_SKIP_DRM_MASTER").is_some() {
-        if nix::unistd::geteuid().is_root() {
-            return Err(io::Error::other(
-                "HALMASUIT_SKIP_DRM_MASTER is the dev/test bypass; refusing \
-                 to honor it under euid 0",
-            ));
-        }
-        tracing::warn!(
-            "HALMASUIT_SKIP_DRM_MASTER set — not acquiring DRM master. \
-             This is the dev/test bypass; production deployments \
-             MUST NOT set it."
-        );
-        return Ok(None);
-    }
-
-    let raw = std::env::var_os("HALMASUIT_DRM_DEVICE")
-        .and_then(|v| v.into_string().ok())
-        .unwrap_or_default();
-    // Do NOT include `raw` in the error message — see
-    // `drm::DrmDeviceSpecParseError`'s rationale for redacting input
-    // out of error displays (env value may someday come from a less-
-    // trusted source).
-    let spec = drm::DrmDeviceSpec::from_env_value(&raw)
-        .map_err(|e| io::Error::other(format!("HALMASUIT_DRM_DEVICE rejected: {e}")))?;
-    tracing::info!(?spec, "resolving DRM device");
-    let path = drm::resolve_drm_device(&spec, DRM_RESOLVE_DEADLINE)?;
-    tracing::info!(?path, "DRM device resolved");
-    Ok(Some(path))
-}
-
-/// Read `HALMASUIT_RENDER_NODE` (see [`render_node::RenderNodeSpec`]).
-/// Unset or empty yields `None`, leaving the single-device path unchanged.
-/// A non-UTF-8 value fails startup, as does any value that does not parse.
-/// The error text does not echo the value.
-fn render_node_spec_from_env() -> io::Result<Option<render_node::RenderNodeSpec>> {
-    let raw = match std::env::var_os("HALMASUIT_RENDER_NODE") {
-        None => String::new(),
-        Some(v) => v
-            .into_string()
-            .map_err(|_| io::Error::other("HALMASUIT_RENDER_NODE is not valid UTF-8"))?,
-    };
-    render_node::RenderNodeSpec::from_env_value(&raw)
-        .map_err(|e| io::Error::other(format!("HALMASUIT_RENDER_NODE rejected: {e}")))
-}
-
-/// How long [`drm::resolve_drm_device`] retries on `NotFound`-class
-/// errors before giving up. 10 s is comfortably above the observed
-/// gnomon race (nvidia_drm module insertion → udev node creation
-/// completes within a few hundred ms of `systemd-modules-load.service`
-/// deactivating); short enough that a missing GPU fails the boot
-/// reasonably fast.
-const DRM_RESOLVE_DEADLINE: Duration = Duration::from_secs(10);
-
-/// How long the post-pivot step keeps trying to reach the
-/// socket-activated broker. Giving up skips the rootfs migration and
-/// leaves halmasuit without a greeter, so the bound is systemd's own
-/// default unit start timeout: a rootfs that slow to bind
-/// `halmasuit-session.socket` has failed for every service. halmasuit is
-/// still root here, as it was for the whole initramfs phase.
-const BROKER_CONNECT_DEADLINE: Duration = Duration::from_secs(90);
-
-/// Interval between "still waiting for the broker" warnings while the
-/// post-pivot step retries.
-const BROKER_CONNECT_WARN_EVERY: Duration = Duration::from_secs(10);
-
 /// How long a plain-stop exit waits for the session client (the nested
 /// session compositor) to disconnect after we ask its toplevel to close,
 /// before dropping the Wayland socket anyway. Generous enough for a
@@ -3802,27 +3384,40 @@ const BROKER_CONNECT_WARN_EVERY: Duration = Duration::from_secs(10);
 /// exit past systemd's stop timeout.
 const GRACEFUL_SESSION_CLOSE_GRACE: Duration = Duration::from_secs(2);
 
-/// Resolve compositor uid from env. `HALMASUIT_COMPOSITOR_UID` is
-/// the operator's contract: when set to a valid `u32`, halmasuit
-/// drops privileges to that uid after binding its sockets. `Ok(None)`
-/// means the operator deliberately left it unset (dev mode);
-/// `Err(_)` means the env var is present but malformed — which the
-/// caller treats as fatal rather than silently falling through to
-/// the "stay as current user" warning. The privilege drop is
-/// load-bearing per the architecture's threat model; an unparsable
-/// value must not be confused with "no value at all."
 fn compositor_uid_from_env() -> io::Result<Option<u32>> {
-    let Some(raw) = std::env::var_os("HALMASUIT_COMPOSITOR_UID") else {
-        return Ok(None);
+    compositor_id_from_env("HALMASUIT_COMPOSITOR_UID")
+}
+
+fn compositor_id_from_env(key: &str) -> io::Result<Option<u32>> {
+    match std::env::var(key) {
+        Ok(raw) => raw
+            .parse()
+            .map(Some)
+            .map_err(|e| io::Error::other(format!("invalid {key}={raw:?}: {e}"))),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(e) => Err(io::Error::other(format!("{key}: {e}"))),
+    }
+}
+
+/// A partial bootstrap environment must never select the developer path.
+fn audit_renderer() -> io::Result<()> {
+    let renderer = match (
+        std::env::var_os("HALMASUIT_BOOTSTRAPPED").as_deref(),
+        compositor_uid_from_env()?,
+        compositor_id_from_env("HALMASUIT_COMPOSITOR_GID")?,
+    ) {
+        (Some(marker), Some(uid), Some(gid)) if marker == "1" => {
+            task_caps::Renderer::Bootstrapped { uid, gid }
+        }
+        (None, None, None) => task_caps::Renderer::Development,
+        _ => {
+            return Err(io::Error::other(
+                "expected HALMASUIT_BOOTSTRAPPED=1 with HALMASUIT_COMPOSITOR_UID \
+                 and HALMASUIT_COMPOSITOR_GID",
+            ));
+        }
     };
-    let s = raw
-        .to_str()
-        .ok_or_else(|| io::Error::other("HALMASUIT_COMPOSITOR_UID is not valid UTF-8"))?;
-    s.parse::<u32>().map(Some).map_err(|e| {
-        io::Error::other(format!(
-            "HALMASUIT_COMPOSITOR_UID is not a valid u32 ({s:?}): {e}"
-        ))
-    })
+    task_caps::audit_all_tasks(renderer)
 }
 
 /// Resolve the wallpaper config from environment. Returns `None`
@@ -3842,46 +3437,6 @@ fn compositor_uid_from_env() -> io::Result<Option<u32>> {
 /// the file can't be read or parsed as JSON.
 fn wallpaper_config_from_env() -> io::Result<Option<wallpaper::WallpaperConfig>> {
     wallpaper::config::from_env()
-}
-
-/// The broker forks the greeter and returns its pidfd on a transient
-/// connection, separate from the PAM conversation.
-fn request_greeter() -> io::Result<broker_session::SeqpacketChannel> {
-    use halmasuit_session_ipc::CompositorToBroker;
-    let broker_path = broker_socket_path_from_env();
-    let chan = connect_broker(&broker_path)
-        .map_err(|e| io::Error::other(format!("connect_broker for SpawnGreeter: {e:?}")))?;
-    chan.send(&CompositorToBroker::SpawnGreeter)
-        .map_err(|e| io::Error::other(format!("send SpawnGreeter: {e:?}")))?;
-    Ok(chan)
-}
-
-fn receive_greeter(chan: &broker_session::SeqpacketChannel) -> io::Result<GreeterHandle> {
-    use halmasuit_session_ipc::BrokerToCompositor;
-    let (frame, pidfd) = chan
-        .recv_with_fd()
-        .map_err(|e| io::Error::other(format!("recv GreeterSpawned: {e:?}")))?
-        .ok_or_else(|| io::Error::other("broker closed without sending GreeterSpawned"))?;
-    let pid = match frame {
-        BrokerToCompositor::GreeterSpawned { pid } => pid,
-        other => {
-            return Err(io::Error::other(format!(
-                "broker reply was not GreeterSpawned: {other:?}"
-            )));
-        }
-    };
-    let pidfd = pidfd
-        .ok_or_else(|| io::Error::other("broker GreeterSpawned reply missing SCM_RIGHTS pidfd"))?;
-    // i32 → u32: pid is unsigned in this crate's GreeterHandle to
-    // match Command::id()'s legacy shape. A negative wire value
-    // indicates broker-side narrowing failure (it sends -1 if it
-    // couldn't fit the pid in i32). Treat -1 as "broker spawned but
-    // could not report pid"; the pidfd is still the authority.
-    let pid_u32 = u32::try_from(pid).unwrap_or(0);
-    Ok(GreeterHandle {
-        pid: pid_u32,
-        pidfd,
-    })
 }
 
 /// Send a signal to a pidfd. Race-free wrt pid reuse — if the
@@ -3911,55 +3466,9 @@ fn pidfd_send_signal(pidfd: &std::os::fd::OwnedFd, sig: i32) -> io::Result<()> {
     Ok(())
 }
 
-/// Reap any zombie children with `waitpid(-1, WNOHANG)` in a loop.
-/// Called from the SIGCHLD handler: signal delivery is coalesced
-/// (multiple children dying between handler runs produce one signal),
-/// so a single SIGCHLD may correspond to multiple terminations. Loop
-/// until `waitpid` reports no more reapable children. The compositor's
-/// only child is its greeter (the session leader is the privileged
-/// broker's child — the broker is its sole reaper, Epic R9); without
-/// this loop a dead greeter accumulates as a zombie.
-/// What a reaped child's pid means relative to the greeter lifecycle.
-#[derive(Debug, PartialEq, Eq)]
-enum ReapOutcome {
-    /// The greeter exited before authentication completed — the wedge
-    /// condition (no greeter client, no session, nothing else notices).
-    GreeterDiedPreAuth,
-    /// The greeter exited after a session start was confirmed
-    /// (`session_uid` is set on `spawned`): either the A5 swap gate
-    /// SIGKILLed it (both keys in → `GreeterTerminated` emitted) or it
-    /// exited on its own in the post-`spawned` window; either way the
-    /// expected post-auth zombie, not the pre-auth wedge.
-    GreeterDiedExpected,
-    /// Not the tracked greeter pid (an already-cleared greeter slot).
-    /// The compositor has no other children — the session leader is
-    /// the broker's child, never reaped here (Epic R9).
-    Other,
-}
-
-/// Classify a reaped pid against the tracked greeter pid and the
-/// authentication state (`session_uid` is `Some` once
-/// `record_session_started` recorded the broker-launched session).
-/// Pure so the wedge logic is unit-testable
-/// without driving real children through `waitpid`.
-fn classify_reaped_child(
-    reaped_pid: u32,
-    greeter_pid: Option<u32>,
-    session_uid: Option<u32>,
-) -> ReapOutcome {
-    if greeter_pid != Some(reaped_pid) {
-        return ReapOutcome::Other;
-    }
-    if session_uid.is_none() {
-        ReapOutcome::GreeterDiedPreAuth
-    } else {
-        ReapOutcome::GreeterDiedExpected
-    }
-}
-
 /// Epic #47 R2 graceful shutdown.
 ///
-/// SIGKILL the greeter (if alive), composite wallpaper-only (no
+/// Release the greeter lease, composite wallpaper-only (no
 /// greeter, no session toplevel), emit `Event::Shutdown`. The main
 /// loop KEEPS RUNNING — halmasuit stays alive painting the wallpaper
 /// through systemd-shutdown's kill spree and through the rootfs→
@@ -3993,22 +3502,16 @@ fn graceful_shutdown(state: &mut HalmasuitState, reason: ShutdownReason) {
         return;
     }
 
-    if let Some(g) = state.greeter.take() {
-        let pid = g.pid;
-        match pidfd_send_signal(&g.pidfd, libc::SIGKILL) {
-            Ok(()) => emit(&Event::GreeterTerminated { pid }),
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    greeter_pid = pid,
-                    "graceful_shutdown: pidfd_send_signal greeter SIGKILL failed"
-                );
-            }
-        }
-    }
+    state.retire_greeter();
     // Allow the nested EGL client to finish its swap and process close.
     // Only the broker owns session lifecycle and reaping.
     state.begin_graceful_session_close();
+    if let Some(session) = state.session.as_mut() {
+        session.endpoint = None;
+    }
+    for cs in state.connections.values_mut() {
+        cs.endpoint = None;
+    }
     // Drop the foreground toplevel reference so the wallpaper plane
     // composites alone. The session leader's lifecycle is the broker's
     // problem (it's the sole reaper); we just stop showing the
@@ -4047,7 +3550,7 @@ fn graceful_shutdown(state: &mut HalmasuitState, reason: ShutdownReason) {
 
     // R2.2 / R2.3: remove the libinput sources from the calloop loop.
     // halmasuit doesn't need libinput post-shutdown (no input routing
-    // to a dying session). With R2.3's direct-open libinput
+    // to a dying session). With path-based libinput
     // (`setup_libinput_direct`), the device fds are owned by the
     // libinput context — removing the calloop sources stops dispatch
     // and the hotplug watch; dropping the last context handle closes
@@ -4291,7 +3794,7 @@ fn spawn_prepare_for_shutdown_watcher(loop_handle: &LoopHandle<'static, Halmasui
 
     if let Err(e) = std::thread::Builder::new()
         .name("login1-watcher".to_owned())
-        .spawn(move || run_prepare_for_shutdown_loop(&tx))
+        .spawn(move || zbus::block_on(prepare_for_shutdown_loop(&tx)))
     {
         tracing::error!(error = %e, "spawn login1-watcher thread failed");
     }
@@ -4398,17 +3901,6 @@ fn spawn_wallpaper_event_consumer(loop_handle: &LoopHandle<'static, HalmasuitSta
 /// each `(arming: bool,)` payload through `tx`. Exits if the connection
 /// dies, the bus name vanishes, or `tx` is dropped — all of which are
 /// terminal for the watcher's purpose.
-fn run_prepare_for_shutdown_loop(tx: &calloop::channel::Sender<ShutdownMessage>) {
-    // This worker starts after the UID change, so it inherits the main
-    // thread's CAP_KILL. Clear both effective and permitted sets before
-    // connecting to login1 or creating any zbus executor threads.
-    if let Err(e) = caps::clear(None, caps::CapSet::Permitted) {
-        tracing::error!(error = %e, "login1-watcher: cannot drop thread capabilities");
-        return;
-    }
-    zbus::block_on(prepare_for_shutdown_loop(tx));
-}
-
 async fn prepare_for_shutdown_loop(tx: &calloop::channel::Sender<ShutdownMessage>) {
     use zbus::export::futures_core::Stream as _;
 
@@ -4476,291 +3968,16 @@ async fn prepare_for_shutdown_loop(tx: &calloop::channel::Sender<ShutdownMessage
     tracing::info!("login1-watcher: signal stream ended");
 }
 
-/// Reap zombie children (coalesced SIGCHLD: one signal may cover
-/// several deaths — loop until `waitpid` drains). Beyond reaping,
-/// attribute each death: a greeter exit *before* authentication (R4)
-/// is surfaced as `GreeterDiedPreAuth` and the now-stale greeter
-/// handle cleared, instead of vanishing into a discarded status.
-fn reap_zombie_children(state: &mut HalmasuitState) {
+/// Drain coalesced SIGCHLD notifications for the renderer's own
+/// children. Only the supervisor socket reports greeter exits.
+fn reap_zombie_children() {
     use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
     loop {
-        let status = match waitpid(None, Some(WaitPidFlag::WNOHANG)) {
+        match waitpid(None, Some(WaitPidFlag::WNOHANG)) {
             Ok(WaitStatus::StillAlive) | Err(_) => return,
-            Ok(status) => status,
-        };
-        let reaped_pid = match status {
-            WaitStatus::Exited(pid, _) | WaitStatus::Signaled(pid, _, _) => {
-                Some(pid.as_raw().cast_unsigned())
-            }
-            _ => None,
-        };
-        match reaped_pid.map(|pid| {
-            (
-                pid,
-                classify_reaped_child(
-                    pid,
-                    state.greeter.as_ref().map(|g| g.pid),
-                    state.session.as_ref().map(|s| s.uid),
-                ),
-            )
-        }) {
-            Some((pid, ReapOutcome::GreeterDiedPreAuth)) => {
-                state.greeter = None;
-                emit(&Event::GreeterDiedPreAuth { pid });
-                tracing::warn!(greeter_pid = pid, "greeter exited before authentication");
-            }
-            Some((pid, ReapOutcome::GreeterDiedExpected)) => {
-                state.greeter = None;
-                tracing::debug!(?status, greeter_pid = pid, "reaped greeter post-auth");
-            }
-            _ => tracing::debug!(?status, "reaped child"),
+            Ok(status) => tracing::debug!(?status, "reaped child"),
         }
     }
-}
-
-/// Empty the calling thread's capability bounding set. Requires
-/// `CAP_SETPCAP` in the effective set, so it runs while still root.
-/// `main` calls it before the first thread exists, so every thread
-/// inherits the empty set (the set is per-thread; see `task_caps`).
-fn clear_bounding_set() -> io::Result<()> {
-    use caps::CapSet;
-    for cap in caps::all() {
-        caps::drop(None, CapSet::Bounding, cap)
-            .map_err(|e| io::Error::other(format!("bounding drop {cap}: {e}")))?;
-    }
-    Ok(())
-}
-
-/// Parse `HALMASUIT_INPUT_GID`, the `input` group. The compositor keeps
-/// it as its saved set-gid after the drop (see `drop_privileges`) and
-/// uses it as the fsgid for each input node open (see
-/// `DirectInputInterface`). Unset means no input gid. `0` (root group)
-/// and non-numeric values are refused.
-///
-/// # Errors
-/// The value is not UTF-8, not a `u32`, or is `0`.
-fn input_gid_from(raw: Option<&OsStr>) -> io::Result<Option<u32>> {
-    let Some(raw) = raw else {
-        return Ok(None);
-    };
-    let s = raw
-        .to_str()
-        .ok_or_else(|| io::Error::other("HALMASUIT_INPUT_GID is not valid UTF-8"))?;
-    match s.parse::<u32>() {
-        Ok(0) => Err(io::Error::other(
-            "HALMASUIT_INPUT_GID=0 refused: \
-             the compositor must not keep the root group",
-        )),
-        Ok(g) => Ok(Some(g)),
-        Err(e) => Err(io::Error::other(format!(
-            "HALMASUIT_INPUT_GID={s:?} is not a u32: {e}"
-        ))),
-    }
-}
-
-/// Drop privileges to the configured compositor uid. The compositor
-/// execs NO setuid helper and holds NO PAM handle — it relays auth to
-/// the privileged `halmasuit-session` broker (Epic R2/R3/R15). So it
-/// retains the absolute minimum: only `CAP_KILL`, to signal its
-/// greeter child (which runs under a different uid) on session start.
-/// The bounding set is already empty on every thread (`main` cleared
-/// it before the first thread existed), so neither the compositor nor
-/// anything it execs can ever gain a capability. The supplementary
-/// group list is cleared, replacing whatever the unit inherited. The
-/// `input` gid (`HALMASUIT_INPUT_GID`, when set) is the saved set-gid,
-/// not a supplementary group: `execve` sets the saved gid to the
-/// effective gid, so exec'd children (the sandboxed video decoder among
-/// them) hold no `input` gid, while the compositor's own threads reach
-/// it through `setfsgid` (see `DirectInputInterface`).
-///
-/// Capabilities and securebits are per-thread; only `setgroups`,
-/// `setresgid` and `setresuid` reach every thread (glibc's setxid
-/// broadcast). Every other step below acts on the calling (main)
-/// thread alone, which is the only thread that keeps `CAP_KILL`: the
-/// others lose all capabilities at the uid change because they never
-/// set KeepCaps.
-///
-/// Order is load-bearing:
-///   1. `prctl(PR_SET_KEEPCAPS, 1)` — without this, `setresuid`
-///      below would clear the permitted capability set entirely.
-///      KeepCaps preserves permitted; effective is still cleared
-///      and must be rebuilt via `capset` (step 5).
-///   2. `setgroups([])` — clear the supplementary groups while still
-///      root, so the call has the `CAP_SETGID` it needs: before
-///      `setresuid`, which clears the effective set.
-///   3. `setresgid(egid, egid, saved)` — real and effective are the
-///      compositor gid; saved is `input_gid`, or the compositor gid
-///      when `HALMASUIT_INPUT_GID` is unset.
-///   4. `setresuid(uid, uid, uid)` — drop uid. All three components
-///      set to the same value so the process cannot resurrect root.
-///      Permitted caps survive due to KeepCaps; effective caps are
-///      kernel-cleared.
-///   5. Single `capset(2)` writing both permitted and effective to
-///      `{CAP_KILL}` in one syscall. The `caps` crate's high-level
-///      `set()` does `capget+capset` per CapSet, so calling it
-///      twice would be 4 syscalls; the kernel's `cap_user_data_t`
-///      carries effective + permitted + inheritable in one payload
-///      that `capset(2)` updates atomically. We bypass `caps::set`
-///      for that.
-///   6. Audit every thread (`task_caps::audit_all_tasks`): all uid
-///      components are `uid`, the gid line is exactly
-///      `[egid, egid, saved, egid]`, the supplementary group list is
-///      empty, bounding/inheritable/ambient are empty, and
-///      permitted/effective hold nothing beyond `CAP_KILL`. Any
-///      violation fails the drop.
-///
-/// `SECBIT_NOROOT` / `SECBIT_NO_SETUID_FIXUP` are not set here. With
-/// the setuid helper deleted there is no setuid-root execve to reason
-/// about, but auditing those secbits against the libseat/DRM path is
-/// a dedicated hardening pass, out of the privilege-separation epic's
-/// scope (tracked as a follow-up, same as the systemd NNP posture —
-/// see nix/module.nix).
-fn drop_privileges(uid: u32) -> io::Result<()> {
-    use nix::unistd::{Gid, Uid, getegid, setgroups, setresgid, setresuid};
-
-    caps::securebits::set_keepcaps(true)
-        .map_err(|e| io::Error::other(format!("set_keepcaps(true): {e}")))?;
-
-    // Pin the gid explicitly when HALMASUIT_COMPOSITOR_GID is set;
-    // fall back to getegid() otherwise. The env-pin is load-bearing
-    // for the fromInitrd deployment: initramfs systemd has no NSS
-    // (the user/group database auto-creation runs in stage 2
-    // activation, long after this unit starts), so `Group=` on the
-    // unit fails 216/GROUP for both name and numeric forms. Without
-    // this env-driven path the compositor inherits PID1's gid 0
-    // and would post-drop run as `compositorUid:0` (root group) —
-    // the gid half of the privilege drop would silently regress.
-    let target_gid = match std::env::var("HALMASUIT_COMPOSITOR_GID") {
-        Ok(s) => match s.parse::<u32>() {
-            Ok(0) => {
-                // Defense-in-depth gid floor mirroring the existing
-                // Nix-side `cfg.compositorUid != 0` assertion. The
-                // module sources HALMASUIT_COMPOSITOR_GID from the
-                // greeter group's gid (non-zero by default), but an
-                // env-override misconfig — or a hostile reuse of the
-                // unit's environment — could otherwise land the
-                // compositor at gid 0 (root group) after the drop.
-                // The CLAUDE.md hard rule about UID_MIN ≥1000 is
-                // scoped to the broker's session-leader child; this
-                // is the symmetric in-binary floor for the
-                // compositor process itself.
-                return Err(io::Error::other(
-                    "HALMASUIT_COMPOSITOR_GID=0 refused: \
-                     the compositor must not run with the root group",
-                ));
-            }
-            Ok(g) => Gid::from_raw(g),
-            Err(e) => {
-                return Err(io::Error::other(format!(
-                    "HALMASUIT_COMPOSITOR_GID={s:?} is not a u32: {e}"
-                )));
-            }
-        },
-        Err(_) => getegid(),
-    };
-    let saved_gid = input_gid_from(std::env::var_os("HALMASUIT_INPUT_GID").as_deref())?
-        .map_or(target_gid, Gid::from_raw);
-
-    setgroups(&[]).map_err(|e| io::Error::other(format!("setgroups([]): {e}")))?;
-
-    setresgid(target_gid, target_gid, saved_gid).map_err(|e| {
-        io::Error::other(format!(
-            "setresgid({target_gid}, {target_gid}, {saved_gid}): {e}"
-        ))
-    })?;
-
-    let u = Uid::from_raw(uid);
-    setresuid(u, u, u).map_err(|e| io::Error::other(format!("setresuid({u}): {e}")))?;
-
-    capset_permitted_effective_cap_kill()
-        .map_err(|e| io::Error::other(format!("capset permitted=effective={{CAP_KILL}}: {e}")))?;
-
-    let expected_gids = [
-        target_gid.as_raw(),
-        target_gid.as_raw(),
-        saved_gid.as_raw(),
-        target_gid.as_raw(),
-    ];
-    task_caps::audit_all_tasks(uid, expected_gids)
-        .map_err(|e| io::Error::other(format!("post-drop thread audit: {e}")))?;
-
-    Ok(())
-}
-
-/// Single `capset(2)` writing the calling thread's permitted +
-/// effective sets to `{CAP_KILL}` and clearing inheritable.
-/// Encapsulates the raw FFI so the caller stays unsafe-free.
-///
-/// # Errors
-/// Any errno from `capset(2)`.
-fn capset_permitted_effective_cap_kill() -> io::Result<()> {
-    // _LINUX_CAPABILITY_VERSION_3 — the only version still supported
-    // by recent kernels. CAP_KILL = 5 per uapi/linux/capability.h.
-    const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
-    const CAP_KILL_BIT: u32 = 1 << 5;
-
-    #[repr(C)]
-    struct CapHeader {
-        version: u32,
-        pid: libc::c_int,
-    }
-    #[repr(C)]
-    struct CapData {
-        effective: u32,
-        permitted: u32,
-        inheritable: u32,
-    }
-
-    let mut header = CapHeader {
-        version: LINUX_CAPABILITY_VERSION_3,
-        pid: 0, // 0 ⇒ calling thread
-    };
-    // _V3 takes a [CapData; 2] (low 32 + high 32 bits of the cap
-    // bitmask). CAP_KILL fits in the low half; high half stays zero.
-    let data = [
-        CapData {
-            effective: CAP_KILL_BIT,
-            permitted: CAP_KILL_BIT,
-            inheritable: 0,
-        },
-        CapData {
-            effective: 0,
-            permitted: 0,
-            inheritable: 0,
-        },
-    ];
-
-    // SAFETY: `capset(2)` reads `header` (one CapHeader) and `data`
-    // (two CapData entries) by pointer. Both are valid stack
-    // allocations of the correct repr(C) layout for kernel
-    // `__user_cap_header_struct` / `__user_cap_data_struct`.
-    // Returns 0 on success, -1 with errno on failure.
-    #[expect(unsafe_code, reason = "raw capset syscall via libc")]
-    let rc = unsafe {
-        libc::syscall(
-            libc::SYS_capset,
-            std::ptr::addr_of_mut!(header),
-            data.as_ptr(),
-        )
-    };
-    if rc < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-/// Whether a peer that just connected to the Wayland socket is
-/// authorised, given its SO_PEERCRED `peer_uid`.
-///
-/// Epic #1 R1. The socket is chmod 0660 to the `halmasuit-greeter`
-/// group so the greeter/session can `connect(2)` — but group
-/// membership is not identity. A peer is authorised iff its uid is
-/// the greeter uid (pre-auth, the only client) or the authenticated
-/// session uid (post-auth, recorded by [`start_session`]). The
-/// greeter uid stays valid post-auth because greeter teardown can
-/// race the session connect. Mirrors the greetd listener's uid check.
-fn wayland_peer_authorized(peer_uid: u32, greeter_uid: u32, session_uid: Option<u32>) -> bool {
-    peer_uid == greeter_uid || session_uid == Some(peer_uid)
 }
 
 // ── Wayland event-loop integration ──────────────────────────────────────
@@ -5022,6 +4239,17 @@ fn handle_drm_event(
               meaningfully helping reviewers"
 )]
 fn main() -> io::Result<()> {
+    // SAFETY: first operation after exec. No other code owns seat fds.
+    #[expect(
+        unsafe_code,
+        reason = "exclusive adoption of the bootstrap manifest at process entry"
+    )]
+    unsafe {
+        halmasuit::seat_fds::capture()?;
+    }
+    // Check the inherited credentials before even the preview path loads graphics.
+    audit_renderer()?;
+
     #[cfg(feature = "preview")]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--preview")) {
         return preview::run();
@@ -5074,9 +4302,8 @@ fn main() -> io::Result<()> {
     // touches; blocking it here (before any thread spawns) keeps it
     // pending for the dedicated VT signalfd registered below. nix's
     // SigSet can't represent RT signals, so this goes through raw libc.
-    if let Err(e) = vt_switch::block_vt_signals() {
-        tracing::warn!(error = %e, "pre-block of VT realtime signals failed");
-    }
+    vt_switch::block_vt_signals()?;
+    let home_vt = vt_switch::HomeVt::from_env()?;
 
     // Epic #71 R-honest.8: reset the systemd watchdog clock as early as
     // possible (the watchdog starts counting at exec, but DRM/EGL/GBM
@@ -5084,62 +4311,24 @@ fn main() -> io::Result<()> {
     // loop-driven timer below takes over once we're running.
     notify_systemd_watchdog();
 
-    // Empty the capability bounding set while the process is still
-    // single-threaded. The bounding set is per-thread and every thread
-    // created later inherits its creator's (Mesa/NVIDIA EGL driver
-    // threads during DRM init, zbus's runtime thread, the login1
-    // watcher), while `drop_privileges` can only empty the calling
-    // thread's. Clearing it here, before any of those exist, is what
-    // makes "nothing the compositor execs can ever gain a capability"
-    // hold for every thread; `drop_privileges` audits the result. Only
-    // when a drop will follow: a dev launch without
-    // HALMASUIT_COMPOSITOR_UID never drops and is refused if root.
     let compositor_uid = compositor_uid_from_env()?;
-    if let Some(uid) = compositor_uid {
-        if matches!(uid, 0 | u32::MAX) {
-            return Err(io::Error::other(format!(
-                "invalid HALMASUIT_COMPOSITOR_UID={uid}"
-            )));
-        }
-        nix::sys::prctl::set_no_new_privs()?;
-        clear_bounding_set()?;
-    }
-
+    let initial_input = input_hotplug::inherited()?;
     let kernel_log = kernel_log::KernelLog::inherited().unwrap_or_else(|e| {
         tracing::warn!(error = %e, "kernel log shortcut unavailable");
         None
     });
 
-    // Phase B (boot-from-initrd) runtime detection. `/etc/initrd-release`
-    // is the systemd-canonical signal that we're in the initramfs
-    // (INITRD_INTERFACE spec); the rootfs filesystem doesn't ship the
-    // file. `initrd-switch-root.service` removes it during the pivot.
-    //
-    // When this is true, halmasuit:
-    //   - sets `argv[0][0] = '@'` (defense-in-depth alongside the
-    //     unit's `SurviveFinalKillSignal=yes`, per RESEARCH.md
-    //     Phase 2);
-    //   - opens DRM directly and issues SET_MASTER (no libseat — there
-    //     is no seatd in the initramfs);
-    //   - defers greetd, the privilege drop and greeter startup
-    //     until post-pivot setup;
-    //   - inserts a calloop poll for `/etc/initrd-release` disappearance
-    //     and emits `Phase::RootfsReady` once observed.
+    // Detect an initramfs launch once. Defer greetd and greeter startup
+    // until rootfs systemd publishes seat readiness in the shared /run.
     let in_initramfs = context::is_initramfs();
     if in_initramfs {
         context::set_argv0_marker();
         emit_phase(Phase::InitramfsInit);
     }
 
-    // Resolve the DRM device path before anything else (the path may
-    // be `None` for the dev/test SKIP path). The actual DRM/GBM/EGL/GLES
-    // setup happens further down, after the calloop event loop is
-    // built — `setup_drm_backend` needs `loop_handle` to wire the
-    // page-flip event source.
-    let drm_device_path = drm_device_path_from_env()?;
-    // Parsed here so a malformed value fails startup even when the DRM
-    // device is the dev/test SKIP path; resolved only with a DRM device.
-    let render_node_spec = render_node_spec_from_env()?;
+    // Claim inherited devices before driver initialization. Only unmanaged
+    // dev launches do their own discovery or use the no-DRM bypass.
+    let drm_devices = halmasuit::seat_drm::for_renderer()?;
     // The wallpaper plane (epic G1/R3/R6). Constructed once inside
     // `setup_drm_backend`; `is_some()` here also gates the frame-0
     // wallpaper anchor emitted below.
@@ -5211,60 +4400,23 @@ fn main() -> io::Result<()> {
         EventLoop::try_new().map_err(io::Error::other)?;
     let loop_handle = event_loop.handle();
 
-    // Build the DRM backend if a device path was resolved. Two paths
-    // (R2.3 collapsed the prior three into two by removing the libseat-
-    // brokered branch):
-    //
-    // 1. `Some(path)`: open the path resolved from `drm_device_path_from_env`
-    //    (see `drm::DrmDeviceSpec` for the env contract — Auto-discover
-    //    / Path / Pci) directly and issue `SET_MASTER` ourselves (no
-    //    libseat, no seatd). Same for both rootfs and initramfs
-    //    deployments — halmasuit is a system compositor and holds
-    //    master for its entire lifetime. Probes
-    //    drm-master-probe-phase{1,2,4} validated that the master
-    //    designation survives both `setresuid` and `switch_root`. In
-    //    rootfs mode, libinput is enumerated here too via the direct-
-    //    open path; in initramfs mode, libinput attaches post-pivot
-    //    once `/dev/input/event*` is available on the rootfs.
-    // 2. `None`: the dev/test SKIP path — synthesized 1920x1080
-    //    placeholder so wl_clients can still discover an output global.
-    let (drm_backend, drm_token, outputs, libinput) = if let Some(path) = &drm_device_path {
-        let render_node_path = render_node_spec
-            .as_ref()
-            .map(|spec| render_node::resolve(spec, DRM_RESOLVE_DEADLINE))
-            .transpose()?;
-        if let Some(render_node_path) = &render_node_path {
-            tracing::info!(?render_node_path, "render node resolved");
-        }
-        let (backend, token, real_outputs) = drm::setup_drm_direct(
-            path,
-            &loop_handle,
-            handle_drm_event,
-            wallpaper_config,
-            render_node_path.as_deref(),
-        )?;
+    // The dev/test bypass gets a synthetic output. Both production
+    // deployments build the backend on bootstrap's original descriptors.
+    let (drm_backend, drm_token, outputs, libinput) = if let Some(devices) = drm_devices {
+        let (backend, token, real_outputs) =
+            drm::setup_drm_direct(devices, &loop_handle, handle_drm_event, wallpaper_config)?;
         // One wl_output global per connector (extended multi-output).
         for output in &real_outputs {
             output.create_global::<HalmasuitState>(&display_handle);
         }
         emit_phase(Phase::DrmMasterAcquired);
-        // Enumerate input in BOTH deployments. halmasuit is root here in
-        // either case, so each `/dev/input/event*` is opened directly (no
-        // libseat). Initramfs: the interactive LUKS prompt
-        // (`halmasuit-luks`, a `wl_keyboard` client) needs the seat to
-        // receive keys pre-pivot — without this the prompt renders but
-        // cannot be typed into. `setup_post_pivot_input`'s
-        // `libinput.is_none()` guard then skips the duplicate
-        // post-pivot call. The enumerated device count is logged by
-        // `setup_libinput_direct`, so a keyboard-less initramfs is visible
-        // in the journal rather than a silent no-op. In the initramfs the
-        // hotplug watch is not started here; it starts after switch-root,
-        // in `run_post_pivot_setup`.
+        // Initramfs needs input for the interactive LUKS prompt. It starts
+        // the hotplug watch later, after switch-root.
         let libinput = if in_initramfs {
             // Graceful: a libinput-context failure must not fail the boot
             // (the non-interactive `--passphrase-from` auto-unlock path
             // needs no input). Zero devices is already logged + non-fatal.
-            match setup_libinput_direct(&loop_handle) {
+            match setup_libinput_direct(&loop_handle, initial_input) {
                 Ok(direct) => Some(direct),
                 Err(e) => {
                     tracing::error!(
@@ -5275,7 +4427,7 @@ fn main() -> io::Result<()> {
                 }
             }
         } else {
-            let mut direct = setup_libinput_direct(&loop_handle)?;
+            let mut direct = setup_libinput_direct(&loop_handle, initial_input)?;
             // Degraded-state recoverable: the nodes present at startup are
             // already attached, so a failed watch costs only hotplug.
             if let Err(e) = start_input_hotplug(&loop_handle, &mut direct) {
@@ -5288,6 +4440,7 @@ fn main() -> io::Result<()> {
         };
         (Some(backend), Some(token), real_outputs, libinput)
     } else {
+        drop(initial_input);
         // SKIP path: synthesized placeholder. Geometry is invented;
         // the advertisement exists so clients can discover an output
         // and proceed past their wl_registry phase.
@@ -5477,74 +4630,22 @@ fn main() -> io::Result<()> {
     let socket_path = socket.socket_name().to_owned();
     tracing::info!(socket = ?socket_path, "wayland socket bound");
 
-    // Widen the socket perms from smithay's default 0700 to 0660 so
-    // the greeter (running as the configured greeter system user, in
-    // group `halmasuit-greeter` per the NixOS module) can `connect(2)`.
-    // The systemd unit's `Group=halmasuit-greeter` directive gives the
-    // socket file group ownership; this chmod opens it to the group.
-    // Same shape as the greetd socket bind in `halmasuit-greetd`'s
-    // `bind_socket` helper.
-    //
-    // `socket.socket_name()` returns just the basename (e.g.
-    // "wayland-0"); the actual file lives at $XDG_RUNTIME_DIR/<name>.
-    //
-    // Group ownership: the rootfs `enable` deployment lets systemd's
-    // `Group = cfg.greeterGroup` directive set the process's egid
-    // before this bind, so the file inherits the right gid. The
-    // initramfs Phase B unit can't use `Group=` (no NSS in initramfs;
-    // `Group=halmasuit-greeter` fails 216/GROUP). Honour an explicit
-    // `HALMASUIT_WAYLAND_GROUP_GID` so the same 0660 protections work
-    // cross-deployment: the gid is baked into the module from the
-    // greeter group's resolved gid in rootfs config.
+    // The boot prompt and greeter keep the stable name. The setgid
+    // runtime directory supplies the greeter group in both deployments.
     let xdg_runtime_dir =
         std::env::var_os("XDG_RUNTIME_DIR").unwrap_or_else(|| "/run/halmasuit".into());
     let abs_socket_path = PathBuf::from(xdg_runtime_dir).join(&socket_path);
     {
         use std::os::unix::fs::PermissionsExt;
-        let perms = std::fs::Permissions::from_mode(0o660);
-        std::fs::set_permissions(&abs_socket_path, perms).map_err(|e| {
-            io::Error::other(format!("chmod 0660 {}: {e}", abs_socket_path.display()))
-        })?;
-        apply_wayland_group_gid(&abs_socket_path)?;
+        let perms = std::fs::Permissions::from_mode(if in_initramfs { 0o666 } else { 0o660 });
+        std::fs::set_permissions(&abs_socket_path, perms)
+            .map_err(|e| io::Error::other(format!("chmod {}: {e}", abs_socket_path.display())))?;
+        check_wayland_group_gid(&abs_socket_path)?;
     }
 
-    // New-client handler: SO_PEERCRED-gate every accepted stream
-    // before handing it to the Display. The 0660 chmod above only
-    // restricts to the halmasuit-greeter group; this is the peer
-    // *identity* gate (greeter pre-auth / session post-auth) that
-    // stops a hostile in-group uid from connecting to wayland-0 to
-    // screenshot / inject. Mirrors the greetd listener's uid gate.
     loop_handle
-        .insert_source(socket, |stream, (), state: &mut HalmasuitState| {
-            let creds = match peer_credentials(&stream) {
-                Ok(c) => c,
-                Err(e) => {
-                    tracing::warn!(error = %e, "peer_credentials failed; dropping wayland connection");
-                    drop(stream);
-                    return;
-                }
-            };
-            let session_uid = state.session.as_ref().map(|s| s.uid);
-            if !wayland_peer_authorized(creds.uid, state.greeter_uid, session_uid) {
-                tracing::warn!(
-                    peer_uid = creds.uid,
-                    greeter_uid = state.greeter_uid,
-                    ?session_uid,
-                    "rejected wayland connection from unauthorised uid",
-                );
-                drop(stream);
-                return;
-            }
-            let client_data = Arc::new(ClientState::accepted(
-                creds.uid,
-                creds.pid,
-                state.in_initramfs,
-                state.session.as_ref(),
-            ));
-            match state.display_handle.insert_client(stream, client_data) {
-                Ok(_client) => tracing::debug!("new wl_client accepted"),
-                Err(e) => tracing::error!(error = %e, "insert_client failed"),
-            }
+        .insert_source(socket, |stream, (), state| {
+            WaylandListener::Greeter.accept(stream, state);
         })
         .map_err(io::Error::other)?;
 
@@ -5572,12 +4673,6 @@ fn main() -> io::Result<()> {
     //      tty1 getty. A blink there is fine; stopping the display server
     //      is supposed to drop you to a console.
     //
-    // `state.shutdown_armed` distinguishes them: false during the boot
-    // pivot window (flipped true at `Phase::Deprivileged`, past the
-    // boot-spree kill window — see the field doc), true thereafter. In
-    // rootfs-only (`services.halmasuit.enable=true`) mode the flag
-    // starts true at construction — no boot pivot to survive.
-    //
     // The cooperative VT-switch signals (relsig/acqsig) are NOT here —
     // they are realtime signals on a dedicated signalfd registered
     // below (calloop's `Signals` is standard-signal-only).
@@ -5591,14 +4686,8 @@ fn main() -> io::Result<()> {
         .insert_source(signals, move |event, (), state: &mut HalmasuitState| {
             let sig = event.signal();
             match sig {
-                Signal::SIGCHLD => reap_zombie_children(state),
-                // R-honest.7 probe + fix: halmasuit TIOCSCTTYs the VT it
-                // switches to, so it becomes subject to controlling-tty
-                // job-control signals. A getty grabbing that VT (vhangup)
-                // or the switch itself can deliver SIGHUP; the default
-                // disposition terminates the long-lived display server.
-                // Ignore it — halmasuit's lifetime is graphical.target →
-                // shutdown, not tied to any one VT's hangup.
+                Signal::SIGCHLD => reap_zombie_children(),
+                // The controlling tty can hang up even during bootstrap.
                 Signal::SIGHUP => {
                     tracing::warn!("VT_SIGHUP_received (ignored)");
                 }
@@ -5678,11 +4767,10 @@ fn main() -> io::Result<()> {
         )
         .map_err(io::Error::other)?;
 
-    // Claim the VT before the greeter can accept input. K_OFF also
-    // suppresses the kernel switch chord, so only mute with libinput
-    // and a VT_PROCESS controller to handle switching after the drop.
-    let vt = libinput.as_ref().and_then(|_| {
-        open_home_vt(home_vt_from_env())
+    // K_OFF suppresses the kernel switch chord. Only arm VT_PROCESS
+    // and mute once both the signalfd and libinput can handle switching.
+    let vt = home_vt.filter(|_| libinput.is_some()).and_then(|home| {
+        home.start()
             .inspect_err(|e| tracing::warn!(error = %e, "VT keyboard and switching unavailable"))
             .ok()
     });
@@ -5854,20 +4942,13 @@ fn main() -> io::Result<()> {
         seen_layer_roles: std::collections::HashSet::new(),
         foreground_toplevel: None,
         popups: PopupManager::default(),
-        foreground: halmasuit_introspect::Foreground::Greeter,
         libinput,
         loop_handle: loop_handle.clone(),
         connections: HashMap::new(),
         next_conn_id: 0,
         pam_service,
         broker_socket: broker_socket_path_from_env(),
-        wayland_socket: abs_socket_path,
         greeter_uid,
-        // Epic #47 R2.1: in rootfs-only mode no boot-pivot kill spree
-        // exists, so SIGTERM should drive graceful shutdown from the
-        // start. In fromInitrd mode the pivot-poll calloop source flips
-        // this true on `Phase::Deprivileged` — before that, SIGTERM is
-        // the boot kill spree and stays ignored.
         shutdown_armed: !in_initramfs,
         // Drives the LUKS-prompt windowing/emit path in `new_toplevel`.
         in_initramfs,
@@ -5890,7 +4971,7 @@ fn main() -> io::Result<()> {
         drm_backend,
         _drm_token: drm_token,
         greeter: None,
-        session: None,
+        session: SessionState::Greeter,
         greeter_swap: swap_gate::GreeterSwapGate::new(),
         start_time: std::time::Instant::now(),
     };
@@ -5910,6 +4991,13 @@ fn main() -> io::Result<()> {
         // initial render, so frame 0 is recorded.
         #[cfg(feature = "frame_audit")]
         backend.set_recorder(recorder::Recorder::from_env());
+    }
+
+    // Include driver and recorder threads in the startup check. Keep the
+    // rootfs phase after GreetdReady and the dev event stream unchanged.
+    if compositor_uid.is_some() {
+        audit_renderer()?;
+        emit_phase(Phase::Deprivileged);
     }
 
     // The wallpaper plane is composited from frame 0 (epic G1/R3/R6):
@@ -6086,43 +5174,7 @@ fn main() -> io::Result<()> {
             .map_err(|e| io::Error::other(format!("insert watchdog tick timer: {e}")))?;
     }
 
-    // Privilege drop. The DRM master FD and both Unix sockets are
-    // acquired above while we still have euid==0; everything from
-    // here onwards runs as the configured compositor system user with
-    // no capability the bounding set could grant. The compositor execs
-    // no setuid helper after this drop — it relays auth to the
-    // privileged halmasuit-session broker (Epic R3/R15).
-    //
-    // Fail-closed when running as root with no compositor uid
-    // configured: a deploy that forgot to set HALMASUIT_COMPOSITOR_UID
-    // would otherwise run the entire compositor as root for its
-    // lifetime, silently inverting the architecture's whole point.
-    // Ad-hoc dev launches (non-root euid) keep the warn-and-continue
-    // shape so they can run without the env at all.
-    //
-    // The initramfs LUKS prompt needs root until the pivot.
-    if in_initramfs {
-        tracing::info!("in_initramfs: deferring privilege drop until post-pivot setup");
-    } else {
-        match compositor_uid {
-            Some(uid) => {
-                drop_privileges(uid)?;
-                emit_phase(Phase::Deprivileged);
-            }
-            None if nix::unistd::geteuid().is_root() => {
-                return Err(io::Error::other(
-                    "refusing to run as root without HALMASUIT_COMPOSITOR_UID; \
-                     set services.halmasuit.compositorUid in production",
-                ));
-            }
-            None => {
-                tracing::warn!(
-                    "HALMASUIT_COMPOSITOR_UID unset; staying as current user. \
-                     This is expected in dev launches; production deployments \
-                     set it via services.halmasuit.compositorUid."
-                );
-            }
-        }
+    if !in_initramfs {
         if let Err(e) = state.spawn_greeter(true) {
             tracing::error!(error = %e, "could not request initial greeter");
         }
@@ -6130,206 +5182,28 @@ fn main() -> io::Result<()> {
         spawn_prepare_for_shutdown_watcher(&loop_handle);
     }
 
-    // Phase B (boot-from-initrd) pivot-poll. Calloop timer that
-    // checks `/etc/initrd-release` every second; when it disappears,
-    // `initrd-switch-root.service` has completed the pivot.
-    // After `Phase::RootfsReady` and root migration, bind greetd,
-    // drop privileges and request the greeter as in rootfs-only mode.
-    //
-    // Identical underlying mechanism to drm-master-probe Phase 1,
-    // which validated that the same process can span the
-    // initramfs→rootfs boundary unmodified. Same PID, same DRM
-    // master fd, same Wayland socket — only the filesystem view
-    // flipped underneath us.
-    //
-    // Inserted only when we started in initramfs; the rootfs-only
-    // deployment never registers it.
+    // Disk unlock can take arbitrarily long. Check the shared marker
+    // once per tick while input and page flips continue on this loop.
     if in_initramfs {
-        // Phase B state machine. Each tick advances at most ONE
-        // non-blocking step, then re-arms the timer at an
-        // appropriate cadence. Honors the CLAUDE.md hard rule "the
-        // compositor never blocks the render/calloop thread on
-        // broker IPC" — every prior synchronous send/recv is now
-        // driven from the timer callback. The cumulative window
-        // (BROKER_CONNECT_DEADLINE connect + 5s recv) runs while DRM
-        // page-flip events, wallpaper-tick callbacks, and
-        // any other calloop source service NORMALLY during the
-        // migration. The longest single tick is one connect attempt
-        // + one send (both non-blocking on Unix-domain abstract
-        // sockets) — fits comfortably under the 16ms dispatch tick.
-        enum PivotPhase {
-            /// Polling `/etc/initrd-release` for the pivot itself.
-            /// Cadence: 1s. Transitions to `Connecting` on disappear.
-            Awaiting,
-            /// Pivot happened; attempting to reach the broker.
-            /// Cadence: exponential backoff 20ms → 200ms cap, up to
-            /// `BROKER_CONNECT_DEADLINE`, warning every
-            /// `BROKER_CONNECT_WARN_EVERY` while it waits.
-            Connecting {
-                deadline: Instant,
-                next_delay: Duration,
-                next_warn: Instant,
-            },
-            /// Broker reached; `RequestRootFd` sent; waiting for the
-            /// SCM_RIGHTS reply. Cadence: 50ms, 5s deadline.
-            AwaitingReply {
-                chan: crate::broker_session::SeqpacketChannel,
-                deadline: Instant,
-            },
-            /// Bind greetd, drop privileges and request the greeter.
-            Setup,
-        }
-        let mut phase = PivotPhase::Awaiting;
+        let interval = Duration::from_secs(1);
         loop_handle
             .insert_source(
-                Timer::from_duration(Duration::from_secs(1)),
-                move |_deadline, (), state: &mut HalmasuitState| match phase {
-                    PivotPhase::Awaiting => {
-                        if context::is_initramfs() {
-                            TimeoutAction::ToDuration(Duration::from_secs(1))
-                        } else {
-                            emit_phase(Phase::RootfsReady);
-                            // Task #21: do NOT arm shutdown handling here.
-                            // The boot-pivot kill-spree SIGTERM is SENT
-                            // during switch_root (while we are still in
-                            // the initramfs, shutdown_armed=false) but our
-                            // calloop can PROCESS it right after this
-                            // point — arming at RootfsReady would misread
-                            // that spree SIGTERM as a post-boot stop and
-                            // (with the Task #21 clean-exit path) kill the
-                            // survival. Arming is deferred to
-                            // `Phase::Deprivileged` in
-                            // `run_post_pivot_setup`, reached only after
-                            // the spree window has closed.
-                            //
-                            // The pivot is done — we're in the rootfs.
-                            // Clear the initramfs flag so the session
-                            // toplevel (niri) is fullscreened, not
-                            // centered like the initramfs LUKS prompt.
-                            state.in_initramfs = false;
-                            if let Some(backend) = state.drm_backend.as_mut() {
-                                backend.set_in_initramfs(false);
-                            }
-                            let now = Instant::now();
-                            phase = PivotPhase::Connecting {
-                                deadline: now + BROKER_CONNECT_DEADLINE,
-                                next_delay: Duration::from_millis(20),
-                                next_warn: now + BROKER_CONNECT_WARN_EVERY,
-                            };
-                            // Re-arm immediately for the first
-                            // connect attempt.
-                            TimeoutAction::ToDuration(Duration::from_millis(20))
+                Timer::from_duration(interval),
+                move |_deadline, (), state: &mut HalmasuitState| {
+                    // The outer dispatch loop recovers from panics. Never
+                    // resume dispatch after a partial pivot or failed audit.
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        if !context::seat_ready()? {
+                            return Ok(TimeoutAction::ToDuration(interval));
                         }
-                    }
-                    PivotPhase::Connecting {
-                        deadline,
-                        next_delay,
-                        next_warn,
-                    } => match try_connect_and_request_root_fd(&state.broker_socket) {
-                        Ok(chan) => {
-                            phase = PivotPhase::AwaitingReply {
-                                chan,
-                                deadline: Instant::now() + Duration::from_secs(5),
-                            };
-                            // Poll for the reply at a constant 50ms.
-                            TimeoutAction::ToDuration(Duration::from_millis(50))
-                        }
-                        Err(e) => {
-                            let now = Instant::now();
-                            if now >= deadline {
-                                tracing::error!(
-                                    error = %e,
-                                    socket = ?state.broker_socket,
-                                    deadline = ?BROKER_CONNECT_DEADLINE,
-                                    "post-pivot: broker connect timed out; skipping migration"
-                                );
-                                phase = PivotPhase::Setup;
-                                // ToDuration(0): calloop schedules the
-                                // timer for the NEXT dispatch tick — not
-                                // a busy spin. Used at phase-transition
-                                // boundaries so the next phase runs
-                                // promptly without sleeping. There is no
-                                // `TimeoutAction::Immediate` variant in
-                                // calloop 0.14; this is the canonical
-                                // "fire-next-tick" idiom for this loop.
-                                TimeoutAction::ToDuration(Duration::from_millis(0))
-                            } else {
-                                // A slow rootfs boot (the broker's socket
-                                // not bound yet) is worth seeing in the
-                                // journal before it becomes the deadline.
-                                let next_warn = if now >= next_warn {
-                                    tracing::warn!(
-                                        error = %e,
-                                        socket = ?state.broker_socket,
-                                        "post-pivot: broker not reachable yet; still waiting"
-                                    );
-                                    now + BROKER_CONNECT_WARN_EVERY
-                                } else {
-                                    next_warn
-                                };
-                                // Exponential backoff capped at 200ms.
-                                let new_delay =
-                                    std::cmp::min(next_delay * 2, Duration::from_millis(200));
-                                phase = PivotPhase::Connecting {
-                                    deadline,
-                                    next_delay: new_delay,
-                                    next_warn,
-                                };
-                                TimeoutAction::ToDuration(next_delay)
-                            }
-                        }
-                    },
-                    PivotPhase::AwaitingReply { ref chan, deadline } => {
-                        match try_recv_root_fd(chan) {
-                            Ok(Some(root_fd)) => {
-                                if let Err(e) = apply_chroot_to_root_fd(&root_fd) {
-                                    tracing::error!(
-                                        error = %e,
-                                        "post-pivot: chroot failed; skipping migration"
-                                    );
-                                } else {
-                                    tracing::info!(
-                                        "post-pivot: chrooted into broker's root (rootfs view)"
-                                    );
-                                }
-                                phase = PivotPhase::Setup;
-                                TimeoutAction::ToDuration(Duration::from_millis(0))
-                            }
-                            Ok(None) => {
-                                if Instant::now() >= deadline {
-                                    tracing::error!(
-                                        "post-pivot: broker root-fd reply timed out (5s); \
-                                         skipping migration"
-                                    );
-                                    phase = PivotPhase::Setup;
-                                    TimeoutAction::ToDuration(Duration::from_millis(0))
-                                } else {
-                                    TimeoutAction::ToDuration(Duration::from_millis(50))
-                                }
-                            }
-                            Err(e) => {
-                                tracing::error!(
-                                    error = %e,
-                                    "post-pivot: broker root-fd migration failed"
-                                );
-                                phase = PivotPhase::Setup;
-                                TimeoutAction::ToDuration(Duration::from_millis(0))
-                            }
-                        }
-                    }
-                    PivotPhase::Setup => {
-                        // The outer dispatch loop recovers from panics. Never
-                        // resume dispatch with an incomplete drop or audit.
-                        let setup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            run_post_pivot_setup(state, compositor_uid)
-                        }))
-                        .unwrap_or_else(|_| Err(io::Error::other("post-pivot setup panicked")));
-                        if let Err(e) = setup {
-                            tracing::error!(error = %e, "fatal post-pivot setup failure");
-                            std::process::exit(1);
-                        }
-                        TimeoutAction::Drop
-                    }
+                        run_post_pivot_setup(state, compositor_uid)?;
+                        Ok(TimeoutAction::Drop)
+                    }))
+                    .unwrap_or_else(|_| Err(io::Error::other("post-pivot setup panicked")))
+                    .unwrap_or_else(|e| {
+                        tracing::error!(error = %e, "fatal post-pivot setup failure");
+                        std::process::exit(1);
+                    })
                 },
             )
             .map_err(|e| io::Error::other(format!("insert pivot-poll timer: {e}")))?;
@@ -6432,6 +5306,7 @@ mod tests {
         ActiveSession {
             connection,
             uid: 1001,
+            endpoint: None,
             swap: swap_gate::SwapGate::new(),
             pending: None,
         }
@@ -6439,92 +5314,85 @@ mod tests {
 
     #[test]
     fn focus_tracks_the_visible_principal_across_login_and_logout() {
-        let session = login(1);
+        let mut session = SessionState::Starting(login(1));
         let greeter = ClientState::accepted(999, 10, false, None);
-        let user = ClientState::accepted(1001, 11, false, Some(&session));
-        // Admitting the session before the AND gate opens leaves input
-        // with the greeter, including a greeter using layer-shell.
-        assert!(greeter.owns_foreground(Foreground::Greeter, false, 999, Some(&session)));
-        assert!(!user.owns_foreground(Foreground::Greeter, false, 999, Some(&session)));
-        assert!(!greeter.owns_foreground(Foreground::Session, false, 999, Some(&session)));
-        assert!(user.owns_foreground(Foreground::Session, false, 999, Some(&session)));
-        assert!(!user.owns_foreground(Foreground::Session, false, 999, None));
-        assert!(!user.owns_foreground(Foreground::Greeter, false, 1001, None));
-        assert!(!user.owns_foreground(Foreground::Session, false, 999, Some(&login(2))));
-        let other = ActiveSession {
-            uid: 1002,
-            ..session
-        };
-        assert!(!user.owns_foreground(Foreground::Session, false, 999, Some(&other)));
+        let user = ClientState::accepted(1001, 11, false, session.as_ref());
+        // Even a mapped session keeps input with the greeter until open.
+        let gate = &mut session.as_mut().unwrap().swap;
+        assert_eq!(gate.session_first_frame(), swap_gate::SwapAction::None);
+        assert!(session.promote().is_none());
+        assert!(greeter.owns_foreground(&session, false, 999));
+        assert!(!user.owns_foreground(&session, false, 999));
+
+        let gate = &mut session.as_mut().unwrap().swap;
+        assert_eq!(gate.session_opened(), swap_gate::SwapAction::Swap);
+        assert!(session.promote().is_some());
+        assert!(!greeter.owns_foreground(&session, false, 999));
+        assert!(user.owns_foreground(&session, false, 999));
+        assert!(session.take_gate_for(2).is_none());
+        assert!(user.owns_foreground(&session, false, 999));
+
+        let mut gate = session.take_gate_for(1).unwrap();
+        assert_eq!(gate.session_client_gone(), swap_gate::SwapAction::Revert);
+        assert!(session.take_gate_for(1).is_none());
+        assert!(greeter.owns_foreground(&session, false, 999));
+        assert!(!user.owns_foreground(&session, false, 1001));
+        assert!(!user.owns_foreground(&SessionState::Visible(login(2)), false, 999));
+        let mut other = login(1);
+        other.uid = 1002;
+        assert!(!user.owns_foreground(&SessionState::Visible(other), false, 999));
     }
 
     #[test]
     fn prompt_expires_at_pivot_and_rootfs_uses_the_configured_uid() {
+        let session = SessionState::Greeter;
         let prompt = ClientState::accepted(0, 10, true, None);
-        assert!(prompt.owns_foreground(Foreground::Greeter, true, 0, None));
-        assert!(!prompt.owns_foreground(Foreground::Greeter, false, 0, None));
+        assert!(prompt.owns_foreground(&session, true, 0));
+        assert!(!prompt.owns_foreground(&session, false, 0));
         let rootfs = ClientState::accepted(1001, 11, false, None);
-        assert!(rootfs.owns_foreground(Foreground::Greeter, false, 1001, None));
-        assert!(!rootfs.owns_foreground(Foreground::Greeter, false, 999, None));
-        assert!(!rootfs.owns_foreground(Foreground::Session, false, 1001, Some(&login(1))));
+        assert!(rootfs.owns_foreground(&session, false, 1001));
+        assert!(!rootfs.owns_foreground(&session, false, 999));
+        assert!(!rootfs.owns_foreground(&SessionState::Visible(login(1)), false, 1001));
     }
 
     #[test]
     fn retries_ignore_the_previous_login_even_for_the_same_uid() {
-        let mut slot = Some(login(1));
+        let mut slot = SessionState::Starting(login(1));
         let old_client = slot.as_ref().unwrap().admit(1001);
-        ActiveSession::discard_pending(&mut slot, 1);
+        assert!(slot.discard_pending(1));
         assert!(slot.is_none());
 
-        slot = Some(login(2));
-        assert!(ActiveSession::take_for(&mut slot, 1).is_none());
-        ActiveSession::discard_pending(&mut slot, 1);
+        slot = SessionState::Starting(login(2));
+        assert!(slot.take_gate_for(1).is_none());
+        assert!(!slot.discard_pending(1));
         let current = slot.as_mut().unwrap();
         assert_eq!(current.admit(999), None);
         assert_ne!(old_client, current.admit(1001));
         assert_eq!(current.swap.session_opened(), swap_gate::SwapAction::None);
-        ActiveSession::discard_pending(&mut slot, 2);
+        assert!(!slot.discard_pending(2));
+        assert!(slot.promote().is_none());
+        assert_eq!(slot.foreground(), Foreground::Greeter);
         assert_eq!(
-            slot.unwrap().swap.session_first_frame(),
+            slot.as_mut().unwrap().swap.session_first_frame(),
             swap_gate::SwapAction::Swap
         );
-    }
-
-    // R4 port: the SIGCHLD reaper must distinguish which child died.
-    // Greeter exit pre-auth (session_uid still None) is the wedge
-    // condition that previously vanished into a discarded waitpid
-    // status.
-    #[test]
-    fn classify_greeter_death_pre_auth() {
+        assert!(slot.promote().is_some());
+        assert_eq!(slot.foreground(), Foreground::Session);
         assert_eq!(
-            classify_reaped_child(4242, Some(4242), None),
-            ReapOutcome::GreeterDiedPreAuth
+            slot.take_gate_for(2).unwrap().session_ended(),
+            swap_gate::SwapAction::Revert
         );
-    }
+        assert!(slot.is_none());
 
-    #[test]
-    fn classify_greeter_death_expected_post_auth() {
+        // An opened login can end without ever presenting a frame.
+        slot = SessionState::Starting(login(3));
+        slot.as_mut().unwrap().swap.session_opened();
         assert_eq!(
-            classify_reaped_child(4242, Some(4242), Some(1000)),
-            ReapOutcome::GreeterDiedExpected
+            slot.take_gate_for(3).unwrap().session_ended(),
+            swap_gate::SwapAction::None
         );
-    }
-
-    #[test]
-    fn classify_non_greeter_child_is_other() {
-        assert_eq!(
-            classify_reaped_child(99, Some(4242), None),
-            ReapOutcome::Other
-        );
-        assert_eq!(
-            classify_reaped_child(99, Some(4242), Some(1000)),
-            ReapOutcome::Other
-        );
-    }
-
-    #[test]
-    fn classify_with_no_greeter_tracked_is_other() {
-        assert_eq!(classify_reaped_child(4242, None, None), ReapOutcome::Other);
+        assert!(slot.is_none());
+        assert_eq!(slot.foreground(), Foreground::Greeter);
     }
 
     // R5 port: neither a dispatch Err nor a callback panic may escape
@@ -6608,138 +5476,83 @@ mod tests {
         );
     }
 
-    // R1 port: the Wayland accept path authorises a peer iff its
-    // SO_PEERCRED uid is the greeter uid (pre-auth) or the recorded
-    // session uid (post-auth). FVC only chmods the socket 0660 — group
-    // restriction, not peer identity; this closes that gap.
+    fn wayland_peer(
+        listener: WaylandListener,
+        uid: u32,
+        session: Option<&ActiveSession>,
+    ) -> Option<ClientState> {
+        let creds = halmasuit_greetd::server::PeerCredentials {
+            uid,
+            pid: 42,
+            gid: 1000,
+        };
+        listener.admit(creds, false, 1000, session)
+    }
+
     #[test]
     fn wayland_peer_greeter_accepted_pre_auth() {
-        assert!(wayland_peer_authorized(1000, 1000, None));
+        let greeter = wayland_peer(WaylandListener::Greeter, 1000, None).unwrap();
+        assert_eq!(greeter.pid, 42);
+        assert_eq!(greeter.session_connection, None);
+        assert!(wayland_peer(WaylandListener::Session(1), 1000, None).is_none());
     }
 
     #[test]
     fn wayland_peer_session_accepted_post_auth() {
-        assert!(wayland_peer_authorized(1001, 1000, Some(1001)));
+        let listener = WaylandListener::Session(1);
+        assert!(wayland_peer(listener, 1001, None).is_none());
+        let login = login(1);
+        let user = wayland_peer(listener, 1001, Some(&login)).unwrap();
+        assert_eq!(user.session_connection, Some(1));
+        assert_eq!(user.pid, 42);
+        assert!(wayland_peer(WaylandListener::Greeter, 1001, Some(&login)).is_none());
     }
 
     #[test]
     fn wayland_peer_greeter_still_accepted_post_auth() {
-        assert!(wayland_peer_authorized(1000, 1000, Some(1001)));
+        let login = login(1);
+        let greeter = wayland_peer(WaylandListener::Greeter, 1000, Some(&login)).unwrap();
+        assert_eq!(greeter.session_connection, None);
+        assert!(wayland_peer(WaylandListener::Session(1), 1000, Some(&login)).is_none());
     }
 
     #[test]
     fn wayland_peer_unrelated_uid_rejected_pre_and_post_auth() {
-        assert!(!wayland_peer_authorized(1234, 1000, None));
-        assert!(!wayland_peer_authorized(1234, 1000, Some(1001)));
-    }
-
-    #[test]
-    fn wayland_peer_root_rejected() {
-        assert!(!wayland_peer_authorized(0, 1000, Some(1001)));
-        assert!(!wayland_peer_authorized(0, 1000, None));
-    }
-
-    #[test]
-    fn input_gid_unset_yields_no_input_gid() {
-        assert!(matches!(input_gid_from(None), Ok(None)));
-    }
-
-    #[test]
-    fn input_gid_valid_value_yields_that_gid() {
-        assert!(matches!(
-            input_gid_from(Some(OsStr::new("990"))),
-            Ok(Some(990))
-        ));
-    }
-
-    #[test]
-    fn input_gid_zero_is_refused() {
-        assert!(input_gid_from(Some(OsStr::new("0"))).is_err());
-    }
-
-    #[test]
-    fn input_gid_non_numeric_is_refused() {
-        assert!(input_gid_from(Some(OsStr::new("input"))).is_err());
-        assert!(input_gid_from(Some(OsStr::new(""))).is_err());
-    }
-
-    #[test]
-    fn input_gid_non_utf8_is_refused() {
-        use std::os::unix::ffi::OsStrExt;
-        assert!(input_gid_from(Some(OsStr::from_bytes(b"\xff990"))).is_err());
-    }
-
-    /// A fake `setfsgid` over one recorded fsgid: sets it, returns the
-    /// previous value, and logs every call.
-    fn fake_setfsgid(
-        fsgid: &std::cell::RefCell<u32>,
-        calls: &std::cell::RefCell<Vec<u32>>,
-    ) -> impl Fn(nix::unistd::Gid) -> nix::unistd::Gid {
-        move |gid| {
-            calls.borrow_mut().push(gid.as_raw());
-            nix::unistd::Gid::from_raw(fsgid.replace(gid.as_raw()))
+        for listener in [WaylandListener::Greeter, WaylandListener::Session(1)] {
+            assert!(wayland_peer(listener, 1234, None).is_none());
+            assert!(wayland_peer(listener, 1234, Some(&login(1))).is_none());
         }
     }
 
     #[test]
-    fn with_fsgid_holds_gid_during_call_and_restores_after_success() {
-        let fsgid = std::cell::RefCell::new(999);
-        let calls = std::cell::RefCell::new(Vec::new());
-        let out = with_fsgid(
-            nix::unistd::Gid::from_raw(174),
-            fake_setfsgid(&fsgid, &calls),
-            || *fsgid.borrow(),
-        );
-        assert_eq!(out, 174);
-        assert_eq!(*fsgid.borrow(), 999);
-        assert_eq!(*calls.borrow(), vec![174, 999]);
+    fn wayland_peer_root_rejected() {
+        for listener in [WaylandListener::Greeter, WaylandListener::Session(1)] {
+            assert!(wayland_peer(listener, 0, Some(&login(1))).is_none());
+            assert!(wayland_peer(listener, 0, None).is_none());
+        }
     }
 
     #[test]
-    fn with_fsgid_restores_after_failure() {
-        let fsgid = std::cell::RefCell::new(999);
-        let calls = std::cell::RefCell::new(Vec::new());
-        let out: Result<(), i32> = with_fsgid(
-            nix::unistd::Gid::from_raw(174),
-            fake_setfsgid(&fsgid, &calls),
-            || Err(libc::EACCES),
-        );
-        assert_eq!(out, Err(libc::EACCES));
-        assert_eq!(*fsgid.borrow(), 999);
-        assert_eq!(*calls.borrow(), vec![174, 999]);
+    fn wayland_peer_same_uid_cannot_cross_listeners_or_logins() {
+        let mut second = login(2);
+        second.uid = 1000;
+        let greeter = wayland_peer(WaylandListener::Greeter, 1000, Some(&second)).unwrap();
+        assert_eq!(greeter.session_connection, None);
+        assert!(wayland_peer(WaylandListener::Session(1), 1000, Some(&second)).is_none());
+        let user = wayland_peer(WaylandListener::Session(2), 1000, Some(&second)).unwrap();
+        assert_eq!(user.session_connection, Some(2));
     }
 
     #[test]
-    fn open_restricted_with_input_gid_opens_and_passes_errno() {
-        let fsgid = nix::unistd::getegid().as_raw();
+    fn open_restricted_requires_a_prepared_device() {
         let mut iface = DirectInputInterface {
-            input_gid: Some(fsgid),
             held: Rc::new(RefCell::new(input_hotplug::HeldDevices::default())),
         };
-        assert!(
+        assert_eq!(
             iface
                 .open_restricted(Path::new("/dev/null"), libc::O_RDONLY)
-                .is_ok()
-        );
-        let err = iface
-            .open_restricted(
-                Path::new("/nonexistent/halmasuit-input-node"),
-                libc::O_RDONLY,
-            )
-            .unwrap_err();
-        assert_eq!(err, libc::ENOENT);
-    }
-
-    #[test]
-    fn open_restricted_without_input_gid_opens() {
-        let mut iface = DirectInputInterface {
-            input_gid: None,
-            held: Rc::new(RefCell::new(input_hotplug::HeldDevices::default())),
-        };
-        assert!(
-            iface
-                .open_restricted(Path::new("/dev/null"), libc::O_RDONLY)
-                .is_ok()
+                .unwrap_err(),
+            libc::EACCES
         );
     }
 }

@@ -32,6 +32,105 @@ already happened in the cell shim.
 import phash_progression
 
 
+def assert_renderer_credentials(machine, pid, context, *, snapshot=None):
+    """Check every thread, including real, effective, saved and filesystem IDs."""
+    uid, gid, input_gid = machine.succeed(
+        "id -u halmasuit-compositor && id -g halmasuit-compositor && "
+        "getent group input | cut -d: -f3"
+    ).split()
+    assert uid == "998" and gid.isdecimal() and gid not in ("0", input_gid), (
+        f"unexpected compositor account {uid}:{gid}, input gid {input_gid}"
+    )
+    if snapshot is None:
+        # A worker can exit between glob expansion and opening its status.
+        snapshot = machine.succeed(
+            f"for f in /proc/{pid}/task/*/status; do "
+            'cat "$f" || test ! -e "$f" || exit 1; done'
+        )
+    threads = set()
+    for status in snapshot.split("Name:")[1:]:
+        fields = dict(line.split(":", 1) for line in status.splitlines()[1:] if ":" in line)
+        tid = fields["Pid"].strip()
+        threads.add(tid)
+        label = f"{context}, PID {pid}, thread {tid}"
+        assert fields["Tgid"].strip() == str(pid), f"{label}: wrong process"
+        for name, expected in (("Uid", [uid] * 4), ("Gid", [gid] * 4), ("Groups", [])):
+            assert fields[name].split() == expected, f"{label}: {name}:{fields[name]}"
+        for name in ("CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"):
+            assert int(fields[name], 16) == 0, f"{label}: {name}:{fields[name]}"
+        assert fields["NoNewPrivs"].strip() == "1", f"{label}: NoNewPrivs unset"
+    assert str(pid) in threads, f"{context}: missing renderer main thread {pid}"
+    print(f"PASS: {context}, PID {pid}, {len(threads)} threads as {uid}:{gid}, "
+          "no supplementary groups or capabilities")
+
+
+def check_renderer_start(machine, *, from_initrd, frame_audit, interactive=False, timeout=60):
+    """Check the first render and the live systemd MainPID on either boot path."""
+    import visual
+
+    if from_initrd:
+        # Deprivileged now precedes the first frame. Only these two phases
+        # prove the renderer saw the rootfs marker and bound the listener.
+        for phase in ("rootfs_ready", "greetd_ready"):
+            machine.wait_until_succeeds(
+                "journalctl -b -u halmasuit -o cat --no-pager "
+                f"| grep -F '\\\"phase\\\":\\\"{phase}\\\"'",
+                timeout=timeout,
+            )
+        machine.succeed("test -f /run/halmasuit-seat-ready && test -S /run/halmasuit/greetd.sock")
+
+    events = visual.introspect_events(machine)
+    started = [e["pid"] for e in events if e["event"] == "started"]
+    assert len(started) == 1, f"expected one halmasuit start, got {started}"
+    pid = started[0]
+    main_pid = machine.succeed("systemctl show -p MainPID --value halmasuit.service").strip()
+    assert pid > 0 and main_pid == str(pid), f"renderer PID {pid}, service MainPID {main_pid}"
+    machine.succeed(f"grep -zFxq HALMASUIT_BOOTSTRAPPED=1 /proc/{pid}/environ")
+
+    timeline = [e["phase"] if e["event"] == "phase_entered" else e["event"] for e in events]
+    assert timeline.count("deprivileged") == 1, timeline[:30]
+    assert "scanout_active" in timeline, timeline[:30]
+    drop = timeline.index("deprivileged")
+    scanout = timeline.index("scanout_active")
+    assert drop < scanout, timeline[:30]
+    if frame_audit:
+        assert "frame_rendered" in timeline, timeline[:30]
+    for marker in ("client_first_frame", "frame_rendered"):
+        if marker in timeline:
+            assert drop < timeline.index(marker), timeline[:30]
+    if from_initrd:
+        for phase in ("initramfs_init", "rootfs_ready", "greetd_ready"):
+            assert phase in timeline, f"missing {phase}: {timeline[:30]}"
+        pivot = timeline.index("rootfs_ready")
+        assert timeline.index("initramfs_init") < scanout < pivot, timeline[:30]
+        assert pivot < timeline.index("greetd_ready"), timeline[:30]
+        if interactive:
+            assert "luks_prompt_shown" in timeline, timeline[:30]
+            assert drop < timeline.index("luks_prompt_shown") < pivot, timeline[:30]
+    assert_renderer_credentials(machine, pid, "after pivot" if from_initrd else "rootfs scanout")
+    return pid
+
+
+def wait_for_greeter(machine, timeout):
+    """The greeter belongs to a rootfs service with its own lifetime socket."""
+    import visual
+
+    machine.wait_until_succeeds(
+        "journalctl -b -u halmasuit -o cat --no-pager "
+        "| grep -F '\\\"event\\\":\\\"greeter_spawned\\\"'",
+        timeout=timeout,
+    )
+    machine.succeed("test -S /run/halmasuit-greeter.sock")
+    spawned = [e["pid"] for e in visual.introspect_events(machine) if e["event"] == "greeter_spawned"]
+    assert spawned and spawned[-1] > 0, f"missing greeter PID: {spawned}"
+    pid = spawned[-1]
+    machine.succeed(f"kill -0 {pid}")
+    cgroup = machine.succeed(f"cat /proc/{pid}/cgroup").strip()
+    assert "/halmasuit-greeter" in cgroup and ".service" in cgroup, cgroup
+    print(f"PASS: greeter PID {pid} in {cgroup}")
+    return pid
+
+
 def fg_events(machine, visual):
     return [
         e["to"] for e in visual.introspect_events(machine)
@@ -116,8 +215,23 @@ def run(machine, visual, *, cell_name, lukshape, no_flash_mode):
                       no_flash_mode=no_flash_mode)
 
 
+def enter(machine, text):
+    import time
+
+    # QEMU sendkey holds a key across frames. Slow guest readbacks can
+    # delay the release past Qt's repeat timer. Deliver a tap in one
+    # input batch, with normal inter-key spacing and a real keyboard.
+    for key in [*text, "ret"]:
+        events = [
+            {"type": "key", "data": {"down": down, "key": {"type": "qcode", "data": key}}}
+            for down in (True, False)
+        ]
+        machine.qmp_client.send("input-send-event", {"events": events})
+        time.sleep(0.14)
+
+
 def check_boot(machine, visual, *, cell_name, lukshape, no_flash_mode,
-               interactive=False, greeter_ready=None, enter=None):
+               interactive=False, greeter_ready=None):
     machine.wait_for_unit("multi-user.target")
     print("PASS: encrypted volume boot reached multi-user.target")
 
@@ -169,25 +283,10 @@ def check_boot(machine, visual, *, cell_name, lukshape, no_flash_mode,
     print("PASS: halmasuit-luks's wire was the unlock responder")
 
     # ── Post-pivot halmasuit + greeter ───────────────────────────────
-    machine.wait_until_succeeds(
-        "journalctl -b --output=cat --no-pager "
-        "| grep -F '\\\"event\\\":\\\"greeter_spawned\\\"'",
-        timeout=60,
+    boot_pid = check_renderer_start(
+        machine, from_initrd=True, frame_audit=True, interactive=interactive
     )
-    print("PASS: greeter spawned post-pivot")
-
-    # Lifecycle event cross-assertions (cf. cell docstring). The Phase B
-    # phases (initramfs_init / rootfs_ready) are the new initramfs-side
-    # markers added for fromInitrd.
-    phases_seen = {
-        e["phase"] for e in visual.introspect_events(machine)
-        if e["event"] == "phase_entered"
-    }
-    for required in ("initramfs_init", "rootfs_ready", "greetd_ready"):
-        assert required in phases_seen, (
-            f"phase {required!r} missing from {sorted(phases_seen)}"
-        )
-    print(f"PASS: Phase B phase_entered sequence ({sorted(phases_seen)})")
+    wait_for_greeter(machine, timeout=60)
 
     # DankGreeter (DMS Quickshell) is the greeter.
     machine.wait_until_succeeds(
@@ -212,14 +311,13 @@ def check_boot(machine, visual, *, cell_name, lukshape, no_flash_mode,
     # arc additionally proves DankGreeter is alive and focused.
 
     # ── R13(b) real keyboard arc through DankGreeter ────────────────
-    # Phase B halmasuit argv[0] is rewritten to "@" (RESEARCH.md Phase 2,
-    # SurviveFinalKillSignal); pgrep on the binary path doesn't match.
-    # Source the PID from the structured `started` event instead.
+    # Compare the PID at greeter focus to the one that crossed switch-root.
     started_events = [
         e for e in visual.introspect_events(machine) if e["event"] == "started"
     ]
     assert started_events, "halmasuit did not emit `started`"
     halmasuit_pid = str(started_events[-1]["pid"])
+    assert halmasuit_pid == str(boot_pid), f"renderer changed before login: {started_events}"
     print(f"halmasuit PID = {halmasuit_pid}")
 
     # DMS QML uses ONE TextField that toggles between username and
@@ -227,13 +325,10 @@ def check_boot(machine, visual, *, cell_name, lukshape, no_flash_mode,
     # client-side state inside Quickshell — no journal-visible marker.
     (greeter_ready or visual.wait_greeter_settled)(machine)
     import time
-    if enter is None:
-        def enter(text):
-            machine.send_chars(text)
-            machine.send_key("ret")
-    enter("alice")
+
+    enter(machine, "alice")
     time.sleep(1)
-    enter("testpassword")
+    enter(machine, "testpassword")
 
     machine.wait_until_succeeds(
         "journalctl -b --output=cat --no-pager | grep -qF session_opened",
@@ -270,8 +365,9 @@ def check_boot(machine, visual, *, cell_name, lukshape, no_flash_mode,
     )
     print("PASS: niri mapped fullscreen; foreground=session")
 
-    # The swap SIGKILLed the greeter. Its whole process tree is gone,
-    # and the broker, its parent, reaped it.
+    # Closing the lifetime socket retires the greeter service. PID 1
+    # cleans up its descendants. Also keep checking the PAM broker's
+    # own child reaping while the authenticated session is live.
     def greeter_leftovers():
         return machine.succeed(
             "ps -u halmasuit-greeter -o pid=,ppid=,stat=,etime=,cgroup=,args= "
@@ -289,7 +385,7 @@ def check_boot(machine, visual, *, cell_name, lukshape, no_flash_mode,
         "test \"$pid\" -gt 0 && ! ps -o stat= --ppid \"$pid\" | grep -q '^Z'",
         timeout=30,
     )
-    print("PASS: greeter process tree gone after the swap; broker reaped it")
+    print("PASS: greeter service cleaned up after the swap, no broker zombies")
 
     # The observability surface came up on the rootfs bus after the
     # pivot.
@@ -308,6 +404,7 @@ def check_boot(machine, visual, *, cell_name, lukshape, no_flash_mode,
         f"{halmasuit_pid} -> {pid_now}"
     )
     print(f"PASS: halmasuit pid {halmasuit_pid} continuous")
+    assert_renderer_credentials(machine, halmasuit_pid, "session foreground")
 
     # Session-scene golden AFTER niri maps. Two captures from the
     # same settled scene:

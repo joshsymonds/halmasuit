@@ -12,10 +12,8 @@
 //!
 //! No module `#![forbid(unsafe_code)]` (fork/pidfd need it); every
 //! unsafe block carries `#[expect(unsafe_code, reason = "…")]`, the
-//! same quarantine idiom as `pam_ffi`. Pidfd is the project's raw
-//! `libc::syscall(SYS_pidfd_*)` idiom (mirrors `halmasuit/src/main.rs`;
-//! memory `project-pidfd-over-raw-kill`): signal via pidfd, never
-//! `kill(pid)` (pid-reuse race); `ESRCH` ⇒ already-exited ⇒ benign.
+//! same quarantine idiom as `pam_ffi`. Signal workers via pidfd so a
+//! reused pid cannot redirect a signal. ESRCH means the worker exited.
 
 use std::ffi::{CStr, CString};
 use std::io;
@@ -160,9 +158,6 @@ impl WorkerHandle {
     }
 }
 
-// pidfd helpers — the project's raw-syscall idiom (mirrors
-// `halmasuit/src/main.rs`; memory `project-pidfd-over-raw-kill`). No
-// nix feature needed; libc is already a dep.
 fn pidfd_open_for(pid: u32) -> io::Result<OwnedFd> {
     let pid_signed = i32::try_from(pid)
         .map_err(|_| io::Error::other(format!("pid {pid} does not fit in i32")))?;
@@ -432,7 +427,7 @@ fn received_fd(
 /// Registers an fd the caller still owns as a calloop readiness source
 /// WITHOUT a `dup` (Amendment A8.3: no `dup`/`Rc`/`Arc` of the
 /// privilege-crossing worker fd — the sole `OwnedFd` stays in the slot
-/// / the greeter channel in `Active`). Has NO `Drop`: it closes
+/// / the compositor channel in `Active`). Has NO `Drop`: it closes
 /// nothing; calloop only ever calls `as_fd()`
 /// (register/reregister/unregister).
 ///
@@ -440,7 +435,7 @@ fn received_fd(
 /// be removed before the owning `OwnedFd` is dropped. `broker.rs`
 /// guarantees that — `BrokerLoop::drop_active` removes both source
 /// tokens *before* the slot reap/cancel (or `AuthSlot::create`'s
-/// evict) closes the worker fd, and before `Active` drops the greeter
+/// evict) closes the worker fd, and before `Active` drops the compositor
 /// channel. Quarantined here so `broker.rs`/the bin stay
 /// `#![forbid(unsafe_code)]`.
 pub struct BorrowedSourceFd(std::os::fd::RawFd);
@@ -768,233 +763,6 @@ pub fn spawn_session_leader(
     }
 }
 
-/// Minimum acceptable greeter uid.
-///
-/// Below 100 is either root (0), `bin`/`daemon`-class system uids
-/// that have legacy privileges (typically 1-99 across distros), or
-/// the `(uid_t)-1` sentinel. The halmasuit-greeter system user
-/// NixOS auto-creates lands at 999, well above this floor. The
-/// session-leader's [`crate::session_leader::UID_MIN`] (1000) is
-/// the SEPARATE floor for AUTHENTICATED users — the greeter is
-/// structurally lower because it's the unauthenticated entry
-/// point, but still must not be root and must not be system
-/// reserved.
-pub const UID_FLOOR_GREETER: u32 = 100;
-
-/// Concrete identity + paths the broker needs to spawn the greeter.
-///
-/// Broker reads these from its own env (`HALMASUIT_GREETER_*`).
-/// The compositor never asserts any of them (Epic #47 R1
-/// anti-pattern: the compositor is the unprivileged peer, broker
-/// is policy authority).
-#[derive(Debug, Clone)]
-pub struct GreeterSpec {
-    /// Target uid for the greeter process. Must be ≥ [`UID_FLOOR_GREETER`].
-    pub uid: u32,
-    /// Target primary gid. Must be ≥ [`UID_FLOOR_GREETER`].
-    pub gid: u32,
-    /// `USER` / `LOGNAME` env value.
-    pub name: String,
-    /// `HOME` env value (typically `/var/empty` for the system greeter).
-    pub home: std::path::PathBuf,
-    /// Absolute path to the greeter binary (e.g. the DankGreeter
-    /// quickshell launcher wrapper).
-    pub command: std::path::PathBuf,
-    /// `GREETD_SOCK` env value — the path/abstract-name halmasuit's
-    /// greetd listener bound to. Must match
-    /// `greetd_socket_path_from_env()` in the compositor.
-    pub greetd_sock: String,
-}
-
-/// Spawn the greeter from the already-root broker via fork-then-drop.
-///
-/// The already-root broker forks; the child drops to the greeter uid +
-/// `execve`s the configured command; the parent returns a
-/// [`WorkerHandle`] holding the spawned pid plus a pidfd. The pidfd
-/// is what the broker hands back to the compositor (via SCM_RIGHTS)
-/// for race-free `pidfd_send_signal(SIGKILL)` at the session-start
-/// swap (CLAUDE.md `project-pidfd-over-raw-kill`).
-///
-/// Same fork-then-drop discipline as [`spawn_session_leader`] but for
-/// the unauthenticated greeter — different UID floor (system users
-/// land below 1000), no PAM-derived supplementary groups (greeter is
-/// not a PAM principal), and a fixed env shape (broker is policy
-/// authority; the env it sends is non-negotiable: USER, LOGNAME, HOME,
-/// XDG_RUNTIME_DIR=/run/halmasuit, WAYLAND_DISPLAY=wayland-0,
-/// GREETD_SOCK=<configured>, PATH=<systemd default>).
-///
-/// # Errors
-///
-/// [`io::ErrorKind::PermissionDenied`] if EUID != 0 OR the spec's
-/// uid/gid is below [`UID_FLOOR_GREETER`] or the `(uid_t)-1`/`u32::MAX`
-/// sentinel (no fork performed). [`io::ErrorKind::InvalidInput`] on an
-/// interior NUL in an arg or env entry; any errno from `fork` /
-/// `pidfd_open`. The CHILD never returns through this `Result` — on
-/// ANY drop/exec failure it `libc::_exit`s.
-pub fn spawn_greeter(spec: &GreeterSpec) -> io::Result<WorkerHandle> {
-    use nix::unistd::{Gid, Uid};
-
-    greeter_prefork_gates(spec)?;
-    let (argv, envv) = build_greeter_cstrings(spec)?;
-    let args = ExecArgs::new(&argv, &envv)?;
-    let uid = Uid::from_raw(spec.uid);
-    let gid = Gid::from_raw(spec.gid);
-
-    // SAFETY: fork(2). Child path is straight-line, ends in libc::_exit
-    // on ANY failure — NEVER returns into Rust. Same discipline as
-    // spawn_session_leader; same `?`/return prohibition (Epic R7).
-    #[expect(
-        unsafe_code,
-        reason = "fork(2) for the broker-side greeter spawn (Epic #47 R1)"
-    )]
-    let fork = unsafe { nix::unistd::fork() }.map_err(io::Error::from)?;
-
-    match fork {
-        // Greeter is a system user, not a PAM principal. Only its
-        // primary gid, never the broker's ambient groups.
-        nix::unistd::ForkResult::Child => child_exec(uid, gid, &[gid], &args),
-        nix::unistd::ForkResult::Parent { child } => {
-            let pid = u32::try_from(child.as_raw())
-                .map_err(|_| io::Error::other("child pid out of range"))?;
-            let pidfd = pidfd_open_for(pid)?;
-            Ok(WorkerHandle { pid, pidfd })
-        }
-    }
-}
-
-/// Pre-fork fail-closed gates for [`spawn_greeter`]. EUID must be 0
-/// (broker invariant); spec uid/gid must be at or above
-/// [`UID_FLOOR_GREETER`] and not the `(uid_t)-1`/`u32::MAX` sentinel.
-/// Defence-in-depth re-check — matches `spawn_session_leader`'s
-/// posture even if a future caller bypasses validation upstream.
-fn greeter_prefork_gates(spec: &GreeterSpec) -> io::Result<()> {
-    if nix::unistd::geteuid().as_raw() != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "spawn_greeter requires EUID=0",
-        ));
-    }
-    if spec.uid == u32::MAX || spec.uid < UID_FLOOR_GREETER {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!(
-                "uid {} below UID_FLOOR_GREETER ({}) or is sentinel",
-                spec.uid, UID_FLOOR_GREETER
-            ),
-        ));
-    }
-    if spec.gid == u32::MAX || spec.gid < UID_FLOOR_GREETER {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!(
-                "gid {} below UID_FLOOR_GREETER ({}) or is sentinel",
-                spec.gid, UID_FLOOR_GREETER
-            ),
-        ));
-    }
-    Ok(())
-}
-
-/// Env keys harvested from the broker's own environment at greeter
-/// spawn time (Epic #35 R3).
-///
-/// Each is a pure path/identifier value with NO shell-injection or
-/// library-loader-tampering surface (unlike `LD_*`/`MALLOC_*`/`IFS`,
-/// which remain forbidden). The same risk profile as `PATH`/`HOME` —
-/// they tell the loader WHERE to look for already-built artifacts;
-/// they do NOT control HOW those artifacts execute.
-///
-/// gen-400 saw three `libEGL warning: failed to get driver name for
-/// fd -1` lines from DMS Quickshell on NVIDIA hardware because the
-/// greeter's env was the fixed 7-entry shape below — no NVIDIA EGL
-/// vendor descriptors reachable. With this passthrough, the nix
-/// module's `boot.initrd.systemd.services.halmasuit-session.environment`
-/// (which already sets these for the broker on `rendering.backend
-/// == "nvidia"`) cascades into the greeter's env automatically.
-///
-/// Empty / unset broker-side env vars are NOT propagated (preserves
-/// the fixed-env contract on non-NVIDIA backends).
-const GREETER_ENV_PASSTHROUGH: &[&str] = &[
-    // libglvnd EGL vendor descriptor (NVIDIA's
-    // `share/glvnd/egl_vendor.d/10_nvidia.json`).
-    "__EGL_VENDOR_LIBRARY_FILENAMES",
-    // libEGL external-platform plugin discovery
-    // (`share/egl/egl_external_platform.d/*.json`).
-    "__EGL_EXTERNAL_PLATFORM_CONFIG_DIRS",
-    // libglvnd GLX vendor name (e.g. "nvidia").
-    "__GLX_VENDOR_LIBRARY_NAME",
-    // Mesa GBM/EGL driver path. Unused on NVIDIA but harmless to
-    // pass through if the operator sets it.
-    "LIBGL_DRIVERS_PATH",
-];
-
-/// Read [`GREETER_ENV_PASSTHROUGH`] keys from a caller-supplied env
-/// lookup. Used by [`greeter_child_env_pairs`] to bridge NVIDIA EGL
-/// discovery into the spawned greeter. Skips unset keys; the
-/// returned vec is empty on non-NVIDIA deployments.
-///
-/// Generic over the lookup so tests can inject a fixed map without
-/// mutating process-global state.
-fn harvest_passthrough_env<F>(env_lookup: F) -> Vec<(&'static str, String)>
-where
-    F: Fn(&str) -> Option<String>,
-{
-    GREETER_ENV_PASSTHROUGH
-        .iter()
-        .filter_map(|k| env_lookup(k).map(|v| (*k, v)))
-        .collect()
-}
-
-/// Build CString argv + envv before the fork.
-///
-/// All allocations happen here so the privileged window between
-/// the first `setres*` and `execve` has ZERO allocations (Epic
-/// R7/R11). Same discipline as `spawn_session_leader`.
-fn greeter_child_env_pairs(spec: &GreeterSpec, home_str: &str) -> Vec<(&'static str, String)> {
-    let mut env: Vec<(&'static str, String)> = vec![
-        ("USER", spec.name.clone()),
-        ("LOGNAME", spec.name.clone()),
-        ("HOME", home_str.to_owned()),
-        ("XDG_RUNTIME_DIR", "/run/halmasuit".to_owned()),
-        ("WAYLAND_DISPLAY", "wayland-0".to_owned()),
-        ("GREETD_SOCK", spec.greetd_sock.clone()),
-        (
-            "PATH",
-            "/run/wrappers/bin:/run/current-system/sw/bin:/usr/bin:/bin".to_owned(),
-        ),
-    ];
-    env.extend(harvest_passthrough_env(|k| std::env::var(k).ok()));
-    env
-}
-
-fn build_greeter_cstrings(spec: &GreeterSpec) -> io::Result<(Vec<CString>, Vec<CString>)> {
-    let to_c = |s: &str| -> io::Result<CString> {
-        CString::new(s).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "interior NUL in greeter arg/env",
-            )
-        })
-    };
-    let path = to_c(spec.command.to_str().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "greeter command path is non-UTF8",
-        )
-    })?)?;
-    // argv = [command]. Greeters take no positional args; the
-    // launcher reads its config from env.
-    let argv = vec![path];
-    let home_str = spec.home.to_str().ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidInput, "greeter HOME path is non-UTF8")
-    })?;
-    let envv: Vec<CString> = greeter_child_env_pairs(spec, home_str)
-        .iter()
-        .map(|(k, v)| to_c(&format!("{k}={v}")))
-        .collect::<io::Result<_>>()?;
-    Ok((argv, envv))
-}
-
 /// Final child only. Never return to the privileged parent or run its
 /// destructors, even on failure. Keep exit codes distinct for diagnostics.
 fn child_exec(
@@ -1055,81 +823,6 @@ mod tests {
     use super::*;
     use nix::sys::signal::Signal;
     use nix::sys::wait::WaitStatus;
-
-    // Epic #35 R3: greeter env passthrough for NVIDIA EGL discovery.
-
-    #[test]
-    fn harvest_passthrough_env_empty_when_no_vars_set() {
-        // Non-NVIDIA deployment (or unconfigured): no passthrough
-        // vars in broker env → harvest returns empty, the greeter's
-        // env stays the fixed 7-entry shape.
-        let env = harvest_passthrough_env(|_| None);
-        assert!(env.is_empty(), "expected empty harvest, got {env:?}");
-    }
-
-    #[test]
-    fn harvest_passthrough_env_picks_up_egl_vars() {
-        // NVIDIA deployment: halmasuit's nix module sets these on the
-        // broker's environment. Harvest must propagate them to the
-        // greeter so libEGL discovery can find the NVIDIA platform
-        // plugin (gen-400's `libEGL warning: failed to get driver
-        // name for fd -1` was the absence of this).
-        let stub = |k: &str| -> Option<String> {
-            match k {
-                "__EGL_VENDOR_LIBRARY_FILENAMES" => {
-                    Some("/nix/store/.../share/glvnd/egl_vendor.d/10_nvidia.json".to_owned())
-                }
-                "__EGL_EXTERNAL_PLATFORM_CONFIG_DIRS" => {
-                    Some("/nix/store/.../share/egl/egl_external_platform.d".to_owned())
-                }
-                "__GLX_VENDOR_LIBRARY_NAME" => Some("nvidia".to_owned()),
-                _ => None,
-            }
-        };
-        let env = harvest_passthrough_env(stub);
-        let map: std::collections::HashMap<_, _> =
-            env.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        assert_eq!(map.len(), 3);
-        assert!(
-            map.get("__EGL_VENDOR_LIBRARY_FILENAMES")
-                .is_some_and(|v| v.contains("10_nvidia.json")),
-            "expected __EGL_VENDOR_LIBRARY_FILENAMES in harvest, got {map:?}"
-        );
-        assert_eq!(map.get("__GLX_VENDOR_LIBRARY_NAME"), Some(&"nvidia"));
-    }
-
-    #[test]
-    fn harvest_passthrough_env_skips_unset_vars() {
-        // Partial NVIDIA env (e.g. operator forgot one var): harvest
-        // propagates what IS set, skips the rest. No empty-string
-        // passthrough (would tell libEGL "look here for nothing" and
-        // break discovery worse than not setting at all).
-        let stub = |k: &str| -> Option<String> {
-            match k {
-                "__GLX_VENDOR_LIBRARY_NAME" => Some("nvidia".to_owned()),
-                _ => None,
-            }
-        };
-        let env = harvest_passthrough_env(stub);
-        assert_eq!(env.len(), 1, "expected only one entry, got {env:?}");
-        assert_eq!(env[0].0, "__GLX_VENDOR_LIBRARY_NAME");
-    }
-
-    #[test]
-    fn passthrough_keys_match_documented_set() {
-        // Surface diff for the privileged-boundary review: any new
-        // entry added to GREETER_ENV_PASSTHROUGH must be discussed.
-        // This test makes the set explicit and fails-fast on drift.
-        assert_eq!(
-            GREETER_ENV_PASSTHROUGH,
-            [
-                "__EGL_VENDOR_LIBRARY_FILENAMES",
-                "__EGL_EXTERNAL_PLATFORM_CONFIG_DIRS",
-                "__GLX_VENDOR_LIBRARY_NAME",
-                "LIBGL_DRIVERS_PATH",
-            ]
-        );
-    }
 
     fn seqpacket_pair() -> (SeqpacketChannel, SeqpacketChannel) {
         use nix::sys::socket::{AddressFamily, SockFlag, SockType, socketpair};

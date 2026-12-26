@@ -22,9 +22,8 @@
 pub enum SwapAction {
     /// Nothing changes on screen yet.
     None,
-    /// Both keys are in: make the session foreground (SIGKILL the
-    /// greeter, flip `foreground` to `Session`, re-composite). Emitted
-    /// exactly once.
+    /// Both keys are in. Promote the session and retire the greeter.
+    /// Emitted exactly once.
     Swap,
     /// Revert the foreground to the greeter/splash (re-composite).
     /// Emitted at most once, and only if a `Swap` had happened — a
@@ -105,6 +104,10 @@ impl SwapGate {
 
     pub const fn awaiting_open(self) -> bool {
         matches!(self.phase, Phase::Arming { opened: false, .. })
+    }
+
+    pub const fn swapped(self) -> bool {
+        matches!(self.phase, Phase::Swapped)
     }
 
     /// A pending frame stops being a candidate if the client unmaps it
@@ -273,7 +276,7 @@ impl GreeterSwapGate {
         }
     }
 
-    /// Key 1: halmasuit's broker successfully spawned the greeter
+    /// Key 1: the supervisor successfully spawned the greeter
     /// process (whatever the audit-event `foreground_changed=greeter`
     /// previously triggered on). Audit-event firing is unchanged; the
     /// new gate is consulted INDEPENDENTLY by the renderer.

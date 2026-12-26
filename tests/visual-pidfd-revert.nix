@@ -43,8 +43,6 @@ let
   pkgs = import nixpkgs { inherit system; };
   fixture = ./fixtures/splash-test.png;
   sessionCmd = pkgs.writeShellScript "halmasuit-test-session" ''
-    export XDG_RUNTIME_DIR=/run/halmasuit
-    export WAYLAND_DISPLAY=wayland-0
     export HALMASUIT_TESTCLIENT_COLOR=#FF22AA
     exec ${halmasuit-toplevel-test-client}/bin/halmasuit-toplevel-test-client
   '';
@@ -83,7 +81,6 @@ pkgs.testers.runNixOSTest {
         uid          = 1001;
         group        = "alice";
         password     = "testpassword";
-        extraGroups  = [ "halmasuit-greeter" ];
       };
       users.groups.alice.gid = 1001;
 

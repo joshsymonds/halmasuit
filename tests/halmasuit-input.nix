@@ -92,9 +92,7 @@ pkgs.testers.runNixOSTest {
     machine.wait_until_succeeds(
         "journalctl -u halmasuit | grep -qF scanout_active", timeout=30
     )
-    # The test client is the broker-spawned greeter (Epic #47 R1.3), so
-    # its stdout lands in the halmasuit-session journal, not halmasuit's
-    # — match the whole boot (`-b`) for the client's markers below.
+    # Find the client markers in the socket-activated greeter journal.
     # Client bound the wl_seat keyboard …
     machine.wait_until_succeeds(
         "journalctl -b | grep -qF "

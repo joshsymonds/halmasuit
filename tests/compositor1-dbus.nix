@@ -254,29 +254,11 @@ pkgs.testers.runNixOSTest {
     )
 
     # ── Assertion 1c: GetBrokerStatus is a REAL reachability state ──
-    # The R3.3 stub returned "Unknown". By steady state the greeter
-    # was spawned via the broker (broker_spawn_greeter → connect_broker),
-    # so the connect_broker chokepoint has recorded a real state.
-    # "connected" = the broker socket was reachable on the last attempt.
-    KNOWN_BROKER_STATES = {"not_connected", "connecting", "connected", "failed"}
+    # An idle greeter starts its own service. PAM stays socket-activated.
     broker = compositor1_str("GetBrokerStatus")
-    print(f"GetBrokerStatus: {broker}")
-    assert broker != "Unknown", (
-        "GetBrokerStatus returned the removed R3.3 stub literal "
-        "'Unknown' — the connect_broker chokepoint isn't recording state."
-    )
-    assert broker in KNOWN_BROKER_STATES, (
-        f"GetBrokerStatus returned {broker!r}, not a known state. "
-        f"Expected one of {sorted(KNOWN_BROKER_STATES)}."
-    )
-    # The greeter reached spawn THROUGH the broker, so the last
-    # connect attempt must have succeeded.
-    assert broker == "connected", (
-        f"after greeter_spawned (which goes through the broker), the "
-        f"last connect_broker must have succeeded; got {broker!r}."
-    )
+    assert broker == "not_connected", f"unexpected broker state {broker!r}"
+    machine.fail("systemctl is-active --quiet halmasuit-session.service")
 
-    # ── Assertion 1d: ListWindows reports the REAL toplevel ──
     # Query as a regular user, distinct from the greeter that owns
     # the mapped toplevel. Only the PID should be public.
     windows_raw = machine.succeed(

@@ -13,8 +13,8 @@ recorded home-directory errors. The physical firmware handoff, desktop
 usability and shutdown still need verification together.
 
 The system can start in the initramfs, host a graphical LUKS prompt and
-survive `switch_root`. The session broker handles PAM and launches the
-greeter and authenticated session. Halmasuit switches to the session once
+survive `switch_root`. Systemd supervises the greeter. The session broker
+handles PAM and launches the authenticated desktop. Halmasuit switches to the session once
 the broker reports it open and the client commits a nonempty buffer.
 
 ## Architecture
@@ -23,9 +23,12 @@ the broker reports it open and the client commits a nonempty buffer.
 
 | Crate | Role |
 |---|---|
-| `halmasuit` | The compositor binary. smithay-based Wayland server; drives the greetd protocol via calloop; asks the broker to spawn the greeter; relays the auth/session lifecycle to the `halmasuit-session` broker (per-greeter `BrokerEpisode`, non-blocking broker calloop source). Holds no PAM, no credentials, no escalation capability post-drop (keeps only `CAP_KILL`). Runs in both initramfs (via `services.halmasuit.fromInitrd.enable`) and rootfs. |
+| `halmasuit` | The unprivileged Wayland compositor. It owns scanout and relays bounded authentication messages through calloop. |
+| `halmasuit-bootstrap` | Opens seat devices, drops all privilege and execs the renderer in the same PID. |
+| `halmasuit-input` | Opens one hotplugged input device for the renderer under a separate account. |
+| `halmasuit-greeter-supervisor` | Runs the greeter as its own system user until the greeter exits or the renderer closes the connection. |
 | `halmasuit-luks` | Initramfs password agent. It monitors systemd requests, displays a layer-shell prompt and replies through the requesting socket. |
-| `halmasuit-session` | Socket-activated root broker. It selects the PAM service, owns the authentication worker and launches the greeter. One worker owns one PAM handle through session teardown. |
+| `halmasuit-session` | Socket-activated root broker. It selects the PAM service, owns the authentication worker and launches the authenticated desktop. One worker owns one PAM handle through session teardown. |
 | `halmasuit-session-ipc` | Pure wire contract (types + codec) for the compositor↔broker relay, incl. the one-way `BrokerToCompositor` session-lifecycle frames. `#![forbid(unsafe_code)]`. |
 | `halmasuit-introspect` | Schema-stable `Event` enum + `tracing-subscriber` JSON sink. Every state transition lands in journald as one JSON line. `#![forbid(unsafe_code)]`. |
 | `halmasuit-greetd` | Clean-room greetd wire protocol + fully sans-IO state machine + `Listener` (SO_PEERCRED authz, 0660 mode) + per-fd `Connection`. Links no libpam; relays to the broker. `#![forbid(unsafe_code)]`. |
@@ -38,14 +41,15 @@ for the workspace list.
 
 ### Runtime flow
 
-1. Halmasuit clears its capability bounding set before starting threads,
-   acquires the display and draws the wallpaper. In initramfs mode it
-   hosts the disk unlock prompt and survives the move to the real root.
-2. It prepares the Wayland and greetd sockets, drops privileges, audits
-   all threads and asks the session broker to start a greeter asynchronously.
+1. The bootstrap acquires the display, controlling VT and input devices.
+   The renderer starts with a dedicated UID and GID, empty groups and zero
+   capabilities. In the initrd it draws the wallpaper and hosts disk unlock.
+2. Rootfs systemd publishes socket readiness in the shared `/run`.
+   Halmasuit opens a connection that starts a greeter service. Its lifetime
+   follows that connection, including if the renderer dies.
 3. The greeter talks to halmasuit. The event loop relays the authentication
    conversation to the broker, which manages PAM and launches the session
-   as the authenticated user.
+   as the authenticated user on a fresh Wayland socket.
 4. Halmasuit waits for both the broker's `SessionOpened` and a nonempty
    session buffer. It switches foreground to nested niri. On logout the
    compositor can show the greeter again.
@@ -55,9 +59,9 @@ for the workspace list.
 ## Boot and session security
 
 The [security model](ARCHITECTURE.md#security-analysis) describes the
-privileged boot window and which process owns each decision. Use a shader
-such as Hexrain for animation through disk unlock. Video decoding waits
-for the compositor to drop privileges.
+device handoff, login boundaries and trust placed in the renderer.
+The renderer can see all input and displayed content, including during
+disk unlock. The privileged session broker alone links libpam.
 
 Leave the LUKS file options unset for keyboard entry. For unattended
 unlock, provision a root-only file in the initramfs before the agent starts

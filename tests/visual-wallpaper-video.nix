@@ -327,11 +327,7 @@ pkgs.testers.runNixOSTest {
             "spawned before the compositor's privilege drop "
             "(regression of task #25's lazy-spawn fix)."
         )
-    # The compositor holds the `input` group's gid as its saved
-    # set-gid; execve copies the effective gid into the saved gid,
-    # so a leak of `input` into the decoder would surface in the
-    # Gid: slots or the supplementary Groups: line. Neither may
-    # carry the input gid, and Groups: must be empty.
+    # Neither renderer nor decoder may retain the input group.
     input_gid = machine.succeed("getent group input | cut -d: -f3").strip()
     assert input_gid.isdigit(), (
         f"input group gid must be digit, got {input_gid!r}"

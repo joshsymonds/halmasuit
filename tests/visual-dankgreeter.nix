@@ -129,16 +129,12 @@ pkgs.testers.runNixOSTest {
         script = "${pkgs.coreutils}/bin/date -s '2026-05-22 15:30:00'";
       };
 
-      # The authenticated user the broker would fork-drop to (real
-      # pam_unix). Own gid-1001 group clears the broker ≥1000 floor;
-      # halmasuit-greeter membership lets its session reach halmasuit's
-      # 0660 socket. uid/gid 1001 (test-user.nix takes 1000).
+      # Alice has her own primary group above the broker's GID floor.
       users.users.alice = {
         isNormalUser = true;
         uid          = 1001;
         group        = "alice";
         password     = "testpassword";
-        extraGroups  = [ "halmasuit-greeter" ];
       };
       users.groups.alice.gid = 1001;
 

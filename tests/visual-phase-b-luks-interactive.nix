@@ -9,6 +9,8 @@
 # keyboard wiring (task #7) this prompt would receive nothing.
 #
 # Asserts:
+#   - The unprivileged renderer handles the prompt before switch-root
+#     and the same PID still has empty capability sets in the rootfs.
 #   - LuksPromptShown is emitted (the interactive prompt mapped).
 #   - The prompt was handled via the centered, self-sized window path
 #     (NOT fullscreen) — the windowed-path log line (centering math
@@ -16,8 +18,7 @@
 #   - The typed passphrase unlocks /dev/mapper/test-luks-data and the
 #     boot proceeds to the rootfs (multi-user.target).
 #
-# The non-interactive auto-unlock matrix (visual-phase-b-*) is unchanged
-# and still covers the production responder path + the session goldens.
+# The non-interactive matrix covers the file responder and session goldens.
 
 {
   system,
@@ -60,8 +61,11 @@ pkgs.testers.runNixOSTest {
   };
 
   testScript = ''
-    # Console-only assertions (the unlock happens in the initramfs, before
-    # the shell backdoor exists), so no tests/lib/visual import is needed.
+    import sys
+
+    sys.path.insert(0, "${./lib}")
+    import phase_b_testscript as boot
+
     PASSPHRASE = "luks-test-unlock-secret"
 
     # ── First boot: format the side volume, then crash ───────────────
@@ -85,23 +89,19 @@ pkgs.testers.runNixOSTest {
     # systemd-cryptsetup waiting for this passphrase. So every step here
     # is asserted on the SERIAL CONSOLE (halmasuit + halmasuit-luks +
     # systemd-cryptsetup all log there pre-pivot), never via journalctl /
-    # machine.succeed. We deliberately stop at the cryptsetup unlock: the
-    # full post-pivot boot-to-session is covered by the non-interactive
-    # phase-b matrix; THIS gate's job is the typed-unlock chain.
+    # machine.succeed. Once the volume unlocks, the rootfs shell can
+    # verify the mapper and the renderer that handled the prompt.
     machine.start()
 
     # The interactive agent mapped its prompt → LuksPromptShown, and
     # halmasuit handled it via the centered, self-sized window path (NOT
     # fullscreen; the centering arithmetic itself is unit-tested in
-    # drm::centered_origin). These are the earliest boot-2 markers, so
-    # the watcher (armed right after start()) catches them as they stream.
-    machine.wait_for_console_text("luks_prompt_shown")
-    machine.wait_for_console_text("centered, self-sized")
+    # drm::centered_origin). The request can precede or follow the map.
+    # Match both against the same forward-only console buffer.
+    machine.wait_for_console_text(
+        r"(?s)\A(?=.*luks_prompt_shown.*centered, self-sized)(?=.*new ask-password request)"
+    )
     print("PASS: interactive LUKS prompt mapped as a centered, non-fullscreen window")
-
-    # systemd-cryptsetup wrote the ask-password request and the agent is
-    # now actively prompting + capturing keystrokes.
-    machine.wait_for_console_text("new ask-password request")
 
     # Type the passphrase on the emulated keyboard. This reaches the
     # agent ONLY because halmasuit wired libinput in the initramfs
@@ -129,5 +129,13 @@ pkgs.testers.runNixOSTest {
     machine.wait_for_console_text("key size 512 bits for device /dev/vdb")
     print("PASS: typed passphrase unlocked /dev/vdb — "
           "interactive initramfs keyboard unlock works end to end")
+
+    machine.wait_for_unit("multi-user.target")
+    machine.succeed("test -b /dev/mapper/test-luks-data")
+    machine.succeed("journalctl -b -u halmasuit-luks -o cat | grep -F 'passphrase submitted'")
+    pid = boot.check_renderer_start(
+        machine, from_initrd=True, frame_audit=True, interactive=True
+    )
+    print(f"PASS: unprivileged renderer PID {pid} handled the prompt and survived switch-root")
   '';
 }

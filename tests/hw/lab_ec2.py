@@ -75,6 +75,24 @@ READY = re.compile(r"(halmasuit-lab-\S+) ready")
 BOX_USER = "joshsymonds"
 CONNECT_TIMEOUT_SECONDS = 10
 JOURNAL_COMMAND = ("sudo", "-n", "journalctl", "-b", "0", "-o", "json", "--all", "--no-pager")
+# Select only renderer credentials and device names. Never save process
+# environments, command lines or the contents of open descriptors.
+SEAT_COMMAND = ("sudo", "-n", "sh", "-ec", r"""
+pid=$(systemctl show -p MainPID --value halmasuit.service)
+test "$pid" -gt 0
+echo "renderer PID $pid"
+for task in /proc/"$pid"/task/*; do
+    awk '/^(Pid|Uid|Gid|Groups|Cap(Inh|Prm|Eff|Bnd|Amb)|NoNewPrivs):/ {print}' "$task/status"
+done
+for fd in /proc/"$pid"/fd/*; do
+    target=$(readlink "$fd") || continue
+    case "$target" in
+        /dev/dri/*|/dev/input/*|/dev/nvidia*|/dev/tty*) echo "$target" ;;
+    esac
+done
+systemctl list-units --state=running --no-pager --no-legend 'halmasuit-greeter@*.service'
+systemctl show -p MainPID -p ActiveState halmasuit-session.service
+""")
 DEFAULT_FRAMES_DIR = "/run/halmasuit-lab/frames"
 FRAMES_NAME = "frames"
 COPY_TIMEOUT_SECONDS = 600
@@ -561,6 +579,7 @@ class Ec2Run:
         reason = self._hold(name)
         if reason is not None:
             raise LabError(f"second boot: {reason}")
+        self._record(run, "seat at greeter", self._ssh(name, SEAT_COMMAND))
         self._type_password(run, name, "the right password in the second boot", right)
         found, problem = self._poll_journal(name, LOGIN_WAIT_SECONDS, _login_events)
         if found is None:
@@ -570,6 +589,7 @@ class Ec2Run:
                 f"no complete greeter-to-session transition in the boot journal{detail}"
             )
         run.say("login: rendered a frame after the session swap on the second boot")
+        self._record(run, "seat after swap", self._ssh(name, SEAT_COMMAND))
         # On Gnomon niri started even though labuser had no writable home.
         home = self._ssh(name, ("sudo", "-n", "-H", "-u", PROBE_USER, "sh", "-c", 'cd "$HOME" && test -w .'))
         lab._ok(home, f"second boot: {PROBE_USER} needs a writable home")

@@ -90,7 +90,7 @@ pkgs.testers.runNixOSTest {
         f"| grep -E '\"shutdown\" \"halmasuit\" \"[^\"]*\" \"delay\" [0-9]+ {pid}( |$)'",
         timeout=30,
     )
-    # A watcher spawned after the UID change must drop inherited CAP_KILL.
+    # Check every thread again after the shutdown watcher starts.
     status = machine.succeed(
         f"for t in /proc/{pid}/task/*; do "
         "if test \"$(cat $t/comm)\" = login1-watcher; then cat $t/status; fi; done"

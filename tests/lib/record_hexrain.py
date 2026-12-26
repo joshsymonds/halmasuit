@@ -44,18 +44,6 @@ def run(machine, dms, niri, volume):
 
 
 def record(machine, dms, niri, out):
-    def enter(text):
-        # QEMU sendkey holds a key across frames. Slow guest readbacks can
-        # delay the release past Qt's repeat timer. Deliver a tap in one
-        # input batch, with normal inter-key spacing and a real keyboard.
-        for key in [*text, "ret"]:
-            events = [
-                {"type": "key", "data": {"down": down, "key": {"type": "qcode", "data": key}}}
-                for down in (True, False)
-            ]
-            machine.qmp_client.send("input-send-event", {"events": events})
-            time.sleep(0.14)
-
     def mark(name):
         uptime = machine.succeed("cut -d' ' -f1 /proc/uptime").strip()
         with (out / "chapters.jsonl").open("a") as log:
@@ -83,7 +71,7 @@ def record(machine, dms, niri, out):
     machine.send_key("esc")
     pid = phase_b_testscript.check_boot(
         machine, visual, cell_name="hexrain-shader", lukshape="side-volume",
-        no_flash_mode="strict", interactive=True, greeter_ready=greeter_ready, enter=enter,
+        no_flash_mode="strict", interactive=True, greeter_ready=greeter_ready,
     )
 
     # The bus records the caller's identity at connect time. Both names
@@ -129,7 +117,7 @@ def record(machine, dms, niri, out):
     )
     mark("Lock")
     time.sleep(3)
-    enter("testpassword")
+    phase_b_testscript.enter(machine, "testpassword")
     machine.wait_until_succeeds(lock + "isLocked | grep -x false", timeout=timedelta(seconds=30))
     mark("Unlock")
     time.sleep(3)

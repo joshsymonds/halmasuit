@@ -1,7 +1,7 @@
 # tests/visual-logout-respawn.nix — Epic #47 R1 hard gate.
 #
-# Proves the full logout→broker-respawn arc:
-#   1. Boot halmasuit; broker spawns greeter; capture greeter pid.
+# Proves the full logout→greeter-respawn arc:
+#   1. Boot halmasuit; capture the first socket-activated greeter instance.
 #   2. Real greetd full-auth via halmasuit-vm-client (protocol-driver,
 #      not keystrokes — same shape visual-niri-session uses to drive
 #      the broker without DMS).
@@ -10,9 +10,9 @@
 #      buffer, satisfying the first-non-empty-frame key).
 #   4. SIGKILL niri → broker emits SessionEnded (the sole reaper).
 #   5. Compositor's Revert path runs: clears session_uid, resets
-#      swap_gate, asks broker to spawn a fresh greeter.
+#      swap_gate and connects to a fresh greeter instance.
 #   6. New greeter_spawned event with a DIFFERENT pid.
-#   7. Second login arc completes.
+#   7. The broker idle-exits. A second login swaps and retires the new greeter.
 #   8. No-flash invariant holds across the entire arc.
 
 {
@@ -61,7 +61,11 @@ let
   # satisfies swap_gate's first-non-empty-frame key.
   sessionCmd = pkgs.writeShellScript "halmasuit-logout-respawn-session" ''
     export XDG_RUNTIME_DIR=/run/halmasuit-niri
-    export WAYLAND_DISPLAY=/run/halmasuit/wayland-0
+    # Keep the session endpoint supplied by the relay through the broker.
+    if [[ -z "$WAYLAND_DISPLAY" || "$WAYLAND_DISPLAY" == /run/halmasuit/wayland-0 ]]; then
+      echo "missing private session WAYLAND_DISPLAY" >&2
+      exit 1
+    fi
     export LIBGL_ALWAYS_SOFTWARE=1
     export GALLIUM_DRIVER=llvmpipe
     export MESA_LOADER_DRIVER_OVERRIDE=llvmpipe
@@ -97,14 +101,15 @@ pkgs.testers.runNixOSTest {
         greeterGroup    = "halmasuit-greeter";
         compositorUid   = 998;
         wallpaper = { type = "image"; source = ./fixtures/wallpaper.png; };
-        # Greeter: layer-shell test client (same as visual-niri-session).
-        # Halmasuit-tracked child, broker forks-then-drops it as the
-        # greeter uid; SIGKILL'd by halmasuit at swap time.
+        # Keep the configured greeter alive even if the Wayland client
+        # disconnects on swap. Only lease teardown should retire the tree.
         greeterCommand = "${pkgs.writeShellScript "halmasuit-logout-respawn-greeter" ''
           export HALMASUIT_TESTCLIENT_KEYBOARD=1
           export HALMASUIT_TESTCLIENT_LAYER=top
           export HALMASUIT_TESTCLIENT_COLOR=#22DD77
-          exec ${halmasuit-layer-shell-test-client}/bin/halmasuit-layer-shell-test-client
+          ${pkgs.coreutils}/bin/sleep infinity &
+          ${halmasuit-layer-shell-test-client}/bin/halmasuit-layer-shell-test-client &
+          wait
         ''}";
       };
 
@@ -113,7 +118,6 @@ pkgs.testers.runNixOSTest {
         uid          = 1001;
         group        = "alice";
         password     = "testpassword";
-        extraGroups  = [ "halmasuit-greeter" ];
       };
       users.groups.alice.gid = 1001;
 
@@ -152,8 +156,8 @@ pkgs.testers.runNixOSTest {
 
   testScript = ''
     import os
+    import shlex
     import sys
-    import time
 
     sys.path.insert(0, "${./lib}")
     os.environ["PATH"] = "${ssimulacra2-cli}/bin:" + os.environ.get("PATH", "")
@@ -174,6 +178,46 @@ pkgs.testers.runNixOSTest {
             if e["event"] == "greeter_spawned"
         ]
 
+    def live_greeter(child):
+        cgroup = machine.succeed(f"cut -d: -f3 /proc/{child}/cgroup").strip()
+        unit = cgroup.rsplit("/", 1)[-1]
+        assert unit.startswith("halmasuit-greeter@") and unit.endswith(".service"), unit
+        supervisor = int(machine.succeed(f"systemctl show -P MainPID {shlex.quote(unit)}"))
+        assert supervisor > 1
+        machine.succeed(f"test $(awk '/^PPid:/ {{print $2}}' /proc/{child}/status) = {supervisor}")
+        machine.wait_until_succeeds(
+            f"journalctl -b -u {shlex.quote(unit)} -o cat | "
+            "grep -qF 'layer-shell-test-client: keyboard enter'",
+            timeout=30,
+        )
+        descendants = [int(p) for p in machine.succeed(f"pgrep -P {child}").split()]
+        assert len(descendants) == 2, descendants
+        machine.succeed("test $(systemctl show -P NConnections halmasuit-greeter.socket) = 1")
+        return cgroup, supervisor, child, descendants
+
+    def assert_retired(instance):
+        cgroup, supervisor, child, descendants = instance
+        # Both keys must precede the diagnostic event for this exact child.
+        transitions = [
+            e for e in visual.introspect_events(machine)
+            if e["event"] in ("greeter_spawned", "session_opened",
+                              "session_client_first_frame", "greeter_terminated")
+            or (e["event"] == "foreground_changed" and e["to"] == "session")
+        ]
+        episode = transitions[-5:]
+        names = [e["event"] for e in episode]
+        assert names[:1] == ["greeter_spawned"], episode
+        assert sorted(names[1:3]) == ["session_client_first_frame", "session_opened"], episode
+        assert names[3:] == ["greeter_terminated", "foreground_changed"], episode
+        assert episode[0]["pid"] == episode[3]["pid"] == child, episode
+        pids = [supervisor, child, *descendants]
+        machine.wait_until_succeeds(
+            " && ".join(f"test ! -d /proc/{pid}" for pid in pids)
+            + f" && test ! -d {shlex.quote('/sys/fs/cgroup' + cgroup)}"
+            + " && test $(systemctl show -P NConnections halmasuit-greeter.socket) = 0",
+            timeout=30,
+        )
+
     machine.start()
     machine.wait_for_unit("multi-user.target")
     machine.wait_for_unit("halmasuit.service")
@@ -193,11 +237,13 @@ pkgs.testers.runNixOSTest {
     assert "greeter" in fg_events(), f"expected greeter foreground; got {fg_events()}"
 
     first_greeter_pids = greeter_pids()
-    assert len(first_greeter_pids) >= 1, (
-        f"no greeter_spawned events found; events: {fg_events()}"
+    assert len(first_greeter_pids) == 1, (
+        f"expected one initial greeter, got {first_greeter_pids}"
     )
     greeter_pid_1 = first_greeter_pids[-1]
-    print(f"PASS: initial greeter spawned via broker, pid={greeter_pid_1}")
+    first_instance = live_greeter(greeter_pid_1)
+    machine.succeed("test $(systemctl show -P ActiveState halmasuit-session.service) = inactive")
+    print(f"PASS: initial greeter service, pid={greeter_pid_1}")
 
     halmasuit_pid = machine.succeed(
         "systemctl show -p MainPID --value halmasuit.service"
@@ -237,6 +283,8 @@ pkgs.testers.runNixOSTest {
     assert fg_events()[:2] == ["greeter", "session"], (
         f"foreground ordering wrong: {fg_events()}"
     )
+    assert_retired(first_instance)
+    machine.succeed("systemctl is-active halmasuit-session.service")
     print("PASS: first login arc swap fired (foreground=session)")
 
     # ── Trigger logout: SIGKILL niri ───────────────────────────────
@@ -246,30 +294,26 @@ pkgs.testers.runNixOSTest {
     print("PASS: SIGKILL'd niri to trigger SessionEnded")
 
     # ── Respawn assertion ──────────────────────────────────────────
-    # Wait for foreground_changed → Greeter (the visible Revert) + a
-    # NEW greeter_spawned event with a different pid.
-    def respawn_observed():
-        events = fg_events()
-        # Must have seen the Revert (3rd entry: greeter, session, greeter)
-        if len(events) < 3 or events[2] != "greeter":
-            return False
-        pids = greeter_pids()
-        return len(pids) >= 2 and pids[-1] != greeter_pid_1
-
-    deadline = time.monotonic() + 60.0
-    while time.monotonic() < deadline:
-        if respawn_observed():
-            break
-        time.sleep(0.5)
-    assert respawn_observed(), (
-        f"greeter did not respawn; foreground events={fg_events()}; "
-        f"greeter_spawned pids={greeter_pids()}"
+    machine.wait_until_succeeds(
+        "journalctl -u halmasuit -o cat | grep -F session_ended && "
+        "test $(journalctl -u halmasuit -o cat | grep -cF greeter_spawned) -ge 2",
+        timeout=60,
     )
+    assert fg_events() == ["greeter", "session", "greeter"], fg_events()
+    assert len(greeter_pids()) == 2, greeter_pids()
     greeter_pid_2 = greeter_pids()[-1]
-    print(
-        f"PASS: greeter respawned via broker, new pid={greeter_pid_2} "
-        f"(differs from initial {greeter_pid_1})"
+    assert greeter_pid_2 != greeter_pid_1
+    second_instance = live_greeter(greeter_pid_2)
+    assert second_instance[0] != first_instance[0], (first_instance, second_instance)
+
+    # The second lease must stay live across the PAM broker's idle exit.
+    machine.wait_until_succeeds(
+        "test $(systemctl show -P ActiveState halmasuit-session.service) = inactive",
+        timeout=120,
     )
+    machine.succeed("systemctl is-active halmasuit-session.socket")
+    assert live_greeter(greeter_pid_2) == second_instance
+    print(f"PASS: fresh greeter pid={greeter_pid_2} survived broker idle exit")
 
     # halmasuit's pid is unchanged.
     halmasuit_pid_after = machine.succeed(
@@ -282,9 +326,6 @@ pkgs.testers.runNixOSTest {
     print(f"PASS: halmasuit pid {halmasuit_pid} continuous across logout/respawn")
 
     # ── Second login arc ───────────────────────────────────────────
-    # Wait for the new greeter's keyboard surface to be focused so the
-    # second halmasuit-vm-client call doesn't race the broker's idle
-    # state from the prior arc.
     initial_session_opened = int(machine.succeed(
         "journalctl -u halmasuit -o cat | grep -cF session_opened || true"
     ).strip() or "0")
@@ -303,7 +344,15 @@ pkgs.testers.runNixOSTest {
         f"grep -cF session_opened) -gt {initial_session_opened}",
         timeout=120,
     )
-    print("PASS: second login arc reached session_opened")
+    machine.wait_until_succeeds(
+        "test $(journalctl -u halmasuit -o cat | grep foreground_changed | grep -c session) -ge 2",
+        timeout=60,
+    )
+    assert fg_events() == ["greeter", "session", "greeter", "session"], fg_events()
+    assert greeter_pids() == [greeter_pid_1, greeter_pid_2], greeter_pids()
+    assert_retired(second_instance)
+    machine.succeed(f"test $(systemctl show -P MainPID halmasuit.service) = {halmasuit_pid}")
+    print("PASS: second login reached session_opened and retired its greeter on swap")
 
     # No-flash invariant over the entire arc.
     visual.assert_no_flash_stream(machine)

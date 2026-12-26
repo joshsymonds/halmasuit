@@ -65,9 +65,12 @@ mod tests {
     #[test]
     fn entries_name_the_socket_and_a_wayland_user_session() {
         assert_eq!(
-            entries(Path::new("/run/halmasuit/wayland-0"), None),
+            entries(
+                Path::new("/run/halmasuit/session-0123456789abcdef0123456789abcdef"),
+                None
+            ),
             [
-                "WAYLAND_DISPLAY=/run/halmasuit/wayland-0",
+                "WAYLAND_DISPLAY=/run/halmasuit/session-0123456789abcdef0123456789abcdef",
                 "XDG_SESSION_TYPE=wayland",
                 "XDG_SESSION_CLASS=user",
             ]
@@ -76,7 +79,10 @@ mod tests {
 
     #[test]
     fn a_known_vt_puts_the_session_on_seat0() {
-        let env = entries(Path::new("/run/halmasuit/wayland-0"), Some(1));
+        let env = entries(
+            Path::new("/run/halmasuit/session-0123456789abcdef0123456789abcdef"),
+            Some(1),
+        );
         assert!(env.contains(&"XDG_SEAT=seat0".to_owned()));
         assert!(env.contains(&"XDG_VTNR=1".to_owned()));
     }

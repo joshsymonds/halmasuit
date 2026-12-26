@@ -18,8 +18,7 @@
 // counted.
 //
 // The writer resolves every path relative to directory fds opened at
-// `start`, never by re-resolving `<dir>`: the process root changes across
-// switch-root and chroot while frames are being written.
+// `start`, so the destination stays fixed across switch-root.
 
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
@@ -30,8 +29,7 @@ use std::thread::JoinHandle;
 
 use nix::errno::Errno;
 use nix::fcntl::{OFlag, open, openat};
-use nix::sys::stat::{Mode, fstat, mkdirat};
-use nix::unistd::{Gid, Uid, fchown};
+use nix::sys::stat::{Mode, mkdirat};
 
 /// Queue depth between the render thread and the writer thread.
 const QUEUE_CAPACITY: usize = 8;
@@ -101,8 +99,6 @@ impl Recorder {
             OFlag::O_DIRECTORY | OFlag::O_RDONLY | OFlag::O_CLOEXEC,
             Mode::empty(),
         )?;
-        let stat = fstat(&dir_fd)?;
-        let owner = (Uid::from_raw(stat.st_uid), Gid::from_raw(stat.st_gid));
         let index = File::from(openat(
             &dir_fd,
             c"index.jsonl",
@@ -118,7 +114,6 @@ impl Recorder {
         let writer = Writer {
             dir: dir_fd,
             index,
-            owner,
             unwritten: 0,
         };
         let handle = std::thread::Builder::new()
@@ -195,9 +190,6 @@ pub fn monotonic_us() -> u64 {
 struct Writer {
     dir: OwnedFd,
     index: File,
-    /// Owner and group of `<dir>`, applied to each output directory the
-    /// writer creates.
-    owner: (Uid, Gid),
     /// Frames the writer failed to record. Added to the submit-side count
     /// on every index line.
     unwritten: u64,
@@ -249,18 +241,11 @@ impl Writer {
     }
 
     /// Open the directory `component` under `<dir>`, creating it if
-    /// missing. A directory the writer creates is handed to the owner of
-    /// `<dir>`: the first frame is written as root, later frames as the
-    /// compositor user.
+    /// missing. Every frame is recorded as the compositor account.
     fn output_dir(&self, component: &str) -> io::Result<OwnedFd> {
         let flags = OFlag::O_DIRECTORY | OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
         match mkdirat(&self.dir, component, DIR_MODE) {
-            Ok(()) => {
-                let fd = openat(&self.dir, component, flags, Mode::empty())?;
-                fchown(&fd, Some(self.owner.0), Some(self.owner.1))?;
-                Ok(fd)
-            }
-            Err(Errno::EEXIST) => Ok(openat(&self.dir, component, flags, Mode::empty())?),
+            Ok(()) | Err(Errno::EEXIST) => Ok(openat(&self.dir, component, flags, Mode::empty())?),
             Err(e) => Err(e.into()),
         }
     }

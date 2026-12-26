@@ -2,7 +2,7 @@
 # gate (supersedes the Epic #47 R2.2 "SIGTERM keeps running" gate).
 #
 # Proves the plain-stop path with a full session up:
-#   1. Boot halmasuit; broker-spawn greeter; auth → niri up.
+#   1. Boot halmasuit, start the greeter service and authenticate into niri.
 #   2. assert_no_flash_stream over the OPERATION arc (boot → greeter →
 #      session): the visible content stream had no degenerate/black
 #      frame while halmasuit was running normally.
@@ -57,7 +57,6 @@ let
 
   sessionCmd = pkgs.writeShellScript "halmasuit-shutdown-tear-down-session" ''
     export XDG_RUNTIME_DIR=/run/halmasuit-niri
-    export WAYLAND_DISPLAY=/run/halmasuit/wayland-0
     export LIBGL_ALWAYS_SOFTWARE=1
     export GALLIUM_DRIVER=llvmpipe
     export MESA_LOADER_DRIVER_OVERRIDE=llvmpipe
@@ -106,7 +105,6 @@ pkgs.testers.runNixOSTest {
         uid          = 1001;
         group        = "alice";
         password     = "testpassword";
-        extraGroups  = [ "halmasuit-greeter" ];
       };
       users.groups.alice.gid = 1001;
 

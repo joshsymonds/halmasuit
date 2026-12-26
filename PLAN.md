@@ -45,6 +45,67 @@ A same-boot retry remains an open user interaction to exercise with the
 existing greeter driver. Check the active input field after rejection before
 typing another username.
 
+## Privilege model
+
+Keep the compositor PID, DRM master, presentation loop and shader clock
+continuous. Give each other responsibility to the process with the shortest
+useful lifetime. The migration started at `e30e398`. See [the architecture](ARCHITECTURE.md#security-analysis).
+
+| Owner | Authority and lifetime |
+|---|---|
+| Bootstrap | Open the configured display, establish the controlling VT and prepare the initial descriptors. Drop privileges and exec the renderer in the same PID before loading graphics drivers, shaders or clients. |
+| Renderer | Own scanout, input delivery and foreground selection through shutdown. Run with empty capability sets, a dedicated UID and GID, and no saved input group. |
+| Device access | Supply selected seat devices at startup and on hotplug. Use a device-specific opener with only the access needed for that class of device. |
+| Greeter | Run one isolated, unprivileged service per greeter lifetime. PID 1 owns cleanup of the service and its descendants. |
+| Session broker | Remain socket-activated. Authorize the relay, own PAM policy, keep one handle through teardown and reap session children. |
+| Login session | Run the authenticated desktop with its own display endpoint and login lifetime. The nested compositor and its locker retain desktop lock responsibility. |
+
+The renderer remains trusted with visible content, keystrokes and control of
+the display. Removing Linux capabilities does not change that trust. Keep
+the password agent separate. Preserve the distinction between a failed
+desktop launch, an authenticated session and a session actually on screen.
+
+### Implementation and review boundaries
+
+The rootfs and initrd units run `halmasuit-bootstrap`. It opens DRM, VT
+and input devices, sets no-new-privileges, clears groups and capabilities
+and execs the renderer in place. Descriptor ownership transfers once
+through the exec manifest. The renderer checks all four UID and GID
+fields and every capability set on all threads. A separate on-demand
+service with the input group handles later keyboards by device number.
+
+For an initrd launch the bootstrap prepares a private mount namespace
+and process root. Its live `/run` is shared with the host. Rootfs systemd
+publishes `/run/halmasuit-seat-ready` after binding the service sockets.
+Review new lazy file loads against this model. The renderer sees the
+startup store. Later additions to the host store are outside its view.
+
+The privileged broker no longer accepts `RequestRootFd` or `SpawnGreeter`.
+Systemd owns each greeter instance. Its supervisor watches a socket
+held only by the renderer. The renderer closes the socket at the two-key
+swap. The service manager can finish collecting an old instance while
+starting a new one. The broker remains the only PAM consumer and reaper
+of the authenticated session.
+
+The renderer tracks `Greeter`, `Starting` and `Visible`. A fresh Wayland
+listener follows the lifetime of each login. Broker registration accepts
+only the expected path format. The server checks the peer UID and login
+ID. A live socket remains accessible to other processes with the same UID.
+
+### Evidence for each change
+
+| Change | Existing gates |
+|---|---|
+| Greeter ownership | `halmasuit-vm` keeps a live greeter when a session never paints. Check every renderer thread for zero capabilities. `visual-logout-respawn` and `session-r5r6` check cleanup, a fresh greeter and broker idle exit. Exercise renderer failure and stale lifetime closure. |
+| Login ownership | `login-flash`, `halmasuit-session-handover` and `session-onehandle` cover real PAM, the swap, repeated login, lock and unlock. The handover checks both retired endpoints. |
+| Devices | `halmasuit-initrd-input` and `vt-cooperative-switch` check keyboard replacement and VT restoration. Check all real, effective, saved and filesystem GIDs before and after hotplug. |
+| Bootstrap | `initrd-survival`, `visual-phase-b-luks-interactive`, `visual-phase-b-side-shader` and `visual-phase-b-side-video` check prompt input, one PID, shutdown flips and decoder behavior. Observe credentials at first render as well as after the pivot. |
+
+Keep the existing no-flash assertions. Change tests that specify obsolete
+authority in the same commit as its removal. Use one implementation per
+deployment path. The first hardware question is whether the target GPU
+can initialize and continue presenting with the reduced credentials.
+
 ## Desktop, preview and boot work
 
 ### Recording a full boot
@@ -245,7 +306,7 @@ monitor displayed while the NVIDIA driver initialized.
 
 The Nov 7 journal shows the initramfs login1 watcher ending at 7.084 s,
 before the root filesystem at 8.434 s. The watcher now starts after
-the UID change on the real system bus and requests a delay inhibitor
+rootfs seat readiness on the real system bus and requests a delay inhibitor
 on that same connection. The shutdown renderer keeps acknowledging DRM
 flips and skips client surfaces. The shader boot VM reuses the shutdown
 test to follow its original PID through poweroff. The late shutdown check
@@ -278,7 +339,36 @@ kernel at all.
 
 ## Evidence to resume from
 
-### Local checks on 2026-12-26
+### Privilege migration checks on 2026-12-26
+
+`just check` passed with 660 Rust tests and 534 lab tests. During this
+migration 18 distinct targeted VM gates passed. The original `login-flash` gate passed
+unchanged. The handover VM verified two distinct niri upstream sockets,
+both removed on logout, with DMS lock, failed unlock and successful
+unlock in the first session. The greeter lifetime tests exercised a
+non-painting session, compositor failure, logout, respawn and broker idle
+exit. The initrd input test observed zero capabilities from first scanout
+through a keyd restart. Cooperative VT switching passed.
+
+The shader boot kept PID 105 through login and shutdown. The synthetic
+firmware screen dissolved once, 602 frames passed the strict continuity
+check and completed shutdown flips advanced from 13 to 41. The interactive
+LUKS test used keyboard input and verified the same renderer after
+switch-root. The split-render test caught an obsolete ownership change
+in the recorder. Removing it restored frame zero and the measured scanout
+matched the compositor snapshot with a score of 100. Both recorder tests
+and the unchanged login gate passed with the fix.
+
+In the video boot VM, PAM rejected the first simulated login. The rerun
+used the recording harness's batched QEMU key taps and passed real PAM
+login and niri startup. The existing video check covered 637 of 638
+frames, excluding the pre-decode startup frame. The shared boot and
+recording scripts now use the same input helper.
+
+These observations cover virtual hardware. NVIDIA initialization and
+physical monitor behavior remain open.
+
+### Earlier local checks on 2026-12-26
 
 The live dissolve kept all three 2560×1440 Gnomon preview samples
 byte-identical. `halmasuit-render-node` recorded 47 frames from the split

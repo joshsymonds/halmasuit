@@ -73,6 +73,7 @@ let
           diagnostic.brokerTraceFrames = true;
         };
 
+        systemd.services.halmasuit-greeter-setup.script = "true";
         users.users.halmasuit-greeter = {
           isSystemUser = true;
           uid          = 999;
@@ -96,13 +97,10 @@ let
   cfg = testEval.config;
   svc = cfg.boot.initrd.systemd.services.halmasuit;
 
-  # Epic #42 R2: the privileged broker unit ALSO needs the NVIDIA EGL
-  # env, because the broker is the process that fork-then-execve's the
-  # greeter with an EXPLICIT envv. The compositor's env doesn't
-  # propagate to the greeter — `worker::greeter_child_env_pairs`
-  # harvests from the broker's own env. Pre-gen-405 this was the bug:
-  # halmasuit.service had the env, halmasuit-session.service didn't,
-  # and the greeter's libEGL fell through to MESA-LOADER.
+  greeter = cfg.systemd.services."halmasuit-greeter@";
+  greeterEnv = greeter.environment;
+  greeterEnvFlat = builtins.concatStringsSep "\n"
+    (pkgs.lib.mapAttrsToList (k: v: "${k}=${toString v}") greeterEnv);
   brokerSvc = cfg.systemd.services."halmasuit-session";
   brokerEnv = brokerSvc.environment;
   brokerEnvFlat = builtins.concatStringsSep "\n"
@@ -135,6 +133,8 @@ let
   envFlat = builtins.concatStringsSep "\n"
     (pkgs.lib.mapAttrsToList (k: v: "${k}=${toString v}") serviceEnv);
 in
+assert builtins.elem "halmasuit-greeter-setup.service" greeter.wants;
+assert builtins.elem "halmasuit-greeter-setup.service" greeter.after;
 pkgs.runCommand "halmasuit-nvidia-egl-env-gate" { } ''
   set -eu
 
@@ -179,25 +179,19 @@ EOF
   grep -qF '__GLX_VENDOR_LIBRARY_NAME=nvidia' $out/service.env \
     || fail '__GLX_VENDOR_LIBRARY_NAME=nvidia missing'
 
-  # ── (2b) Epic #42 R2: SAME env on the privileged broker unit ─────
-  # The broker forks-then-execve's the greeter with an explicit envv
-  # (worker::greeter_child_env_pairs). It harvests its OWN env to
-  # bridge NVIDIA EGL into the greeter's envv — that bridge only
-  # works if the keys are present on this unit. Pre-gen-405, this
-  # block was on halmasuit.service but missing from
-  # halmasuit-session.service, and the greeter logged
-  # "libEGL warning: failed to get driver name for fd -1" because
-  # NVIDIA's ICD wasn't discoverable in its env. This gate fails fast
-  # on a future regression of the same shape.
-  echo "── broker.env ──────────────────────────────────────────────"
-  cat $out/broker.env
+  # The supervisor supplies the graphics environment to the greeter.
+  cat > $out/greeter.env <<'EOF'
+${greeterEnvFlat}
+EOF
+  echo "── greeter.env ──────────────────────────────────────────────"
+  cat $out/greeter.env
   echo "────────────────────────────────────────────────────────────"
-  grep -qF '__EGL_VENDOR_LIBRARY_FILENAMES=' $out/broker.env \
-    || fail "Epic #42 R2: __EGL_VENDOR_LIBRARY_FILENAMES missing on halmasuit-session.service env"
-  grep -qF '__GLX_VENDOR_LIBRARY_NAME=nvidia' $out/broker.env \
-    || fail "Epic #42 R2: __GLX_VENDOR_LIBRARY_NAME=nvidia missing on halmasuit-session.service env"
-  grep -qF '__EGL_EXTERNAL_PLATFORM_CONFIG_DIRS=' $out/broker.env \
-    || fail "Epic #42 R2: __EGL_EXTERNAL_PLATFORM_CONFIG_DIRS missing on halmasuit-session.service env"
+  grep -qF '__EGL_VENDOR_LIBRARY_FILENAMES=' $out/greeter.env \
+    || fail "Epic #42 R2: __EGL_VENDOR_LIBRARY_FILENAMES missing on halmasuit-greeter@.service env"
+  grep -qF '__GLX_VENDOR_LIBRARY_NAME=nvidia' $out/greeter.env \
+    || fail "Epic #42 R2: __GLX_VENDOR_LIBRARY_NAME=nvidia missing on halmasuit-greeter@.service env"
+  grep -qF '__EGL_EXTERNAL_PLATFORM_CONFIG_DIRS=' $out/greeter.env \
+    || fail "Epic #42 R2: __EGL_EXTERNAL_PLATFORM_CONFIG_DIRS missing on halmasuit-greeter@.service env"
 
   # ── (2c) Epic #42 R4: brokerTraceFrames option wires Environment= ─
   # The option `services.halmasuit.diagnostic.brokerTraceFrames` is

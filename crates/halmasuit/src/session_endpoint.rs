@@ -1,0 +1,254 @@
+//! Each greetd episode reserves a new Wayland address before the broker
+//! can launch a desktop. The address is public. Only the current login's
+//! SO_PEERCRED uid can use it, even across successive logins by one user.
+
+use std::fs::{self, File, Permissions};
+use std::io::{self, Read};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use calloop::generic::Generic;
+use calloop::{Interest, LoopHandle, Mode, PostAction, RegistrationToken};
+use halmasuit_greetd::server::{PeerCredentials, peer_credentials};
+
+use crate::{ActiveSession, ClientState, HalmasuitState, home_vt_from_env, session_env};
+
+const RUNTIME_DIR: &str = "/run/halmasuit";
+
+fn fresh_name() -> io::Result<String> {
+    let mut bytes = [0; 16];
+    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(format!("session-{:032x}", u128::from_be_bytes(bytes)))
+}
+
+/// Arm cleanup only after bind succeeds. A name collision must never
+/// unlink another listener, even on the error path.
+struct BoundPath(PathBuf);
+
+impl Drop for BoundPath {
+    fn drop(&mut self) {
+        if let Err(e) = fs::remove_file(&self.0)
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            tracing::warn!(error = %e, path = ?self.0, "could not unlink session socket");
+        }
+    }
+}
+
+/// Owned by ConnState during authentication, then by ActiveSession
+/// through the last frame. The calloop source owns the listening fd.
+pub struct SessionEndpoint {
+    path: BoundPath,
+    handle: LoopHandle<'static, HalmasuitState>,
+    token: RegistrationToken,
+}
+
+impl SessionEndpoint {
+    pub fn bind(
+        handle: &LoopHandle<'static, HalmasuitState>,
+        connection: usize,
+    ) -> io::Result<Self> {
+        Self::bind_at(
+            handle,
+            connection,
+            Path::new(RUNTIME_DIR).join(fresh_name()?),
+        )
+    }
+
+    fn bind_at(
+        handle: &LoopHandle<'static, HalmasuitState>,
+        connection: usize,
+        path: PathBuf,
+    ) -> io::Result<Self> {
+        let socket = UnixListener::bind(&path)?;
+        let path = BoundPath(path);
+        socket.set_nonblocking(true)?;
+        fs::set_permissions(&path.0, Permissions::from_mode(0o666))?;
+        let token = handle
+            .insert_source(
+                Generic::new(socket, Interest::READ, Mode::Level),
+                move |_, listener, state| {
+                    // One accept per turn, including rejected peers. Level
+                    // readiness brings us back if the backlog is nonempty.
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            WaylandListener::Session(connection).accept(stream, state);
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                        Err(e) => tracing::warn!(error = %e, "session socket accept failed"),
+                    }
+                    Ok(PostAction::Continue)
+                },
+            )
+            .map_err(io::Error::other)?;
+        Ok(Self {
+            path,
+            handle: handle.clone(),
+            token,
+        })
+    }
+
+    pub fn session_env(&self) -> Vec<String> {
+        session_env::entries(&self.path.0, session_env::session_vt(home_vt_from_env()))
+    }
+}
+
+impl Drop for SessionEndpoint {
+    fn drop(&mut self) {
+        self.handle.remove(self.token);
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum WaylandListener {
+    Greeter,
+    Session(usize),
+}
+
+impl WaylandListener {
+    pub fn accept(self, stream: UnixStream, state: &mut HalmasuitState) {
+        let creds = match peer_credentials(&stream) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!(error = %e, "peer_credentials failed; dropping wayland connection");
+                return;
+            }
+        };
+        let Some(client) = self.admit(
+            creds,
+            state.in_initramfs,
+            state.greeter_uid,
+            state.session.as_ref(),
+        ) else {
+            tracing::warn!(
+                peer_uid = creds.uid,
+                "rejected unauthorised wayland connection"
+            );
+            return;
+        };
+        match state.display_handle.insert_client(stream, Arc::new(client)) {
+            Ok(_) => tracing::debug!("new wl_client accepted"),
+            Err(e) => tracing::error!(error = %e, "insert_client failed"),
+        }
+    }
+
+    pub fn admit(
+        self,
+        creds: PeerCredentials,
+        in_initramfs: bool,
+        greeter_uid: u32,
+        session: Option<&ActiveSession>,
+    ) -> Option<ClientState> {
+        // Even if both roles have the same uid, wayland-0 can never
+        // produce a session frame or end a session.
+        let login = match self {
+            Self::Greeter if creds.uid == greeter_uid => None,
+            Self::Session(id) if !in_initramfs && session?.admit(creds.uid) == Some(id) => session,
+            _ => return None,
+        };
+        Some(ClientState::accepted(
+            creds.uid,
+            creds.pid,
+            in_initramfs,
+            login,
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use calloop::EventLoop;
+
+    #[test]
+    fn fresh_login_name_has_the_broker_wire_format() {
+        let name = fresh_name().unwrap();
+        let suffix = name.strip_prefix("session-").unwrap();
+        assert_eq!(suffix.len(), 32);
+        assert!(
+            suffix
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        );
+        assert_ne!(name, fresh_name().unwrap());
+    }
+
+    #[test]
+    fn failed_launch_and_logout_retire_the_matching_listener() {
+        let dir = tempfile::tempdir().unwrap();
+        let event_loop = EventLoop::try_new().unwrap();
+        let handle = event_loop.handle();
+        let spawn = crate::SpawnRequest {
+            username: "alice".into(),
+            uid: 1001,
+            gid: 1001,
+            cmd: vec!["/bin/desktop".into()],
+            env: Vec::new(),
+        };
+        let mut slot = crate::SessionState::Greeter;
+        let first = dir.path().join(fresh_name().unwrap());
+        let endpoint = SessionEndpoint::bind_at(&handle, 1, first.clone()).unwrap();
+        let first_token = endpoint.token;
+        crate::record_session_started(1, &spawn, Some(endpoint), &mut slot);
+        assert!(first.exists());
+        assert!(slot.discard_pending(1));
+        assert!(!first.exists());
+        assert!(matches!(
+            handle.update(&first_token),
+            Err(calloop::Error::InvalidToken)
+        ));
+
+        let second = dir.path().join(fresh_name().unwrap());
+        let endpoint = SessionEndpoint::bind_at(&handle, 2, second.clone()).unwrap();
+        let second_token = endpoint.token;
+        crate::record_session_started(2, &spawn, Some(endpoint), &mut slot);
+        assert!(!slot.discard_pending(1));
+        assert!(slot.take_gate_for(1).is_none());
+        assert!(UnixStream::connect(&second).is_ok());
+        let active = slot.as_mut().unwrap();
+        active.swap.session_opened();
+        active.swap.session_first_frame();
+        let mut ended = slot.take_gate_for(2).unwrap();
+        assert!(!second.exists());
+        assert!(matches!(
+            handle.update(&second_token),
+            Err(calloop::Error::InvalidToken)
+        ));
+        assert_eq!(
+            ended.session_client_gone(),
+            crate::swap_gate::SwapAction::Revert
+        );
+    }
+
+    #[test]
+    fn dropping_an_episode_removes_only_its_own_listener() {
+        let dir = tempfile::tempdir().unwrap();
+        let event_loop = EventLoop::try_new().unwrap();
+        let handle = event_loop.handle();
+        let path = dir.path().join(fresh_name().unwrap());
+        let endpoint = SessionEndpoint::bind_at(&handle, 1, path.clone()).unwrap();
+        let token = endpoint.token;
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o666
+        );
+        assert!(
+            endpoint
+                .session_env()
+                .contains(&format!("WAYLAND_DISPLAY={}", path.display()))
+        );
+        assert!(SessionEndpoint::bind_at(&handle, 2, path.clone()).is_err());
+        let _client = UnixStream::connect(&path).unwrap();
+        let next = dir.path().join(fresh_name().unwrap());
+        let _other = SessionEndpoint::bind_at(&handle, 2, next.clone()).unwrap();
+        drop(endpoint);
+        assert!(!path.exists());
+        assert!(matches!(
+            handle.update(&token),
+            Err(calloop::Error::InvalidToken)
+        ));
+        assert!(UnixStream::connect(next).is_ok());
+    }
+}

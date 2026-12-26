@@ -2,13 +2,11 @@
 #
 # Proves the greetd-lifecycle-driven foreground swap on the REAL
 # mechanism: halmasuit's internal wallpaper plane (composited from
-# frame 0, persistent) + a layer-shell greeter (halmasuit's tracked
-# greeterCommand child) → halmasuit-vm-client
-# drives a real greetd full-auth → the compositor relays it to the
-# privileged halmasuit-session broker (real pam_unix) → halmasuit
-# kills the greeter and the broker forks-then-drops the session (an
-# xdg_toplevel client) as the authenticated user → the session
-# toplevel becomes foreground.
+# frame 0, persistent) + a socket-activated layer-shell greeter.
+# halmasuit-vm-client drives real PAM authentication. The broker
+# launches an xdg_toplevel client on the login's own Wayland socket.
+# Once both swap conditions hold, the renderer closes the greeter
+# lease and promotes the session.
 #
 # Asserts: ForegroundChanged ordering (greeter→session), halmasuit
 # PID continuous across the swap (login-flash invariant on the real
@@ -27,11 +25,6 @@
 #     transient one-frame flash at the swap instant; the stream gate
 #     can. Both are live; neither replaces the other.
 #
-# NOTE: the session user reaching halmasuit's wayland socket is
-# arranged test-locally (group membership). The production
-# session→compositor socket handover is layer G / an ARCHITECTURE
-# open decision, out of F2's scope (F2 = the foreground machine +
-# no-flash proof).
 
 {
   system,
@@ -52,8 +45,6 @@ let
   # runs the xdg_toplevel client (a stand-in for niri — G wires the
   # real one).
   sessionCmd = pkgs.writeShellScript "halmasuit-test-session" ''
-    export XDG_RUNTIME_DIR=/run/halmasuit
-    export WAYLAND_DISPLAY=wayland-0
     export HALMASUIT_TESTCLIENT_COLOR=#FF22AA
     exec ${halmasuit-toplevel-test-client}/bin/halmasuit-toplevel-test-client
   '';
@@ -99,22 +90,13 @@ pkgs.testers.runNixOSTest {
         ''}";
       };
 
-      # The authenticated session user. The broker session-leader's
-      # load-bearing UID floor (Epic R8/R11) refuses uid OR gid < 1000
-      # — a normal NixOS user lands in group `users` (gid 100) which
-      # the floor (correctly!) rejects, so alice gets her own gid-1000
-      # group (same pattern as halmasuit-vm.nix). Test-local
-      # `halmasuit-greeter` membership lets the session she spawns open
-      # halmasuit's 0660 wayland socket; the production
-      # session→compositor socket handover is layer G's concern.
-      # uid/gid 1001 (not 1000): test-user.nix already takes uid 1000;
-      # 1001 still clears the broker's ≥1000 floor.
+      # Alice needs her own UID and GID above the broker's floor.
+      # test-user.nix already uses 1000.
       users.users.alice = {
         isNormalUser = true;
         uid          = 1001;
         group        = "alice";
         password     = "testpassword";
-        extraGroups  = [ "halmasuit-greeter" ];
       };
       users.groups.alice.gid = 1001;
 

@@ -15,6 +15,8 @@
 # with no env of its own, and asserts:
 #   - niri runs as the authenticated user and halmasuit swaps the
 #     foreground to it (greeter → session), PID continuous;
+#   - the user unit receives a fresh halmasuit socket per login,
+#     and each socket disappears on logout;
 #   - the user has a logind session of type wayland on seat0 that is
 #     active;
 #   - the user manager's WAYLAND_DISPLAY is niri's socket and
@@ -29,9 +31,8 @@
 #   - a clean logout returns to the greeter and a second login passes
 #     the same checks without a restart or flash.
 #
-# The session user is in the greeter group, as a production config
-# puts it, so niri can open halmasuit's 0660 socket; the SO_PEERCRED
-# gate admits only the PAM-resolved session uid.
+# Alice has no greeter group membership. The renderer authorizes her
+# session connection by peer UID and login.
 
 {
   system,
@@ -53,6 +54,14 @@ let
   dmsShell = dms.packages.${system}.dms-shell;
 
   traceClient = import ./lib/trace-client.nix pkgs;
+
+  # Capture only the display inherited by the systemd user service,
+  # before niri imports its own socket into the user manager.
+  recordDisplay = pkgs.writeShellScript "record-niri-display" ''
+    set -eu
+    printf '%s' "$WAYLAND_DISPLAY" > "$XDG_RUNTIME_DIR/niri.upstream"
+    exec ${niri}/bin/niri "$@"
+  '';
 
   # The niri unit's PATH has no sh for spawn-sh. Use an absolute
   # executable so the session itself writes the marker with its own HOME.
@@ -100,7 +109,7 @@ pkgs.testers.runNixOSTest {
       programs.niri.package = niri;
       services.halmasuit.niriSession = {
         enable  = true;
-        package = traceClient "niri" "${niri}/bin/niri";
+        package = traceClient "niri" recordDisplay;
       };
       environment.etc."niri/config.kdl".text = niriConfig;
 
@@ -124,7 +133,6 @@ pkgs.testers.runNixOSTest {
         uid          = 1001;
         group        = "alice";
         password     = "testpassword";
-        extraGroups  = [ "halmasuit-greeter" ];
         # DMS execs `qs` from PATH. On gnomon it is in the per-user
         # profile, reached through the login PATH the session imports
         # into the user manager; the same here.
@@ -201,6 +209,7 @@ pkgs.testers.runNixOSTest {
 
   testScript = ''
     import json
+    import re
     import shlex
     import sys
 
@@ -235,6 +244,10 @@ pkgs.testers.runNixOSTest {
     )
     wait_for_event("foreground_changed", 1)
     check_foreground(["greeter"])
+    machine.succeed(
+        'test "$(stat -c %u:%g:%a /run/halmasuit)" = 998:999:2755',
+        'test "$(stat -c %u:%g:%a /run/halmasuit/wayland-0)" = 998:999:660',
+    )
     halmasuit_pid = machine.succeed(
         "systemctl show -p MainPID --value halmasuit.service"
     ).strip()
@@ -281,6 +294,11 @@ pkgs.testers.runNixOSTest {
         machine.wait_until_succeeds(
             "systemctl --user -M alice@ is-active graphical-session.target", timeout=60
         )
+        upstream = machine.succeed(f"cat {runtime}/niri.upstream")
+        assert re.fullmatch(r"/run/halmasuit/session-[0-9a-f]{32}", upstream), (
+            f"niri received an invalid upstream display on login {attempt}: {upstream!r}"
+        )
+        machine.succeed(f"test -S {upstream}")
         user_env = machine.succeed("systemctl --user -M alice@ show-environment")
         displays = [l for l in user_env.splitlines() if l.startswith("WAYLAND_DISPLAY=")]
         assert len(displays) == 1 and displays[0].startswith("WAYLAND_DISPLAY=wayland-"), (
@@ -308,9 +326,16 @@ pkgs.testers.runNixOSTest {
             "test $(findmnt -n -o TARGET -T /home/alice/handover) = /home",
         )
         print(f"Session {session} wrote {niri_socket} to alice's mounted home")
-        return session, niri_socket
+        return session, niri_socket, upstream
 
-    first_session, first_socket = login(1)
+    def logout(attempt, session, upstream):
+        machine.send_key("q")
+        wait_for_event("session_ended", attempt)
+        wait_for_event("greeter_spawned", attempt + 1)
+        machine.succeed(f"test ! -e {upstream}", "test -S /run/halmasuit/wayland-0")
+        machine.wait_until_fails(f"loginctl show-session {session}", timeout=30)
+
+    first_session, first_socket, first_display = login(1)
     check_foreground(["greeter", "session"])
 
     visual.wait_scene_settled(machine)
@@ -359,16 +384,15 @@ pkgs.testers.runNixOSTest {
 
     visual.wait_scene_settled(machine)
     visual.capture(machine, "unlocked")
-    machine.send_key("q")
-    wait_for_event("session_ended", 1)
-    wait_for_event("greeter_spawned", 2)
+    logout(1, first_session, first_display)
     check_foreground(["greeter", "session", "greeter"])
     ended = [e for e in visual.introspect_events(machine) if e["event"] == "session_ended"]
     assert [e["outcome"] for e in ended] == [{"exited": {"code": 0}}], ended
-    machine.wait_until_fails(f"loginctl show-session {first_session}", timeout=30)
 
-    second_session, second_socket = login(2)
+    second_session, second_socket, second_display = login(2)
     assert second_session != first_session and second_socket != first_socket
+    assert second_display != first_display, f"reused login display: {second_display}"
+    machine.succeed(f"test ! -e {first_display}")
     writes = machine.succeed("cat /home/alice/handover").splitlines()
     assert writes == [first_socket, first_socket, second_socket], writes
 
@@ -392,6 +416,9 @@ pkgs.testers.runNixOSTest {
                 assert sorted(keys) == ["session_client_first_frame", "session_opened"], keys
             keys.clear()
 
+    logout(2, second_session, second_display)
+    check_foreground(["greeter", "session", "greeter", "session", "greeter"])
+    visual.assert_no_flash_stream(machine)
     print("halmasuit-session-handover: ALL ASSERTIONS PASSED")
   '';
 }

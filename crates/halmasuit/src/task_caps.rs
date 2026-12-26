@@ -1,21 +1,15 @@
-//! Post-drop audit of every thread's credentials.
+//! Verify inherited renderer credentials in every `/proc/self/task/*/status`.
 //!
-//! Capabilities, the bounding set, and securebits are per-thread
-//! attributes (capabilities(7)); only `setgroups`, `setresgid`, and
-//! `setresuid` reach every thread of the process (glibc's setxid
-//! broadcast). A thread alive at `drop_privileges` time therefore keeps
-//! whatever bounding set it was created with. `main` empties the
-//! bounding set before the first thread exists so every later thread
-//! inherits an empty one; this module confirms the result from
-//! `/proc/self/task/*/status` so a regression fails the drop instead of
-//! silently leaving a thread able to gain capabilities through `execve`
-//! (ARCHITECTURE.md threat model row 12). The same audit confirms the
-//! uid and gid components and that no supplementary group is held.
+//! Bootstrap drops privileges before exec. The renderer only checks the
+//! result, including threads created during graphics initialization.
 
 use std::io;
 
-/// `CAP_KILL` = 5 per `uapi/linux/capability.h`.
-pub const CAP_KILL_MASK: u64 = 1 << 5;
+#[derive(Clone, Copy, Debug)]
+pub enum Renderer {
+    Bootstrapped { uid: u32, gid: u32 },
+    Development,
+}
 
 /// The credential fields of one `/proc/<pid>/task/<tid>/status`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,6 +25,7 @@ pub struct TaskCreds {
     pub cap_eff: u64,
     pub cap_bnd: u64,
     pub cap_amb: u64,
+    pub no_new_privs: bool,
 }
 
 /// Parse a `Uid:` or `Gid:` value: exactly `N` space-separated ids.
@@ -46,8 +41,7 @@ fn id_slots<const N: usize>(name: &str, raw: &str) -> Result<[u32; N], String> {
         .map_err(|_| format!("{name}: expected {N} values, got {len}"))
 }
 
-/// Parse the `Uid:`, `Gid:`, `Groups:`, and `Cap*:` lines of a status
-/// file.
+/// Parse the identity, capability and NoNewPrivs fields of a status file.
 ///
 /// # Errors
 /// A required line is missing or malformed.
@@ -79,41 +73,49 @@ pub fn parse_status(text: &str) -> Result<TaskCreds, String> {
         cap_eff: cap("CapEff")?,
         cap_bnd: cap("CapBnd")?,
         cap_amb: cap("CapAmb")?,
+        no_new_privs: match field("NoNewPrivs")? {
+            "1" => true,
+            "0" => false,
+            raw => return Err(format!("invalid NoNewPrivs: {raw:?}")),
+        },
     })
 }
 
-/// Check one thread against the post-drop invariant: every uid
-/// component is `uid`, every gid component is the matching entry of
-/// `gids`, no supplementary group is held, the bounding, inheritable,
-/// and ambient sets are empty, and permitted/effective hold nothing
-/// beyond `CAP_KILL`.
-///
-/// # Errors
-/// A description of every violated clause.
-pub fn check(creds: &TaskCreds, uid: u32, gids: [u32; 4]) -> Result<(), String> {
+/// A direct developer launch may inherit the user's groups, bounding
+/// and inheritable sets, and NoNewPrivs setting. Both paths reject root,
+/// mixed IDs and any permitted, effective or ambient capabilities.
+fn check(creds: &TaskCreds, renderer: Renderer) -> Result<(), String> {
     let mut violations = Vec::new();
-    if creds.uids != [uid; 4] {
-        violations.push(format!("Uid {:?} != {uid}", creds.uids));
+    let (uid, gid) = match renderer {
+        Renderer::Bootstrapped { uid, gid } => {
+            if !creds.groups.is_empty() {
+                violations.push(format!("Groups {:?} != []", creds.groups));
+            }
+            if !creds.no_new_privs {
+                violations.push("NoNewPrivs != 1".to_owned());
+            }
+            (uid, gid)
+        }
+        Renderer::Development => (creds.uids[0], creds.gids[0]),
+    };
+    for (name, ids, expected) in [("Uid", creds.uids, uid), ("Gid", creds.gids, gid)] {
+        if matches!(expected, 0 | u32::MAX) {
+            violations.push(format!("invalid {name} {expected}"));
+        } else if ids != [expected; 4] {
+            violations.push(format!("{name} {ids:?} != {expected}"));
+        }
     }
-    if creds.gids != gids {
-        violations.push(format!("Gid {:?} != {gids:?}", creds.gids));
-    }
-    if !creds.groups.is_empty() {
-        violations.push(format!("Groups {:?} != []", creds.groups));
-    }
-    for (name, value) in [
-        ("CapBnd", creds.cap_bnd),
-        ("CapInh", creds.cap_inh),
-        ("CapAmb", creds.cap_amb),
-    ] {
+    let mut check_cap = |name: &str, value: u64| {
         if value != 0 {
             violations.push(format!("{name} {value:016x} != 0"));
         }
-    }
-    for (name, value) in [("CapPrm", creds.cap_prm), ("CapEff", creds.cap_eff)] {
-        if value & !CAP_KILL_MASK != 0 {
-            violations.push(format!("{name} {value:016x} exceeds {{CAP_KILL}}"));
-        }
+    };
+    check_cap("CapPrm", creds.cap_prm);
+    check_cap("CapEff", creds.cap_eff);
+    check_cap("CapAmb", creds.cap_amb);
+    if matches!(renderer, Renderer::Bootstrapped { .. }) {
+        check_cap("CapInh", creds.cap_inh);
+        check_cap("CapBnd", creds.cap_bnd);
     }
     if violations.is_empty() {
         Ok(())
@@ -130,7 +132,7 @@ pub fn check(creds: &TaskCreds, uid: u32, gids: [u32; 4]) -> Result<(), String> 
 /// # Errors
 /// `/proc/self/task` is unreadable, a status file is malformed, or any
 /// thread violates the invariant (all violations are reported).
-pub fn audit_all_tasks(uid: u32, gids: [u32; 4]) -> io::Result<()> {
+pub fn audit_all_tasks(renderer: Renderer) -> io::Result<()> {
     let mut violations = Vec::new();
     let mut audited = 0_usize;
     for entry in std::fs::read_dir("/proc/self/task")? {
@@ -144,7 +146,7 @@ pub fn audit_all_tasks(uid: u32, gids: [u32; 4]) -> io::Result<()> {
         let creds =
             parse_status(&text).map_err(|e| io::Error::other(format!("task {tid} status: {e}")))?;
         audited += 1;
-        if let Err(v) = check(&creds, uid, gids) {
+        if let Err(v) = check(&creds, renderer) {
             violations.push(format!("task {tid}: {v}"));
         }
     }
@@ -170,7 +172,7 @@ mod tests {
             "Name:\thalmasuit\nUid:\t{uid}\nGid:\t{gid}\n\
              Groups:\t{groups}\n\
              CapInh:\t0000000000000000\nCapPrm:\t{prm}\nCapEff:\t{eff}\n\
-             CapBnd:\t{bnd}\nCapAmb:\t0000000000000000\n"
+             CapBnd:\t{bnd}\nCapAmb:\t0000000000000000\nNoNewPrivs:\t1\n"
         )
     }
 
@@ -178,10 +180,12 @@ mod tests {
     const NONE: &str = "0000000000000000";
     const FULL: &str = "000001ffffffffff";
     const UID: &str = "998\t998\t998\t998";
-    /// Compositor gid 998 as real/effective/fs, the `input` gid 990 as the
-    /// saved set-gid: the post-drop shape with `HALMASUIT_INPUT_GID` set.
-    const GID: &str = "998\t998\t990\t998";
-    const EXPECTED_GIDS: [u32; 4] = [998, 998, 990, 998];
+    const GID: &str = "997\t997\t997\t997";
+    const RENDERER: Renderer = Renderer::Bootstrapped { uid: 998, gid: 997 };
+
+    fn unprivileged() -> TaskCreds {
+        parse_status(&status(UID, GID, "", NONE, NONE, NONE)).unwrap()
+    }
 
     #[test]
     fn parses_uid_gid_group_and_capability_lines() {
@@ -190,34 +194,61 @@ mod tests {
             creds,
             TaskCreds {
                 uids: [998; 4],
-                gids: [998, 998, 990, 998],
+                gids: [997; 4],
                 groups: Vec::new(),
                 cap_inh: 0,
-                cap_prm: CAP_KILL_MASK,
-                cap_eff: CAP_KILL_MASK,
+                cap_prm: 32,
+                cap_eff: 32,
                 cap_bnd: 0,
                 cap_amb: 0,
+                no_new_privs: true,
             }
         );
     }
 
     #[test]
-    fn main_thread_with_cap_kill_passes() {
+    fn main_and_worker_threads_require_empty_capabilities() {
+        assert_eq!(check(&unprivileged(), RENDERER), Ok(()));
         let creds = parse_status(&status(UID, GID, "", KILL, KILL, NONE)).unwrap();
-        assert_eq!(check(&creds, 998, EXPECTED_GIDS), Ok(()));
+        let err = check(&creds, RENDERER).unwrap_err();
+        assert!(err.contains("CapPrm") && err.contains("CapEff"), "{err}");
     }
 
     #[test]
-    fn worker_thread_with_no_capabilities_passes() {
-        let creds = parse_status(&status(UID, GID, "", NONE, NONE, NONE)).unwrap();
-        assert_eq!(check(&creds, 998, EXPECTED_GIDS), Ok(()));
+    fn no_new_privs_is_required() {
+        let text = status(UID, GID, "", NONE, NONE, NONE);
+        let (prefix, _) = text.split_once("NoNewPrivs:").unwrap();
+        for invalid in [prefix.to_owned(), format!("{prefix}NoNewPrivs: 2")] {
+            assert!(parse_status(&invalid).unwrap_err().contains("NoNewPrivs"));
+        }
+        let unset = parse_status(&format!("{prefix}NoNewPrivs: 0")).unwrap();
+        assert!(check(&unset, RENDERER).unwrap_err().contains("NoNewPrivs"));
     }
 
-    /// No `HALMASUIT_INPUT_GID`: the saved gid is the compositor gid.
     #[test]
-    fn saved_gid_equal_to_compositor_gid_passes_without_input_group() {
-        let creds = parse_status(&status(UID, "998\t998\t998\t998", "", NONE, NONE, NONE)).unwrap();
-        assert_eq!(check(&creds, 998, [998; 4]), Ok(()));
+    fn development_allows_ordinary_login_credentials() {
+        let mut creds = parse_status(&status(UID, GID, "42 997", NONE, NONE, FULL)).unwrap();
+        creds.no_new_privs = false;
+        creds.cap_inh = 1;
+        assert_eq!(check(&creds, Renderer::Development), Ok(()));
+        creds.cap_prm = 1;
+        assert!(check(&creds, Renderer::Development).is_err());
+    }
+
+    #[test]
+    fn root_and_invalid_ids_are_refused_even_if_configured() {
+        for id in [0, u32::MAX] {
+            let mut creds = unprivileged();
+            creds.uids = [id; 4];
+            creds.gids = [id; 4];
+            for renderer in [
+                Renderer::Development,
+                Renderer::Bootstrapped { uid: id, gid: id },
+            ] {
+                let err = check(&creds, renderer).unwrap_err();
+                assert!(err.contains("Uid") && err.contains("Gid"), "{err}");
+            }
+        }
     }
 
     /// Supplementary `shadow` (gid 42) inherited from the unit would let
@@ -225,64 +256,48 @@ mod tests {
     #[test]
     fn supplementary_group_shadow_fails() {
         let creds = parse_status(&status(UID, GID, "42", NONE, NONE, NONE)).unwrap();
-        let err = check(&creds, 998, EXPECTED_GIDS).unwrap_err();
+        let err = check(&creds, RENDERER).unwrap_err();
         assert!(err.contains("Groups"), "{err}");
     }
 
     #[test]
     fn supplementary_input_group_fails() {
-        // The input gid must be the saved set-gid, never a supplementary
-        // group: an exec'd child would inherit it.
         let creds = parse_status(&status(UID, GID, "990", NONE, NONE, NONE)).unwrap();
-        let err = check(&creds, 998, EXPECTED_GIDS).unwrap_err();
+        let err = check(&creds, RENDERER).unwrap_err();
         assert!(err.contains("Groups"), "{err}");
     }
 
     #[test]
-    fn each_wrong_gid_slot_fails() {
-        let slots: [(&str, [u32; 4]); 4] = [
-            ("real", [0, 998, 990, 998]),
-            ("effective", [998, 0, 990, 998]),
-            ("saved", [998, 998, 0, 998]),
-            ("fs", [998, 998, 990, 0]),
-        ];
-        for (name, gids) in slots {
-            let text = status(
-                UID,
-                &format!("{}\t{}\t{}\t{}", gids[0], gids[1], gids[2], gids[3]),
-                "",
-                NONE,
-                NONE,
-                NONE,
-            );
-            let creds = parse_status(&text).unwrap();
-            let err = check(&creds, 998, EXPECTED_GIDS).unwrap_err();
-            assert!(err.contains("Gid"), "{name} slot: {err}");
+    fn each_wrong_uid_and_gid_slot_fails() {
+        for slot in 0..4 {
+            let mut creds = unprivileged();
+            creds.uids[slot] = 0;
+            creds.gids[slot] = 990;
+            for renderer in [RENDERER, Renderer::Development] {
+                let err = check(&creds, renderer).unwrap_err();
+                assert!(
+                    err.contains("Uid") && err.contains("Gid"),
+                    "slot {slot}: {err}"
+                );
+            }
         }
     }
 
-    /// The bug this module exists for: a thread spawned before the drop
-    /// keeps a full bounding set after `setresuid`.
     #[test]
-    fn full_bounding_set_on_any_thread_fails() {
-        let creds = parse_status(&status(UID, GID, "", NONE, NONE, FULL)).unwrap();
-        let err = check(&creds, 998, EXPECTED_GIDS).unwrap_err();
-        assert!(err.contains("CapBnd"), "{err}");
+    fn uniform_ids_must_match_the_configured_account() {
+        let other = Renderer::Bootstrapped { uid: 997, gid: 998 };
+        let err = check(&unprivileged(), other).unwrap_err();
+        assert!(err.contains("Uid") && err.contains("Gid"), "{err}");
     }
 
     #[test]
-    fn capability_beyond_cap_kill_fails() {
-        // CAP_KILL plus CAP_SYS_ADMIN (21).
-        let creds = parse_status(&status(UID, GID, "", "0000000000200020", KILL, NONE)).unwrap();
-        let err = check(&creds, 998, EXPECTED_GIDS).unwrap_err();
-        assert!(err.contains("CapPrm"), "{err}");
-    }
-
-    #[test]
-    fn uid_component_still_root_fails() {
-        let creds = parse_status(&status("998\t998\t0\t998", GID, "", KILL, KILL, NONE)).unwrap();
-        let err = check(&creds, 998, EXPECTED_GIDS).unwrap_err();
-        assert!(err.contains("Uid"), "{err}");
+    fn each_nonempty_capability_set_fails() {
+        let text = status(UID, GID, "", NONE, NONE, NONE);
+        for name in ["CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"] {
+            let changed = text.replace(&format!("{name}:\t{NONE}"), &format!("{name}:\t{FULL}"));
+            let err = check(&parse_status(&changed).unwrap(), RENDERER).unwrap_err();
+            assert!(err.contains(name), "{err}");
+        }
     }
 
     #[test]

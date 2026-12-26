@@ -82,46 +82,25 @@ pub enum Event {
         /// Resolved Linux gid.
         gid: u32,
     },
-    /// halmasuit fork+exec'd the configured greeter as a child of
-    /// itself. The greeter runs as the greeter system user; the FD
-    /// table inherits the Wayland + greetd socket paths via env vars.
-    /// Emitted once at startup, when `HALMASUIT_GREETER_COMMAND` is
-    /// set and the spawn succeeded.
+    /// The supervisor reported a new greeter PID on its lifetime socket.
     GreeterSpawned {
         /// PID of the spawned greeter process.
         pid: u32,
     },
-    /// halmasuit sent SIGKILL to the greeter child as part of the
-    /// session-start handover. Per ARCHITECTURE.md / Epic #1: "the
-    /// greeter wl_client is killed before the session becomes
-    /// foreground" — emitted between `SessionRequested` and the
-    /// `ForegroundChanged { to: session }` flip so the greeter
-    /// releases halmasuit's foreground slot before the user session
-    /// asks for it.
+    /// The renderer closed the greeter lease at the two-key swap.
+    /// PID 1 cleans up the instance asynchronously.
     GreeterTerminated {
-        /// PID of the greeter we killed.
+        /// PID reported by the retiring supervisor.
         pid: u32,
     },
-    /// halmasuit attempted to terminate the greeter on session start
-    /// but the signal call failed (typically `ESRCH` — greeter had
-    /// already exited before we got here). The session start
-    /// proceeds regardless; an already-exited greeter is the
-    /// architecturally-desired state, just reached via a different
-    /// path than our explicit kill.
+    /// Historical event retained for reading journals from older builds.
     GreeterKillFailed {
         /// PID we attempted to signal.
         pid: u32,
         /// `Display` form of the kernel error.
         error: String,
     },
-    /// The greeter process exited BEFORE authentication completed
-    /// (`session_uid` was still unset when the SIGCHLD reaper observed
-    /// the death). The unexpected-death path: distinct from
-    /// `GreeterTerminated` (the deliberate post-auth SIGKILL) and
-    /// `GreeterKillFailed` (that SIGKILL racing an already-exited
-    /// greeter). Emitted so a greeter crash/exit pre-auth surfaces as
-    /// an explicit event instead of silently wedging the compositor
-    /// with no greeter, no session, and a discarded waitpid status.
+    /// The greeter lease ended before the session started.
     GreeterDiedPreAuth {
         /// PID of the greeter that exited pre-auth.
         pid: u32,
@@ -368,11 +347,8 @@ pub enum Phase {
     /// greetd protocol socket is bound and accepting greeter connections.
     /// The compositor is ready to host a greeter and drive PAM.
     GreetdReady,
-    /// In-process privilege drop completed: the compositor started as
-    /// root (to bind sockets under `/run/halmasuit/` and to acquire
-    /// DRM master) and has now `setresuid`'d to the configured
-    /// compositor system user. Emitted after the drop succeeds;
-    /// subsequent code runs unprivileged.
+    /// Bootstrap dropped privileges before exec. The renderer verified
+    /// every thread's credentials before presenting its first frame.
     Deprivileged,
     /// DRM master acquired on the device resolved by
     /// `HALMASUIT_DRM_DEVICE` (see `halmasuit::drm::DrmDeviceSpec` —
@@ -399,13 +375,8 @@ pub enum Phase {
     /// validated the mechanic. The rootfs-only deployment never emits
     /// this phase.
     InitramfsInit,
-    /// `switch_root` completed and halmasuit is now running in the
-    /// rootfs (Phase B). Emitted by the calloop poll source that
-    /// watches `/etc/initrd-release` for disappearance. The DRM
-    /// master fd, the Wayland socket, and the process PID are all
-    /// unchanged across this transition — only the filesystem view
-    /// has flipped. The rootfs-only deployment never emits this
-    /// phase.
+    /// Rootfs systemd published the seat-ready marker in the shared
+    /// `/run`. The renderer still owns the same PID, DRM and Wayland fds.
     RootfsReady,
 }
 

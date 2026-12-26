@@ -3,10 +3,9 @@
 //!
 //! halmasuit is the singular long-lived display server, so it owns its
 //! own ("home") VT as the kernel's `VT_PROCESS` controller — it does
-//! NOT grab the target VT on each switch. The home VT fd is opened in
-//! halmasuit's root startup window, the same way the DRM master fd is
-//! (`drm::setup_drm_direct`); the broker is not involved (VT arbitration
-//! is a steady-state compositor concern, not an auth/session one).
+//! NOT grab the target VT on each switch. Bootstrap opens the home VT
+//! and makes it the controlling terminal. The renderer inherits that
+//! relationship and the numbered tty fd across the same-PID exec.
 //!
 //! ## Why own the home VT instead of grabbing the target
 //!
@@ -22,12 +21,10 @@
 //!
 //! ## Lifecycle
 //!
-//! 1. Startup (root window): [`setup_home_vt_controller`] on the
-//!    home-VT fd — `setsid` + `TIOCSCTTY` + `VT_SETMODE(VT_PROCESS,
-//!    relsig, acqsig)`. The controlling-tty designation survives the
-//!    privilege drop, so the VT ioctls keep working unprivileged
-//!    (Phase 0 verdict — no `CAP_SYS_TTY_CONFIG`). Mute only that VT's
-//!    kernel keyboard translation. libinput still receives the keys.
+//! 1. [`prepare`] performs `setsid` + `TIOCSCTTY`. Once libinput and
+//!    the VT signalfd are registered, [`HomeVt::start`] sets `VT_PROCESS`
+//!    and mutes only that VT's kernel keyboard translation. These ioctls
+//!    work on the controlling tty without `CAP_SYS_TTY_CONFIG`.
 //! 2. Chord `Ctrl+Alt+F<n>` ([`detect_vt_chord`]) → [`vt_activate`] on
 //!    the home fd. Non-blocking; the kernel sends relsig async.
 //! 3. relsig (RT signal, [`vt_relsig`]) on a dedicated [signalfd]
@@ -41,6 +38,10 @@
 
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::process::Command;
+
+use nix::sys::signal::{SigSet, Signal};
 
 /// Map a keysym to a VT switch target VT number, if the keysym is one
 /// of the `XF86Switch_VT_N` cooperative-switching keysyms xkb
@@ -72,10 +73,8 @@ pub fn detect_vt_chord(keysym_raw: u32) -> Option<u8> {
 
 // ── Home-VT controller setup + VT_ACTIVATE ──────────────────────────
 //
-// FFI quarantine — same `#[expect(unsafe_code)]` pattern as
-// `pidfd_send_signal` in main.rs. The workspace-level
-// `unsafe_code = "warn"` lint (denied by -D warnings) is the gate; each
-// unsafe block carries an explicit reason.
+// The workspace denies unsafe code under -D warnings. Each ioctl
+// carries an explicit reason and a safety argument.
 
 /// TIOCNOTTY ioctl number, per `asm-generic/ioctls.h`.
 const TIOCNOTTY: u64 = 0x5422;
@@ -170,17 +169,53 @@ pub const VT_RELDISP_RELEASE: libc::c_long = 1;
 /// home VT becomes active again.
 pub const VT_RELDISP_ACKACQ: libc::c_long = 2;
 
-/// Make `fd` (our home VT, opened in the root startup window) the
-/// compositor's `VT_PROCESS`-mode controlling terminal: detach any
-/// existing CTTY, `setsid` (best-effort), `TIOCSCTTY`, then
-/// `VT_SETMODE(VT_PROCESS, relsig, acqsig)`. After this the kernel
-/// delivers relsig/acqsig to us on every switch away from / back to the
-/// home VT, and [`vt_activate`] on this fd is permitted (it is our
-/// controlling tty — no `CAP_SYS_TTY_CONFIG` needed, per Phase 0).
-///
-/// # Errors
-/// Any errno from `setsid` / `TIOCSCTTY` / VT setup.
-pub fn setup_home_vt_controller(fd: OwnedFd) -> io::Result<VtController> {
+const HOME_VT: &str = "HALMASUIT_HOME_VT";
+const VT_FD: &str = "HALMASUIT_VT_FD";
+
+/// Explicit home VT. The deployment must keep its getty disabled.
+pub fn home_vt_from_env() -> Option<u8> {
+    std::env::var(HOME_VT)
+        .ok()
+        .and_then(|s| s.parse::<u8>().ok())
+        .filter(|n| (1..=63).contains(n))
+}
+
+/// Without an explicit home only foreground tty1 is reserved. Never
+/// activate an inferred VT over a recovery console, even on restart.
+fn confirm_tty1() -> io::Result<()> {
+    if std::fs::read_to_string("/sys/class/tty/tty0/active")?.trim() != "tty1" {
+        return Err(io::Error::other("cannot confirm tty1 is the compositor VT"));
+    }
+    Ok(())
+}
+
+fn claim_home_vt(home: Option<u8>) -> io::Result<OwnedFd> {
+    let vt = match home {
+        Some(vt) => vt,
+        None if std::env::var_os(HOME_VT).is_some() => {
+            return Err(io::Error::other("invalid home VT"));
+        }
+        None => {
+            // Only the managed deployment reserves tty1. A developer
+            // launch without a configured compositor must leave it alone.
+            let uid = std::env::var("HALMASUIT_COMPOSITOR_UID")
+                .ok()
+                .and_then(|s| s.parse::<u32>().ok());
+            if matches!(uid, None | Some(0 | u32::MAX)) {
+                return Err(io::Error::other("cannot confirm tty1 is the compositor VT"));
+            }
+            confirm_tty1()?;
+            1
+        }
+    };
+    let fd = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOCTTY)
+        .open(format!("/dev/tty{vt}"))?;
+    if home.is_none() {
+        confirm_tty1()?;
+    }
     detach_existing_ctty();
     // `setsid()` is best-effort. The compositor is typically a session
     // leader already (systemd unit); the EPERM-on-already-leader case
@@ -190,6 +225,90 @@ pub fn setup_home_vt_controller(fd: OwnedFd) -> io::Result<VtController> {
         Err(e) => return Err(io::Error::other(format!("setsid: {e}"))),
     }
     tiocsctty(fd.as_raw_fd())?;
+    Ok(fd.into())
+}
+
+/// Establish the controlling tty before dropping credentials. Leave the
+/// keyboard and VT mode alone so a failed exec needs no rollback.
+pub fn prepare(cmd: &mut Command) -> io::Result<Vec<OwnedFd>> {
+    cmd.env_remove(VT_FD);
+    if std::env::var_os("HALMASUIT_SKIP_DRM_MASTER").is_some() {
+        return Ok(Vec::new());
+    }
+
+    // TIOCNOTTY can send SIGHUP, and the new tty can generate SIGINT.
+    // The mask survives exec until the renderer's signalfds can drain it.
+    let mut mask = SigSet::empty();
+    mask.add(Signal::SIGHUP);
+    mask.add(Signal::SIGINT);
+    mask.thread_block()?;
+    block_vt_signals()?;
+
+    let home = home_vt_from_env();
+    let fd = match claim_home_vt(home) {
+        Ok(fd) => fd,
+        Err(e) => {
+            tracing::warn!(error = %e, "VT keyboard and switching unavailable");
+            return Ok(Vec::new());
+        }
+    };
+    if let Some(vt) = home {
+        cmd.env(HOME_VT, vt.to_string());
+    } else {
+        cmd.env_remove(HOME_VT);
+    }
+    cmd.env(VT_FD, fd.as_raw_fd().to_string());
+    Ok(vec![fd])
+}
+
+/// A bootstrapped renderer never reopens a tty. A direct developer
+/// launch can claim one with its own permissions once input is ready.
+pub enum HomeVt {
+    Inherited(OwnedFd),
+    Direct,
+}
+
+impl HomeVt {
+    /// Restore CLOEXEC before any further exec, even without libinput.
+    pub fn from_env() -> io::Result<Option<Self>> {
+        if std::env::var("HALMASUIT_BOOTSTRAPPED").as_deref() == Ok("1") {
+            return Ok(crate::seat_fds::from_env(VT_FD)?.map(Self::Inherited));
+        }
+        Ok(Some(Self::Direct))
+    }
+
+    /// Called only after registering libinput and the VT signalfd.
+    pub fn start(self) -> io::Result<VtController> {
+        let home = home_vt_from_env();
+        let fd = match self {
+            Self::Inherited(fd) => fd,
+            Self::Direct => claim_home_vt(home)?,
+        };
+        // The foreground may have changed during exec or driver startup.
+        if home.is_none() {
+            confirm_tty1()?;
+        }
+        let vt = home.unwrap_or(1);
+        let mut controller = arm_controller(fd)?;
+        if let Err(e) = controller.mute() {
+            tracing::error!(vt, error = %e, "could not mute VT keyboard at startup");
+        }
+        if let Some(target) = home
+            && let Err(e) = vt_activate(controller.as_fd(), target)
+        {
+            // Keep servicing VT_PROCESS signals. A later acquire will mute again.
+            controller.restore();
+            tracing::warn!(vt, error = %e, "home VT activation failed");
+        }
+        tracing::info!(
+            home_vt = vt,
+            "home VT opened; halmasuit is its VT_PROCESS controller"
+        );
+        Ok(controller)
+    }
+}
+
+fn arm_controller(fd: OwnedFd) -> io::Result<VtController> {
     // SIGKILL bypasses Drop. A switch away from a dead VT_PROCESS
     // controller resets the kernel mode, but a watchdog restart can
     // arrive first. Only recover K_OFF left with our own signal pair.
@@ -201,10 +320,10 @@ pub fn setup_home_vt_controller(fd: OwnedFd) -> io::Result<VtController> {
     })
 }
 
-/// Issue `VT_ACTIVATE(target_vt)` on our home-VT controlling-tty fd to
-/// switch the active console to `target_vt`. The kernel, seeing our home
-/// VT is `VT_PROCESS`, sends relsig to us (handled via the signalfd) and
-/// completes the switch once we `VT_RELDISP(release)`.
+/// Request a switch to `target_vt` on the controlling tty.
+///
+/// With the home VT in `VT_PROCESS`, the kernel sends relsig and
+/// completes the switch once we issue `VT_RELDISP(release)`.
 ///
 /// # Errors
 /// `io::Error::last_os_error()` if the ioctl fails (e.g. invalid VT).
@@ -226,12 +345,10 @@ pub fn vt_activate(fd: BorrowedFd<'_>, target_vt: u8) -> io::Result<()> {
     Ok(())
 }
 
-/// Issue `VT_RELDISP(fd, arg)` — the compositor's half of the
-/// cooperative handshake. On relsig the compositor calls this with
-/// [`VT_RELDISP_RELEASE`] to let the kernel finish switching away; on
-/// acqsig with [`VT_RELDISP_ACKACQ`] to confirm it has taken its VT
-/// back. Per Phase 0's verdict this needs no `CAP_SYS_TTY_CONFIG` — the
-/// fd is the compositor's controlling TTY.
+/// Acknowledge a cooperative switch on the controlling tty.
+///
+/// Use [`VT_RELDISP_RELEASE`] on relsig to let the kernel finish switching
+/// away and [`VT_RELDISP_ACKACQ`] on acqsig to confirm reacquisition.
 ///
 /// # Errors
 /// `io::Error::last_os_error()` if the ioctl fails. Caller logs; never
@@ -415,6 +532,7 @@ fn vt_sigset() -> libc::sigset_t {
 }
 
 /// Block the VT relsig/acqsig realtime signals in the calling thread.
+///
 /// MUST run on the main thread BEFORE any other thread is spawned
 /// (Mesa/EGL/DBus/etc.), so every thread inherits the block — otherwise
 /// the kernel may hand the process-directed VT signal to an unblocked
@@ -442,8 +560,9 @@ pub fn block_vt_signals() -> io::Result<()> {
     Ok(())
 }
 
-/// Create a `signalfd` delivering the VT relsig/acqsig realtime
-/// signals. [`block_vt_signals`] MUST have run first (signalfd only
+/// Create a `signalfd` delivering the VT relsig/acqsig realtime signals.
+///
+/// [`block_vt_signals`] MUST have run first (signalfd only
 /// dequeues blocked signals). The fd is NONBLOCK + CLOEXEC, ready to
 /// register as a calloop source.
 ///
@@ -470,10 +589,10 @@ pub fn create_vt_signalfd() -> io::Result<OwnedFd> {
     Ok(fd)
 }
 
-/// Drain all pending VT signals from the signalfd, decoding each into
-/// [`VtSignal`] in arrival order. Returns `Ok(vec)` (possibly empty on
-/// EAGAIN). Signal numbers other than relsig/acqsig (which the fd never
-/// carries) are skipped.
+/// Drain pending VT signals from the signalfd into [`VtSignal`] values.
+///
+/// An empty queue returns an empty vector. Only relsig and acqsig
+/// are decoded, in the order read.
 ///
 /// # Errors
 /// `io::Error::last_os_error()` on a read error other than `EAGAIN`.

@@ -136,7 +136,6 @@ pkgs.testers.runNixOSTest {
         uid          = 1001;
         group        = "alice";
         password     = "testpassword";
-        extraGroups  = [ "halmasuit-greeter" ];
       };
       users.groups.alice.gid = 1001;
 
@@ -234,12 +233,8 @@ pkgs.testers.runNixOSTest {
     # password-mode entry — would need an upstream change to DMS or
     # a new halmasuit-greetd log emission.
     #
-    # The user waits at the greeter before typing, longer than the
-    # broker's 30s idle window (IDLE_EXIT in halmasuit-session's
-    # broker.rs). halmasuit connected to the broker when the greeter
-    # connected to it; that connection must still carry the login.
-    # The condition is elapsed guest time itself, so this is a
-    # guest-side sleep rather than a state wait.
+    # Exercise the first authentication after a greeter has been
+    # idle for longer than the broker's 30-second idle window.
     machine.succeed("sleep 35")
     visual.wait_greeter_settled(machine)
     machine.send_chars("alice")

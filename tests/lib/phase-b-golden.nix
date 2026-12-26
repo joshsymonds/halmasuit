@@ -109,15 +109,9 @@ let
   # is nested as a Wayland client of halmasuit (WAYLAND_DISPLAY set
   # ⇒ niri's winit backend).
   niriCmd = pkgs.writeShellScript "phase-b-niri-session" ''
-    # niri needs its own XDG_RUNTIME_DIR — owned by the authed
-    # session user — because it binds its own listening socket
-    # there. halmasuit's /run/halmasuit/ is owned by the compositor
-    # uid and would EPERM (provisioned via tmpfiles below).
+    # niri binds its own socket here and inherits the broker's absolute
+    # WAYLAND_DISPLAY for its upstream connection.
     export XDG_RUNTIME_DIR=/run/halmasuit-niri
-    # libwayland treats a '/'-containing WAYLAND_DISPLAY as an
-    # absolute socket path; niri reaches halmasuit upstream this
-    # way without colliding with its own /run/halmasuit-niri/wayland-1.
-    export WAYLAND_DISPLAY=/run/halmasuit/wayland-0
     # Headless virtio-gpu-pci has no working GL/EGL; force llvmpipe
     # for niri's smithay GLES renderer.
     export LIBGL_ALWAYS_SOFTWARE=1
@@ -320,15 +314,12 @@ in
 
   # Alice — the real PAM-authenticatable user. uid 1001 is the
   # convention these visual tests use (visual-dankgreeter-auth +
-  # visual-niri-session both pin it there). Member of
-  # halmasuit-greeter so niri (running AS alice post-auth) can
-  # reach halmasuit's 0660 wayland socket.
+  # visual-niri-session both pin it there).
   users.users.alice = {
     isNormalUser = true;
     uid = 1001;
     group = "alice";
     password = "testpassword";
-    extraGroups = [ "halmasuit-greeter" ];
   };
   users.groups.alice.gid = 1001;
 

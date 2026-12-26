@@ -42,8 +42,6 @@ let
   pkgs = import nixpkgs { inherit system; };
   fixture = ./fixtures/splash-test.png;
   sessionCmd = pkgs.writeShellScript "halmasuit-test-session" ''
-    export XDG_RUNTIME_DIR=/run/halmasuit
-    export WAYLAND_DISPLAY=wayland-0
     export HALMASUIT_TESTCLIENT_COLOR=#FF22AA
     exec ${halmasuit-toplevel-test-client}/bin/halmasuit-toplevel-test-client
   '';
@@ -77,16 +75,12 @@ pkgs.testers.runNixOSTest {
         ''}";
       };
 
-      # The authenticated session user (same shape as
-      # visual-foreground.nix: own gid-1001 group to clear the broker's
-      # ≥1000 UID/GID floor; test-local halmasuit-greeter membership so
-      # the session she spawns can open the 0660 wayland socket).
+      # Alice's own group clears the broker's UID/GID floor.
       users.users.alice = {
         isNormalUser = true;
         uid          = 1001;
         group        = "alice";
         password     = "testpassword";
-        extraGroups  = [ "halmasuit-greeter" ];
       };
       users.groups.alice.gid = 1001;
 

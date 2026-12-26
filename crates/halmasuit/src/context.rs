@@ -1,14 +1,9 @@
 //! Boot-context detection for the Phase B initramfs deployment.
 //!
-//! Two helpers used by `main()` to branch between halmasuit's
-//! initramfs and rootfs code paths:
-//!
-//! - [`is_initramfs`] — checks `/etc/initrd-release`, systemd's
-//!   canonical "this is initramfs" signal (see
-//!   <https://systemd.io/INITRD_INTERFACE/>). The file is shipped
-//!   inside the initramfs image and removed by
-//!   `initrd-switch-root.service` during the pivot, so its presence
-//!   distinguishes the two phases unambiguously.
+//! - [`is_initramfs`] identifies the boot environment at startup.
+//! - [`seat_ready`] observes rootfs systemd's readiness file in the
+//!   shared `/run`. The renderer keeps its own view of `/etc` across
+//!   switch-root, so the startup marker cannot signal that transition.
 //! - [`set_argv0_marker`] — writes `'@'` into `argv[0][0]`, the
 //!   storage-daemon survival convention from
 //!   <https://systemd.io/ROOT_STORAGE_DAEMONS/>. Plymouth and other
@@ -16,25 +11,15 @@
 //!   technique. Defense-in-depth alongside `SurviveFinalKillSignal=yes`
 //!   (the Phase 2 mechanism validated by `drm-master-probe`).
 //!
-//! Both functions are call-once-at-startup helpers. The argv mutation
-//! is `unsafe` (raw pointer write into the argv strings region) but
-//! safe in practice: glibc's `__progname_full` is a stable public
-//! data symbol pointing at argv[0], and the memory is writable for
-//! the life of the process.
+//! The argv mutation uses a raw pointer. glibc's `__progname_full` is
+//! a stable public data symbol pointing at argv[0], and the memory
+//! is writable for the life of the process.
 
+use std::io;
 use std::path::Path;
 
-/// Returns `true` if the process is running inside the initramfs.
-///
-/// Mechanism: `/etc/initrd-release` exists in the initramfs image and
-/// is deleted by `initrd-switch-root.service` as part of the pivot to
-/// the real root. systemd documents this contract in the
+/// Detect an initramfs launch using systemd's
 /// [INITRD_INTERFACE spec](https://systemd.io/INITRD_INTERFACE/).
-///
-/// Fail-loud on misconfiguration: a rootfs that still has
-/// `/etc/initrd-release` will cause halmasuit to attempt the direct
-/// DRM-master path, which fails with `EBUSY` if seatd or another
-/// master holds it — surfacing the misconfiguration immediately.
 pub fn is_initramfs() -> bool {
     is_initramfs_at(Path::new("/etc/initrd-release"))
 }
@@ -45,6 +30,18 @@ pub fn is_initramfs() -> bool {
 /// initramfs.
 pub fn is_initramfs_at(marker: &Path) -> bool {
     marker.exists()
+}
+
+/// Rootfs systemd publishes this file outside the renderer's writable
+/// runtime directory. Absence is normal throughout interactive unlock.
+pub fn seat_ready() -> io::Result<bool> {
+    const MARKER: &str = "/run/halmasuit-seat-ready";
+    match std::fs::symlink_metadata(MARKER) {
+        Ok(meta) if meta.is_file() => Ok(true),
+        Ok(_) => Err(io::Error::other(format!("{MARKER} must be a regular file"))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(io::Error::other(format!("stat {MARKER}: {e}"))),
+    }
 }
 
 /// Set `argv[0][0] = '@'` so systemd's `switch_root` excludes us from

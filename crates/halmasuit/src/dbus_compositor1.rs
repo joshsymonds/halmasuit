@@ -39,14 +39,9 @@ use halmasuit_introspect::Phase;
 /// Epic #71 R-honest.3: the compositor's most-recent broker
 /// reachability state.
 ///
-/// The compositor talks to the privileged `halmasuit-session` broker
-/// over TRANSIENT connections (one per greeter episode, plus one-shot
-/// RequestRootFd / SpawnGreeter). There is no
-/// persistent held connection, so "state" means: did the most recent
-/// `connect_broker` attempt succeed or fail? `Connected` therefore
-/// reads as "the broker socket was reachable on the last attempt"
-/// (the socket-activated unit responded), NOT "a connection is held
-/// open right now". The CLI/overlay text reflects this wording.
+/// The compositor opens one connection per authentication episode.
+/// This records the last connection attempt. An idle greeter alone
+/// leaves the state at `NotConnected`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BrokerConnectionState {
     /// No broker connection has been attempted yet this process.

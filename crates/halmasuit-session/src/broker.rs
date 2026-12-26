@@ -61,15 +61,12 @@
 //! SIGCHLD/`waitid(P_PIDFD)` reaper exists (R9 anti-pattern); reaping
 //! stays slot-owned and synchronous.
 //!
-//! Greeters the broker forks for `SpawnGreeter` are not slot workers:
-//! the broker keeps each one's pidfd as a loop source and, when that
-//! greeter exits, SIGKILLs its process group and reaps it. A greeter is never in flight, so the broker
-//! idle-exits while one runs; the unit's `KillMode=process` leaves the
-//! greeter running, and it reparents to PID 1.
+//! The broker admits only the configured relay UID. Each connection
+//! starts with `BeginAuth` for the broker's pinned PAM service.
 //!
 //! The relay is the step-driven `Relay` state machine (Amendment A2):
 //! the calloop loop in `run_broker` pumps `on_worker_readable`/
-//! `on_greeter_readable` on FD readiness, never blocking the thread.
+//! `on_compositor_readable` on FD readiness, never blocking the thread.
 //! It mirrors the PAM conversation — the worker prompts and the broker
 //! pumps the answer back, then the worker reports `AuthOk` and BLOCKS
 //! for the greeter's `StartSession` (Amendment A1.1 — the spec is read
@@ -93,7 +90,7 @@ use crate::slot::{AuthSlot, SlotError};
 use crate::transport::{SeqpacketChannel, TransportError, peer_uid};
 use crate::wire_trace;
 use crate::worker::{
-    BorrowedSourceFd, ParentMessage, WorkerHandle, WorkerOutcome, accept_seqpacket, own_raw_fd,
+    BorrowedSourceFd, ParentMessage, WorkerOutcome, accept_seqpacket, own_raw_fd,
     recv_frame_with_fd, send_frame_with_fd, spawn_session_worker,
 };
 
@@ -314,9 +311,7 @@ impl Relay {
                 BrokerToCompositor::Success { .. }
                 | BrokerToCompositor::Failure { .. }
                 | BrokerToCompositor::SessionOpened
-                | BrokerToCompositor::SessionEnded { .. }
-                | BrokerToCompositor::RootFd
-                | BrokerToCompositor::GreeterSpawned { .. },
+                | BrokerToCompositor::SessionEnded { .. },
             )
             | ParentMessage::Outcome(WorkerOutcome::Success { .. }) => {
                 Err(BrokerError::UnexpectedFrame)
@@ -324,14 +319,14 @@ impl Relay {
         }
     }
 
-    /// Drive one step from the GREETER side (call when the compositor
-    /// channel is readable). Valid only in the greeter-await phases;
+    /// Drive one step when the compositor channel is readable.
+    /// Valid only while waiting for a reply from the greeter;
     /// a readiness otherwise is out-of-phase (fail closed).
     ///
     /// # Errors
     /// [`BrokerError`] on transport failure / out-of-phase frame /
     /// vanished worker.
-    pub(crate) fn on_greeter_readable(
+    pub(crate) fn on_compositor_readable(
         &mut self,
         slot: &AuthSlot,
         compositor: &SeqpacketChannel,
@@ -386,7 +381,7 @@ fn reap_for_disposition(slot: &mut AuthSlot, disp: &Disposition) {
 }
 
 /// The in-flight connection's per-conn state (Amendment A2): the
-/// broker OWNS the greeter channel (the relay's send/recv go through
+/// broker OWNS the compositor channel (the relay's send/recv go through
 /// it); the two calloop sources are level-triggered readability
 /// wakeups over NON-owning [`BorrowedSourceFd`]s (A8.3 — no dup of a
 /// privilege-crossing fd) — the real I/O is on the owned channels.
@@ -395,7 +390,7 @@ fn reap_for_disposition(slot: &mut AuthSlot, disp: &Disposition) {
 struct Active {
     /// Detached on relay loss after StartSession. The worker remains
     /// registered and keeps the slot occupied through PAM teardown.
-    greeter: Option<(SeqpacketChannel, RegistrationToken)>,
+    compositor: Option<(SeqpacketChannel, RegistrationToken)>,
     relay: Relay,
     worker_token: RegistrationToken,
 }
@@ -405,8 +400,8 @@ struct Active {
 /// and sends `BeginAuth` only when the user submits, so a pending
 /// connection can wait indefinitely; the broker reads its first frame
 /// only once the fd is readable and never blocks the loop on it.
-/// Only root or the relay peer gets this far; [`MAX_PENDING`] bounds
-/// what even that peer can hold open.
+/// Only the relay peer gets this far. [`MAX_PENDING`] bounds how many
+/// connections it can hold open before submitting credentials.
 struct Pending {
     id: u64,
     chan: SeqpacketChannel,
@@ -414,22 +409,11 @@ struct Pending {
     token: RegistrationToken,
 }
 
-/// A greeter the broker forked for `SpawnGreeter`. The broker is its
-/// parent and reaps it once its pidfd turns readable. It never counts
-/// as in flight (see the module doc).
-struct SpawnedGreeter {
-    handle: WorkerHandle,
-    token: RegistrationToken,
-}
-
-/// Cap on simultaneously pending connections. The compositor holds at
-/// most one per greetd connection (it caps those at 4) plus short-lived
-/// `RequestRootFd`/`SpawnGreeter` connections. Past the cap the oldest
-/// pending connection is dropped.
+/// Drop the oldest pending connection when the queue reaches this cap.
 const MAX_PENDING: usize = 8;
 
 /// Broker event-loop state (Amendment A2.1): ONE loop multiplexing the
-/// systemd listener, the in-flight worker, the greeter, and an
+/// systemd listener, the in-flight worker, the compositor relay, and an
 /// idle-exit timer. `slot` is the R5 global single slot; a new
 /// connection's `AuthSlot::create` can evict an auth attempt
 /// (A2.3) — reachable ONLY because the listener stays armed while a
@@ -443,8 +427,6 @@ struct BrokerLoop {
     /// oldest first. See [`Pending`].
     pending: VecDeque<Pending>,
     next_pending_id: u64,
-    /// Greeters forked for `SpawnGreeter` that have not exited yet.
-    greeters: Vec<SpawnedGreeter>,
     /// `Some(t)` since the broker last had nothing in flight (no
     /// active or pending connection); `None` while a connection is in
     /// flight. Drives the A2.2 idle-exit.
@@ -452,21 +434,11 @@ struct BrokerLoop {
     loop_handle: calloop::LoopHandle<'static, Self>,
     loop_signal: LoopSignal,
     running: bool,
-    /// Rate-limiter for the `RequestRootFd` refusal log. An
-    /// unprivileged peer can spam the SO_PEERCRED gate by repeatedly
-    /// connecting and sending the frame; without a limiter every
-    /// refused attempt would emit a journal line. See
-    /// [`RefusalLog::record_refusal`].
+    /// Limit journal output from repeated SO_PEERCRED refusals.
     refusal_log: RefusalLog,
 }
 
-/// Token-bucket-ish suppressor for the `RequestRootFd` refusal log.
-/// Keyed by peer uid (the uid the SO_PEERCRED check refused), it
-/// records one log line per peer per `SUPPRESS_WINDOW`, including a
-/// suppressed-count summary when the window rolls over. Bounds
-/// journald spam from a peer in a tight `connect + RequestRootFd +
-/// disconnect` loop while still surfacing first-occurrence and
-/// periodic re-occurrence.
+/// Log the first refusal per UID and summarize repeats once per window.
 #[derive(Default)]
 struct RefusalLog {
     per_puid: std::collections::HashMap<u32, RefusalState>,
@@ -483,10 +455,7 @@ impl RefusalLog {
     /// "is the gate still refusing?" debugging finds a line.
     const SUPPRESS_WINDOW: Duration = Duration::from_mins(1);
 
-    /// Record a refused connection or root-fd request and emit the
-    /// log line iff this peer hasn't logged within the suppression
-    /// window. On window roll-over the line carries a
-    /// `(+N suppressed in last <window>s)` summary.
+    /// Record one connection refused by the relay UID gate.
     fn record_refusal(&mut self, puid: u32, allowed_uid: u32) {
         let now = Instant::now();
         let entry = self.per_puid.entry(puid).or_insert_with(|| RefusalState {
@@ -503,13 +472,9 @@ impl RefusalLog {
             suppressed: 0,
         });
         if now.duration_since(entry.last_logged) >= Self::SUPPRESS_WINDOW {
-            let reason = if allowed_uid == 0 {
-                format!("RequestRootFd refused: peer uid {puid} is not root")
-            } else {
-                format!(
-                    "connection refused: peer uid {puid} is neither root nor relay_peer_uid {allowed_uid}"
-                )
-            };
+            let reason = format!(
+                "connection refused: peer uid {puid} does not match relay_peer_uid {allowed_uid}"
+            );
             if entry.suppressed > 0 {
                 tracing_log(&format!(
                     "{reason} (+{} suppressed in last {}s)",
@@ -542,7 +507,6 @@ impl BrokerLoop {
             active: None,
             pending: VecDeque::new(),
             next_pending_id: 0,
-            greeters: Vec::new(),
             idle_since: Some(Instant::now()),
             loop_handle,
             loop_signal,
@@ -551,73 +515,16 @@ impl BrokerLoop {
         }
     }
 
-    /// Watch a greeter forked for `SpawnGreeter` so it is reaped when
-    /// it exits. A8.3: the source borrows the pidfd `handle` owns, and
-    /// its token is removed before the handle drops (A8.2).
-    fn track_greeter(&mut self, handle: WorkerHandle) -> io::Result<()> {
-        let pid = handle.pid;
-        let token = self
-            .loop_handle
-            .insert_source(
-                Generic::new(
-                    BorrowedSourceFd::new(handle.pidfd().as_raw_fd()),
-                    Interest::READ,
-                    Mode::Level,
-                ),
-                move |_, _, bl: &mut Self| {
-                    // Reap after calloop unregisters this source, as in
-                    // `admit_one`.
-                    bl.loop_handle
-                        .insert_idle(move |bl: &mut Self| bl.reap_greeter(pid));
-                    Ok(PostAction::Remove)
-                },
-            )
-            .map_err(|e| io::Error::other(format!("insert greeter pidfd source: {e}")))?;
-        self.greeters.push(SpawnedGreeter { handle, token });
-        Ok(())
-    }
-
-    /// A tracked greeter exited: SIGKILL its process group, then reap
-    /// it. The greeter `setsid`s, so its pid is its process group id,
-    /// and the group holds only processes of the greeter's session.
-    /// Until the reap the greeter is a zombie whose pid cannot be
-    /// reused, so the pid is also a unique key here and the group
-    /// signal reaches only what the greeter left behind.
-    fn reap_greeter(&mut self, pid: u32) {
-        let Some(pos) = self.greeters.iter().position(|g| g.handle.pid == pid) else {
-            return;
-        };
-        let g = self.greeters.swap_remove(pos);
-        match i32::try_from(pid) {
-            Ok(raw) => {
-                if let Err(e) = nix::sys::signal::killpg(
-                    nix::unistd::Pid::from_raw(raw),
-                    nix::sys::signal::Signal::SIGKILL,
-                ) && e != nix::errno::Errno::ESRCH
-                {
-                    tracing_log(&format!(
-                        "killing greeter {pid}'s process group failed: {e}"
-                    ));
-                }
-            }
-            Err(_) => tracing_log(&format!("greeter pid {pid} out of range")),
-        }
-        match g.handle.wait() {
-            Ok(status) => tracing_log(&format!("greeter {pid} exited: {status:?}")),
-            Err(e) => tracing_log(&format!("reaping greeter {pid} failed: {e}")),
-        }
-    }
-
     /// Active sources are removed outside their callbacks (A8.2).
-    fn detach_greeter(&mut self) {
-        if let Some((chan, token)) = self.active.as_mut().and_then(|a| a.greeter.take()) {
+    fn detach_compositor(&mut self) {
+        if let Some((chan, token)) = self.active.as_mut().and_then(|a| a.compositor.take()) {
             self.loop_handle.remove(token);
             drop(chan);
         }
     }
 
     fn drop_active(&mut self) {
-        self.detach_greeter();
+        self.detach_compositor();
         if let Some(a) = self.active.take() {
             self.loop_handle.remove(a.worker_token);
         }
@@ -648,18 +555,30 @@ impl BrokerLoop {
         let Some(p) = self.pending.remove(pos) else {
             return;
         };
-        match dispatch_first_frame(&p.chan, p.puid, self) {
-            FirstFrame::BeginAuth { username } => {
-                if let Err(e) = activate(self, p.chan, p.puid, &username) {
+        let received = p.chan.recv::<CompositorToBroker>();
+        if let Ok(ref incoming) = received {
+            wire_trace::emit(wire_trace::Direction::Recv, incoming);
+        }
+        match received {
+            Ok(CompositorToBroker::BeginAuth { service, username }) => {
+                // The wire field can only confirm the pinned service.
+                // Refuse a mismatch before disturbing an existing relay.
+                if service != self.pam_service {
+                    let _ = p.chan.send(&BrokerToCompositor::Failure {
+                        reason: "PAM service mismatch".into(),
+                    });
+                } else if let Err(e) = activate(self, p.chan, p.puid, &username) {
                     tracing_log(&format!("activating connection failed: {e}"));
                 }
             }
-            FirstFrame::GreeterSpawned(handle) => {
-                if let Err(e) = self.track_greeter(handle) {
-                    tracing_log(&format!("tracking spawned greeter failed: {e}"));
-                }
+            Ok(
+                CompositorToBroker::ConvResponse { .. }
+                | CompositorToBroker::StartSession { .. }
+                | CompositorToBroker::Cancel,
+            ) => {
+                tracing_log("first frame was not BeginAuth; dropping connection");
             }
-            FirstFrame::Handled => {}
+            Err(e) => tracing_log(&format!("reading BeginAuth failed: {e}")),
         }
         self.arm_idle_if_quiet();
     }
@@ -683,22 +602,22 @@ impl BrokerLoop {
         let Some(a) = self.active.as_mut() else {
             return;
         };
-        let Some((greeter, _)) = &a.greeter else {
+        let Some((compositor, _)) = &a.compositor else {
             if worker_side {
                 self.drain_session();
             }
             return;
         };
         let res = if worker_side {
-            a.relay.on_worker_readable(&self.slot, greeter)
+            a.relay.on_worker_readable(&self.slot, compositor)
         } else {
-            a.relay.on_greeter_readable(&self.slot, greeter)
+            a.relay.on_compositor_readable(&self.slot, compositor)
         };
         match res {
             Ok(RelayStep::Continue) => {}
             Err(_) | Ok(RelayStep::Finished(Disposition::Cancelled)) if a.relay.session_started => {
                 tracing_log("session relay lost; waiting for PAM teardown");
-                self.detach_greeter();
+                self.detach_compositor();
                 // A prompt may already be waiting for a response. Give
                 // the worker EOF on reads but keep draining its output.
                 if let Some(worker) = self.slot.current() {
@@ -738,14 +657,11 @@ impl BrokerLoop {
 
 impl Drop for BrokerLoop {
     /// A8.2 on exit: unregister every source before the fields that own
-    /// their fds drop. Greeters are not reaped; they outlive the broker.
+    /// their fds drop.
     fn drop(&mut self) {
         self.drop_active();
         for p in self.pending.drain(..) {
             self.loop_handle.remove(p.token);
-        }
-        for g in self.greeters.drain(..) {
-            self.loop_handle.remove(g.token);
         }
     }
 }
@@ -756,221 +672,6 @@ fn tracing_log(msg: &str) {
     eprintln!("halmasuit-session: {msg}");
 }
 
-/// Serve a `CompositorToBroker::RequestRootFd` frame: SO_PEERCRED-
-/// gate the request, then attach `/proc/self/root` to a
-/// `BrokerToCompositor::RootFd` reply via SCM_RIGHTS.
-///
-/// Phase B v2 cross-pivot per-process-root migration: halmasuit
-/// inherits the initramfs's process-root through `switch_root`; the
-/// broker (in rootfs's process-root) hands its `/proc/self/root` over
-/// so halmasuit can `fchdir(fd) + chroot(".")` into rootfs's view
-/// before binding the post-pivot greetd listener / spawning the
-/// greeter / dropping privileges.
-///
-/// Only a uid-0 peer may request this boot handoff. The compositor
-/// does it before dropping privileges and losing CAP_SYS_CHROOT.
-///
-/// The connection is dedicated to the root-fd transfer; the caller
-/// closes it after this returns (either we sent the fd, or we
-/// refused — no further frames are expected on this channel).
-fn serve_root_fd_request(greeter: &SeqpacketChannel, puid: u32, refusal_log: &mut RefusalLog) {
-    if puid != 0 {
-        refusal_log.record_refusal(puid, 0);
-        return;
-    }
-    match std::fs::File::open("/proc/self/root") {
-        Ok(root) => {
-            use std::os::fd::AsFd;
-            wire_trace::emit(wire_trace::Direction::Send, &BrokerToCompositor::RootFd);
-            if let Err(e) =
-                send_frame_with_fd(greeter, &BrokerToCompositor::RootFd, Some(root.as_fd()))
-            {
-                tracing_log(&format!("send RootFd failed: {e:?}"));
-            }
-        }
-        Err(e) => {
-            tracing_log(&format!("open /proc/self/root failed: {e}"));
-        }
-    }
-}
-
-/// Outcome of the first-frame dispatch in [`BrokerLoop::first_frame_ready`].
-enum FirstFrame {
-    /// The frame is `BeginAuth` — the caller proceeds to slot creation.
-    BeginAuth { username: String },
-    /// The frame was `SpawnGreeter` and a greeter was forked; the
-    /// caller tracks it until it exits.
-    GreeterSpawned(WorkerHandle),
-    /// The frame was a transient request (`RequestRootFd`, or a
-    /// refused `SpawnGreeter`), fully served by its handler, OR the frame was
-    /// unexpected / unreadable. Either way, the connection has been
-    /// handled and the caller drops it.
-    Handled,
-}
-
-/// Read and dispatch the first frame of a pending connection; called
-/// only once its fd is readable, so the `recv` never blocks. All
-/// transient-connection handlers (`RequestRootFd`, `SpawnGreeter`) run
-/// inline; the `BeginAuth` path returns up so the caller can proceed
-/// to slot creation.
-fn dispatch_first_frame(greeter: &SeqpacketChannel, puid: u32, bl: &mut BrokerLoop) -> FirstFrame {
-    let received = greeter.recv::<CompositorToBroker>();
-    if let Ok(ref incoming) = received {
-        wire_trace::emit(wire_trace::Direction::Recv, incoming);
-    }
-    match received {
-        Ok(CompositorToBroker::BeginAuth { service, username }) => {
-            // The wire field is a consistency check only. Refuse a
-            // mismatch before touching the slot or an existing relay.
-            if service != bl.pam_service {
-                let _ = greeter.send(&BrokerToCompositor::Failure {
-                    reason: "PAM service mismatch".into(),
-                });
-                return FirstFrame::Handled;
-            }
-            FirstFrame::BeginAuth { username }
-        }
-        Ok(CompositorToBroker::RequestRootFd) => {
-            serve_root_fd_request(greeter, puid, &mut bl.refusal_log);
-            FirstFrame::Handled
-        }
-        Ok(CompositorToBroker::SpawnGreeter) => serve_spawn_greeter_request(
-            greeter,
-            puid,
-            bl.slot.relay_peer_uid(),
-            &mut bl.refusal_log,
-        )
-        .map_or(FirstFrame::Handled, FirstFrame::GreeterSpawned),
-        Ok(_) => {
-            tracing_log("first frame was not BeginAuth; dropping connection");
-            FirstFrame::Handled
-        }
-        Err(e) => {
-            tracing_log(&format!("reading BeginAuth failed: {e}"));
-            FirstFrame::Handled
-        }
-    }
-}
-
-/// Serve a `CompositorToBroker::SpawnGreeter` frame (Epic #47 R1):
-/// SO_PEERCRED-gate the peer and resolve greeter identity from the
-/// broker's OWN env (NEVER from the frame — compositor is the
-/// unprivileged peer and asserts no policy), fork-then-drop a child
-/// to the greeter uid, return a `BrokerToCompositor::GreeterSpawned`
-/// reply with the spawned pid AND its pidfd attached via SCM_RIGHTS,
-/// and return the greeter's handle so the broker reaps it on exit.
-///
-/// Errors are logged + the connection is closed (compositor's spawn
-/// request just doesn't get fulfilled). No further frames are
-/// expected on this channel; it's a dedicated transient connection.
-///
-/// The fork-then-drop machinery lives in [`crate::worker::spawn_greeter`]
-/// next to [`crate::worker::spawn_session_leader`] (same safety
-/// posture: pre-fork gate, no-alloc privileged window, child never
-/// returns into Rust). Env lookup keys mirror the existing pre-drop
-/// `spawn_greeter` in `halmasuit/src/main.rs` so the same NixOS
-/// module sets both unit's `Environment=`.
-fn serve_spawn_greeter_request(
-    greeter: &SeqpacketChannel,
-    puid: u32,
-    relay_peer_uid: u32,
-    refusal_log: &mut RefusalLog,
-) -> Option<WorkerHandle> {
-    use std::os::fd::AsFd;
-
-    use crate::worker::spawn_greeter;
-
-    if puid != 0 && puid != relay_peer_uid {
-        refusal_log.record_refusal(puid, relay_peer_uid);
-        return None;
-    }
-
-    let spec = match greeter_spec_from_env() {
-        Ok(s) => s,
-        Err(e) => {
-            tracing_log(&format!(
-                "greeter spec from env failed: {e}; refusing SpawnGreeter"
-            ));
-            return None;
-        }
-    };
-
-    match spawn_greeter(&spec) {
-        Ok(handle) => {
-            // pid is informational; pidfd is authority (CLAUDE.md hard
-            // rule: no raw leader pid in frame, signal capability via
-            // SCM_RIGHTS pidfd). i32 narrowing: pids are positive
-            // 31-bit values on linux; the wire type is i32.
-            let pid = i32::try_from(handle.pid).unwrap_or(-1);
-            wire_trace::emit(
-                wire_trace::Direction::Send,
-                &BrokerToCompositor::GreeterSpawned { pid },
-            );
-            if let Err(e) = send_frame_with_fd(
-                greeter,
-                &BrokerToCompositor::GreeterSpawned { pid },
-                Some(handle.pidfd().as_fd()),
-            ) {
-                tracing_log(&format!("send GreeterSpawned failed: {e:?}"));
-            }
-            // The SCM_RIGHTS send gave the compositor its own pidfd;
-            // the broker keeps this one to reap the greeter.
-            Some(handle)
-        }
-        Err(e) => {
-            tracing_log(&format!("spawn_greeter failed: {e}"));
-            None
-        }
-    }
-}
-
-/// Resolve the greeter spec from the broker's own env.
-///
-/// The compositor never asserts spawn policy; the broker reads
-/// `HALMASUIT_GREETER_UID`, `HALMASUIT_GREETER_COMMAND`,
-/// `HALMASUIT_GREETER_GID`, `HALMASUIT_GREETER_NAME`,
-/// `HALMASUIT_GREETER_HOME`, `HALMASUIT_GREETD_SOCKET` from its own
-/// process env (set by the NixOS module's `Environment=` directive
-/// on the broker unit).
-fn greeter_spec_from_env() -> Result<crate::worker::GreeterSpec, String> {
-    use std::path::PathBuf;
-
-    let uid = std::env::var("HALMASUIT_GREETER_UID")
-        .ok()
-        .and_then(|s| s.parse::<u32>().ok())
-        .ok_or("HALMASUIT_GREETER_UID missing or unparsable")?;
-    let command_str = std::env::var("HALMASUIT_GREETER_COMMAND").unwrap_or_default();
-    if command_str.is_empty() {
-        return Err("HALMASUIT_GREETER_COMMAND empty".to_owned());
-    }
-    // gid defaults to uid (matches existing pre-drop spawn_greeter
-    // fallback when getpwuid fails and HALMASUIT_GREETER_GID is unset).
-    let gid = std::env::var("HALMASUIT_GREETER_GID")
-        .ok()
-        .and_then(|s| s.parse::<u32>().ok())
-        .unwrap_or(uid);
-    let name = std::env::var("HALMASUIT_GREETER_NAME")
-        .unwrap_or_else(|_| format!("halmasuit-greeter-{uid}"));
-    let home = PathBuf::from(
-        std::env::var("HALMASUIT_GREETER_HOME").unwrap_or_else(|_| "/var/empty".to_owned()),
-    );
-    // GREETD_SOCK must match what halmasuit's setup_greetd_listener
-    // bound to. The NixOS module sets HALMASUIT_GREETD_SOCKET to the
-    // same value on BOTH the broker unit AND the compositor unit's
-    // Environment= directive, so reading it from broker env is
-    // equivalent to reading it from compositor env.
-    let greetd_sock = std::env::var("HALMASUIT_GREETD_SOCKET")
-        .unwrap_or_else(|_| "/run/halmasuit/greetd.sock".to_owned());
-    Ok(crate::worker::GreeterSpec {
-        uid,
-        gid,
-        name,
-        home,
-        command: PathBuf::from(command_str),
-        greetd_sock,
-    })
-}
-
 /// Accept and admit ONE pending connection on `listener_fd`.
 ///
 /// `listener_fd` is already O_NONBLOCK. `Ok(true)` = a connection was
@@ -978,29 +679,22 @@ fn greeter_spec_from_env() -> Result<crate::worker::GreeterSpec, String> {
 /// to accept (`EWOULDBLOCK`). The first frame is read later, when the
 /// connection is readable ([`BrokerLoop::first_frame_ready`]).
 fn admit_one(bl: &mut BrokerLoop) -> io::Result<bool> {
-    let greeter = match accept_seqpacket(bl.listener_fd) {
+    let compositor = match accept_seqpacket(bl.listener_fd) {
         Ok(c) => c,
         Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
         Err(e) => return Err(e),
     };
-    let puid = match peer_uid(&greeter) {
+    let puid = match peer_uid(&compositor) {
         Ok(u) => u,
         Err(e) => {
             tracing_log(&format!("peer_uid failed; dropping connection: {e}"));
             return Ok(true);
         }
     };
-    // The filesystem socket is private to the relay. The abstract
-    // initrd socket has no mode bits. Reject peers before the
-    // connection gets a loop source or a pending slot, so a peer
-    // outside {root, relay_peer_uid} costs only an accept+getsockopt
-    // round-trip and can never occupy one of the MAX_PENDING slots.
-    // Per-uid refusal-log bounds the matching log spam.
-    //
-    // Root performs the boot handoff. Each request still has its own
-    // authorization check after dispatch.
+    // Abstract sockets have no mode bits. Enforce the same relay UID
+    // on both transports before assigning a source or a pending slot.
     let relay_uid = bl.slot.relay_peer_uid();
-    if puid != 0 && puid != relay_uid {
+    if puid != relay_uid {
         bl.refusal_log.record_refusal(puid, relay_uid);
         return Ok(true);
     }
@@ -1018,7 +712,7 @@ fn admit_one(bl: &mut BrokerLoop) -> io::Result<bool> {
         .loop_handle
         .insert_source(
             Generic::new(
-                BorrowedSourceFd::new(greeter.as_fd().as_raw_fd()),
+                BorrowedSourceFd::new(compositor.as_fd().as_raw_fd()),
                 Interest::READ,
                 Mode::Level,
             ),
@@ -1034,7 +728,7 @@ fn admit_one(bl: &mut BrokerLoop) -> io::Result<bool> {
         .map_err(|e| io::Error::other(format!("insert pending source: {e}")))?;
     bl.pending.push_back(Pending {
         id,
-        chan: greeter,
+        chan: compositor,
         puid,
         token,
     });
@@ -1042,17 +736,17 @@ fn admit_one(bl: &mut BrokerLoop) -> io::Result<bool> {
     Ok(true)
 }
 
-/// Make `greeter` the in-flight connection for its `BeginAuth`: spawn
+/// Make `compositor` the in-flight connection for its `BeginAuth`: spawn
 /// the session worker in the slot (evicting prior auth only, A2.3) and
-/// arm the relay's worker and greeter sources.
+/// arm the relay's worker and compositor sources.
 fn activate(
     bl: &mut BrokerLoop,
-    greeter: SeqpacketChannel,
+    compositor: SeqpacketChannel,
     puid: u32,
     username: &str,
 ) -> io::Result<()> {
     if bl.active.as_ref().is_some_and(|a| a.relay.session_started) {
-        let _ = greeter.send(&BrokerToCompositor::Failure {
+        let _ = compositor.send(&BrokerToCompositor::Failure {
             reason: "session already active".into(),
         });
         return Ok(());
@@ -1068,13 +762,13 @@ fn activate(
         tracing_log(&format!("auth slot refused: {e:?}"));
         return Ok(());
     }
-    arm_relay(bl, greeter)
+    arm_relay(bl, compositor)
 }
 
-fn arm_relay(bl: &mut BrokerLoop, greeter: SeqpacketChannel) -> io::Result<()> {
+fn arm_relay(bl: &mut BrokerLoop, compositor: SeqpacketChannel) -> io::Result<()> {
     // A8.3: hand calloop NON-owning borrowed-fd sources — the broker
     // never dups a privilege-crossing fd. The slot's worker channel
-    // and the broker-owned greeter channel remain the sole owners;
+    // and the broker-owned compositor channel remain the sole owners;
     // `drop_active` removes these source tokens before either fd is
     // closed (A8.2), so the raw fds the sources alias never dangle.
     let Some(worker_raw) = bl.slot.current().map(|i| i.channel().as_fd().as_raw_fd()) else {
@@ -1083,7 +777,7 @@ fn arm_relay(bl: &mut BrokerLoop, greeter: SeqpacketChannel) -> io::Result<()> {
         return Ok(());
     };
     let worker_src = BorrowedSourceFd::new(worker_raw);
-    let greeter_src = BorrowedSourceFd::new(greeter.as_fd().as_raw_fd());
+    let compositor_src = BorrowedSourceFd::new(compositor.as_fd().as_raw_fd());
     let worker_token = bl
         .loop_handle
         .insert_source(
@@ -1094,10 +788,10 @@ fn arm_relay(bl: &mut BrokerLoop, greeter: SeqpacketChannel) -> io::Result<()> {
             },
         )
         .map_err(|e| io::Error::other(format!("insert worker source: {e}")))?;
-    let greeter_token = bl
+    let compositor_token = bl
         .loop_handle
         .insert_source(
-            Generic::new(greeter_src, Interest::READ, Mode::Level),
+            Generic::new(compositor_src, Interest::READ, Mode::Level),
             |_, _, bl: &mut BrokerLoop| {
                 bl.queue_step(false);
                 Ok(PostAction::Continue)
@@ -1105,11 +799,11 @@ fn arm_relay(bl: &mut BrokerLoop, greeter: SeqpacketChannel) -> io::Result<()> {
         )
         .map_err(|e| {
             bl.loop_handle.remove(worker_token);
-            io::Error::other(format!("insert greeter source: {e}"))
+            io::Error::other(format!("insert compositor source: {e}"))
         })?;
     bl.idle_since = None;
     bl.active = Some(Active {
-        greeter: Some((greeter, greeter_token)),
+        compositor: Some((compositor, compositor_token)),
         relay: Relay::new(),
         worker_token,
     });
@@ -1241,7 +935,7 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    const GREETER: u32 = 1000;
+    const RELAY_UID: u32 = 1000;
     const TEST_SERVICE: &str = "halmasuit-broker-test";
 
     fn pair() -> (SeqpacketChannel, SeqpacketChannel) {
@@ -1275,7 +969,7 @@ mod tests {
                     r.on_worker_readable(slot, compositor)
                 }
                 RelayPhase::AwaitGreeterConvResponse | RelayPhase::AwaitGreeterStartSession => {
-                    r.on_greeter_readable(slot, compositor)
+                    r.on_compositor_readable(slot, compositor)
                 }
             };
             match step {
@@ -1307,8 +1001,8 @@ mod tests {
     /// `SessionEnded` forwarding.
     #[test]
     fn relay_full_lifecycle_auth_then_session() {
-        let mut slot = AuthSlot::new(GREETER, 5, Duration::from_secs(10));
-        slot.create(GREETER, || {
+        let mut slot = AuthSlot::new(RELAY_UID, 5, Duration::from_secs(10));
+        slot.create(RELAY_UID, || {
             spawn_worker(|w| {
                 // worker → broker → greeter: one prompt.
                 w.send(&BrokerToCompositor::ConvPrompt {
@@ -1399,14 +1093,14 @@ mod tests {
     }
 
     /// Amendment A5: the broker FORWARDS the session-lifecycle outcomes
-    /// to the greeter as one-way `BrokerToCompositor::SessionOpened` /
+    /// to the compositor as one-way `BrokerToCompositor::SessionOpened` /
     /// `SessionEnded{outcome}` frames (crash-vs-clean preserved). The
     /// compositor is a pure sink — it never sends a lifecycle frame.
     /// Scripted-worker socketpair (NOT a PAM mock — Epic R12).
     #[test]
-    fn relay_emits_session_lifecycle_frames_to_greeter() {
-        let mut slot = AuthSlot::new(GREETER, 5, Duration::from_secs(10));
-        slot.create(GREETER, || {
+    fn relay_emits_session_lifecycle_frames_to_compositor() {
+        let mut slot = AuthSlot::new(RELAY_UID, 5, Duration::from_secs(10));
+        slot.create(RELAY_UID, || {
             spawn_worker(|w| {
                 w.send(&WorkerOutcome::AuthOk {
                     username: "alice".into(),
@@ -1416,11 +1110,19 @@ mod tests {
                 .unwrap();
                 let spec: CompositorToBroker = w.recv().unwrap();
                 assert!(matches!(spec, CompositorToBroker::StartSession { .. }));
-                w.send(&WorkerOutcome::SessionOpened {
-                    username: "alice".into(),
-                    uid: 1000,
-                    gid: 1000,
-                })
+                // A pipe stands in for the poll-only leader pidfd. Its
+                // byte must survive both SCM_RIGHTS transfers.
+                let (reader, writer) = nix::unistd::pipe().unwrap();
+                assert_eq!(nix::unistd::write(&writer, b"X").unwrap(), 1);
+                send_frame_with_fd(
+                    &w,
+                    &WorkerOutcome::SessionOpened {
+                        username: "alice".into(),
+                        uid: 1000,
+                        gid: 1000,
+                    },
+                    Some(reader.as_fd()),
+                )
                 .unwrap();
                 // Signalled exit → crash-vs-clean must survive to the
                 // wire frame (GDM SESSION_DIED; not collapsed).
@@ -1432,9 +1134,10 @@ mod tests {
         })
         .unwrap();
 
-        let (greeter, broker_end) = pair();
+        let (compositor, broker_end) = pair();
         let gt = thread::spawn(move || {
-            let s: BrokerToCompositor = greeter.recv().unwrap();
+            let (s, fd) = recv_frame_with_fd::<BrokerToCompositor>(&compositor).unwrap();
+            assert!(fd.is_none());
             assert_eq!(
                 s,
                 BrokerToCompositor::Success {
@@ -1443,18 +1146,21 @@ mod tests {
                     gid: 1000,
                 }
             );
-            greeter
+            compositor
                 .send(&CompositorToBroker::StartSession {
                     cmd: vec!["/bin/sh".into()],
                     env: vec![],
                 })
                 .unwrap();
+            let (opened, fd) = recv_frame_with_fd::<BrokerToCompositor>(&compositor).unwrap();
+            assert_eq!(opened, BrokerToCompositor::SessionOpened);
+            let mut byte = [0];
+            assert_eq!(nix::unistd::read(fd.unwrap(), &mut byte).unwrap(), 1);
+            assert_eq!(byte, *b"X");
+            let (ended, fd) = recv_frame_with_fd::<BrokerToCompositor>(&compositor).unwrap();
+            assert!(fd.is_none());
             assert_eq!(
-                greeter.recv::<BrokerToCompositor>().unwrap(),
-                BrokerToCompositor::SessionOpened
-            );
-            assert_eq!(
-                greeter.recv::<BrokerToCompositor>().unwrap(),
+                ended,
                 BrokerToCompositor::SessionEnded {
                     outcome: SessionOutcome::Signaled { signal: 9 },
                 }
@@ -1474,8 +1180,8 @@ mod tests {
 
     #[test]
     fn relay_auth_failure_is_relayed_then_reaped() {
-        let mut slot = AuthSlot::new(GREETER, 5, Duration::from_secs(10));
-        slot.create(GREETER, || {
+        let mut slot = AuthSlot::new(RELAY_UID, 5, Duration::from_secs(10));
+        slot.create(RELAY_UID, || {
             spawn_worker(|w| {
                 w.send(&WorkerOutcome::Failure {
                     reason: "PAM step failed: status 7".into(),
@@ -1515,8 +1221,8 @@ mod tests {
         // lingering until the next create-evict or the ≤30s
         // idle-exit. Scripted-worker socketpair, NOT a PAM mock
         // (Epic R12 — process-supervision testing is not PAM mocking).
-        let mut slot = AuthSlot::new(GREETER, 5, Duration::from_secs(10));
-        slot.create(GREETER, || {
+        let mut slot = AuthSlot::new(RELAY_UID, 5, Duration::from_secs(10));
+        slot.create(RELAY_UID, || {
             spawn_worker(|_w| {
                 // Return immediately → _exit(0), dropping the worker
                 // channel end. The broker's first recv sees the peer
@@ -1554,8 +1260,8 @@ mod tests {
 
     #[test]
     fn step_machine_conv_then_response_then_end_transitions_phases() {
-        let mut slot = AuthSlot::new(GREETER, 5, Duration::from_secs(10));
-        slot.create(GREETER, || {
+        let mut slot = AuthSlot::new(RELAY_UID, 5, Duration::from_secs(10));
+        slot.create(RELAY_UID, || {
             spawn_worker(|w| {
                 w.send(&BrokerToCompositor::ConvPrompt {
                     style: PromptStyle::Secret,
@@ -1601,7 +1307,7 @@ mod tests {
         assert_eq!(r.phase(), RelayPhase::AwaitGreeterConvResponse);
         // greeter response → forwarded to worker; back to await worker.
         assert_eq!(
-            r.on_greeter_readable(&slot, &broker_end).unwrap(),
+            r.on_compositor_readable(&slot, &broker_end).unwrap(),
             RelayStep::Continue
         );
         assert_eq!(r.phase(), RelayPhase::AwaitWorker);
@@ -1629,8 +1335,8 @@ mod tests {
 
     #[test]
     fn step_machine_greeter_cancel_at_conv_finishes_cancelled() {
-        let mut slot = AuthSlot::new(GREETER, 5, Duration::from_secs(10));
-        slot.create(GREETER, || {
+        let mut slot = AuthSlot::new(RELAY_UID, 5, Duration::from_secs(10));
+        slot.create(RELAY_UID, || {
             spawn_worker(|w| {
                 w.send(&BrokerToCompositor::ConvPrompt {
                     style: PromptStyle::Secret,
@@ -1657,7 +1363,7 @@ mod tests {
             RelayStep::Continue
         );
         assert_eq!(r.phase(), RelayPhase::AwaitGreeterConvResponse);
-        let fin = r.on_greeter_readable(&slot, &broker_end).unwrap();
+        let fin = r.on_compositor_readable(&slot, &broker_end).unwrap();
         assert_eq!(fin, RelayStep::Finished(Disposition::Cancelled));
         // A8.6: relay step does not reap; caller reaps post-teardown.
         let RelayStep::Finished(disp) = fin else {
@@ -1677,13 +1383,13 @@ mod tests {
             let event_loop = EventLoop::try_new().expect("event loop");
             let mut bl = BrokerLoop::new(
                 -1,
-                GREETER,
+                RELAY_UID,
                 TEST_SERVICE.into(),
                 event_loop.handle(),
                 event_loop.get_signal(),
             );
             bl.slot
-                .create(GREETER, || {
+                .create(RELAY_UID, || {
                     spawn_worker(|w| {
                         w.send(&WorkerOutcome::AuthOk {
                             username: "alice".into(),
@@ -1732,7 +1438,7 @@ mod tests {
 
             let retry = |bl: &mut BrokerLoop| {
                 let (other, broker_end) = pair();
-                activate(bl, broker_end, GREETER, "alice").unwrap();
+                activate(bl, broker_end, RELAY_UID, "alice").unwrap();
                 assert_eq!(
                     other.recv::<BrokerToCompositor>().unwrap(),
                     BrokerToCompositor::Failure {
@@ -1754,7 +1460,7 @@ mod tests {
             drop(relay);
             // Either the peer hangup or a failed SessionOpened send.
             bl.step(!deliver_opened);
-            assert!(bl.active.as_ref().unwrap().greeter.is_none());
+            assert!(bl.active.as_ref().unwrap().compositor.is_none());
             retry(&mut bl);
             bl.step(true); // SessionEnded
             assert_eq!(bl.slot.current().unwrap().pid, pid);
@@ -1789,8 +1495,8 @@ mod tests {
 
     #[test]
     fn step_machine_out_of_phase_worker_frame_fails_closed() {
-        let mut slot = AuthSlot::new(GREETER, 5, Duration::from_secs(10));
-        slot.create(GREETER, || {
+        let mut slot = AuthSlot::new(RELAY_UID, 5, Duration::from_secs(10));
+        slot.create(RELAY_UID, || {
             spawn_worker(|w| {
                 // `Success` is the auth-only variant; the full
                 // lifecycle worker never emits it — out of phase.
@@ -1818,52 +1524,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn root_fd_request_refuses_non_root_including_the_relay_peer() {
-        let event_loop = EventLoop::try_new().expect("event loop");
-        let mut bl = BrokerLoop::new(
-            -1,
-            GREETER,
-            TEST_SERVICE.into(),
-            event_loop.handle(),
-            event_loop.get_signal(),
-        );
-        for uid in [GREETER, GREETER + 1] {
-            let (compositor, broker_end) = pair();
-            compositor.send(&CompositorToBroker::RequestRootFd).unwrap();
-            assert!(matches!(
-                dispatch_first_frame(&broker_end, uid, &mut bl),
-                FirstFrame::Handled
-            ));
-            drop(broker_end);
-            assert!(matches!(
-                recv_frame_with_fd::<BrokerToCompositor>(&compositor),
-                Err(TransportError::Closed)
-            ));
-            assert!(bl.refusal_log.per_puid.contains_key(&uid));
-        }
-    }
-
-    /// The live boot handoff runs before the compositor drops uid 0.
-    #[test]
-    fn root_fd_request_allows_root_peer_regardless_of_relay_peer_uid() {
-        use std::os::fd::OwnedFd;
-        let (compositor, broker_end) = pair();
-        let mut refusal_log = RefusalLog::default();
-        serve_root_fd_request(&broker_end, 0, &mut refusal_log);
-        drop(broker_end);
-        let (frame, fd): (BrokerToCompositor, Option<OwnedFd>) =
-            recv_frame_with_fd(&compositor).expect("root peer receives the RootFd frame");
-        assert!(
-            matches!(frame, BrokerToCompositor::RootFd),
-            "expected BrokerToCompositor::RootFd, got {frame:?}"
-        );
-        assert!(
-            fd.is_some(),
-            "RootFd frame must carry an SCM_RIGHTS fd attachment"
-        );
-    }
-
     /// `RefusalLog` suppresses repeat-refusal log lines from the same
     /// peer uid within a window. Verifies the suppression itself
     /// (state mutation: a non-zero suppressed count is recorded), not
@@ -1874,7 +1534,7 @@ mod tests {
     fn refusal_log_suppresses_repeat_refusals_within_window() {
         let mut log = RefusalLog::default();
         // First refusal: logs immediately, suppressed remains 0.
-        log.record_refusal(1001, GREETER);
+        log.record_refusal(1001, RELAY_UID);
         let entry = log
             .per_puid
             .get(&1001)
@@ -1886,7 +1546,7 @@ mod tests {
         // 99 more refusals within the suppression window: all should
         // bump the suppressed counter without logging.
         for _ in 0..99 {
-            log.record_refusal(1001, GREETER);
+            log.record_refusal(1001, RELAY_UID);
         }
         let entry = log.per_puid.get(&1001).expect("entry still present");
         assert_eq!(
@@ -1895,119 +1555,11 @@ mod tests {
         );
     }
 
-    /// A connection that has not sent its first frame never holds up
-    /// the broker: other connections are served meanwhile, and the
-    /// broker does not idle-exit under it. The compositor connects as
-    /// soon as the greeter does and sends `BeginAuth` only once the
-    /// user submits, which can be any time later.
-    /// When a greeter exits, whatever it left running in its process
-    /// group dies with it.
-    #[test]
-    fn exited_greeter_takes_its_process_group_with_it() {
-        let mut event_loop: EventLoop<'static, BrokerLoop> =
-            EventLoop::try_new().expect("event loop");
-        let mut bl = BrokerLoop::new(
-            -1,
-            GREETER,
-            TEST_SERVICE.into(),
-            event_loop.handle(),
-            event_loop.get_signal(),
-        );
-        // Stands in for the greeter: leads its own session like the
-        // real one, leaves a child running, and exits when its channel
-        // closes.
-        let (handle, chan) = spawn_worker(|c| {
-            if nix::unistd::setsid().is_err() {
-                return;
-            }
-            let Ok(child) = std::process::Command::new("sleep").arg("600").spawn() else {
-                return;
-            };
-            let _ = c.send(&child.id());
-            let _ = c.recv::<WorkerOutcome>();
-        })
-        .expect("spawn stand-in greeter");
-        let left_behind: u32 = chan.recv().expect("left-behind child pid");
-        bl.track_greeter(handle).expect("track greeter");
-
-        drop(chan);
-        let stat = format!("/proc/{left_behind}/stat");
-        let gone = || {
-            std::fs::read_to_string(&stat).map_or(true, |s| {
-                s.rsplit_once(") ")
-                    .is_some_and(|(_, rest)| rest.starts_with('Z') || rest.starts_with('X'))
-            })
-        };
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !(bl.greeters.is_empty() && gone()) {
-            if Instant::now() >= deadline {
-                let _ = nix::sys::signal::kill(
-                    nix::unistd::Pid::from_raw(i32::try_from(left_behind).expect("pid fits i32")),
-                    nix::sys::signal::Signal::SIGKILL,
-                );
-                panic!("the greeter's left-behind child outlived it");
-            }
-            event_loop
-                .dispatch(Some(Duration::from_millis(100)), &mut bl)
-                .expect("dispatch");
-        }
-    }
-
-    /// A greeter the broker forked is its child: the broker reaps it
-    /// when it exits (no zombie for the rest of the session), and a
-    /// live greeter never holds the broker up past its idle window.
-    #[test]
-    fn spawned_greeter_is_reaped_on_exit_and_never_holds_the_broker_up() {
-        use nix::errno::Errno;
-        use nix::sys::wait::{WaitPidFlag, waitpid};
-        use nix::unistd::Pid;
-
-        let mut event_loop: EventLoop<'static, BrokerLoop> =
-            EventLoop::try_new().expect("event loop");
-        let mut bl = BrokerLoop::new(
-            -1,
-            GREETER,
-            TEST_SERVICE.into(),
-            event_loop.handle(),
-            event_loop.get_signal(),
-        );
-        // Stands in for the greeter: runs until its channel closes.
-        let (handle, chan) = spawn_worker(|c| {
-            let _ = c.recv::<WorkerOutcome>();
-        })
-        .expect("spawn stand-in greeter");
-        let pid = Pid::from_raw(i32::try_from(handle.pid).expect("pid fits i32"));
-        bl.track_greeter(handle).expect("track greeter");
-        assert!(
-            !bl.has_connection(),
-            "a running greeter must not count as in flight"
-        );
-
-        drop(chan);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !bl.greeters.is_empty() {
-            assert!(
-                Instant::now() < deadline,
-                "broker never reaped the exited greeter"
-            );
-            event_loop
-                .dispatch(Some(Duration::from_millis(100)), &mut bl)
-                .expect("dispatch");
-        }
-        assert_eq!(
-            waitpid(pid, Some(WaitPidFlag::WNOHANG)),
-            Err(Errno::ECHILD),
-            "the greeter must already be reaped"
-        );
-    }
-
-    #[test]
-    fn broker_serves_others_and_stays_up_while_a_connection_awaits_its_first_frame() {
+    fn test_listener(name: &str) -> (OwnedFd, impl Fn() -> SeqpacketChannel) {
         use nix::sys::socket::{Backlog, UnixAddr, bind, connect, listen, socket};
-        use std::os::fd::{IntoRawFd, OwnedFd};
 
         let addr = UnixAddr::new_abstract(
-            format!("halmasuit-broker-test-{}", std::process::id()).as_bytes(),
+            format!("halmasuit-broker-test-{name}-{}", std::process::id()).as_bytes(),
         )
         .expect("abstract address");
         let listener = socket(
@@ -2019,13 +1571,7 @@ mod tests {
         .expect("listener socket");
         bind(listener.as_raw_fd(), &addr).expect("bind");
         listen(&listener, Backlog::new(8).expect("backlog")).expect("listen");
-        let uid = nix::unistd::getuid().as_raw();
-        let idle = Duration::from_millis(200);
-        let listener_fd = listener.into_raw_fd();
-        let broker =
-            thread::spawn(move || run_broker_loop(listener_fd, uid, TEST_SERVICE.into(), idle));
-
-        let open = || {
+        let open = move || {
             let s = socket(
                 AddressFamily::Unix,
                 SockType::SeqPacket,
@@ -2042,6 +1588,54 @@ mod tests {
             .expect("client SO_RCVTIMEO");
             SeqpacketChannel::new(s)
         };
+        (listener, open)
+    }
+
+    #[test]
+    fn wrong_peer_is_refused_before_pending_or_idle_state_changes() {
+        let (listener, open) = test_listener("peer");
+        let uid = nix::unistd::geteuid().as_raw();
+        let event_loop = EventLoop::try_new().unwrap();
+        let mut bl = BrokerLoop::new(
+            listener.as_raw_fd(),
+            uid.wrapping_add(1),
+            TEST_SERVICE.into(),
+            event_loop.handle(),
+            event_loop.get_signal(),
+        );
+        let idle_since = bl.idle_since;
+        let client = open();
+        assert!(admit_one(&mut bl).unwrap());
+        assert!(!bl.has_connection());
+        assert!(bl.slot.current().is_none());
+        assert_eq!(bl.idle_since, idle_since);
+        assert!(bl.refusal_log.per_puid.contains_key(&uid));
+        assert!(matches!(
+            client.recv::<BrokerToCompositor>(),
+            Err(TransportError::Closed)
+        ));
+    }
+
+    /// A connection that has not sent its first frame never holds up
+    /// the broker: other connections are served meanwhile, and the
+    /// broker does not idle-exit under it. The compositor connects as
+    /// soon as the greeter does and sends `BeginAuth` only once the
+    /// user submits, which can be any time later.
+    #[test]
+    fn broker_serves_others_and_stays_up_while_a_connection_awaits_its_first_frame() {
+        use std::os::fd::IntoRawFd;
+
+        // Queue both silent clients first. With a zero idle window,
+        // every dispatch tests whether the broker can exit immediately.
+        let (listener, open) = test_listener("idle");
+        let silent = open();
+        let auth = open();
+        let uid = nix::unistd::geteuid().as_raw();
+        let listener_fd = listener.into_raw_fd();
+        let broker = thread::spawn(move || {
+            run_broker_loop(listener_fd, uid, TEST_SERVICE.into(), Duration::ZERO)
+        });
+
         // Exercise a deterministic reply even when the test runs as an
         // unprivileged relay. A mismatched service must never reach PAM.
         let check_reply = |chan: &SeqpacketChannel, what: &str| {
@@ -2062,25 +1656,41 @@ mod tests {
             assert!(fd.is_none());
         };
 
-        let silent = open();
+        // No other first frame can start a worker or interrupt either
+        // pending connection.
+        for frame in [
+            CompositorToBroker::Cancel,
+            CompositorToBroker::ConvResponse {
+                response: Secret::new(String::new()),
+            },
+            CompositorToBroker::StartSession {
+                cmd: vec![],
+                env: vec![],
+            },
+        ] {
+            let client = open();
+            client.send(&frame).unwrap();
+            assert!(matches!(
+                client.recv::<BrokerToCompositor>(),
+                Err(TransportError::Closed)
+            ));
+        }
+
         let other = open();
         check_reply(&other, "served while another connection is silent");
 
-        thread::sleep(idle * 5);
         check_reply(&silent, "served after outliving the idle window");
 
         // A `BeginAuth` that arrives after a wait becomes the in-flight
         // auth: the broker answers it (PAM's first frame, whatever this
         // host's stack makes of an unknown service) instead of closing
         // the connection.
-        let auth = open();
-        thread::sleep(idle * 5);
         auth.send(&CompositorToBroker::BeginAuth {
             service: TEST_SERVICE.into(),
             username: "nobody".into(),
         })
         .expect("send BeginAuth");
-        let (frame, _fd): (BrokerToCompositor, Option<OwnedFd>) = recv_frame_with_fd(&auth)
+        let (frame, fd) = recv_frame_with_fd::<BrokerToCompositor>(&auth)
             .unwrap_or_else(|e| panic!("BeginAuth after a wait got no answer: {e:?}"));
         assert!(
             matches!(
@@ -2091,6 +1701,7 @@ mod tests {
             ),
             "expected the auth's first frame, got {frame:?}"
         );
+        assert!(fd.is_none());
         drop(auth);
 
         drop(silent);
@@ -2106,13 +1717,13 @@ mod tests {
     #[test]
     fn refusal_log_suppression_is_per_peer_uid() {
         let mut log = RefusalLog::default();
-        log.record_refusal(1001, GREETER);
-        log.record_refusal(1001, GREETER);
-        log.record_refusal(1001, GREETER);
+        log.record_refusal(1001, RELAY_UID);
+        log.record_refusal(1001, RELAY_UID);
+        log.record_refusal(1001, RELAY_UID);
         let entry_a = log.per_puid.get(&1001).expect("entry a");
         assert_eq!(entry_a.suppressed, 2, "two refusals suppressed for 1001");
         // Different uid: starts fresh.
-        log.record_refusal(1002, GREETER);
+        log.record_refusal(1002, RELAY_UID);
         let entry_b = log.per_puid.get(&1002).expect("entry b");
         assert_eq!(
             entry_b.suppressed, 0,
@@ -2126,8 +1737,8 @@ mod tests {
         // the compositor but the broker MUST NOT advance phase. The
         // worker has NOT blocked on a response (display() returns
         // immediately); the next worker frame may follow immediately.
-        let mut slot = AuthSlot::new(GREETER, 5, Duration::from_secs(10));
-        slot.create(GREETER, || {
+        let mut slot = AuthSlot::new(RELAY_UID, 5, Duration::from_secs(10));
+        slot.create(RELAY_UID, || {
             spawn_worker(|w| {
                 // Worker emits one display frame, then a Success
                 // outcome (the simplest happy path after a display).
@@ -2198,8 +1809,8 @@ mod tests {
         // emits a prompt ("Password: "). The broker MUST stay in
         // AwaitWorker through the display and ONLY advance to
         // AwaitGreeterConvResponse on the prompt.
-        let mut slot = AuthSlot::new(GREETER, 5, Duration::from_secs(10));
-        slot.create(GREETER, || {
+        let mut slot = AuthSlot::new(RELAY_UID, 5, Duration::from_secs(10));
+        slot.create(RELAY_UID, || {
             spawn_worker(|w| {
                 w.send(&BrokerToCompositor::ConvDisplay {
                     style: DisplayStyle::Info,
@@ -2249,7 +1860,7 @@ mod tests {
         r.on_worker_readable(&slot, &broker_end).unwrap();
         assert_eq!(r.phase(), RelayPhase::AwaitGreeterConvResponse);
         // Greeter responds → back to AwaitWorker.
-        r.on_greeter_readable(&slot, &broker_end).unwrap();
+        r.on_compositor_readable(&slot, &broker_end).unwrap();
         assert_eq!(r.phase(), RelayPhase::AwaitWorker);
         gt.join().unwrap();
     }
@@ -2259,8 +1870,8 @@ mod tests {
         // Batched display sequence: e.g., an info banner followed by
         // an error banner before the next conv message. Both must
         // forward AND both must leave phase AwaitWorker.
-        let mut slot = AuthSlot::new(GREETER, 5, Duration::from_secs(10));
-        slot.create(GREETER, || {
+        let mut slot = AuthSlot::new(RELAY_UID, 5, Duration::from_secs(10));
+        slot.create(RELAY_UID, || {
             spawn_worker(|w| {
                 w.send(&BrokerToCompositor::ConvDisplay {
                     style: DisplayStyle::Info,

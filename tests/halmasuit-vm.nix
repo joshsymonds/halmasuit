@@ -6,7 +6,7 @@
 # bus:
 #
 #   1. Lifecycle events (Started → Init → WaylandReady → GreetdReady)
-#   2. Both Unix sockets bound on disk with correct permissions
+#   2. Wayland, greetd and greeter lease sockets bound on disk with correct permissions
 #   3. Wayland globals advertised (wl_compositor + xdg_wm_base + wl_seat
 #      + wl_output + wl_shm) — verified by a real wayland-info client
 #   4. Full greetd auth round-trip via halmasuit-vm-client →
@@ -19,6 +19,7 @@
 #      the greeter). The two-key swap+revert WITH a painting session
 #      is proven by visual-revert.nix / visual-foreground.nix.
 #   5. Clean shutdown via systemctl stop
+#   6. Renderer failure, recovery and independent greeter exit
 #
 # The greeter peer in suite 4 runs as a real non-root system user
 # (halmasuit-greeter, uid 999) so SO_PEERCRED authorization exercises
@@ -39,12 +40,25 @@
 
 let
   pkgs = import nixpkgs { inherit system; };
+
+  # Leave a descendant for PID 1 to clean up, even when the greeter
+  # exits successfully on its own. Suite 4 drives greetd independently.
+  greeterCommand = pkgs.writeShellScript "halmasuit-test-greeter" ''
+    set -eu
+    test "$#" -eq 0
+    test "$GREETD_SOCK" = /run/halmasuit/greetd.sock
+    test "$WAYLAND_DISPLAY" = /run/halmasuit/wayland-0
+    test "$XDG_RUNTIME_DIR" = /run/halmasuit
+    trap 'exit 0' USR1
+    ${pkgs.coreutils}/bin/sleep infinity &
+    wait
+  '';
 in
 pkgs.testers.runNixOSTest {
   name = "halmasuit-vm";
 
   nodes.machine =
-    { pkgs, lib, ... }:
+    { pkgs, ... }:
     {
       imports = [ ../nix/module.nix ];
 
@@ -61,16 +75,7 @@ pkgs.testers.runNixOSTest {
         greeterUid    = 999;
         greeterGroup  = "halmasuit-greeter";
         compositorUid = 998;
-        # Test greeter: a shell script that simply sleeps forever, so
-        # we can `ps` the running process and inspect its uid. Real
-        # production deployments point this at DankGreeter or any
-        # greetd-protocol greeter. The wait-forever shape lets the
-        # existing full-auth suite (4) still drive its own protocol
-        # client without contention — they share the same greetd
-        # socket, but the test greeter never makes any requests.
-        greeterCommand = "${pkgs.writeShellScript "halmasuit-test-greeter" ''
-          exec ${pkgs.coreutils}/bin/sleep infinity
-        ''}";
+        greeterCommand = "${greeterCommand}";
         # pamService + installPamConfig left at defaults.
       };
 
@@ -85,23 +90,6 @@ pkgs.testers.runNixOSTest {
         description  = "halmasuit greeter peer (test)";
       };
       users.groups.halmasuit-greeter.gid = 999;
-
-      # Compositor system user. uid 998 matches
-      # services.halmasuit.compositorUid above; halmasuit setresuids
-      # into this uid after binding its sockets. Group is
-      # halmasuit-greeter so the post-drop process retains the group
-      # ownership that lets it accept() on the sockets it bound (the
-      # sockets are root:halmasuit-greeter mode 0660 from suite 2).
-      # The compositor runs NO PAM (it relays the auth conversation to
-      # the privileged halmasuit-session broker — Epic R2/R14), so it
-      # needs no `shadow` access; /etc/shadow is read only by the
-      # broker's own root unit.
-      users.users.halmasuit-compositor = {
-        isSystemUser = true;
-        uid          = 998;
-        group        = "halmasuit-greeter";
-        description  = "halmasuit compositor process identity (test)";
-      };
 
       # The user halmasuit-greetd will authenticate. Both uid AND gid
       # must be ≥ UID_MIN (1000) — the broker session-leader's
@@ -139,16 +127,15 @@ pkgs.testers.runNixOSTest {
 
   testScript = ''
     import json
+    import shlex
 
     machine.start()
     machine.wait_for_unit("multi-user.target")
     machine.wait_for_unit("halmasuit.service")
 
-    # Wait for the latest startup phase before any assertions; once
-    # deprivileged is in the journal, all earlier phases necessarily
-    # arrived too (deprivileged fires last in main()'s init sequence).
+    # The PID arrives asynchronously from the socket-activated supervisor.
     machine.wait_until_succeeds(
-        "journalctl -u halmasuit | grep -qF 'deprivileged'",
+        "journalctl -u halmasuit -o cat | grep -F greeter_spawned",
         timeout=30,
     )
 
@@ -223,19 +210,13 @@ pkgs.testers.runNixOSTest {
                 f"no phase_entered{{phase={phase}}} event captured. Events: {events}"
             )
 
-        # greeter_spawned is a top-level Event variant (not a Phase),
-        # emitted after halmasuit fork+execs the configured greeter.
-        # Pid must be a positive int.
+        # Suite 2.7 verifies the reported PID belongs to the configured child.
         greeter = find(events, "greeter_spawned")
         assert greeter is not None, f"no greeter_spawned event: {events}"
         assert isinstance(greeter.get("pid"), int) and greeter["pid"] > 0, (
             f"greeter_spawned.pid must be positive int: {greeter}"
         )
 
-        # Phase ordering is load-bearing. Expected sequence:
-        # drm_master_acquired → init → wayland_ready → greetd_ready
-        # → deprivileged. Each step encodes an architectural invariant
-        # the binary must maintain.
         phase_order = [
             inner["phase"]
             for (_, inner) in events
@@ -246,9 +227,7 @@ pkgs.testers.runNixOSTest {
         wr_idx   = phase_order.index("wayland_ready")
         gd_idx   = phase_order.index("greetd_ready")
         dp_idx   = phase_order.index("deprivileged")
-        # DRM master is acquired before any other init does anything
-        # (it's the only privileged operation that must run while we
-        # still have root via execve, before smithay touches the fb).
+        # Preserve the DRM acquisition and renderer readiness order.
         assert dm_idx < init_idx, (
             f"drm_master_acquired must precede init, got: {phase_order}"
         )
@@ -263,10 +242,8 @@ pkgs.testers.runNixOSTest {
         assert wr_idx < gd_idx, (
             f"wayland_ready must precede greetd_ready, got: {phase_order}"
         )
-        # Privilege drop is strictly last among the init phases: all
-        # privileged operations (socket binds under /run/halmasuit,
-        # greeter fork-and-drop while still root) must complete
-        # before halmasuit setresuids itself.
+        # The deprivileged readiness marker follows listener setup.
+        # Check actual process credentials independently in suite 2.5.
         assert gd_idx < dp_idx, (
             f"deprivileged must follow greetd_ready, got: {phase_order}"
         )
@@ -275,6 +252,16 @@ pkgs.testers.runNixOSTest {
     # Suite 2: Sockets on disk with correct permissions
     # ──────────────────────────────────────────────────────────────────
     with subtest("sockets on disk"):
+        machine.succeed("systemctl is-active halmasuit-greeter.socket")
+        machine.succeed("test -S /run/halmasuit-greeter.sock")
+        lease_socket = machine.succeed(
+            "stat -c '%u %a' /run/halmasuit-greeter.sock"
+        ).strip()
+        assert lease_socket == "998 600", f"greeter socket uid/mode: {lease_socket}"
+        assert machine.succeed(
+            "systemctl show -P Accept halmasuit-greeter.socket"
+        ).strip() == "yes"
+
         rc, out = machine.execute("test -S /run/halmasuit/wayland-0")
         if rc != 0:
             listing = machine.execute("ls -la /run/halmasuit/ 2>&1")[1]
@@ -321,102 +308,19 @@ pkgs.testers.runNixOSTest {
     # Suite 2.5: Process identity after privilege drop
     # ──────────────────────────────────────────────────────────────────
     with subtest("process runs as compositor uid after deprivilege"):
-        # /proc/<pid>/status's Uid: line shows real/effective/saved/fs
-        # uids — all four MUST be 998 after halmasuit's setresuid. A
-        # mismatch means the drop didn't take or partially took.
-        pid = machine.succeed("systemctl show -p MainPID --value halmasuit.service").strip()
-        assert pid.isdigit() and int(pid) > 0, f"halmasuit MainPID must be positive int, got {pid!r}"
-        status_uid = machine.succeed(
-            f"awk '/^Uid:/ {{print $2,$3,$4,$5}}' /proc/{pid}/status"
-        ).strip()
-        assert status_uid == "998 998 998 998", (
-            f"halmasuit must run as uid 998 (services.halmasuit.compositorUid) "
-            f"on all four uid components after the drop; got {status_uid!r}"
-        )
-        # gid pinning: setresgid(egid, egid, input) — real, effective
-        # and fs gid are the unit's egid; the saved set-gid is the
-        # `input` group's gid (HALMASUIT_INPUT_GID), reachable only
-        # through a per-open setfsgid and never inherited by exec'd
-        # children. We don't pin the egid's absolute value here because
-        # that's controlled by greeterGroup (already exercised in suite
-        # 2's `stat -c '%G'`). No supplementary group is held.
+        pid = machine.succeed("systemctl show -P MainPID halmasuit.service").strip()
+        assert int(pid) == started["pid"], f"renderer PID changed: {started} -> {pid}"
+        compositor_gid = machine.succeed("id -g halmasuit-compositor").strip()
         input_gid = machine.succeed("getent group input | cut -d: -f3").strip()
-        assert input_gid.isdigit(), f"input group gid must be digit, got {input_gid!r}"
-        status_gid = machine.succeed(
-            f"awk '/^Gid:/ {{print $2,$3,$4,$5}}' /proc/{pid}/status"
-        ).strip()
-        gids = status_gid.split()
-        assert len(gids) == 4 and gids[0] == gids[1] == gids[3], (
-            f"halmasuit's real, effective and fs gid must match after "
-            f"setresgid, got {status_gid!r}"
-        )
-        assert gids[2] == input_gid, (
-            f"halmasuit's saved gid must be the input group's gid "
-            f"{input_gid} after setresgid, got {status_gid!r}; a saved gid "
-            f"of 0 means the drop kept PID1's root group"
-        )
-        status_groups = machine.succeed(
-            f"awk '/^Groups:/' /proc/{pid}/status"
-        ).split()[1:]
-        assert not status_groups, (
-            f"halmasuit must hold no supplementary groups after the drop, "
-            f"got {status_groups!r}"
+        assert input_gid.isdigit(), f"missing input group: {input_gid!r}"
+        assert compositor_gid == "998" and compositor_gid != input_gid, (
+            f"invalid compositor gid {compositor_gid!r}, input gid {input_gid!r}"
         )
 
-        # Capability sets — the load-bearing architectural state of
-        # `drop_privileges`. Bit positions per `<linux/capability.h>`:
-        #   CAP_KILL = 5 → 0x0000000000000020
-        # Post-drop halmasuit should hold exactly:
-        #   CapPrm/CapEff = {CAP_KILL}  = 0x20  (signal the greeter
-        #                                        child, which runs
-        #                                        under a different uid)
-        #   CapBnd        = ∅           = 0x00  (Epic R15: the
-        #                                        compositor execs NO
-        #                                        setuid helper — it
-        #                                        relays to the broker —
-        #                                        so the bounding set is
-        #                                        emptied entirely;
-        #                                        nothing it execs can
-        #                                        ever gain a capability)
-        #   CapInh/CapAmb = ∅           = 0x00
-        # CAP_KILL survives via the step-5 `capset`, NOT via bounding
-        # (bounding only constrains caps *gained later* via
-        # execve/capset). Locking these strings in catches any drift in
-        # drop_privileges (cap added/removed silently, ordering bug that
-        # loses caps, a regression that re-introduces an escalation
-        # surface in the bounding set, etc.).
-        caps_raw = machine.succeed(
-            f"awk '/^Cap(Bnd|Eff|Inh|Prm|Amb):/' /proc/{pid}/status"
-        ).strip()
-        caps = dict(
-            line.split(":\t") for line in caps_raw.splitlines()
-        )
-        assert caps.get("CapPrm") == "0000000000000020", (
-            f"halmasuit CapPrm must be exactly {{CAP_KILL}}, got {caps.get('CapPrm')!r} "
-            f"(full /proc/{pid}/status caps: {caps_raw})"
-        )
-        assert caps.get("CapEff") == "0000000000000020", (
-            f"halmasuit CapEff must be exactly {{CAP_KILL}}, got {caps.get('CapEff')!r}"
-        )
-        assert caps.get("CapBnd") == "0000000000000000", (
-            f"halmasuit CapBnd must be EMPTY — the compositor execs no "
-            f"setuid helper (Epic R15), so the bounding set retains no "
-            f"escalation surface; got {caps.get('CapBnd')!r}"
-        )
-        assert caps.get("CapInh") == "0000000000000000", (
-            f"halmasuit CapInh must be empty, got {caps.get('CapInh')!r}"
-        )
-        assert caps.get("CapAmb") == "0000000000000000", (
-            f"halmasuit CapAmb must be empty, got {caps.get('CapAmb')!r}"
-        )
-
-        # Every thread, not just the main one. Capabilities and the
-        # bounding set are per-thread (capabilities(7)); only setresuid
-        # reaches every thread. EGL driver threads and zbus's runtime
-        # thread start before the drop, so this is where a regression
-        # that lets a thread keep a full bounding set would show.
+        # Credentials are per thread. Include the leader and every worker
+        # in the same check, including saved IDs and filesystem IDs.
         task_raw = machine.succeed(
-            f"grep -H -E '^(Uid|Cap(Bnd|Eff|Inh|Prm|Amb)):' /proc/{pid}/task/*/status"
+            f"grep -H -E '^(Uid|Gid|Groups|Cap(Bnd|Eff|Inh|Prm|Amb)):' /proc/{pid}/task/*/status"
         )
         tasks = {}
         for line in task_raw.strip().splitlines():
@@ -427,84 +331,86 @@ pkgs.testers.runNixOSTest {
         assert len(tasks) >= 2, (
             f"expected halmasuit to have worker threads, got {sorted(tasks)}"
         )
+        assert f"/proc/{pid}/task/{pid}/status" in tasks
         for path, t in tasks.items():
             assert t.get("Uid", "").split() == ["998"] * 4, (
                 f"{path}: every uid component must be 998, got {t.get('Uid')!r}"
             )
-            for field in ("CapBnd", "CapInh", "CapAmb"):
+            assert t.get("Gid", "").split() == [compositor_gid] * 4, (
+                f"{path}: every gid must be {compositor_gid}, got {t.get('Gid')!r}"
+            )
+            assert t.get("Groups") == "", (
+                f"{path}: expected no supplementary groups, got {t.get('Groups')!r}"
+            )
+            for field in ("CapBnd", "CapInh", "CapAmb", "CapPrm", "CapEff"):
                 assert t.get(field) == "0000000000000000", (
                     f"{path}: {field} must be empty on every thread, got {t.get(field)!r}"
                 )
-            for field in ("CapPrm", "CapEff"):
-                assert int(t.get(field, "ffffffffffffffff"), 16) & ~0x20 == 0, (
-                    f"{path}: {field} must hold nothing beyond CAP_KILL, got {t.get(field)!r}"
-                )
 
     # ──────────────────────────────────────────────────────────────────
-    # Suite 2.7: Greeter child process exists and runs as greeter uid
+    # Suite 2.7: PID 1 owns the supervisor and the whole greeter tree.
     # ──────────────────────────────────────────────────────────────────
-    with subtest("greeter child process runs as greeter uid"):
-        # captured_events() already validated greeter_spawned in suite 1;
-        # here we drill into the actual process: confirm it's alive and
-        # its uid/euid match the configured greeterUid (999).
-        events = captured_events()
-        greeter = find(events, "greeter_spawned")
-        assert greeter is not None, "greeter_spawned missing (caught in suite 1)"
+    def greeter_instance(child):
+        # Wait for the script to validate its argv/env and start its helper.
+        machine.wait_until_succeeds(f"pgrep -P {child}", timeout=10)
+        helper = int(machine.succeed(f"pgrep -P {child}"))
+        machine.succeed(f"grep -zFxq '${greeterCommand}' /proc/{child}/cmdline")
+        supervisor = int(machine.succeed(f"awk '/^PPid:/ {{print $2}}' /proc/{child}/status"))
+        assert supervisor > 1
+        machine.succeed(f"test $(awk '/^PPid:/ {{print $2}}' /proc/{supervisor}/status) = 1")
+        exe = machine.succeed(f"readlink /proc/{supervisor}/exe").strip()
+        assert exe.endswith("/halmasuit-greeter-supervisor"), exe
+        for member in (supervisor, child):
+            uids = machine.succeed(f"grep '^Uid:' /proc/{member}/status").split()[1:]
+            assert uids == ["999"] * 4, f"greeter process {member} uids: {uids}"
+            machine.succeed(f"grep -Eq '^CapEff:[[:space:]]+0+$' /proc/{member}/status")
+
+        cgroup = machine.succeed(f"cut -d: -f3 /proc/{child}/cgroup").strip()
+        unit = cgroup.rsplit("/", 1)[-1]
+        assert unit.startswith("halmasuit-greeter@") and unit.endswith(".service"), unit
+        properties = machine.succeed(
+            "systemctl show -p MainPID -p ControlGroup -p KillMode -p StandardInput -p Environment "
+            + shlex.quote(unit)
+        )
+        service = dict(line.split("=", 1) for line in properties.splitlines())
+        assert service["MainPID"] == str(supervisor), service
+        assert service["ControlGroup"] == cgroup, service
+        assert service["KillMode"] == "control-group", service
+        assert service["StandardInput"] == "socket", service
+        env = service["Environment"].split()
+        assert "HALMASUIT_COMPOSITOR_UID=998" in env
+        assert "HALMASUIT_GREETER_COMMAND=${greeterCommand}" in env
+        assert machine.succeed(f"cut -d: -f3 /proc/{helper}/cgroup").strip() == cgroup
+        machine.succeed("test $(systemctl show -P NConnections halmasuit-greeter.socket) = 1")
+
+        # The greeter and its descendants must not inherit the lease.
+        lease = machine.succeed(f"readlink /proc/{supervisor}/fd/0").strip()
+        assert lease.startswith("socket:["), lease
+        descriptors = machine.succeed(f"readlink /proc/{child}/fd/* /proc/{helper}/fd/*")
+        assert lease not in descriptors.splitlines(), f"greeter inherited {lease}"
+        return (cgroup, supervisor, child, helper)
+
+    def wait_for_cleanup(instance):
+        cgroup, supervisor, child, helper = instance
+        machine.wait_until_succeeds(
+            f"test ! -d /proc/{supervisor} && test ! -d /proc/{child} && "
+            f"test ! -d /proc/{helper} && test ! -d {shlex.quote('/sys/fs/cgroup' + cgroup)}",
+            timeout=30,
+        )
+
+    with subtest("unprivileged greeter service before any PAM activation"):
         greeter_pid = greeter["pid"]
-        # /proc/<pid>/status exists → process exists. Process disappeared
-        # between event emission and now → the spawned greeter died,
-        # which is a real failure mode worth surfacing.
-        status = machine.succeed(
-            f"cat /proc/{greeter_pid}/status"
-        )
-        # Greeter must run as halmasuit-greeter (uid 999) on all four
-        # uid components — the same setresuid pin used elsewhere.
-        uid_line = next(
-            (l for l in status.splitlines() if l.startswith("Uid:")),
-            None,
-        )
-        assert uid_line is not None, f"no Uid: line in greeter status: {status}"
-        uid_parts = uid_line.split()[1:5]
-        assert uid_parts == ["999", "999", "999", "999"], (
-            f"greeter uid components must all be 999 (greeterUid), got {uid_parts}"
-        )
-        # Greeter's parent must be the halmasuit-session BROKER, not
-        # halmasuit. Epic #47 R1.3 (commit 7748475) moved greeter spawn
-        # from a halmasuit fork-exec to the privileged broker: halmasuit
-        # (uid 998) cannot setuid to the greeter uid, so the broker forks
-        # the greeter from its main loop and hands halmasuit a poll-only
-        # pidfd. The greeter is therefore the broker's child.
-        #
-        # Catches two real regressions: a parent of halmasuit's MainPID
-        # means a reversion to the old in-compositor fork-exec model; a
-        # parent of init (pid 1) means the greeter was orphaned.
-        #
-        # Timing: the broker idle-exits 30s after going idle (IDLE_EXIT
-        # in halmasuit-session/src/broker.rs), after which the greeter
-        # reparents. This subtest runs ~14s into boot — comfortably
-        # inside that window — so the broker is still alive and is the
-        # parent. If this ever flakes on a very slow runner, that 30s
-        # window is why.
-        ppid_line = next(
-            (l for l in status.splitlines() if l.startswith("PPid:")),
-            None,
-        )
-        assert ppid_line is not None, f"no PPid: line in greeter status: {status}"
-        ppid = ppid_line.split()[1]
-        broker_pid = machine.succeed(
-            "systemctl show -p MainPID --value halmasuit-session.service"
-        ).strip()
-        assert ppid == broker_pid, (
-            f"greeter's parent must be the halmasuit-session broker "
-            f"(pid {broker_pid}), got ppid {ppid!r}"
-        )
+        initial_instance = greeter_instance(greeter_pid)
+        machine.succeed("systemctl is-active halmasuit-session.socket")
+        machine.succeed("test $(systemctl show -P ActiveState halmasuit-session.service) = inactive")
+        machine.succeed("test $(systemctl show -P MainPID halmasuit-session.service) = 0")
 
     # ──────────────────────────────────────────────────────────────────
     # Suite 3: Wayland globals reachable via a real Wayland client
     # ──────────────────────────────────────────────────────────────────
     with subtest("wayland globals"):
         # Connect as halmasuit-greeter (uid 999): the Wayland socket is
-        # now SO_PEERCRED-gated to the greeter/session uids (R1), so a
+        # now SO_PEERCRED-gated to the greeter uid (R1), so a
         # root probe is correctly rejected (threat-model row 4). The
         # 0660 chmod admits the greeter group at the FS layer; R1 is
         # the identity layer on top. Absolute wayland-info path —
@@ -640,13 +546,10 @@ pkgs.testers.runNixOSTest {
             f"painting (A5 two-key violated — the flash): {fg_session}"
         )
 
-        # The greeter process must still be ALIVE (the no-flash
-        # guarantee for a never-shown session): its pid from the
-        # earlier greeter_spawned event is still in /proc.
-        spawned = find(events, "greeter_spawned")
-        assert spawned is not None, "greeter_spawned missing (caught in suite 1)"
-        greeter_pid = spawned["pid"]
-        machine.succeed(f"test -d /proc/{greeter_pid}")
+        assert find(events, "session_client_first_frame") is None
+        assert [e["pid"] for _, e in events if e["event"] == "greeter_spawned"] == [greeter_pid]
+        assert greeter_instance(greeter_pid) == initial_instance
+        machine.succeed(f"test $(systemctl show -P MainPID halmasuit.service) = {pid}")
 
     # ──────────────────────────────────────────────────────────────────
     # Suite 5: Clean shutdown
@@ -669,6 +572,36 @@ pkgs.testers.runNixOSTest {
         assert active_state == "inactive", (
             f"halmasuit.service must be inactive (clean stop), got {active_state!r}"
         )
+
+        wait_for_cleanup(initial_instance)
+
+    # Exercise crash recovery only after the uninterrupted boot-to-stop checks.
+    with subtest("renderer failure retires only its own greeter instance"):
+        def next_instance(count):
+            machine.wait_until_succeeds(
+                f"test $(journalctl -u halmasuit -o cat | grep -cF greeter_spawned) -ge {count}",
+                timeout=60,
+            )
+            spawns = [e["pid"] for _, e in captured_events() if e["event"] == "greeter_spawned"]
+            assert len(spawns) == count, spawns
+            return greeter_instance(spawns[-1])
+
+        machine.succeed("systemctl start halmasuit.service")
+        before_failure = next_instance(2)
+        machine.succeed("systemctl kill --kill-whom=main --signal=SIGKILL halmasuit.service")
+        wait_for_cleanup(before_failure)
+        recovered = next_instance(3)
+        assert recovered[0] != before_failure[0], (before_failure, recovered)
+
+    with subtest("greeter exits successfully with a live descendant"):
+        # The script exits 0 without touching its helper. The supervisor
+        # must notice the child exit while the renderer still holds its end.
+        renderer = machine.succeed("systemctl show -P MainPID halmasuit.service").strip()
+        machine.succeed(f"kill -USR1 {recovered[2]}")
+        wait_for_cleanup(recovered)
+        machine.succeed("systemctl is-active halmasuit.service")
+        machine.succeed(f"test $(systemctl show -P MainPID halmasuit.service) = {renderer}")
+        machine.succeed("systemctl stop halmasuit.service")
 
     # Envelope guard: every halmasuit::event line carries the right
     # tracing target. Catches accidental loss of the `target:` attr.

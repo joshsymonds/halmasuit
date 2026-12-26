@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use thiserror::Error;
 
-use crate::drm::{BdfParseError, PciBdf};
+use crate::seat_drm::{self, BdfParseError, PciBdf};
 
 /// Where the configured render node comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,7 +28,7 @@ pub enum RenderNodeSpec {
 /// Errors from [`RenderNodeSpec::from_env_value`].
 ///
 /// The raw input string is deliberately NOT included in the messages, for
-/// the same reason as `drm::DrmDeviceSpecParseError`.
+/// the same reason as `seat_drm::DrmDeviceSpecParseError`.
 #[derive(Debug, Error)]
 pub enum RenderNodeSpecParseError {
     /// The value is neither a `/dev/dri/renderD<N>` path nor a `pci:` value.
@@ -62,7 +62,7 @@ impl RenderNodeSpec {
 }
 
 /// Reject anything that isn't structurally `/dev/dri/renderD<N>`.
-fn is_render_node_path(s: &str) -> bool {
+pub(crate) fn is_render_node_path(s: &str) -> bool {
     let Some(rest) = s.strip_prefix("/dev/dri/renderD") else {
         return false;
     };
@@ -77,7 +77,7 @@ fn is_render_node_path(s: &str) -> bool {
 /// Returns [`io::ErrorKind::NotFound`] if no node satisfies `spec` before the
 /// deadline; propagates any other I/O error immediately.
 pub fn resolve(spec: &RenderNodeSpec, deadline: Duration) -> io::Result<PathBuf> {
-    resolve_in(spec, Path::new(crate::drm::SYS_CLASS_DRM), deadline)
+    resolve_in(spec, Path::new(seat_drm::SYS_CLASS_DRM), deadline)
 }
 
 /// [`resolve`] with the sysfs class directory injected, so tests can point
@@ -87,9 +87,9 @@ fn resolve_in(
     sys_class_drm: &Path,
     deadline: Duration,
 ) -> io::Result<PathBuf> {
-    crate::drm::poll_until_present("render node", deadline, || match spec {
-        RenderNodeSpec::Path(p) => crate::drm::probe_device_path(p),
-        RenderNodeSpec::Pci(bdf) => crate::drm::find_dri_node_by_bdf(sys_class_drm, "renderD", bdf),
+    seat_drm::poll_until_present("render node", deadline, || match spec {
+        RenderNodeSpec::Path(p) => seat_drm::probe_device_path(p),
+        RenderNodeSpec::Pci(bdf) => seat_drm::find_dri_node_by_bdf(sys_class_drm, "renderD", bdf),
     })
 }
 

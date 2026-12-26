@@ -58,7 +58,6 @@ let
 
   sessionCmd = pkgs.writeShellScript "halmasuit-shutdown-image-session" ''
     export XDG_RUNTIME_DIR=/run/halmasuit-niri
-    export WAYLAND_DISPLAY=/run/halmasuit/wayland-0
     export LIBGL_ALWAYS_SOFTWARE=1
     export GALLIUM_DRIVER=llvmpipe
     export MESA_LOADER_DRIVER_OVERRIDE=llvmpipe

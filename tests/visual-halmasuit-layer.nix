@@ -113,9 +113,7 @@ pkgs.testers.runNixOSTest {
         "journalctl -u halmasuit | grep -qF 'scanout_active'",
         timeout=30,
     )
-    # The test client is the broker-spawned greeter (Epic #47 R1.3), so
-    # its stdout lands in the halmasuit-session journal, not halmasuit's.
-    # Match the whole boot to find the client's marker regardless of unit.
+    # Find the client markers in the socket-activated greeter journal.
     machine.wait_until_succeeds(
         "journalctl -b | grep -qF 'layer-shell-test-client: painted'",
         timeout=30,
@@ -133,13 +131,8 @@ pkgs.testers.runNixOSTest {
         f"Snapshot method missing from Introspect interface:\n{introspect}"
     )
 
-    # The test client is the greeter the broker forked. The broker
-    # idle-exits while it runs; the greeter must outlive it and stay
-    # on screen.
-    machine.wait_until_succeeds(
-        "journalctl -u halmasuit-session -o cat | grep -qF 'idle window elapsed'",
-        timeout=90,
-    )
+    # Painting alone must leave the root broker dormant.
+    machine.fail("systemctl is-active --quiet halmasuit-session.service")
     machine.succeed("pgrep -u halmasuit-greeter -x halmasuit-layer")
 
     visual.assert_matches_golden(machine, "halmasuit-layer-green")

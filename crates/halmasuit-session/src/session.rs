@@ -73,12 +73,17 @@ fn validate_start(id: &ResolvedIdentity, cmd: &[String]) -> Result<(), SessionEr
     Ok(())
 }
 
-/// Match the compositor's `session_env::entries` and the socket bound
-/// by the NixOS service. The leader's broader allowlist applies only
-/// to the environment read back from PAM.
+/// Match the renderer's `session_env::entries`. The broker checks the
+/// display pathname syntax only. The renderer authorizes the peer UID
+/// and login on accept. The leader's broader allowlist applies only to
+/// the environment read back from PAM.
 fn registration_entry(key: &str, value: &str) -> bool {
     match key {
-        "WAYLAND_DISPLAY" => value == "/run/halmasuit/wayland-0",
+        "WAYLAND_DISPLAY" => value
+            .strip_prefix("/run/halmasuit/session-")
+            .is_some_and(|id| {
+                id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            }),
         "XDG_SESSION_TYPE" => value == "wayland",
         "XDG_SESSION_CLASS" => value == "user",
         "XDG_SEAT" => value == "seat0",
@@ -248,7 +253,10 @@ mod tests {
     #[test]
     fn registration_accepts_compositor_entries() {
         for (key, value) in [
-            ("WAYLAND_DISPLAY", "/run/halmasuit/wayland-0"),
+            (
+                "WAYLAND_DISPLAY",
+                "/run/halmasuit/session-0123456789abcdef0123456789abcdef",
+            ),
             ("XDG_SESSION_TYPE", "wayland"),
             ("XDG_SESSION_CLASS", "user"),
             ("XDG_SEAT", "seat0"),
@@ -260,9 +268,33 @@ mod tests {
     }
 
     #[test]
+    fn registration_requires_exact_session_display_path() {
+        let id = "0123456789abcdef0123456789abcdef";
+        let path = format!("/run/halmasuit/session-{id}");
+        for invalid in [
+            format!("session-{id}"),
+            format!("/run/user/1000/session-{id}"),
+            format!("/run/halmasuit/./session-{id}"),
+            path[..path.len() - 1].to_owned(),
+            format!("{path}0"),
+            path.replace('a', "A"),
+            path.replace('f', "g"),
+            path.replace('0', "/"),
+            format!("{path}\n"),
+            format!("{path}\0"),
+        ] {
+            assert!(
+                !registration_entry("WAYLAND_DISPLAY", &invalid),
+                "{invalid:?}"
+            );
+        }
+    }
+
+    #[test]
     fn registration_excludes_other_values_and_leader_environment() {
         for (key, value) in [
             ("WAYLAND_DISPLAY", "wayland-0"),
+            ("WAYLAND_DISPLAY", "/run/halmasuit/wayland-0"),
             ("WAYLAND_DISPLAY", "/run/halmasuit/wayland-1"),
             ("XDG_SESSION_TYPE", "x11"),
             ("XDG_SESSION_CLASS", "greeter"),

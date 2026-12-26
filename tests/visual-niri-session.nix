@@ -8,14 +8,13 @@
 #   halmasuit (wallpaper from frame 0) + a layer-shell greeter stand-in
 #   → halmasuit-vm-client drives a REAL greetd full-auth → compositor
 #   relays to the privileged halmasuit-session broker (real pam_unix)
-#   → halmasuit kills the greeter and the broker forks-then-drops the
+#   → the broker forks and drops privileges before launching the
 #   session as the authenticated user → that session is `niri`,
 #   nested as a Wayland client of halmasuit (WAYLAND_DISPLAY set ⇒
 #   niri's winit backend, not TTY/DRM).
 #
-# `$HOME`/`$XDG_RUNTIME_DIR` come from the broker's pam_open_session
-# (pam_systemd) — NO ProtectHome=false / synthetic-HOME / namespace
-# carve-out (that would unwind the §0 broker thesis this proves).
+# The broker supplies HOME and the per-login WAYLAND_DISPLAY through
+# PAM. The fixture gives niri a writable runtime directory for its clients.
 #
 # Asserts: real auth → niri running (`pgrep -x niri`) as the
 # fullscreen foreground xdg_toplevel; halmasuit PID continuous across
@@ -72,24 +71,10 @@ let
     }
   '';
 
-  # The command the broker's session-leader child execs as the
-  # authenticated user. Wayland env points niri at halmasuit's socket
-  # (nested winit backend). XDG_RUNTIME_DIR/WAYLAND_DISPLAY mirror the
-  # F2 stand-in; the rest of the env (HOME etc.) is the broker's
-  # pam_open_session environment — no carve-out.
   sessionCmd = pkgs.writeShellScript "halmasuit-niri-session" ''
-    # niri is a COMPOSITOR: it binds its OWN wayland-N listening
-    # socket in $XDG_RUNTIME_DIR for its children. That dir must be
-    # niri-writable — NOT halmasuit's /run/halmasuit (owned by the
-    # compositor uid; niri runs as the authed user → bind EPERM).
-    # niri gets its own runtime dir (tmpfiles, alice-owned); it reaches
-    # halmasuit UPSTREAM via an absolute-path WAYLAND_DISPLAY (libwayland
-    # treats a '/'-containing value as an absolute socket path), so the
-    # two sockets never collide. In production this is the broker's
-    # pam_open_session/pam_systemd /run/user/$UID; provisioned
-    # deterministically here so the gate doesn't depend on pam_systemd.
+    # The inherited WAYLAND_DISPLAY is absolute, independent of where
+    # niri binds its own wayland-N socket.
     export XDG_RUNTIME_DIR=/run/halmasuit-niri
-    export WAYLAND_DISPLAY=/run/halmasuit/wayland-0
     # Strategy A (headless real-niri render): force Mesa software
     # rasterization. The headless virtio-gpu-pci VM has no working
     # GL/EGL device (vdrm/radv/zink/dri2 all fail); llvmpipe makes
@@ -143,18 +128,13 @@ pkgs.testers.runNixOSTest {
         ''}";
       };
 
-      # The authenticated session user (real pam_unix). Own gid-1001
-      # group so the broker's ≥1000 UID/GID floor (Epic R8/R11) passes;
-      # halmasuit-greeter membership lets niri reach halmasuit's 0660
-      # wayland socket, as in a production config (the production
-      # niri-session path is halmasuit-session-handover). uid/gid 1001:
-      # test-user.nix takes 1000.
+      # Alice needs a primary GID above the broker's floor.
+      # test-user.nix already takes UID 1000.
       users.users.alice = {
         isNormalUser = true;
         uid          = 1001;
         group        = "alice";
         password     = "testpassword";
-        extraGroups  = [ "halmasuit-greeter" ];
       };
       users.groups.alice.gid = 1001;
 

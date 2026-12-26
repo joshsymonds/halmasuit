@@ -267,6 +267,9 @@ def boot_number():
 
 remote = sys.argv[-1]
 words = shlex.split(remote)
+if words[:4] == ["sudo", "-n", "sh", "-ec"] and "halmasuit.service" in words[4]:
+    print("renderer PID 42")
+    sys.exit(0)
 if words == ["sudo", "-n", "-H", "-u", "labuser", "sh", "-c", 'cd "$HOME" && test -w .']:
     sys.exit(0 if CONFIG["login"].get("home_writable", True) else 1)
 if remote == "sudo -n chpasswd":
@@ -1291,6 +1294,9 @@ class RunnerTest(unittest.TestCase):
         self.assertIn("session_opened", second)
         self.assertNotIn(lab_ec2.PAM_MARKER, second)
         log = self.run_log("ec2-login")
+        self.assertIn("seat at greeter: rc 0", log)
+        self.assertIn("seat after swap: rc 0", log)
+        self.assertEqual(log.count("renderer PID 42"), 2)
         self.assertIn("R1 matched: pam_unix(halmasuit:auth): authentication failure", log)
         self.assertIn(f"R1 greeter pid {GREETER_PID}: alive", log)
         self.assertIn("reboot after R1: boot boot-1 ended, boot boot-2 is up", log)

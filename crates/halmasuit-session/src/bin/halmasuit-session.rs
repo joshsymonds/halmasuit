@@ -4,7 +4,7 @@
 //! and passes it as `LISTEN_FDS` fd 3; this process never binds
 //! anything itself. It runs `halmasuit_session::run_broker` — the
 //! Amendment-A2 single calloop event loop multiplexing the listener,
-//! the in-flight worker, the greeter channel and signals over one
+//! the in-flight worker, the relay channel and signals over one
 //! global `AuthSlot` (Epic R5 single slot; a new `CreateSession`
 //! evicts only an auth attempt). The broker pins the PAM service
 //! from `HALMASUIT_PAM_SERVICE`. An idle-exit timer ends the process
@@ -90,7 +90,7 @@ fn main() -> std::process::ExitCode {
             return std::process::ExitCode::FAILURE;
         }
     };
-    let guid = match relay_peer_uid(|k| std::env::var(k).ok()) {
+    let relay_uid = match relay_peer_uid(|k| std::env::var(k).ok()) {
         Ok(u) => u,
         Err(e) => {
             eprintln!("halmasuit-session: {e}");
@@ -99,11 +99,11 @@ fn main() -> std::process::ExitCode {
     };
 
     // Amendment A2: ONE calloop event loop multiplexing the listener,
-    // the in-flight worker, the greeter, and an idle-exit timer (so
+    // the in-flight worker, the relay, and an idle-exit timer (so
     // evict-old is reachable and "no standing root when idle" holds).
     // NOT a serial accept loop (FORBIDDEN). Returns on SIGTERM/SIGINT
     // or idle-exit; the process then exits 0 and the unit deactivates.
-    match run_broker(lfd, guid) {
+    match run_broker(lfd, relay_uid) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("halmasuit-session: event loop failed: {e}");

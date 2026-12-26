@@ -5,15 +5,9 @@
 # (wayland-0) under /run/halmasuit/. Greeters authorize via SO_PEERCRED:
 # only the configured `greeterUid` may speak the greetd protocol.
 #
-# The unit starts as root (User= unset on purpose). halmasuit binds
-# its sockets while still privileged, then in-process `setresuid`s to
-# the configured `compositorUid`. From that point on every halmasuit
-# code path runs unprivileged. The compositor holds NO PAM handle and
-# execs NO setuid helper: it relays the greetd auth conversation over
-# a SOCK_SEQPACKET channel to the privileged, host-ns,
-# socket-activated `halmasuit-session` broker (Epic #1 R2/R3), which
-# owns the one pam_handle_t and forks-then-drops the session leader in
-# a non-setuid child. There is no setuid binary on the closure.
+# Bootstrap opens the seat and execs the renderer without privilege.
+# The renderer binds its sockets and relays authentication to the sole
+# PAM consumer, the socket-activated halmasuit-session broker.
 
 { config, lib, options, pkgs, utils, ... }:
 
@@ -229,6 +223,14 @@ let
     fi
     exec "$@"
   '';
+  bootstrap = "${cfg.package}/bin/halmasuit-bootstrap";
+  # Hosts that seed the greeter cache must finish before the first
+  # greeter, even when the PAM broker has never been started.
+  greeterSetup = lib.optional (config.systemd.services ? halmasuit-greeter-setup)
+    "halmasuit-greeter-setup.service";
+  greeterGid = toString config.users.groups.${cfg.greeterGroup}.gid;
+  seatSockets = [ "halmasuit-session.socket" "halmasuit-input.socket" ]
+    ++ lib.optional (cfg.greeterCommand != null) "halmasuit-greeter.socket";
   withKernelLog = lib.optionalString cfg.diagnostic.kernelLog "${kernelLogLauncher} ";
 
   # `systemd-udev-settle.service` is documented upstream as "not
@@ -438,11 +440,9 @@ in
       type        = lib.types.str;
       default     = "halmasuit-greeter";
       description = ''
-        Primary group for the greeter + compositor system users, and
-        the `Group=` on halmasuit's systemd unit. Files bound by
-        halmasuit (greetd.sock, wayland-0) inherit this group, so a
-        greeter whose primary or supplementary group matches can
-        connect through the 0660 socket mode without further wiring.
+        Primary group for the greeter. The renderer owns the setgid
+        runtime directory, so its stable Wayland and greetd sockets
+        inherit this group and mode 0660 admits the greeter.
 
         Defaults to `halmasuit-greeter`, created automatically with
         gid = `greeterUid`.
@@ -453,14 +453,9 @@ in
       type        = lib.types.ints.unsigned;
       default     = 998;
       description = ''
-        UID halmasuit `setresuid`s to in-process after binding its
-        sockets. Defaults to 998 with a matching `halmasuit-compositor`
-        system user created automatically by this module.
-
-        UID 0 is rejected by the assertion below: the whole point of
-        the privilege drop is to NOT run as root. Override to point at
-        an existing system user with a different uid; also override
-        `compositorUser` so names match.
+        Numeric UID and dedicated GID used by the bootstrap before
+        starting the renderer. The same numbers apply in the initrd
+        and on the host, independently of name service availability.
       '';
     };
 
@@ -468,10 +463,8 @@ in
       type        = lib.types.str;
       default     = "halmasuit-compositor";
       description = ''
-        Name of the compositor system user. Created automatically by
-        this module with uid = `compositorUid` and primary group =
-        `greeterGroup`. Override if you have an existing system user
-        with the post-drop identity halmasuit should adopt.
+        System account for the renderer. The module creates a matching
+        primary group with GID equal to `compositorUid`.
       '';
     };
 
@@ -480,21 +473,18 @@ in
       default     = null;
       example     = lib.literalExpression ''"''${pkgs.dankgreeter}/bin/dankgreeter"'';
       description = ''
-        Absolute path to the greeter binary halmasuit fork+execs as a
-        child of itself at startup. The child runs as the greeter
-        system user (uid = `greeterUid`) and inherits a minimal env
-        including `XDG_RUNTIME_DIR=/run/halmasuit`,
-        `WAYLAND_DISPLAY=wayland-0`, and
-        `GREETD_SOCK=/run/halmasuit/greetd.sock` so the greeter can
-        connect to halmasuit's Wayland and greetd sockets as a normal
-        client.
+        Absolute path to a greeter executable. The supervisor runs it
+        without arguments. Use a `pkgs.writeShellScript` wrapper for
+        arguments. Set to `null` to run without a greeter.
 
-        Set to `null` to run halmasuit without spawning a greeter —
-        useful for dev / VM tests; production deployments always set
-        this to the greeter binary's path.
-
-        No support for argv: the value is a single path. If you need
-        arguments, wrap in a `pkgs.writeShellScript`.
+        Each compositor connection to `/run/halmasuit-greeter.sock`
+        starts a separate `halmasuit-greeter@.service` instance. The
+        supervisor and greeter run as `greeterUser`. The greeter gets
+        `XDG_RUNTIME_DIR=/run/halmasuit`,
+        `WAYLAND_DISPLAY=/run/halmasuit/wayland-0` and
+        `GREETD_SOCK=/run/halmasuit/greetd.sock`. The instance ends
+        when the greeter exits or the compositor closes the connection
+        at the visible session swap or on exit.
       '';
     };
 
@@ -1047,17 +1037,9 @@ in
     # `hardware.graphics.enable` is NixOS's canonical setup for both.
     hardware.graphics.enable = true;
 
-    # Epic #47 R2.3: seatd is NOT enabled. halmasuit is a system
-    # compositor that owns DRM master + input device fds for its
-    # entire process lifetime; it opens the DRM device resolved by
-    # `services.halmasuit.drmDevice` (Auto-discover by default, or
-    # an explicit path / PCI BDF override) and /dev/input/event*
-    # directly via setup_drm_direct + setup_libinput_direct while
-    # still root, then privilege-drops.
-    # No libseat / no seatd anywhere in the runtime closure —
-    # collapsing the standing-root-daemon survival surface that
-    # would otherwise have to be carried across the rootfs→
-    # shutdownRamfs pivot.
+    # Seat setup happens before renderer exec. Bootstrap opens DRM and
+    # initial input devices directly. Hotplug goes through the input
+    # socket, so no seatd daemon needs to survive shutdown.
 
     # No setuid wrapper: the compositor execs no privilege-drop helper.
     # Session launch is the privileged halmasuit-session broker
@@ -1084,8 +1066,7 @@ in
         "sysinit.target"
         "basic.target"
         "local-fs.target"
-        "halmasuit-session.socket"
-      ] ++ drmDeviceUnitDeps;
+      ] ++ seatSockets ++ drmDeviceUnitDeps;
       # `Wants` rather than `Requires`: required at boot for halmasuit
       # to function (some sysinit paths are mandatory), but `Requires`
       # causes systemd to cascade-stop halmasuit when sysinit.target
@@ -1105,7 +1086,7 @@ in
       # node before halmasuit's `open()`. `after =` alone wouldn't
       # pull udev-settle into the boot sequence — that gap caused
       # the gnomon failure where halmasuit raced nvidia_drm.
-      wants       = [ "sysinit.target" ] ++ drmDeviceUnitDeps;
+      wants       = [ "sysinit.target" ] ++ seatSockets ++ drmDeviceUnitDeps;
       before      = [ "shutdown.target" ];
 
       unitConfig = {
@@ -1136,7 +1117,7 @@ in
         Type           = "simple";
         NoNewPrivileges = true;
         LimitCORE = 0;
-        ExecStart      = withKernelLog + lib.getExe cfg.package;
+        ExecStart      = withKernelLog + bootstrap;
         # `on-failure` rather than `always`: a clean Shutdown event
         # followed by exit 0 is a deliberate poweroff path, not a crash
         # to recover from.
@@ -1198,35 +1179,9 @@ in
         OpenFile = lib.mkIf cfg.diagnostic.kernelLog "/dev/kmsg:kernel-log:read-only,graceful";
         StandardOutput = "file:/dev/kmsg";
         StandardError  = "journal";
-        # RuntimeDirectory creates /run/halmasuit/ with the unit's UID.
-        # Unit starts as root, so /run/halmasuit is owned root:<Group=>;
-        # halmasuit binds its sockets here BEFORE the in-process
-        # `setresuid`, so after the drop the compositor user still has
-        # accept() on the sockets even though it can't create new
-        # files under this dir.
-        RuntimeDirectory     = "halmasuit";
-        RuntimeDirectoryMode = "0755";
-        # No `SupplementaryGroups`: the compositor runs NO PAM and has
-        # no business reading /etc/shadow. `drop_privileges` clears
-        # the supplementary groups in-process, so none are inherited
-        # from the unit; the `input` gid travels as the saved set-gid
-        # (see `HALMASUIT_INPUT_GID` below). PAM (and its
-        # `shadow`-group getspnam fast-path) lives in the privileged
-        # halmasuit-session broker unit only (Epic #1 R2/R14; least
-        # authority).
-        #
-        # Hardening posture. The primary defense is the privilege
-        # split: the compositor deprivileges to compositorUid, holds no
-        # PAM handle, and execs no setuid helper (all PAM/privileged
-        # work is the separate host-ns broker unit). The directives
-        # below are defense-in-depth. NNP-implying directives
-        # (MemoryDenyWriteExecute, RestrictNamespaces, SystemCallFilter,
-        # LockPersonality, RestrictSUIDSGID, …) are deliberately left
-        # OFF here: with the setuid helper gone NNP is no longer
-        # forbidden for correctness, but the compositor's DRM / libseat
-        # / dlopen'd Mesa surface under seccomp+NNP is unaudited —
-        # enabling them is a dedicated hardening pass, not part of the
-        # privilege-separation epic. Tracked as a follow-up.
+        # tmpfiles creates the renderer-owned setgid socket directory.
+        ReadWritePaths = [ "/run/halmasuit" ]
+          ++ lib.optional (cfg.diagnostic.recordFrames != null) cfg.diagnostic.recordFrames;
         ProtectSystem          = "strict";
         ProtectHome            = true;
         PrivateTmp             = true;
@@ -1237,19 +1192,6 @@ in
         # apply unconditionally. Blocks dmesg access from the
         # compositor process.
         ProtectKernelLogs      = true;
-        # Process egid → inherited by Unix sockets bound under
-        # RuntimeDirectory. Members of this group can connect through
-        # halmasuit's 0660 sockets without further wiring. The default
-        # `halmasuit-greeter` group is auto-created by this module
-        # (see the shared `cfg.enable || cfg.fromInitrd.enable` block
-        # below); overriding `greeterGroup` is honored here too.
-        Group = cfg.greeterGroup;
-      } // lib.optionalAttrs (cfg.diagnostic.recordFrames != null) {
-        # Frame recording (`diagnostic.recordFrames`): writable under
-        # ProtectSystem=strict. The directory must exist when the unit's
-        # mount namespace is set up; the tmpfiles rule below creates it
-        # before sysinit.target, which this unit is ordered after.
-        ReadWritePaths = [ cfg.diagnostic.recordFrames ];
       };
 
       environment = {
@@ -1263,15 +1205,9 @@ in
         # PAM service file lookup key — must match
         # /etc/pam.d/<HALMASUIT_PAM_SERVICE>.
         HALMASUIT_PAM_SERVICE = cfg.pamService;
-        # Privilege-drop target. halmasuit reads this after binding
-        # sockets and `setresuid`s to it in-process.
         HALMASUIT_COMPOSITOR_UID = toString cfg.compositorUid;
-        # The `input` group. drop_privileges keeps it as the saved
-        # set-gid (not a supplementary group, so exec'd children do not
-        # inherit it), and the libinput opener sets it as the fsgid for
-        # each /dev/input/event* open (keyd's virtual keyboard among
-        # them).
-        HALMASUIT_INPUT_GID = toString config.users.groups.input.gid;
+        HALMASUIT_COMPOSITOR_GID = toString cfg.compositorUid;
+        HALMASUIT_WAYLAND_GROUP_GID = greeterGid;
         # No HALMASUIT_SPAWN_BIN: the compositor execs no helper. Its
         # broker socket defaults to /run/halmasuit-session.sock — the
         # ListenSequentialPacket the broker unit binds below — so no
@@ -1326,8 +1262,8 @@ in
           lib.makeSearchPath "share/egl/egl_external_platform.d"
             cfg.rendering.extraInitrdStorePaths;
       } // lib.optionalAttrs (cfg.greeterCommand != null) {
-        # Greeter binary halmasuit fork+execs at startup as the
-        # greeter user. See `services.halmasuit.greeterCommand`.
+        # Presence tells the renderer to request a greeter. Only the
+        # socket-activated supervisor executes the configured command.
         HALMASUIT_GREETER_COMMAND = cfg.greeterCommand;
       } // lib.optionalAttrs (cfg.rendering.primaryOutput != null) {
         # Pin a specific connector as the primary in the
@@ -1381,7 +1317,7 @@ in
    # Epic #1 R6 / Amendment A2: the socket-activated privileged broker.
    # A SEPARATE unit from the compositor (above) — it is the host-ns
    # root PAM-lifecycle owner. PID 1 owns the listening socket and
-   # activates the service on the first greeter connection; the broker
+   # activates the service when authentication begins. The broker
    # is a single calloop event loop that evicts an in-flight worker on
    # a reconnect (R5) and `exit(0)`s when no auth/session has been in
    # flight for its idle window, so the unit deactivates and there is
@@ -1402,10 +1338,7 @@ in
    # redeclare any individual field (description, shell, home, …)
    # without colliding with the module's defaults at the same priority.
    #
-   # The compositor user gets the greeter group as its primary group
-   # so the post-drop process retains the gid the wayland-0 and
-   # greetd.sock files are bound with — without it, halmasuit can't
-   # accept() on the sockets it bound while still root.
+   # A setgid socket directory supplies the group for greeter access.
    (lib.mkIf (cfg.enable || cfg.fromInitrd.enable) {
      assertions = [
        {
@@ -1462,7 +1395,7 @@ in
      users.users.${cfg.compositorUser} = {
        isSystemUser = lib.mkDefault true;
        uid          = lib.mkDefault cfg.compositorUid;
-       group        = lib.mkDefault cfg.greeterGroup;
+       group        = lib.mkDefault cfg.compositorUser;
        description  = lib.mkDefault "halmasuit compositor process identity";
      };
      users.users.${cfg.greeterUser} = {
@@ -1472,6 +1405,112 @@ in
        description  = lib.mkDefault "halmasuit greeter peer (SO_PEERCRED-authorized greetd client)";
      };
      users.groups.${cfg.greeterGroup}.gid = lib.mkDefault cfg.greeterUid;
+     users.groups.${cfg.compositorUser}.gid = lib.mkDefault cfg.compositorUid;
+
+     # Files inherit the greeter group without adding it to the renderer.
+     systemd.tmpfiles.rules = [
+       "d /run/halmasuit 2755 ${toString cfg.compositorUid} ${greeterGid} -"
+     ];
+
+     systemd.sockets.halmasuit-input = {
+       wantedBy = [ "sockets.target" ];
+       socketConfig = {
+         ListenSequentialPacket = "/run/halmasuit-input.sock";
+         SocketUser = toString cfg.compositorUid;
+         SocketMode = "0600";
+         Accept = true;
+       };
+     };
+
+     systemd.services."halmasuit-input@" = {
+       description = "Open a seat input device for halmasuit";
+       unitConfig.CollectMode = "inactive-or-failed";
+       environment.HALMASUIT_COMPOSITOR_UID = toString cfg.compositorUid;
+       serviceConfig = {
+         ExecStart = "${cfg.package}/bin/halmasuit-input";
+         StandardInput = "socket";
+         DynamicUser = true;
+         SupplementaryGroups = [ "input" ];
+         NoNewPrivileges = true;
+         CapabilityBoundingSet = "";
+         LimitCORE = 0;
+         RestrictAddressFamilies = [ "AF_UNIX" ];
+       };
+     };
+
+     systemd.services.halmasuit-seat-ready = lib.mkIf cfg.fromInitrd.enable {
+       description = "Announce rootfs seat services to the initrd renderer";
+       wantedBy = [ "multi-user.target" ];
+       after = seatSockets ++ [ "dbus.socket" ];
+       requires = seatSockets ++ [ "dbus.socket" ];
+       serviceConfig = {
+         Type = "oneshot";
+         ExecStart = "${pkgs.coreutils}/bin/touch /run/halmasuit-seat-ready";
+         RemainAfterExit = true;
+       };
+     };
+   })
+
+   # Both renderer startup paths reach this rootfs socket through /run.
+   # The connection leases one greeter, independently of PAM activity.
+   (lib.mkIf ((cfg.enable || cfg.fromInitrd.enable) && cfg.greeterCommand != null) {
+     systemd.sockets.halmasuit-greeter = {
+       description = "halmasuit greeter lifetime socket";
+       wantedBy = [ "sockets.target" ];
+       socketConfig = {
+         ListenStream = "/run/halmasuit-greeter.sock";
+         SocketUser = toString cfg.compositorUid;
+         SocketMode = "0600";
+         Accept = true;
+         # A rapid logout can reconnect while PID 1 is still cleaning
+         # up the previous instance. Allow one draining cgroup.
+         MaxConnections = 2;
+       };
+     };
+
+     systemd.services."halmasuit-greeter@" = {
+       description = "halmasuit greeter for connection %i";
+       wants = greeterSetup;
+       after = greeterSetup;
+       unitConfig.CollectMode = "inactive-or-failed";
+       serviceConfig = {
+         ExecStart = "${cfg.package}/bin/halmasuit-greeter-supervisor";
+         User = cfg.greeterUser;
+         Group = cfg.greeterGroup;
+         NoNewPrivileges = true;
+         CapabilityBoundingSet = "";
+         # Only fd 0 carries the full-duplex lease and diagnostic PID.
+         StandardInput = "socket";
+         StandardOutput = "null";
+         StandardError = "journal";
+         # Supervisor exit retires the entire greeter tree immediately.
+         KillMode = "control-group";
+         KillSignal = "SIGKILL";
+       };
+
+       enableDefaultPath = false;
+       environment = {
+         HALMASUIT_COMPOSITOR_UID = toString cfg.compositorUid;
+         HALMASUIT_GREETER_COMMAND = cfg.greeterCommand;
+         HALMASUIT_GREETER_NAME = cfg.greeterUser;
+         HALMASUIT_GREETER_HOME = "/var/empty";
+         USER = cfg.greeterUser;
+         LOGNAME = cfg.greeterUser;
+         HOME = "/var/empty";
+         XDG_RUNTIME_DIR = "/run/halmasuit";
+         WAYLAND_DISPLAY = "/run/halmasuit/wayland-0";
+         GREETD_SOCK = "/run/halmasuit/greetd.sock";
+         PATH = "/run/wrappers/bin:/run/current-system/sw/bin:/usr/bin:/bin";
+       } // lib.optionalAttrs (cfg.rendering.backend == "nvidia") {
+         # Match the renderer's vendor and external platform discovery.
+         __GLX_VENDOR_LIBRARY_NAME = "nvidia";
+         __EGL_VENDOR_LIBRARY_FILENAMES =
+           "${cfg.rendering.nvidiaPackage}/share/glvnd/egl_vendor.d/10_nvidia.json";
+         __EGL_EXTERNAL_PLATFORM_CONFIG_DIRS =
+           lib.makeSearchPath "share/egl/egl_external_platform.d"
+             cfg.rendering.extraInitrdStorePaths;
+       };
+     };
    })
 
    # Frame recording directory for the rootfs unit: mode 0700, owned by
@@ -1570,25 +1609,14 @@ in
          # SOCK_SEQPACKET: the broker's wire codec is one logical
          # message per datagram (matches halmasuit-greetd's framing).
          #
-         # Path-vs-abstract: the rootfs `enable` deployment uses a
-         # filesystem path under /run; the fromInitrd deployment uses
-         # an abstract Linux socket name (kernel net-ns-scoped, no
-         # filesystem inode) so halmasuit — stuck in initramfs's
-         # mount namespace post-pivot — can still reach the broker.
-         # The `HALMASUIT_BROKER_SOCKET` env on halmasuit's unit
-         # selects the matching connect side; both sides agree on
-         # the path via that env.
-         ListenSequentialPacket =
-           if cfg.fromInitrd.enable
-           then "@halmasuit-session"
-           else "/run/halmasuit-session.sock";
+         # Both deployments see the same /run across switch-root.
+         ListenSequentialPacket = "/run/halmasuit-session.sock";
          # The binary owns the accept loop and the global single slot
          # (Epic R5 / Amendment A2.1) — NOT one instance per
          # connection.
          Accept = false;
-         # The filesystem socket is private to the relay. The abstract
-         # initrd socket has no inode. Both enforce SO_PEERCRED in Rust.
-         SocketUser = lib.mkIf (!cfg.fromInitrd.enable) (toString brokerPeerUid);
+         # Socket permissions supplement the broker's SO_PEERCRED check.
+         SocketUser = toString brokerPeerUid;
          SocketMode = "0600";
        };
      };
@@ -1617,13 +1645,6 @@ in
          # broker's per-worker RLIMIT_CPU + SIGKILL-anytime + idle
          # exit; this just caps a pathologically stuck instance).
          RuntimeMaxSec = "12h";
-         # The greeter the broker forks for `SpawnGreeter` lives in this
-         # unit's cgroup and must survive the broker's idle exit; the
-         # compositor owns its lifetime. Only the broker's own process
-         # is signalled on stop. Auth workers left behind by a broker
-         # crash fail closed on their closed channel and exit; session
-         # leaders and their workers live in logind session scopes.
-         KillMode = "process";
          # NoNewPrivileges and syscall filters would propagate through
          # the PAM worker to every user session. Apply these restrictions
          # to the compositor and helpers independently.
@@ -1641,43 +1662,8 @@ in
          HALMASUIT_PAM_SERVICE = cfg.pamService;
          HALMASUIT_PAM_TTY = lib.mkIf (cfg.enable || cfg.fromInitrd.enable)
            "tty${toString (if cfg.homeVt == null then 1 else cfg.homeVt)}";
-         # Epic #47 R1: broker is the policy authority for greeter
-         # spawn. The compositor is unprivileged + can't setuid
-         # itself; it sends `SpawnGreeter` and the broker reads
-         # these env vars to fork-then-drop the greeter child. Same
-         # values the compositor unit's env has (so the in-compositor
-         # and broker-side resolution match exactly — drift here would
-         # mean the greeter runs as a different uid depending on which
-         # path spawned it, which is unsafe).
-         HALMASUIT_GREETER_UID  = toString cfg.greeterUid;
-         HALMASUIT_GREETER_GID  = toString config.users.groups.${cfg.greeterGroup}.gid;
-         HALMASUIT_GREETER_NAME = cfg.greeterUser;
-         HALMASUIT_GREETER_HOME = "/var/empty";
-         HALMASUIT_GREETD_SOCKET = "/run/halmasuit/greetd.sock";
-       } // lib.optionalAttrs (cfg.greeterCommand != null) {
-         HALMASUIT_GREETER_COMMAND = cfg.greeterCommand;
-       } // lib.optionalAttrs (cfg.rendering.backend == "nvidia") {
-         # Epic #42 R2: greeter spawn happens here, via execve with an
-         # EXPLICIT envv (`worker::greeter_child_exec`). execve does NOT
-         # inherit the broker's process environment — the worker
-         # `harvest_passthrough_env` helper reads these from the
-         # broker's env and copies them into the greeter's envv. That
-         # bridge only works if the keys are present here on the broker
-         # unit. Until gen-405 this block was missing and the gnomon
-         # boot produced "libEGL warning: failed to get driver name for
-         # fd -1" because Quickshell on the greeter side fell through
-         # to MESA-LOADER when NVIDIA's ICD wasn't discoverable.
-         #
-         # Mirrors the same block on `halmasuit.service` (the
-         # compositor's own env above) — drift between the two units
-         # would mean the greeter's EGL stack differs from the
-         # compositor's, which is exactly what we got on gen-404.
-         __GLX_VENDOR_LIBRARY_NAME = "nvidia";
-         __EGL_VENDOR_LIBRARY_FILENAMES =
-           "${cfg.rendering.nvidiaPackage}/share/glvnd/egl_vendor.d/10_nvidia.json";
-         __EGL_EXTERNAL_PLATFORM_CONFIG_DIRS =
-           lib.makeSearchPath "share/egl/egl_external_platform.d"
-             cfg.rendering.extraInitrdStorePaths;
+         # The broker sets PAM_RUSER alongside PAM_TTY for local logins.
+         HALMASUIT_GREETER_NAME = lib.mkIf (cfg.enable || cfg.fromInitrd.enable) cfg.greeterUser;
        } // lib.optionalAttrs cfg.diagnostic.brokerTraceFrames {
          # Epic #42 R4: env-gated broker wire-frame trace. Off by
          # default (`services.halmasuit.diagnostic.brokerTraceFrames =
@@ -1731,7 +1717,7 @@ in
          assertion = cfg.compositorUid != 0;
          message   = ''
            services.halmasuit.compositorUid must not be 0 (root). The
-           post-pivot privilege drop is load-bearing per the
+           pre-render privilege drop is load-bearing per the
            ARCHITECTURE.md threat model; setting it to 0 would defeat
            the split.
          '';
@@ -1811,6 +1797,7 @@ in
      # the initramfs, so without them every device runs unquirked for
      # the whole boot.
      boot.initrd.systemd.storePaths = [
+       bootstrap
        "${cfg.package}/bin/halmasuit"
        "${cfg.package}/bin/halmasuit-tty-graphics"
        "${cfg.luks.package}/bin/halmasuit-luks"
@@ -1957,15 +1944,6 @@ in
          Type           = "simple";
          NoNewPrivileges = true;
          LimitCORE = 0;
-         # No `Group=`: the rootfs `enable` unit pins the egid via
-         # `Group = cfg.greeterGroup` (line ~601) because rootfs NSS
-         # resolves the name to a gid. The initramfs systemd has no
-         # NSS / no /etc/group (the user-database auto-creation runs
-         # in stage 2 activation, long after this unit starts), so
-         # both name- and numeric-form `Group=` fail 216/GROUP. The
-         # gid half of `drop_privileges` is instead pinned by
-         # halmasuit consulting `HALMASUIT_COMPOSITOR_GID` and
-         # calling `setresgid(target_gid, …)` directly — set below.
          # ExecStartPre sets up two paths halmasuit needs before its
          # main() reaches them, in the initramfs context:
          #
@@ -1993,7 +1971,7 @@ in
              else "${pkgs.mesa}";
          in [
            "${pkgs.coreutils}/bin/ln -sfn ${glDriverTarget} /run/opengl-driver"
-           "${pkgs.coreutils}/bin/mkdir -p /run/halmasuit"
+           "${pkgs.coreutils}/bin/install -d -m 2755 -o ${toString cfg.compositorUid} -g ${greeterGid} /run/halmasuit"
          ] ++ lib.optionals cfg.rendering.debugStrace [
            "${pkgs.coreutils}/bin/install -d -m 0700 /run/halmasuit-debug"
            "${pkgs.coreutils}/bin/install -m 0600 /dev/null /run/halmasuit-debug/egl-strace.log"
@@ -2006,7 +1984,7 @@ in
            "${nvidiaDevnodesScript}"
          ] ++ lib.optionals (cfg.diagnostic.recordFrames != null) [
            # Frame recording (`diagnostic.recordFrames`): mode 0700,
-           # owned by the compositor uid it drops to.
+           # owned by the compositor UID.
            "${pkgs.coreutils}/bin/install -d -m 0700 -o ${toString cfg.compositorUid} ${cfg.diagnostic.recordFrames}"
          ];
          # ExecStart: normally just the binary. When
@@ -2022,8 +2000,8 @@ in
            then "${pkgs.strace}/bin/strace -f -y -tt "
                 + "-e trace=openat,open,ioctl,stat,statx,newfstatat "
                 + "-o /run/halmasuit-debug/egl-strace.log "
-                + "${lib.getExe cfg.package}"
-           else lib.getExe cfg.package);
+                + bootstrap
+           else bootstrap);
          Restart        = "no";
          # `file:/dev/kmsg` for the same shutdown-liveness reason as
          # the rootfs unit (see the long comment in the `enable`
@@ -2033,108 +2011,18 @@ in
          OpenFile = lib.mkIf cfg.diagnostic.kernelLog "/dev/kmsg:kernel-log:read-only,graceful";
          StandardOutput = "file:/dev/kmsg";
          StandardError  = "journal";
-         # Cross-pivot per-process-root divergence: at switch_root
-         # halmasuit's process-root diverges from rootfs systemd's
-         # despite sharing a mount-namespace ID — halmasuit's `/`
-         # post-pivot is essentially empty (no /etc/passwd, no
-         # /nix/store, no /run/systemd/ask-password/). Two design
-         # choices follow from this and are visible elsewhere in
-         # this file + crates/halmasuit/src/main.rs:
-         #
-         #  - Sockets that must be reachable cross-mount-ns (greetd
-         #    listener + broker connect) bind/connect via ABSTRACT
-         #    Linux socket names (`@halmasuit-greetd`,
-         #    `@halmasuit-session`) — abstract sockets live in the
-         #    NETWORK namespace which halmasuit + rootfs share.
-         #  - To exec the greeter, read /run/systemd/ask-password/,
-         #    and consult /etc/passwd, halmasuit calls
-         #    `RequestRootFd` on the broker pre-drop; the broker
-         #    sends `/proc/self/root` via SCM_RIGHTS; halmasuit
-         #    `fchdir + chroot`s into rootfs's process-root before
-         #    binding the post-pivot listener, spawning the greeter,
-         #    and dropping privileges. See the `PivotPhase` state
-         #    machine in crates/halmasuit/src/main.rs (the
-         #    `try_connect_and_request_root_fd` / `try_recv_root_fd`
-         #    / `apply_chroot_to_root_fd` helpers drive one
-         #    non-blocking step per tick) and the
-         #    `serve_root_fd_request` SO_PEERCRED gate in
-         #    crates/halmasuit-session/src/broker.rs.
-         #
-         # `tests/full-boot-flash.nix` is the end-to-end gate.
        };
        environment = {
          RUST_LOG        = cfg.logLevel;
          XDG_RUNTIME_DIR = "/run/halmasuit";
-         # Bind sockets as ABSTRACT Linux sockets (kernel-namespace-
-         # scoped, no filesystem inode) because filesystem-bound
-         # sockets aren't visible cross-mount-namespace at the
-         # switch_root boundary. Abstract sockets live in the NETWORK
-         # namespace which halmasuit + rootfs share — so rootfs
-         # greeters CAN connect via the abstract name AND halmasuit
-         # CAN reach the broker socket bound by rootfs systemd's
-         # `halmasuit-session.socket` unit. See the cross-pivot
-         # docstring on the unit's serviceConfig above.
-         # The greetd socket is bound POST-CHROOT (run_post_pivot_setup
-         # calls setup_greetd_listener after halmasuit chroots into
-         # rootfs's view), so a filesystem path works the same way it
-         # does in the rootfs `enable` deployment. We DON'T use an
-         # abstract socket here: greetd clients (Quickshell / DMS) call
-         # `connect(2)` with the env value verbatim and don't interpret
-         # a leading '@' as the abstract namespace — pointing them at
-         # `@halmasuit-greetd` silently fails the connect and the
-         # greeter never asks the broker to authenticate. The BROKER
-         # socket above stays abstract because halmasuit reaches it
-         # FROM the initramfs net-ns (PrivateNetwork=false; same
-         # net-ns) before the chroot happens.
+         # Bootstrap preserves the live /run mount across switch-root.
          HALMASUIT_GREETD_SOCKET  = "/run/halmasuit/greetd.sock";
-         HALMASUIT_BROKER_SOCKET  = "@halmasuit-session";
-         # Phase B v2: greeter-identity fields halmasuit consults when
-         # `User::from_uid` fails because /etc/passwd isn't visible in
-         # the surviving initramfs process-root. The values must match
-         # the system users the module auto-creates above. The gid is
-         # sourced from the GREETER GROUP's actual gid (resolved
-         # through the module config), NOT `cfg.greeterUid` — those
-         # happen to share a value via the auto-created group's
-         # `gid = lib.mkDefault cfg.greeterUid` default, but an
-         # operator who overrides `greeterGroup` to a pre-existing
-         # group with a different gid would otherwise ship the wrong
-         # bytes to halmasuit's setresgid call.
-         HALMASUIT_GREETER_GID    = toString config.users.groups.${cfg.greeterGroup}.gid;
-         HALMASUIT_GREETER_NAME   = cfg.greeterUser;
-         HALMASUIT_GREETER_HOME   = "/var/empty";
+         HALMASUIT_BROKER_SOCKET  = "/run/halmasuit-session.sock";
 
-         # Group ownership for the bound `/run/halmasuit/wayland-0` socket
-         # (Phase B fromInitrd path). The rootfs `enable` unit pins this
-         # via systemd's `Group = cfg.greeterGroup` directive on the
-         # service (process egid at bind time → file gid). Initramfs
-         # systemd can't carry `Group=` (no NSS pre-pivot — `Group=` fails
-         # 216/GROUP), so halmasuit reads this env and `fchown`s the
-         # socket explicitly after bind. Without this the file ends up
-         # `root:root` and the greeter (running as the greeter uid in the
-         # greeter group, mode 0660) hits EACCES on `connect(2)`.
-         HALMASUIT_WAYLAND_GROUP_GID = toString config.users.groups.${cfg.greeterGroup}.gid;
-
-         # PAM/auth surface for the post-pivot greeter. The initramfs
-         # phase skips greetd + greeter spawn + privilege drop (no
-         # users / no /etc/passwd before the pivot); these env vars
-         # become live when `run_post_pivot_setup` runs in
-         # `crates/halmasuit/src/main.rs` shortly after the pivot-poll
-         # timer detects `/etc/initrd-release` disappearing.
+         HALMASUIT_WAYLAND_GROUP_GID = greeterGid;
          HALMASUIT_GREETER_UID    = toString cfg.greeterUid;
          HALMASUIT_COMPOSITOR_UID = toString cfg.compositorUid;
-         # Pin the post-drop gid explicitly. Without this halmasuit
-         # falls back to `getegid()` which inherits PID1's gid 0 in
-         # initramfs (Group= can't be set on initramfs units — no
-         # NSS pre-pivot). The compositor user's primary group is
-         # `cfg.greeterGroup`; the actual gid comes from the module
-         # config (not `cfg.greeterUid`, which is a uid that happens
-         # to share its numeric value with the auto-created group's
-         # gid by default — an operator overriding `greeterGroup` to
-         # a pre-existing group breaks that coincidence).
-         HALMASUIT_COMPOSITOR_GID = toString config.users.groups.${cfg.greeterGroup}.gid;
-         # The `input` group: the saved set-gid after drop_privileges,
-         # and the fsgid for each input event node open.
-         HALMASUIT_INPUT_GID      = toString config.users.groups.input.gid;
+         HALMASUIT_COMPOSITOR_GID = toString cfg.compositorUid;
          HALMASUIT_PAM_SERVICE    = cfg.pamService;
 
          # GL runtime. /run/opengl-driver symlink is created by the
@@ -2200,7 +2088,7 @@ in
          LIBGL_DEBUG                   = "verbose";
          EGL_LOG_LEVEL                 = "debug";
        } // lib.optionalAttrs (cfg.greeterCommand != null) {
-         # Greeter binary halmasuit fork+execs post-pivot.
+         # Same greeter enablement signal as in the rootfs deployment.
          HALMASUIT_GREETER_COMMAND = cfg.greeterCommand;
        } // lib.optionalAttrs (cfg.rendering.primaryOutput != null) {
          # Mirrors the rootfs unit (see comment there). The Rust

@@ -347,10 +347,7 @@ impl AsFd for SeqpacketChannel {
 /// # Errors
 /// [`WireError::Io`] if setup fails or the connected peer is not root.
 ///
-/// Epic #71 R-honest.3: this is the single chokepoint every broker
-/// connection flows through (per-greeter episode + one-shot
-/// RequestRootFd / SpawnGreeter), so it records the
-/// compositor's broker-reachability state for the
+/// Each episode records the compositor's broker reachability for the
 /// `org.halmasuit.Compositor1` `GetBrokerStatus` surface:
 /// `Connecting` on entry, `Connected`/`Failed` on the result.
 pub fn connect_broker(sock_path: &Path) -> Result<SeqpacketChannel, WireError> {
@@ -892,7 +889,7 @@ mod tests {
 
         let (comp, broker) = pair();
         let file = tempfile::tempfile().unwrap();
-        let bytes = encode(&BrokerToCompositor::RootFd).unwrap();
+        let bytes = encode(&BrokerToCompositor::SessionOpened).unwrap();
         sendmsg::<()>(
             broker.fd.as_raw_fd(),
             &[std::io::IoSlice::new(&bytes)],
@@ -902,7 +899,7 @@ mod tests {
         )
         .unwrap();
         let (frame, fd) = comp.recv_with_fd().unwrap().unwrap();
-        assert_eq!(frame, BrokerToCompositor::RootFd);
+        assert_eq!(frame, BrokerToCompositor::SessionOpened);
         assert_cloexec(fd.unwrap().as_fd());
     }
 

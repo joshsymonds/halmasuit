@@ -123,8 +123,7 @@ impl AuthSlot {
         Self::new(relay_peer_uid, DEFAULT_MAX_PER_WINDOW, DEFAULT_WINDOW)
     }
 
-    /// The uid the slot authorizes as the trusted relay peer
-    /// (Epic R5/R8). Boot root-fd requests separately require uid 0.
+    /// The only UID authorized to connect and create an auth worker.
     #[must_use]
     pub const fn relay_peer_uid(&self) -> u32 {
         self.relay_peer_uid
@@ -248,7 +247,7 @@ mod tests {
     use nix::sys::wait::WaitStatus;
     use std::time::{Duration, Instant};
 
-    const GREETER: u32 = 1000;
+    const RELAY_UID: u32 = 1000;
 
     /// Non-PAM in-flight payload: a child that blocks until SIGKILLed.
     /// (Process-supervision testing is NOT a PAM mock — Epic R12.)
@@ -269,9 +268,9 @@ mod tests {
 
     #[test]
     fn empty_slot_create_installs_and_evicts_nothing() {
-        let mut slot = AuthSlot::new(GREETER, 5, Duration::from_secs(10));
+        let mut slot = AuthSlot::new(RELAY_UID, 5, Duration::from_secs(10));
         let evicted = slot
-            .create_at(Instant::now(), GREETER, sleeper)
+            .create_at(Instant::now(), RELAY_UID, sleeper)
             .expect("authorized create");
         assert!(evicted.is_none(), "empty slot evicts nothing");
         assert!(slot.current().is_some());
@@ -280,13 +279,13 @@ mod tests {
 
     #[test]
     fn authorized_create_evicts_inflight_sigkill_single_slot() {
-        let mut slot = AuthSlot::new(GREETER, 5, Duration::from_secs(10));
+        let mut slot = AuthSlot::new(RELAY_UID, 5, Duration::from_secs(10));
         let t0 = Instant::now();
-        slot.create_at(t0, GREETER, sleeper).unwrap();
+        slot.create_at(t0, RELAY_UID, sleeper).unwrap();
         let pid1 = slot.current().unwrap().pid;
 
         let evicted = slot
-            .create_at(t0, GREETER, sleeper)
+            .create_at(t0, RELAY_UID, sleeper)
             .expect("authorized re-create");
         // The prior worker was SIGKILLed (R4 kill — never SIGTERM) and
         // reaped by the slot.
@@ -301,18 +300,20 @@ mod tests {
 
     #[test]
     fn non_authorized_peer_cannot_evict_inflight_untouched() {
-        let mut slot = AuthSlot::new(GREETER, 5, Duration::from_secs(10));
+        let mut slot = AuthSlot::new(RELAY_UID, 5, Duration::from_secs(10));
         let t0 = Instant::now();
-        slot.create_at(t0, GREETER, sleeper).unwrap();
+        slot.create_at(t0, RELAY_UID, sleeper).unwrap();
         let pid1 = slot.current().unwrap().pid;
 
-        let denied = slot.create_at(t0, 9999, sleeper);
-        assert!(matches!(denied, Err(SlotError::Unauthorized)));
+        for uid in [0, 9999] {
+            let denied = slot.create_at(t0, uid, sleeper);
+            assert!(matches!(denied, Err(SlotError::Unauthorized)));
+        }
         // In-flight worker UNTOUCHED: same pid, still the live one —
         // proven by it being the worker the next authorized evict
         // SIGKILLs.
         assert_eq!(slot.current().unwrap().pid, pid1);
-        let evicted = slot.create_at(t0, GREETER, sleeper).unwrap();
+        let evicted = slot.create_at(t0, RELAY_UID, sleeper).unwrap();
         assert!(
             matches!(evicted, Some(WaitStatus::Signaled(_, Signal::SIGKILL, _))),
             "the untouched in-flight worker is the one finally evicted: {evicted:?}"
@@ -322,7 +323,7 @@ mod tests {
 
     #[test]
     fn non_authorized_peer_cannot_create_on_empty_slot() {
-        let mut slot = AuthSlot::new(GREETER, 5, Duration::from_secs(10));
+        let mut slot = AuthSlot::new(RELAY_UID, 5, Duration::from_secs(10));
         let denied = slot.create_at(Instant::now(), 9999, sleeper);
         assert!(matches!(denied, Err(SlotError::Unauthorized)));
         assert!(
@@ -334,15 +335,15 @@ mod tests {
     #[test]
     fn churn_throttle_blocks_over_rate_inflight_untouched() {
         let window = Duration::from_secs(10);
-        let mut slot = AuthSlot::new(GREETER, 2, window);
+        let mut slot = AuthSlot::new(RELAY_UID, 2, window);
         let t0 = Instant::now();
 
-        slot.create_at(t0, GREETER, sleeper).unwrap(); // 1
-        slot.create_at(t0, GREETER, sleeper).unwrap(); // 2
+        slot.create_at(t0, RELAY_UID, sleeper).unwrap(); // 1
+        slot.create_at(t0, RELAY_UID, sleeper).unwrap(); // 2
         let pid2 = slot.current().unwrap().pid;
 
         // 3rd within the window → throttled; the 2nd worker UNTOUCHED.
-        let r = slot.create_at(t0, GREETER, sleeper);
+        let r = slot.create_at(t0, RELAY_UID, sleeper);
         assert!(matches!(r, Err(SlotError::Throttled)));
         assert_eq!(
             slot.current().unwrap().pid,
@@ -352,7 +353,7 @@ mod tests {
 
         // After the window slides, create succeeds again (evicting #2).
         let evicted = slot
-            .create_at(t0 + window + Duration::from_millis(1), GREETER, sleeper)
+            .create_at(t0 + window + Duration::from_millis(1), RELAY_UID, sleeper)
             .expect("create after window slid");
         assert!(matches!(
             evicted,
@@ -363,10 +364,10 @@ mod tests {
 
     #[test]
     fn within_bound_repeated_creates_succeed() {
-        let mut slot = AuthSlot::new(GREETER, 5, Duration::from_secs(10));
+        let mut slot = AuthSlot::new(RELAY_UID, 5, Duration::from_secs(10));
         let t0 = Instant::now();
         for _ in 0..3 {
-            slot.create_at(t0, GREETER, sleeper)
+            slot.create_at(t0, RELAY_UID, sleeper)
                 .expect("within-bound create");
         }
         drain(&mut slot);
@@ -374,8 +375,8 @@ mod tests {
 
     #[test]
     fn cancel_current_sigkills_reaps_and_clears_the_slot() {
-        let mut slot = AuthSlot::new(GREETER, 5, Duration::from_secs(10));
-        slot.create_at(Instant::now(), GREETER, sleeper).unwrap();
+        let mut slot = AuthSlot::new(RELAY_UID, 5, Duration::from_secs(10));
+        slot.create_at(Instant::now(), RELAY_UID, sleeper).unwrap();
         assert!(slot.current().is_some());
         // Greeter Cancel mid-flight (Epic R4/R5): SIGKILL — never
         // SIGTERM — then reap; slot cleared.
@@ -394,10 +395,10 @@ mod tests {
 
     #[test]
     fn reap_current_waits_and_clears_the_slot() {
-        let mut slot = AuthSlot::new(GREETER, 5, Duration::from_secs(10));
+        let mut slot = AuthSlot::new(RELAY_UID, 5, Duration::from_secs(10));
         // A child that exits 0 promptly (the "worker finished and
         // reported" shape the broker reaps after reading the outcome).
-        slot.create_at(Instant::now(), GREETER, || {
+        slot.create_at(Instant::now(), RELAY_UID, || {
             spawn_worker(|_chan| { /* return → _exit(0) */ })
         })
         .unwrap();

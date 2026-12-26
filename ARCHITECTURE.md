@@ -246,36 +246,13 @@ Transitions:
   + `IgnoreOnIsolate = true` so PID 1 doesn't *stop* the unit when
   `initrd-switch-root.target` is isolated (separate concern from the
   killall — these prevent systemd's normal stop sequence, the killall
-  is `systemd-shutdown`'s process-level cleanup). Once rootfs is
-  mounted, halmasuit drops privileges from root to the `compositor`
-  system user via `setresuid` (DRM master is per-fd; mastery survives
-  the privilege drop), and resumes painting the same surface. The user
-  sees no visible change. **Optional v3 layer:** an `execve` into the
-  rootfs-resident binary path before the killall (Phase 3 probe
-  validates this) gives the post-pivot process a canonical rootfs
-  `/proc/<pid>/exe` and sets up for clean `sd_notify` registration
-  with rootfs systemd — sidestepping the orphan-unit-`SIGTERM`-reaper
-  problem. v2 Phase A ships without the exec layer; the orphan
-  `SIGTERM` is handled via a graceful handler. **Note:** rootfs
-  systemd discovers the orphan unit (its name lives only in the
-  now-dead initramfs systemd) and sends `SIGTERM` ~1s
-  post-`switch_root`; halmasuit must either `sd_notify` to register
-  with rootfs systemd as a tracked unit (requires the v3 exec layer),
-  install a graceful SIGTERM handler, or detach from systemd's process
-  tracking. **Fallback mechanism:** for systems running systemd <
-  v255, the `@argv[0]` storage-daemon convention also works (Phase 1
-  probe validates this), though upstream documents the convention as
-  "storage technology only" — production halmasuit prefers the
-  supported `SurviveFinalKillSignal=yes` directive. See
-  [`RESEARCH.md`](RESEARCH.md) for empirical evidence (Phases 0, 1, 2,
-  and 3).
-- **`ROOTFS_SPLASH → GREETER`**: triggered by halmasuit reaching an
-  internal-ready state (D-Bus session bus available, `XDG_RUNTIME_DIR`
-  populated for the greeter user, halmasuit-greetd socket bound).
-  halmasuit-greetd spawns the configured greeter as a `wl_client` running
-  as the `greeter` user. As the greeter's first surface commit arrives,
-  halmasuit crossfades from the splash buffer to the greeter surface (~250
-  ms alpha blend).
+  is `systemd-shutdown`'s process-level cleanup). The renderer has been unprivileged since exec,
+  before its first frame. It keeps its PID, devices and animation clock.
+- **`ROOTFS_SPLASH → GREETER`** — After rootfs publishes the seat-ready
+  marker the renderer verifies its credentials, enables the greeter
+  listener and connects to the systemd greeter socket. The greeter
+  supervisor reports the child PID and watches the connection. The
+  compositor continues to paint while the greeter starts.
 - **`GREETER → SESSION`** — The privileged broker opens the PAM session
   and its child starts the session as the authenticated user. Halmasuit
   keeps the greeter in front until both `SessionOpened` and a nonempty
@@ -291,7 +268,7 @@ Transitions:
   alone cannot certify the physical scanout of the outer compositor.
 - **`SESSION → GREETER`** — The first session-end, leader-exit or session
   toplevel destruction event reverts the swap. The wallpaper stays visible
-  while the broker starts the next greeter. A late notification from the
+  while systemd starts the next greeter. A late notification from the
   old session cannot revert a newer login.
 - **`SESSION → SHUTDOWN_SPLASH`** — On logind's `PrepareForShutdown`,
   Halmasuit clears input focus, paints only the wallpaper, releases the
@@ -327,55 +304,26 @@ threshold across any transition.
 ## High-level architecture
 
 ```
-┌──────────────────────────────────────────────────────────────────────┐
-│ INITRAMFS                                                            │
-│   systemd (in initramfs, PID 1)                                       │
-│    └─ halmasuit.service                                              │
-│       └─ halmasuit (as root — no userdb yet in initramfs)            │
-│          • opens /dev/dri/card0, becomes DRM master directly         │
-│          • Wayland server   /run/halmasuit/wayland-0                 │
-│          • foreground: halmasuit (internal wallpaper plane)            │
-│          • adapter listening: halmasuit-luks (systemd password agent)│
-└──────────────────────────────────────────────────────────────────────┘
-                              │
-                              │  initrd-switch-root.target
-                              │  → halmasuit re-execs from rootfs path
-                              │    (DRM fd + wl-socket fd inherited
-                              │     across exec; PID changes; mastery
-                              │     retained; setresuid → compositor)
-                              ▼
-┌──────────────────────────────────────────────────────────────────────┐
-│ ROOTFS                                                                │
-│   systemd (PID 1)                                                     │
-│    └─ halmasuit.service                                              │
-│       └─ halmasuit (as 'compositor' system user — DRM master         │
-│                    retained across re-exec)                          │
-│          • Wayland server   /run/halmasuit/wayland-0                 │
-│          • greetd-compat    /run/halmasuit/greetd.sock               │
-│          • control IPC      /run/halmasuit/control.sock              │
-│          • D-Bus consumer   → logind (PrepareForShutdown)            │
-│          • D-Bus server     → org.halmasuit.Compositor1              │
-│          • foreground wl_client over time:                            │
-│             ├─ PHASE rootfs-splash  halmasuit (wallpaper, internal)    │
-│             ├─ PHASE greeter        DankGreeter / regreet / …        │
-│             │                       (as 'greeter' user)              │
-│             ├─ PHASE session        niri                             │
-│             │                       (as authenticated user, launched │
-│             │                        by the halmasuit-session broker)│
-│             ├─ PHASE locked         niri hosts the lock client       │
-│             └─ PHASE shutdown       halmasuit (wallpaper, internal)     │
-└──────────────────────────────────────────────────────────────────────┘
+systemd
+├─ halmasuit.service
+│  └─ halmasuit-bootstrap (root, seat setup only)
+│     └─ exec halmasuit (same PID, compositor UID, zero capabilities)
+│        ├─ DRM master, VT, input, wallpaper and foreground selection
+│        ├─ wayland-0 for boot prompt, then greeter
+│        └─ session-<id> for one authenticated desktop
+├─ halmasuit-luks.service (initrd only)
+├─ halmasuit-input@ (one hotplug request)
+├─ halmasuit-greeter@ (one renderer connection)
+│  └─ configured greeter
+└─ halmasuit-session.service (socket-activated root broker)
+   └─ PAM worker
+      └─ session leader → nested compositor → desktop and locker
 ```
 
-Halmasuit replaces **both Plymouth and greetd** with one binary that lives
-in both the initramfs and the rootfs and is the same process throughout.
-DRM master is taken directly (not via logind) in the initramfs, because
-logind does not exist yet. After `switch_root`, halmasuit re-execs itself,
-drops privileges from root to the `compositor` system user, and continues —
-the DRM master held by the file descriptor survives both the exec and the
-privilege drop. logind starts up later in the boot but is never asked for
-the device; logind's role for halmasuit's seat is reduced to session
-management only.
+Halmasuit takes over splash and login with one continuous display owner.
+Bootstrap opens the DRM device before logind exists. The descriptor
+survives the credential drop and exec. After the first frame no exec or
+display handoff occurs. Logind manages login sessions.
 
 ---
 
@@ -646,13 +594,11 @@ constraints is in scope.
 
 ## Process model and UID handoff
 
-- **halmasuit** runs as `compositor` (system user, no shell, no login)
-  post-`switch_root`; as root in initramfs (before the userdb exists).
-  Owns DRM master directly — `DRM_IOCTL_SET_MASTER` against
-  `/dev/dri/card0`, not via logind brokerage. The probe in
-  [`RESEARCH.md`](RESEARCH.md) confirms the kernel allows continuous
-  master holding without logind involvement, and logind raises no
-  contention when it boots up later. Holds the Wayland/greetd/IPC sockets.
+- **Bootstrap** runs as root until the seat is prepared. It clears the
+  bounding set before opening devices and drops the remaining privilege
+  before executing the renderer. The two binaries share a PID.
+- **Halmasuit** runs as the compositor system account in both boot stages.
+  It owns DRM master and the Wayland, greetd and relay sockets.
 - **Greeter process** runs as `greeter` (system user, no shell, no login,
   no FS access beyond its own cache dir). Same posture as greetd's
   greeter user. Sees keystrokes (Wayland input) including typed
@@ -737,10 +683,9 @@ holds no `pam_handle_t`.
 The architecture is the OpenSSH/GDM privilege-separation topology,
 specialized to a process-continuous system compositor. Three tiers:
 
-- **(C) Compositor — unprivileged relay after startup.** It processes
-  bounded conversation frames containing secret answers transiently.
-  The greetd state machine links no libpam. The compositor retains
-  display and input descriptors and the main thread retains `CAP_KILL`.
+- **(C) Compositor** relays bounded frames containing secret answers
+  transiently. It holds the display and input descriptors. Every thread
+  has empty capability sets. The greetd state machine links no libpam.
 - **(B) `halmasuit-session` — privileged host-ns broker.** Owns one
   `pam_handle_t` for the **entire** lifecycle: `pam_start` →
   `pam_authenticate` → `pam_acct_mgmt` → `pam_setcred(ESTABLISH)` →
@@ -761,8 +706,6 @@ specialized to a process-continuous system compositor. Three tiers:
   `SO_PEERCRED`. A new login may evict an authentication attempt. From
   `StartSession` until worker exit the slot is reserved, even on relay
   disconnect. The worker stays with the session to run PAM teardown.
-  The broker tracks a greeter while alive and uses `KillMode=process`
-  so an idle exit leaves the greeter running.
 - **(A) Session leader — fork-then-drop in a non-setuid child.** After
   `pam_open_session` the root broker `fork`s once; the child becomes
   the leader and drops privileges in-process (the sequence in "Process
@@ -953,10 +896,10 @@ granted — it has to be a designed-in surface. Three landed:
 halmasuit is the singular long-lived display server, so it owns its own
 **home VT** as the kernel's `VT_PROCESS` controller rather than grabbing
 a target VT per switch. The home VT (`services.halmasuit.homeVt`, e.g.
-tty8 — it MUST be getty-free, the way greetd owns its VT) is opened in
-halmasuit's root startup window alongside the DRM master fd, made the
-controlling TTY (`setsid` + `TIOCSCTTY` + `VT_SETMODE(VT_PROCESS)`), and
-brought to the foreground. The broker has **no VT role**.
+tty8 — it MUST be getty-free, the way greetd owns its VT) is opened by
+bootstrap alongside the DRM device and made the controlling TTY. The
+renderer registers its signal sources before arming `VT_PROCESS`.
+The broker has **no VT role**.
 
 `Ctrl+Alt+F<n>` is a local `VT_ACTIVATE(n)` on that fd; the kernel sends
 the cooperative **relsig** to halmasuit, which drops DRM master and
@@ -1050,27 +993,44 @@ Attackers, in order of likelihood:
 | 9 | Unauthorized D-Bus diagnostics | Compositor1 is read-only. Public ListWindows retains attested PIDs and returns empty metadata strings. Only root may call the separate debug destination. |
 | 10 | Lock-screen bypass | The deployed lock relies on niri and its trusted locker. A future outer lock would need to cover every output before signalling `locked`, isolate input and stay locked on locker disconnect. The protocol provides no proof of PAM success to Halmasuit. |
 | 11 | Compromised halmasuit asks the broker to start a session as uid 0 / a system uid / `(uid_t)-1` | **UID floor**: the broker independently re-derives identity from PAM (`pam_get_user` → pwent) and refuses any `uid`/`gid < UID_MIN` (typically 1000), rejecting `(uid_t)-1`/negative/overflow (CVE-2019-14287 class) and a pwent (uid,gid,user) mismatch — *before* the group/uid drop. It never trusts a compositor-asserted "PAM succeeded for uid N" (`SO_PEERCRED` authenticates the peer, never authorizes the action). Worst case bounded to a session as a legitimate non-system user. **This is the load-bearing security property of the privilege split** — without it, the split is theater. |
-| 12 | Compromised halmasuit uses retained `CAP_KILL` to denial-of-service system services | The main thread retains CAP_KILL to stop the greeter. This capability also authorizes unrelated signals. Every thread must have an empty capability bounding set. A future broker-owned greeter lifetime would let the compositor relinquish this capability. |
+| 12 | Renderer sends signals to another account | The renderer has zero capabilities. Closing its lease releases the corresponding greeter service. PID 1 owns cgroup cleanup. |
 
-### Root during early boot
+### Boot and device ownership
 
-The same process holds the display across the pivot. It clears its
-capability bounding set before starting threads. In initramfs mode it
-still has root credentials while rendering and receiving input. The
-privileged interval can last as long as the user takes to unlock the
-disk. A root-only password agent displays the prompt through Wayland.
-It checks the request and socket ownership, expiry, process liveness
-and endpoint identity before replying. It runs with no capabilities,
-no new privileges and core dumps disabled.
+`halmasuit-bootstrap` starts single-threaded and sets no-new-privileges.
+An initrd launch first anchors live `/dev`, `/proc`, `/sys` and `/run`
+mounts on a private root. The renderer can reach rootfs service sockets
+through the same `/run` after switch-root. It never asks the broker for
+a root directory or changes root itself. The startup store and configuration
+come from the initrd. New files in the rootfs store do not appear there.
 
-The compositor requests the root directory from a verified root broker
-while still root. It completes the pivot, drops credentials, audits its
-threads, then asynchronously requests the greeter. A failed credential
-drop ends the process. Recoverable errors such as greeter launch failure
-after the drop leave a degraded display and a journal entry.
-The decoder starts only after the drop. Shader rendering
-continues across the boundary. The separate decoder has mandatory
-seccomp and resource limits. Namespace isolation depends on the host.
+Bootstrap prepares DRM, the controlling terminal and initial input devices.
+It empties supplementary groups and all capability sets, changes all user
+and group IDs, verifies them and executes the renderer in place. The
+renderer adopts each inherited device once and sets close-on-exec before
+loading graphics. It audits every thread before painting and again at
+rootfs readiness. The password agent runs separately as UID 0 without
+capabilities. Only this UID may connect to the boot display.
+
+The renderer has no saved input group. A hotplug request names a device
+number. A socket-activated helper with the input group checks the peer,
+seat and device identity and returns one descriptor. The renderer stages
+the descriptor before libinput calls its synchronous open callback.
+
+### Greeter and login ownership
+
+`halmasuit-greeter@` is an unprivileged service per connection. The
+greeter uses the stable Wayland socket and the greetd socket. A setgid
+runtime directory supplies their group. Each login has a separate
+`/run/halmasuit/session-<32 hex digits>` listener. Admission requires both
+the authenticated UID and the current login ID. The broker validates
+the display path before registering it with PAM. Dropping the login
+removes the listener and revokes its clients. Processes sharing the same
+UID can still connect to a fresh socket for that account.
+
+The renderer remains trusted for visible content and keystrokes. A
+password agent sends the disk secret to the requestor. The compositor
+relays PAM responses and must protect their transient buffers.
 
 For unattended unlock the agent reads a root-owned private file only
 for requests with a cryptsetup identifier. This applies to all volumes
@@ -1081,16 +1041,6 @@ trusted for credentials, input, display content and inherited device
 descriptors. Review its unsafe code around device and VT ioctls, capability
 changes, descriptor ownership, signals and process launch as well as the
 broker's FFI and child setup.
-
-### Next separation steps
-
-Keep the display owner and shader timeline alive. Move root device and
-pivot setup into a short-lived bootstrap process. Hand the renderer only
-the descriptors it needs. Verify continuity with the existing pivot and
-login gates before replacing the current boot path. Use broker-owned
-greeter lifetime and per-login Wayland endpoints to narrow the remaining
-signal and shared-UID authority. Keep the protocol asynchronous and
-represent the authenticated, starting and running states explicitly.
 
 ---
 

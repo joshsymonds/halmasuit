@@ -120,7 +120,9 @@ let
   # The set unit with the recorder's own entries removed. Null must equal
   # it exactly, so the option touches nothing else in either unit.
   withoutRecorderEnv = unit: builtins.removeAttrs unit.environment [ "HALMASUIT_RECORD_FRAMES" ];
-  rootSetBareConfig = builtins.removeAttrs (rootUnit rootSet).serviceConfig [ "ReadWritePaths" ];
+  rootSetBareConfig = (rootUnit rootSet).serviceConfig // {
+    ReadWritePaths = lib.remove recordDir (rootUnit rootSet).serviceConfig.ReadWritePaths;
+  };
 
   tmpfilesDir = cfg: (cfg.systemd.tmpfiles.settings.halmasuit-record-frames or { }).${recordDir}.d or null;
   initrdSetBareConfig = (initrdUnit initrdSet).serviceConfig // {
@@ -162,7 +164,7 @@ let
       ok = (rootUnit rootNull).environment == withoutRecorderEnv (rootUnit rootSet);
     }
     {
-      name = "null: rootfs serviceConfig equals the set one without ReadWritePaths";
+      name = "null: rootfs serviceConfig equals the set one without the recorder path in ReadWritePaths";
       ok = (rootUnit rootNull).serviceConfig == rootSetBareConfig;
     }
     {
