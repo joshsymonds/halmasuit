@@ -85,7 +85,14 @@ for task in /proc/"$pid"/task/*; do
     awk '/^(Pid|Uid|Gid|Groups|Cap(Inh|Prm|Eff|Bnd|Amb)|NoNewPrivs):/ {print}' "$task/status"
 done
 for fd in /proc/"$pid"/fd/*; do
+    test -c "$fd" || continue
     target=$(readlink "$fd") || continue
+    # Initrd device mounts can appear under the renderer's private
+    # root or relative to devtmpfs after the host pivots.
+    target=${target#/halmasuit-runtime}
+    case "$target" in
+        /input/event[0-9]*) target=/dev$target ;;
+    esac
     case "$target" in
         /dev/dri/*|/dev/input/*|/dev/nvidia*|/dev/tty*) echo "$target" ;;
     esac

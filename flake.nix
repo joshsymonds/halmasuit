@@ -1080,6 +1080,7 @@
         halmasuit-shutdown-probe-phase0 = import ./tests/halmasuit-shutdown-probe-phase0.nix {
           system = "x86_64-linux";
           inherit nixpkgs;
+          halmasuitShutdownProbe = self.packages.x86_64-linux.halmasuit-shutdown-probe;
         };
         # Epic #47 R2 Phase 1 probe: same-PID survival across
         # systemd-shutdown's pivot to /run/initramfs. Adds
@@ -1088,6 +1089,7 @@
         halmasuit-shutdown-probe-phase1 = import ./tests/halmasuit-shutdown-probe-phase1.nix {
           system = "x86_64-linux";
           inherit nixpkgs;
+          halmasuitShutdownProbe = self.packages.x86_64-linux.halmasuit-shutdown-probe;
         };
         # Epic #47 R2 Phase 2 probe (THE risky one): DRM master fd
         # survival across the shutdownRamfs pivot. No documented
@@ -1097,6 +1099,7 @@
         halmasuit-shutdown-probe-phase2 = import ./tests/halmasuit-shutdown-probe-phase2.nix {
           system = "x86_64-linux";
           inherit nixpkgs;
+          halmasuitShutdownProbe = self.packages.x86_64-linux.halmasuit-shutdown-probe;
         };
         # Boot-size regression gate: builds a Phase B halmasuit
         # config and fails when the initramfs exceeds threshold.

@@ -35,23 +35,12 @@
 {
   system,
   nixpkgs,
+  halmasuitShutdownProbe,
 }:
 
 let
   pkgs = import nixpkgs {
     inherit system;
-  };
-
-  halmasuitShutdownProbe = pkgs.rustPlatform.buildRustPackage {
-    pname   = "halmasuit-shutdown-probe";
-    version = "0.1.0";
-    src     = ../.;
-    cargoLock = {
-      lockFile = ../Cargo.lock;
-      allowBuiltinFetchGit = true;
-    };
-    cargoBuildFlags = [ "-p" "halmasuit-shutdown-probe" ];
-    doCheck = false;
   };
 in
 pkgs.testers.runNixOSTest {

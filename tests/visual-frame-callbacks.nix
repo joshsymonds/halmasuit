@@ -42,18 +42,33 @@ let
   # visual-niri-session (llvmpipe forced; no DRI3).
   niri = niri-flake.packages.${system}.niri-unstable;
 
+  # niri idles on an empty workspace. Alternate between the workspace
+  # and overview to damage niri's own EGL surface until the test ends.
+  # Each IPC call waits for niri, so a slow VM can't exhaust a fixed
+  # burst of requests before enough swaps have completed.
+  redraw = pkgs.writeShellScript "niri-redraw" ''
+    while ${niri}/bin/niri msg action toggle-overview; do
+      ${pkgs.coreutils}/bin/sleep 0.1
+    done
+  '';
+
   niriConfig = pkgs.writeText "niri-config.kdl" ''
-    input { keyboard { xkb {} } }
+    input {
+        keyboard {
+            xkb {}
+        }
+    }
     output "*" {}
     layout {}
-    animations { off }
+    animations {
+        off
+    }
+    spawn-at-startup "${redraw}"
   '';
 
   greeterCmd = pkgs.writeShellScript "halmasuit-niri-greeter" ''
-    # niri is a COMPOSITOR; needs its own writable XDG_RUNTIME_DIR for
-    # its own listening socket (even when we don't run any clients
-    # under it). halmasuit's /run/halmasuit is the compositor uid's
-    # runtime dir — niri must NOT bind there.
+    # niri needs its own writable XDG_RUNTIME_DIR for Wayland and IPC
+    # sockets. /run/halmasuit belongs to the compositor uid.
     export XDG_RUNTIME_DIR=/run/halmasuit-niri
     # Absolute-path WAYLAND_DISPLAY = libwayland reads as an absolute
     # socket path, so niri reaches halmasuit upstream without dir
@@ -159,25 +174,13 @@ pkgs.testers.runNixOSTest {
 
     # State-based poll for ≥60 frame_rendered events. With the wedge,
     # niri parks in dri2_wl_surface_throttle after 1-2 commits and the
-    # stream stops at 1-3 events. With the fix, niri renders many
-    # frames as the callback cycle releases each swap; 60 events
-    # arrive in well under 1.5 seconds at any reasonable refresh.
-    # 30s ceiling fails fast on the wedge; healthy paths return
-    # quickly. (niri naturally idles once its initial setup is steady
-    # — no clients of its own, no animations — which is correct
-    # compositor behavior. The CONTRACT under test is "no wedge
-    # before the third swap," NOT "rendering forever.")
+    # stream stops at 1-3 events. Each overview toggle gives niri
+    # another frame to draw as callbacks release its EGL swaps.
     def count_frame_rendered() -> int:
         return sum(
             1 for e in visual.introspect_events(machine)
             if e["event"] == "frame_rendered"
         )
-    machine.wait_until_succeeds(
-        # `wait_until_succeeds` polls a shell command. We need to
-        # execute the Python predicate in the host's Python — use the
-        # `lambda` form via a tiny inline check.
-        "true", timeout=1,  # noop probe; actual poll is the loop below
-    )
     deadline = time.monotonic() + 30
     total = 0
     while time.monotonic() < deadline:
