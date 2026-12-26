@@ -1037,6 +1037,21 @@ class FirmwareTest(unittest.TestCase):
 
 
 class BaselineTest(unittest.TestCase):
+    def test_shared_sampler_requires_initrd_launch_even_when_delivered_late(self):
+        profile = timeline.PROFILES["baseline-greetd"]
+        for unit, stage, valid in [
+            (ROOTFS_UNIT, "initrd", True),
+            (ROOTFS_UNIT, "rootfs", False),
+            ("other.service", "initrd", False),
+        ]:
+            with self.subTest(unit=unit, stage=stage):
+                line = journal_line("start t=1000000", identifier="lab-crc", unit=unit, mono=3_000_000)
+                record = json.dumps({**json.loads(line), "LAB_CRC_STAGE": stage})
+                doc = build(replacing_lines(complete_files(), "start t=", record))
+                self.assertEqual(doc["sampler_starts"][0]["mono_us"], 1_000_000)
+                self.assertEqual(doc["sampler_starts"][0]["unit"], unit)
+                self.assertEqual(profile(doc), [] if valid else ["no lab-crc start from the initrd"])
+
     def test_complete_run_passes(self):
         profile = timeline.PROFILES["baseline-greetd"]
         self.assertEqual(profile(build()), [])
@@ -1475,6 +1490,24 @@ class AttendedLoginTest(unittest.TestCase):
 
 
 class HandoffTest(unittest.TestCase):
+    def test_driver_and_camera_clocks_use_trusted_sources(self):
+        driver = "nvidia-modeset: HS-DP event=mode_begin head=2 width=2560"
+        pulse = json.dumps({"target": "halmasuit::drm", "fields": {
+            "message": "camera sync", "connector": "DP-3", "visible": True, "flip_us": 220,
+        }})
+        doc = build(attended_files(extra=[
+            journal_line(driver, transport="kernel", source=115, mono=600),
+            journal_line(driver, mono=110),
+            journal_line(pulse, unit=HALMASUIT_UNIT, mono=300, pid=77),
+            journal_line(pulse, unit="other.service", mono=200),
+        ]))
+        markers = [e for e in doc["events"] if e["kind"] == "handoff"]
+        self.assertEqual([(e["detail"], e["mono_us"]) for e in markers], [("mode_begin", 115), ("camera sync", 220)])
+        self.assertEqual(markers[1]["fields"]["journal_us"], 300)
+        self.assertEqual(markers[0]["fields"], {"head": "2", "width": "2560"})
+        self.assertEqual(markers[1]["pid"], 77)
+        self.assertIs(markers[1]["fields"]["visible"], True)
+
     def report(self, files, expected_code=0):
         with tempfile.TemporaryDirectory() as tmp:
             run = write_run(Path(tmp), files)
@@ -1546,9 +1579,11 @@ class HandoffTest(unittest.TestCase):
             cue("halmasuit::wallpaper::dissolve", "started", 1_350_000),
             cue("halmasuit::drm", "finished", 3_360_000),
             cue("other", "started", 1_100_000),
+            crc_sample("card0", "42", 2_350_000, INITRD_UNIT),
         ]))
         self.assertIn("dissolve_started_us=1350000", out)
         self.assertIn("dissolve_finished_us=3360000", out)
+        self.assertIn("card0/crtc42 dissolve_records=1 longest_silence_us=1010000", out)
         self.assertEqual(out.count("dissolve_started_us"), 1)
         self.assertNotIn("inherited_flip_completed_us", out)
 

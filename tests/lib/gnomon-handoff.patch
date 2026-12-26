@@ -1,0 +1,47 @@
+diff --git a/hosts/gnomon/lab-halmasuit.nix b/hosts/gnomon/lab-halmasuit.nix
+index f3cd72fa..9733aa51 100644
+--- a/hosts/gnomon/lab-halmasuit.nix
++++ b/hosts/gnomon/lab-halmasuit.nix
+@@ -49,5 +49,18 @@ in {
+   halmasuit-production = {
+     imports = [common];
+     services.halmasuit.package = inputs.halmasuit.packages.x86_64-linux.halmasuit;
++    halmasuit.lab.probe.enable = lib.mkForce false;
++    services.halmasuit.rendering.firmwareDissolve = "fit";
++    boot.initrd.systemd.services.halmasuit.environment.HALMASUIT_LAB_CAMERA_SYNC = "1";
++    halmasuit.lab.u2fOffServices = lib.mkForce [];
++    systemd.timers.lab-auto-return = {
++      wantedBy = [ "timers.target" ];
++      timerConfig.OnBootSec = "9min";
++    };
++    systemd.services.lab-auto-return = {
++      description = "Return from the unattended Halmasuit hardware check";
++      serviceConfig.Type = "oneshot";
++      script = "systemctl reboot";
++    };
+   };
+ }
+diff --git a/modules/desktop/halmasuit.nix b/modules/desktop/halmasuit.nix
+index 422b2ec2..798af1ed 100644
+--- a/modules/desktop/halmasuit.nix
++++ b/modules/desktop/halmasuit.nix
+@@ -43,7 +43,7 @@
+   # DMS-supplied packages (the same flake input nix-config consumes
+   # for the post-login DMS experience). Reached directly rather than
+   # through halmasuit's own dms input — both pin the same branch.
+-  dmsShell = inputs.dms.packages.${pkgs.stdenv.hostPlatform.system}.dms-shell;
++  dmsShell = inputs.halmasuit.packages.${pkgs.stdenv.hostPlatform.system}.dms-hosted;
+   # Quickshell is nixpkgs', the DMS module's default for the shell too.
+   dmsQuickshell = pkgs.quickshell;
+
+diff --git a/hosts/gnomon/lab.nix b/hosts/gnomon/lab.nix
+--- a/hosts/gnomon/lab.nix
++++ b/hosts/gnomon/lab.nix
+@@ -39,6 +39,6 @@ in {
+   hardware.nvidia.package = lib.mkForce (driver
+     // {
+       open = driver.open.overrideAttrs (o: {
+-        patches = (o.patches or []) ++ [labPatch];
++        patches = (o.patches or []) ++ [labPatch] ++ inputs.halmasuit.lib.labPatches.nvidiaHandoff;
+       });
+     });

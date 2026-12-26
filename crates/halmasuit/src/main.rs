@@ -4167,7 +4167,7 @@ fn notify_presented_clients(state: &mut HalmasuitState, output: &Output) {
 /// differ only in fd acquisition.
 fn handle_drm_event(
     event: smithay::backend::drm::DrmEvent,
-    _meta: &mut Option<smithay::backend::drm::DrmEventMetadata>,
+    meta: &mut Option<smithay::backend::drm::DrmEventMetadata>,
     state: &mut HalmasuitState,
 ) {
     // Keep completing flips until halt. Smithay advances a pending
@@ -4182,7 +4182,7 @@ fn handle_drm_event(
             // unmatched CRTC skips this cycle's callbacks; the next
             // vblank recovers.
             let flipped = state.drm_backend.as_mut().and_then(|backend| {
-                backend.frame_submitted(crtc).unwrap_or_else(|e| {
+                backend.frame_submitted(crtc, *meta).unwrap_or_else(|e| {
                     tracing::warn!(error = %e, "DRM frame_submitted failed");
                     None
                 })

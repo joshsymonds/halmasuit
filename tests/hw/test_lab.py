@@ -578,6 +578,8 @@ class FakeGnomon:
         self.calls.append(("local", command))
         if command == ("git", "-C", REPO, "rev-parse", "HEAD"):
             return _ok(f"{REV}\n")
+        if command == ("bash", f"{REPO}/tests/hw/build-handoff.sh", REPO, REV):
+            return _ok("/nix/store/aaaa-halmasuit-production-toplevel\n/nix/store/aaaa-halmasuit-production-uki\n")
         if len(command) == 3 and command[:2] == ("test", "-e") and Path(command[2]).is_absolute():
             if Path(command[2]).name == RETURN_FILE:
                 return self._return_file(command[2])
@@ -1817,6 +1819,17 @@ class LabRunnerTest(unittest.TestCase):
     def lab_return_seconds(self, gnomon: FakeGnomon) -> float:
         """Seconds after the lab boot started at which the return reboot was issued."""
         return gnomon.reboot_clock[-1] - gnomon.lab_started_at
+
+    def test_handoff_uses_the_production_hold_and_return(self) -> None:
+        name = "halmasuit-production"
+        gnomon = FakeGnomon(greeter_event_at=10, lab_journal_ends_at=40)
+        code, _, err = self.run_queue([name], gnomon, ["--handoff"])
+        self.assertEqual(code, 0, err)
+        self.assertTrue(any(line.startswith("camera handoff build:") for line in self.run_log(name)))
+        self.assertIn(("remote", HOLD_NEWEST), gnomon.calls)
+        self.assertEqual(gnomon.probe_starts, [])
+        self.assertEqual(gnomon.selected, DEFAULT)
+        self.assertEqual(gnomon.events.count("reboot"), 2)
 
     def test_halmasuit_production_holds_the_lab_boot_without_a_probe(self) -> None:
         name = "halmasuit-production"

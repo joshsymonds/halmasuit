@@ -7,6 +7,10 @@ on gnomon, sign it with the sbctl db key into a staging path, check the ESP has
 room, record the boot entries, default entry, and system generations, install
 the UKI as a one-shot ESP entry, reboot, and verify gnomon returns to the
 pre-run default with the pre-run record intact.
+With --handoff the evaluation and build both run on gnomon using temporary
+archives of local halmasuit HEAD and gnomon's nix-config HEAD. This adds the
+NVIDIA traces and camera pulse to halmasuit-production for one greeter hold.
+Leave the greeter untouched while filming. The runner handles the return.
 Before anything is staged, the run points two GC roots on gnomon at the built
 images: /nix/var/nix/gcroots/halmasuit-lab/toplevel at the lab toplevel and
 /nix/var/nix/gcroots/halmasuit-lab/uki at the lab UKI. Each run replaces existing
@@ -528,7 +532,7 @@ class Lab:
         self.probe_user = probe_user
         self.emit = emit
 
-    def run_experiment(self, name: str, attended: bool = False) -> None:
+    def run_experiment(self, name: str, attended: bool = False, *, handoff: bool = False) -> None:
         plan = EXPERIMENTS[name]
         run = RunLog(self.state_root, self.clock.stamp(), name, self.emit)
         netconsole = NetconsoleLog(run.directory / NETCONSOLE_LOG)
@@ -538,8 +542,17 @@ class Lab:
             listener = self.layer.netconsole(self.netconsole_port, netconsole.record)
             head = self._head_rev()
             run.say(f"experiment {name} from halmasuit {head}")
-            toplevel = self._build(name, "toplevel", head)
-            uki = self._build(name, "uki", head)
+            if handoff:
+                script = self.repo_root / "tests/hw/build-handoff.sh"
+                built = self.layer.local(["bash", str(script), str(self.repo_root), head])
+                paths = _ok(built, "Gnomon handoff build").splitlines()
+                if len(paths) != 2 or any(not p.startswith("/nix/store/") for p in paths):
+                    raise LabError(f"expected handoff toplevel and UKI, got {paths!r}")
+                toplevel, uki = paths
+                run.say(f"camera handoff build: {toplevel} {uki}")
+            else:
+                toplevel = self._build(name, "toplevel", head)
+                uki = self._build(name, "uki", head)
             self._point_gc_roots(toplevel, uki)
             image = self._uki_image(uki)
             self._stage(image)
@@ -1243,6 +1256,10 @@ def main(
     )
     parser.add_argument("experiments", nargs="+", metavar="EXPERIMENT", choices=sorted(EXPERIMENTS))
     parser.add_argument(
+        "--handoff", action="store_true",
+        help="build halmasuit-production on Gnomon from its nix-config HEAD with NVIDIA tracing and camera sync",
+    )
+    parser.add_argument(
         "--attended",
         action="store_true",
         help="hold the halmasuit boot for a person to log in at the greeter, then wait for the return file",
@@ -1281,6 +1298,8 @@ def main(
         help="user whose pam_unix authentication failure must appear in the lab boot journal for the probe to pass",
     )
     options = parser.parse_args(argv)
+    if options.handoff and options.experiments != ["halmasuit-production"]:
+        parser.error("--handoff requires just halmasuit-production")
     if options.attended and options.experiments != ["halmasuit"]:
         parser.error(ATTENDED_REFUSAL)
     runner = Lab(
@@ -1297,7 +1316,7 @@ def main(
     )
     for name in options.experiments:
         try:
-            runner.run_experiment(name, attended=options.attended)
+            runner.run_experiment(name, attended=options.attended, handoff=options.handoff)
         except LabError as err:
             print(f"lab-run: {name} failed: {err}; queue stopped", file=sys.stderr)
             return 1

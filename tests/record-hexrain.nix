@@ -7,6 +7,8 @@ let
   shader = scene.halmasuitSource pkgs;
   inherit (packages) niri-hosted dms-hosted;
   traceClient = import ./lib/trace-client.nix pkgs;
+  # The local capture recipe evaluates this driver with --impure.
+  camera = builtins.getEnv "HALMASUIT_LAB_CAMERA_SYNC" == "1";
   # Seed the Phase B side volume once, without a setup boot per take.
   volume = pkgs.runCommand "recording-luks.qcow2" { } ''
     truncate -s 64M disk
@@ -54,6 +56,8 @@ pkgs.testers.runNixOSTest {
       environment = {
         HALMASUIT_LIVENESS_INTERVAL_MS = "25";
         HALMASUIT_FIRMWARE_CAPTURE = "/run/hsrec/firmware";
+      } // lib.optionalAttrs camera {
+        HALMASUIT_LAB_CAMERA_SYNC = "1";
       };
       serviceConfig.ExecStartPre = lib.mkBefore [
         "${pkgs.coreutils}/bin/mkdir -p /run/hsrec"

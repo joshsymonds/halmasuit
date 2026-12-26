@@ -87,6 +87,18 @@ def record(machine, dms, niri, out):
     boot = machine.succeed(f"journalctl -b _PID={pid} -o cat | grep -F 'firmware dissolve'")
     assert boot.count("firmware dissolve started") == 1, boot
     assert boot.count("firmware dissolve finished") == 1, boot
+    if os.environ.get("HALMASUIT_LAB_CAMERA_SYNC") == "1":
+        markers = machine.succeed(
+            f"journalctl -b _PID={pid} -o json --no-pager "
+            "--grep='camera sync|handoff submit|handoff complete|firmware dissolve' "
+            "--output-fields=MESSAGE,_PID,_SYSTEMD_UNIT"
+        )
+        (out / "journal.json").write_text(markers)
+        edges = [
+            json.loads(json.loads(line)["MESSAGE"])["fields"]["visible"]
+            for line in markers.splitlines() if "camera sync" in line
+        ]
+        assert edges == [True, False], edges
     updates = machine.succeed(
         f"journalctl -b _PID={pid} -o cat | grep KERNEL_LOG_UPDATE"
     )

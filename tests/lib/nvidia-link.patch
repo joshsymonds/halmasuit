@@ -1,0 +1,134 @@
+diff --git a/src/common/displayport/src/dp_evoadapter.cpp b/src/common/displayport/src/dp_evoadapter.cpp
+index e0f6f42..5d5720b 100644
+--- a/src/common/displayport/src/dp_evoadapter.cpp
++++ b/src/common/displayport/src/dp_evoadapter.cpp
+@@ -43,6 +43,7 @@
+
+ #include "displayport2x.h"
+ #include "dp_evoadapter2x.h"
++#include "nvkms-utils.h"
+
+ using namespace DisplayPort;
+
+@@ -1501,6 +1502,17 @@ bool EvoMainLink::train(const LinkTrainParameters &trainParams)
+         retries     = 0;
+         fallback    = false;
+         dpCtrlCmd = FLD_SET_DRF(0073_CTRL, _DP_CMD, _FALLBACK_CONFIG, _FALSE, dpCtrlCmd);
++
++        // One pair per target and configuration, including any RM retries.
++        const bool reduced = requestRmLC.lanes != link.lanes || requestRmLC.peakRate != link.peakRate;
++        nvEvoLog(EVO_LOG_INFO,
++                 "HS-DP event=link_train_start connector=%u coding=8b10b "
++                 "reason=%s lanes=%u rate_10mbps=%u mst=%d fec=%d "
++                 "type=%u fake=%d skip_hw=%d target=%u",
++                 displayId, requestRmLC.lanes == 0 ? "powerdown" : reduced ? "fallback" :
++                            trainParams.bAllowFullFallback ? "assess" : "train",
++                 requestRmLC.lanes, (unsigned)requestRmLC.peakRate, requestRmLC.multistream,
++                 requestRmLC.bEnableFEC, (unsigned)linkTrainingType, force, bSkipLt, targetIndex);
+         do
+         {
+             NV0073_CTRL_DP_CTRL_PARAMS          params;
+@@ -1535,6 +1547,11 @@ bool EvoMainLink::train(const LinkTrainParameters &trainParams)
+
+         } while (true);
+
++        nvEvoLog(EVO_LOG_INFO,
++                 "HS-DP event=link_train_end connector=%u coding=8b10b "
++                 "ok=%d err=%u status=%u attempts=%u",
++                 displayId, status == NVOS_STATUS_SUCCESS, err, status, (unsigned)retries);
++
+         if (NVOS_STATUS_SUCCESS == status)
+         {
+             if (targetIndex != NV0073_CTRL_DP_DATA_TARGET_SINK)
+@@ -1731,6 +1748,8 @@ void EvoMainLink::configurePowerState(bool bPowerUp)
+                                               NV0073_CTRL_DP_MAIN_LINK_CTRL_POWER_STATE_POWERDOWN;
+
+     NvU32 code = provider->rmControl0073(NV0073_CTRL_CMD_DP_MAIN_LINK_CTRL, &params, sizeof(params));
++    nvEvoLog(EVO_LOG_INFO, "HS-DP event=link_power connector=%u up=%d status=%u",
++             displayId, bPowerUp, code);
+
+     DP_ASSERT(code == NVOS_STATUS_SUCCESS);
+ }
+diff --git a/src/common/displayport/src/dp_evoadapter2x.cpp b/src/common/displayport/src/dp_evoadapter2x.cpp
+index ed1a413..84e6c47 100644
+--- a/src/common/displayport/src/dp_evoadapter2x.cpp
++++ b/src/common/displayport/src/dp_evoadapter2x.cpp
+@@ -36,6 +36,7 @@
+ #include "dp_printf.h"
+ #include "displayport2x.h"
+ #include "ctrl/ctrlc370/ctrlc370or.h"
++#include "nvkms-utils.h"
+
+ using namespace DisplayPort;
+
+@@ -505,10 +506,21 @@ bool EvoMainLink2x::train(const LinkTrainParameters &trainParams)
+             notifyParams.bLTInProgress           = NV_TRUE;
+
+             NvU32 bNotifyLT = provider->rmControl0073(NV0073_CTRL_CMD_DP_NOTIFY_LT, &notifyParams, sizeof(notifyParams));
++            nvEvoLog(EVO_LOG_INFO,
++                     "HS-DP event=link_train_start connector=%u coding=128b132b "
++                     "reason=%s lanes=%u rate_10mbps=%u mst=%d fec=%d "
++                     "type=%u fake=%d skip_hw=%d",
++                     displayId, requestRmLC.lanes == 0 ? "powerdown" : bFallback ? "fallback" :
++                                bAllowFullFallback ? "assess" : "train",
++                     requestRmLC.lanes, (unsigned)requestRmLC.peakRate, requestRmLC.multistream,
++                     requestRmLC.bEnableFEC, (unsigned)linkTrainingType, force, bSkipLt);
+             ltStatus = trainDP2xChannelCoding(requestRmLC, force, linkTrainingType,
+                                               retLink, bSkipLt,
+                                               isPostLtAdjRequestGranted,
+                                               phyRepeaterCount);
++            nvEvoLog(EVO_LOG_INFO,
++                     "HS-DP event=link_train_end connector=%u coding=128b132b ok=%d err=%u",
++                     displayId, ltStatus, ltRmParams.err);
+
+             if (bNotifyLT == NVOS_STATUS_SUCCESS)
+             {
+@@ -1160,6 +1172,12 @@ bool EvoMainLink2x::resetDPRXLink(DP2XResetParam resetParam)
+     NvU32   ret         = 0U;
+     bool    bFailed     = false;
+
++    nvEvoLog(EVO_LOG_INFO,
++             "HS-DP event=link_reset connector=%u reason=%s fake=%d skip_hw=%d",
++             displayId, resetParam.reason == DP2X_ResetLinkForPreLT ? "pre_lt" :
++                        resetParam.reason == DP2X_ResetLinkForFallback ? "fallback" : "coding",
++             resetParam.bForce, resetParam.bSkipLt);
++
+     Timeout timeout(this->timer, NV_DP2X_LT_MAX_TIME_POLL_CHNL_EQ_MS);
+
+     dpMemZero(&ltRmParams, sizeof(ltRmParams));
+diff --git a/src/nvidia-modeset/src/dp/nvdp-connector.cpp b/src/nvidia-modeset/src/dp/nvdp-connector.cpp
+index 0a9bf76..7077edb 100644
+--- a/src/nvidia-modeset/src/dp/nvdp-connector.cpp
++++ b/src/nvidia-modeset/src/dp/nvdp-connector.cpp
+@@ -1030,6 +1030,7 @@ NvBool nvDPResume(NVDPLibConnectorPtr pNVDpLibConnector, NvBool plugged)
+     NVDispEvoPtr pDispEvo = pConnectorEvo->pDispEvo;
+     DisplayPort::Connector *c = pNVDpLibConnector->connector;
+     const unsigned int firmwareHead = GetFirmwareHead(pConnectorEvo);
++    NVDpyId firmwareDpyId = nvInvalidDpyId();
+     bool dpyIdIsDynamic = false;
+     /* By default allow MST */
+     bool allowMST = true;
+@@ -1038,8 +1039,6 @@ NvBool nvDPResume(NVDPLibConnectorPtr pNVDpLibConnector, NvBool plugged)
+                             IsDDCPartnerActive(pNVDpLibConnector);
+
+     if (firmwareHead != NV_INVALID_HEAD) {
+-        NVDpyId firmwareDpyId = nvInvalidDpyId();
+-
+         pNVDpLibConnector->headInFirmware = true;
+         pNVDpLibConnector->headMask = NVBIT(firmwareHead);
+
+@@ -1061,6 +1060,14 @@ NvBool nvDPResume(NVDPLibConnectorPtr pNVDpLibConnector, NvBool plugged)
+         }
+     }
+
++    nvEvoLog(EVO_LOG_INFO,
++             "HS-DP event=firmware_head connector=%u physical=%u display=%u "
++             "head=%d plugged=%d dynamic=%d handoff=%d",
++             nvDpyIdToNvU32(pConnectorEvo->displayId), pConnectorEvo->physicalIndex,
++             nvDpyIdToNvU32(firmwareDpyId),
++             firmwareHead == NV_INVALID_HEAD ? -1 : (int)firmwareHead,
++             plugged, dpyIdIsDynamic, pNVDpLibConnector->linkHandoffEnabled);
++
+     pConnectorEvo->detectComplete = FALSE;
+
+     pNVDpLibConnector->plugged = plugged;

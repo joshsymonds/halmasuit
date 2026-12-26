@@ -408,6 +408,71 @@ In `visual-shutdown-pivot-survival`, PID 576 survived the shutdown pivot
 and flips rose from 30 to 81. These counts measure the virtual display.
 The full suite and a fresh EC2 login remain for the integrated candidate.
 
+### Gnomon display handoff experiment
+
+The 20261226T230747Z-halmasuit-production capture had a 1024×768
+firmware framebuffer. Both DP-3 and DP-2 had unset KMS routes when
+Halmasuit bound them at 2560×1440 and 120 Hz. Neither head logged a
+changed CRC during the 2.004 s dissolve. The old sampler started in
+the initrd and restarted after the dissolve. These observations leave
+the firmware output timings and what the monitors displayed unresolved.
+
+**Prepare on Vermissian.** `just lab-build-handoff` builds the system
+and UKI on Gnomon without installing or rebooting. It uses local
+Halmasuit HEAD and Gnomon's `~/nix-config` HEAD in temporary directories.
+The lab patch targets nix-config `7ed6733a` and NVIDIA 615.78.08.
+Normal boots have no camera pulse or driver traces. This lab image
+keeps normal authentication, disables the keyboard probe and has a
+nine-minute fallback reboot timer.
+
+**Film one lab boot.** Log out of Gnomon's graphical session. Frame both
+whole panels including any input or resolution notices. Lock focus and
+exposure and use a steady camera at 120 or 240 fps if available. Start
+filming before the reboot. From Vermissian run
+`just lab-run halmasuit-production --handoff`. Leave the greeter alone.
+Capture the firmware logo, dissolve, and the brief white square near
+the primary's upper left. Stop filming a few seconds after it vanishes.
+The runner holds the greeter for 30 seconds and reboots into the previous
+default. This uses the existing greeter-only path. The separate
+`--attended` option is for interactive login experiments.
+
+**Analyze offline.** Set `run` to the saved run directory. With ffmpeg
+and ffprobe available, use coordinates in the upright video in pixels,
+in the order x, y, width, height. Crop the marker inside the white square.
+Crop one panel inside its bezel. Repeat the camera command for the other
+panel using the same primary marker. Use `--fps 240` only for footage
+with 240 captured frames per second played back at a different rate.
+Avoid clips that mix slow motion and normal speed.
+
+```sh
+just lab-timeline-check "$run" --expect production --handoff
+just lab-camera "$run" phone.mov --marker-roi "$square" --monitor-roi "$panel"
+```
+
+The camera uses the measured pulse duration. For ambiguous footage,
+`--sync-frame N` sets the first white frame, counted from zero.
+Completion times use monotonic DRM timestamps where available. Journal
+delivery can lag, including the submit log written after queueing.
+Camera exposure, display processing and the difference between panels
+limit alignment precision.
+
+Compare each dark interval with the following evidence on the kernel clock.
+
+- `boot_mapping`, `firmware_head` and, when available, `armed_raster`
+  describe cached driver state. Framebuffer dimensions alone do not
+  establish the signal timing.
+- `shutdown_stage`, `update_commit`, `link_power`, `link_reset` and
+  `link_train_start/end` show driver activity. Check the head, result,
+  `fake` and `skip_hw` before attributing a gap to retraining.
+- Check for one initrd sampler start, any dropped records, and changed
+  CRCs on each head during the dissolve. The sampler suppresses repeats
+  and can slow flips by holding the NVIDIA modeset lock. If the effect
+  looks timing-sensitive, compare with a later camera-only control.
+
+`PASS production` checks the greeter path. Video measures apparent darkness.
+Neither proves continuous DisplayPort sync. Inspect the film for the
+monitor's own messages if the driver and optical evidence disagree.
+
 ### Saved hardware runs
 
 On Vermissian, under `~/.local/state/halmasuit-lab/runs/`:

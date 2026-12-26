@@ -768,6 +768,13 @@
       # Checked by checks.gnomon-lab-eval.
       lib.labPatches = {
         nvidiaCrcVblankWait = ./tests/lib/crc-vblank-wait.patch;
+        # Opt-in instrumentation for the 615.78.08 lab driver only.
+        nvidiaHandoff = [
+          ./tests/lib/nvidia-boot-heads.patch
+          ./tests/lib/nvidia-modeset.patch
+          ./tests/lib/nvidia-link.patch
+          ./tests/lib/nvidia-raster.patch
+        ];
       };
 
       # Overlay exposing halmasuit-related packages under their bare names so

@@ -1,0 +1,97 @@
+diff --git a/src/nvidia-modeset/src/nvkms-evo.c b/src/nvidia-modeset/src/nvkms-evo.c
+index 600003f..0d15897 100644
+--- a/src/nvidia-modeset/src/nvkms-evo.c
++++ b/src/nvidia-modeset/src/nvkms-evo.c
+@@ -960,6 +960,19 @@ void nvEvoSetTimings(NVDispEvoPtr pDispEvo,
+                                   pTimings, pHeadState->mergeHeadSection,
+                                   pDscInfo, &overscanColor, updateState);
+
++    /* Modeset programming, not a readback of the firmware scanout. */
++    nvEvoLog(EVO_LOG_INFO,
++             "HS-DP event=modeset_raster gpu=%u head=%u display_id=0x%x "
++             "connector_id=0x%x hactive=%u vactive=%u htotal=%u vtotal=%u "
++             "pixel_clock_khz=%u yuv420_mode=%u merge_section=%u",
++             (NvU32)pDispEvo->gpuLogIndex, head, pHeadState->activeRmId,
++             pHeadState->pConnectorEvo ?
++                 nvDpyIdToNvU32(pHeadState->pConnectorEvo->displayId) : 0U,
++             (NvU32)nvEvoVisibleWidth(pTimings), (NvU32)nvEvoVisibleHeight(pTimings),
++             (NvU32)pTimings->rasterSize.x, (NvU32)pTimings->rasterSize.y,
++             pTimings->pixelClock, (NvU32)pTimings->yuv420Mode,
++             (NvU32)pHeadState->mergeHeadSection);
++
+     // Set the head parameters
+     pDevEvo->gpus[pDispEvo->displayOwner].headControl[head].hdmi3D =
+         pTimings->hdmi3D;
+diff --git a/src/nvidia-modeset/src/nvkms-rm.c b/src/nvidia-modeset/src/nvkms-rm.c
+index 7ad713b..66deca0 100644
+--- a/src/nvidia-modeset/src/nvkms-rm.c
++++ b/src/nvidia-modeset/src/nvkms-rm.c
+@@ -1251,6 +1251,9 @@ static void MarkConnectorBootHeadActive(NVDispEvoPtr pDispEvo, NvU32 head)
+                          NV0073_CTRL_CMD_SPECIFIC_OR_GET_INFO,
+                          &params, sizeof(params));
+     if (ret != NVOS_STATUS_SUCCESS) {
++        nvEvoLog(EVO_LOG_INFO,
++                 "HS-DP event=boot_mapping gpu=%u head=%u display_id=0x%x status=0x%x",
++                 (NvU32)pDispEvo->gpuLogIndex, head, nvDpyIdToNvU32(displayId), ret);
+         return;
+     }
+
+@@ -1261,6 +1264,12 @@ static void MarkConnectorBootHeadActive(NVDispEvoPtr pDispEvo, NvU32 head)
+     }
+
+     pConnectorEvo = nvGetConnectorFromDisp(pDispEvo, rootPortId);
++    nvEvoLog(EVO_LOG_INFO,
++             "HS-DP event=boot_mapping gpu=%u head=%u display_id=0x%x status=0x%x "
++             "connector_id=0x%x found=%u dynamic=%u vbios_alloc=%u or_index=%u",
++             (NvU32)pDispEvo->gpuLogIndex, head, nvDpyIdToNvU32(displayId), ret,
++             nvDpyIdToNvU32(rootPortId), (NvU32)(pConnectorEvo != NULL),
++             (NvU32)params.bIsDispDynamic, (NvU32)params.bIsLitByVbios, params.index);
+     if (!pConnectorEvo) {
+         return;
+     }
+@@ -1353,6 +1362,19 @@ static void GetVbiosHeadAssignmentOneDisp(NVDispEvoPtr pDispEvo)
+             if (activeDpysParams.displayId != 0) {
+                 MarkConnectorBootHeadActive(pDispEvo, head);
+             }
++
++            /* NVKMS can reject a display reported active by RM. */
++            nvEvoLog(EVO_LOG_INFO,
++                     "HS-DP event=boot_head_query gpu=%u head=%u status=0x%x "
++                     "display_id=0x%x active=%u stale_gop=%u",
++                     (NvU32)pDispEvo->gpuLogIndex, head, ret,
++                     activeDpysParams.displayId, (NvU32)nvHeadIsActive(pDispEvo, head),
++                     (NvU32)DRF_VAL(0073, _CTRL_SYSTEM_GET_ACTIVE_FLAGS,
++                                    _GOP_STALE_HEAD_NEEDS_CLEANUP, activeDpysParams.flags));
++        } else {
++            nvEvoLog(EVO_LOG_INFO,
++                     "HS-DP event=boot_head_query gpu=%u head=%u status=0x%x",
++                     (NvU32)pDispEvo->gpuLogIndex, head, ret);
+         }
+
+         nvAssert(ret == NVOS_STATUS_SUCCESS);
+@@ -1388,6 +1410,12 @@ static void ProbeBootDisplays(NVDispEvoPtr pDispEvo)
+     if (ret == NVOS_STATUS_SUCCESS) {
+         pDispEvo->bootDisplays =
+             nvNvU32ToDpyIdList(bootParams.bootDisplayMask);
++        nvEvoLog(EVO_LOG_INFO,
++                 "HS-DP event=boot_displays gpu=%u status=0x%x display_mask=0x%x",
++                 (NvU32)pDispEvo->gpuLogIndex, ret, bootParams.bootDisplayMask);
++    } else {
++        nvEvoLog(EVO_LOG_INFO, "HS-DP event=boot_displays gpu=%u status=0x%x",
++                 (NvU32)pDispEvo->gpuLogIndex, ret);
+     }
+ }
+
+@@ -4772,5 +4800,12 @@ NvBool nvRmGetVTFBInfo(NVDevEvoPtr pDevEvo)
+         return FALSE;
+     }
+
++    /* Console geometry only. RM does not supply boot raster timings here. */
++    nvEvoLog(EVO_LOG_INFO,
++             "HS-DP event=vt_fb gpu=%u width=%u height=%u depth=%u pitch=%u",
++             (NvU32)pDevEvo->gpuLogIndex, (NvU32)pDevEvo->vtFbInfo.width,
++             (NvU32)pDevEvo->vtFbInfo.height, (NvU32)pDevEvo->vtFbInfo.depth,
++             (NvU32)pDevEvo->vtFbInfo.pitch);
++
+     return TRUE;
+ }

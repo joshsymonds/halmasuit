@@ -27,6 +27,7 @@
 //     front-to-back element list composites every surface over it
 
 use std::io;
+use std::time::{Duration, Instant};
 
 use halmasuit::seat_drm;
 use smithay::backend::allocator::Fourcc;
@@ -202,10 +203,106 @@ struct OutputSurface {
     scanout: Scanout,
     /// True until the first flip on an unchanged atomic display completes.
     inherited_flip: bool,
+    camera_sync: Option<CameraSync>,
     /// frame_audit only: the seq the render-node split's deferred frame
     /// carries when its flip completes.
     #[cfg(feature = "frame_audit")]
     seqs: scanout_copy::SeqBook,
+}
+
+/// Both presenters allow one flip in flight and replace the waiting scene
+/// on each successful queue. Keep the marker bit attached to those frames.
+#[derive(Default)]
+struct CameraSync {
+    in_flight: Option<bool>,
+    deferred: Option<bool>,
+    phase: CameraPhase,
+}
+
+#[derive(Default)]
+enum CameraPhase {
+    #[default]
+    Startup,
+    Submitted,
+    Delay(Instant),
+    Pulse(Instant),
+}
+
+impl CameraSync {
+    fn wants_marker(&self) -> bool {
+        match self.phase {
+            CameraPhase::Startup | CameraPhase::Submitted => false,
+            CameraPhase::Delay(start) => start.elapsed() >= Duration::from_secs(3),
+            CameraPhase::Pulse(start) => start.elapsed() < Duration::from_millis(600),
+        }
+    }
+
+    fn submitted(&mut self, output: &Output) {
+        if matches!(self.phase, CameraPhase::Startup) {
+            self.phase = CameraPhase::Submitted;
+            tracing::info!(connector = %output.name(), "handoff submit");
+        }
+    }
+
+    /// Retire the probe after the OFF flip, or the first secondary flip.
+    fn completed(
+        &mut self,
+        output: &Output,
+        primary: bool,
+        meta: Option<smithay::backend::drm::DrmEventMetadata>,
+    ) -> bool {
+        let Some(visible) = std::mem::replace(&mut self.in_flight, self.deferred.take()) else {
+            return false;
+        };
+        // Event dispatch can lag the flip, particularly during boot. Only
+        // monotonic DRM times share a clock with the kernel trace.
+        let flip_us = meta.and_then(|m| match m.time {
+            smithay::backend::drm::DrmEventTime::Monotonic(t) if !t.is_zero() => {
+                u64::try_from(t.as_micros()).ok()
+            }
+            _ => None,
+        });
+        match (&self.phase, visible) {
+            (CameraPhase::Submitted, _) => {
+                self.phase = CameraPhase::Delay(Instant::now());
+                tracing::info!(connector = %output.name(), flip_us, "handoff complete");
+                !primary
+            }
+            (CameraPhase::Delay(_), true) | (CameraPhase::Pulse(_), false) => {
+                if visible {
+                    self.phase = CameraPhase::Pulse(Instant::now());
+                }
+                tracing::info!(connector = %output.name(), visible, flip_us, "camera sync");
+                !visible
+            }
+            _ => false,
+        }
+    }
+}
+
+fn camera_marker(renderer: &mut GlesRenderer, w: i32, h: i32) -> io::Result<SceneElement> {
+    use smithay::backend::renderer::element::Kind;
+
+    let side = (w.min(h) * 8 / 100).max(1);
+    let white = MemoryRenderBuffer::from_slice(
+        &[255; 4],
+        Fourcc::Argb8888,
+        (1, 1),
+        1,
+        smithay::utils::Transform::Normal,
+        None,
+    );
+    MemoryRenderBufferRenderElement::from_buffer(
+        renderer,
+        smithay::utils::Point::from((f64::from(w / 50), f64::from(h / 50))),
+        &white,
+        None,
+        None,
+        Some((side, side).into()),
+        Kind::Unspecified,
+    )
+    .map(SceneElement::Memory)
+    .map_err(|e| io::Error::other(format!("camera sync marker: {e}")))
 }
 
 /// The presentation path of one output. `Compositor` is the GBM path,
@@ -753,6 +850,7 @@ where
         .copied()
         .collect::<Vec<_>>();
     let cursor_size = drm.cursor_size();
+    let camera_sync = std::env::var("HALMASUIT_LAB_CAMERA_SYNC").as_deref() == Ok("1");
 
     // One CRTC + surface + DrmCompositor + Output per connected
     // connector. Outputs are laid out left-to-right starting at x=0
@@ -893,6 +991,7 @@ where
             crtc: crtc_handle,
             scanout,
             inherited_flip,
+            camera_sync: camera_sync.then(CameraSync::default),
             #[cfg(feature = "frame_audit")]
             seqs: scanout_copy::SeqBook::default(),
         });
@@ -1241,7 +1340,8 @@ impl DrmBackend {
     /// every surface composites over it and frame 0 (no surfaces) is
     /// already the wallpaper, never a solid clear (epic G1/R3/R6).
     /// The foreground toplevel sits above the wallpaper layers and
-    /// below OSK/lock/notification overlays.
+    /// below OSK/lock/notification overlays. The returned bit follows the
+    /// camera marker through queueing until this particular scene flips.
     ///
     /// # Errors
     ///
@@ -1252,7 +1352,7 @@ impl DrmBackend {
         &mut self,
         output: &smithay::output::Output,
         foreground: Option<&smithay::reexports::wayland_server::protocol::wl_surface::WlSurface>,
-    ) -> io::Result<Vec<SceneElement>> {
+    ) -> io::Result<(Vec<SceneElement>, bool)> {
         use smithay::backend::renderer::element::Kind;
         use smithay::backend::renderer::element::surface::render_elements_from_surface_tree;
         use smithay::desktop::layer_map_for_output;
@@ -1268,8 +1368,8 @@ impl DrmBackend {
             {
                 elements.push(SceneElement::Memory(panel));
             }
-            self.append_wallpaper(output, &mut elements)?;
-            return Ok(elements);
+            let marked = self.append_wallpaper(output, &mut elements)?;
+            return Ok((elements, marked));
         }
 
         let scale = Scale::from(1.0);
@@ -1360,7 +1460,7 @@ impl DrmBackend {
         }
         drop(map);
 
-        self.append_wallpaper(output, &mut elements)?;
+        let marked = self.append_wallpaper(output, &mut elements)?;
         // Epic #71 R3.2/R-honest.6: diagnostic overlay composites
         // above every surface (so it covers the focused app cleanly)
         // but BELOW the cursor (so the user can still see their
@@ -1377,16 +1477,17 @@ impl DrmBackend {
         if !cursor_elements.is_empty() {
             let mut combined = cursor_elements;
             combined.append(&mut elements);
-            return Ok(combined);
+            return Ok((combined, marked));
         }
-        Ok(elements)
+        Ok((elements, marked))
     }
 
     fn append_wallpaper(
         &mut self,
         output: &Output,
         elements: &mut Vec<SceneElement>,
-    ) -> io::Result<()> {
+    ) -> io::Result<bool> {
+        let mut marked = false;
         if let Some(slot) = wallpaper_slot(elements.len(), self.wallpaper.has_backend()) {
             debug_assert_eq!(slot, elements.len(), "wallpaper is the bottom-most element");
             let osize = output.current_mode().map(|m| m.size).unwrap_or_default();
@@ -1405,10 +1506,21 @@ impl DrmBackend {
                         tracing::info!(connector = %output.name(), "firmware dissolve finished");
                     }
                 }
+                if output == &self.outputs[0].output
+                    && self.shutdown_flips.is_none()
+                    && self.dissolve.is_none()
+                    && self.outputs[0]
+                        .camera_sync
+                        .as_ref()
+                        .is_some_and(CameraSync::wants_marker)
+                {
+                    elements.push(camera_marker(&mut self.renderer, osize.w, osize.h)?);
+                    marked = true;
+                }
                 elements.push(element);
             }
         }
-        Ok(())
+        Ok(marked)
     }
 
     pub fn begin_shutdown(&mut self) {
@@ -1556,12 +1668,13 @@ impl DrmBackend {
 
         for i in 0..self.outputs.len() {
             let output = self.outputs[i].output.clone();
-            let elements = self.scene_elements(&output, foreground)?;
+            let (elements, marked) = self.scene_elements(&output, foreground)?;
             let queued = render_one_output(
                 &mut self.outputs[i],
                 &mut self.renderer,
                 &elements,
                 clear_color,
+                marked,
             )?;
             any |= queued;
             #[cfg(feature = "frame_audit")]
@@ -1622,12 +1735,13 @@ impl DrmBackend {
             return Ok(false);
         };
         let output = self.outputs[i].output.clone();
-        let elements = self.scene_elements(&output, foreground)?;
+        let (elements, marked) = self.scene_elements(&output, foreground)?;
         let queued = render_one_output(
             &mut self.outputs[i],
             &mut self.renderer,
             &elements,
             clear_color,
+            marked,
         )?;
         if queued {
             #[cfg(feature = "frame_audit")]
@@ -1947,7 +2061,11 @@ impl DrmBackend {
     ///
     /// Returns an error if smithay's `frame_submitted` reports an
     /// underlying DRM failure.
-    pub fn frame_submitted(&mut self, crtc: crtc::Handle) -> io::Result<Option<Output>> {
+    pub fn frame_submitted(
+        &mut self,
+        crtc: crtc::Handle,
+        meta: Option<smithay::backend::drm::DrmEventMetadata>,
+    ) -> io::Result<Option<Output>> {
         let Some(i) = self.outputs.iter().position(|o| o.crtc == crtc) else {
             return Ok(None);
         };
@@ -1955,11 +2073,22 @@ impl DrmBackend {
         let completed = match &mut surface.scanout {
             Scanout::Compositor(compositor) => compositor
                 .frame_submitted()
-                .map_err(|e| io::Error::other(format!("frame_submitted: {e}")))?
-                .is_some(),
-            Scanout::CpuCopy(copy) => copy.frame_submitted(&mut self.renderer)?,
+                .map(|frame| frame.is_some())
+                .map_err(|e| io::Error::other(format!("frame_submitted: {e}"))),
+            Scanout::CpuCopy(copy) => copy.frame_submitted(&mut self.renderer),
         };
-        if !completed {
+        if let Some(sync) = &mut surface.camera_sync {
+            // The vblank still acknowledges the old frame if submitting
+            // the deferred one failed. Never credit that failed successor.
+            let acknowledged = match &completed {
+                Ok(flipped) => *flipped,
+                Err(_) => sync.deferred.take().is_some(),
+            };
+            if acknowledged && sync.completed(&surface.output, i == 0, meta) {
+                surface.camera_sync = None;
+            }
+        }
+        if !completed? {
             return Ok(None);
         }
         if i == 0
@@ -2012,6 +2141,7 @@ fn render_one_output(
     renderer: &mut GlesRenderer,
     elements: &[SceneElement],
     clear_color: [u8; 4],
+    marked: bool,
 ) -> io::Result<bool> {
     let color = xrgb_le_to_color32f(clear_color);
     let mut synchronous_retry = false;
@@ -2036,12 +2166,16 @@ fn render_one_output(
                 }
                 drop(render_res);
                 compositor.commit_frame().map_err(io::Error::other)?;
+                if let Some(sync) = &mut surface.camera_sync {
+                    // A blocking modeset submits pixels but has no flip event.
+                    sync.submitted(&surface.output);
+                }
                 compositor.reset_state().map_err(io::Error::other)?;
                 synchronous_retry = false;
                 continue;
             }
             match compositor.queue_frame(()) {
-                Ok(()) => return Ok(true),
+                Ok(()) => break,
                 Err(FrameError::DrmError(error))
                     if surface.inherited_flip && takeover::requires_modeset(&error) =>
                 {
@@ -2056,9 +2190,20 @@ fn render_one_output(
             }
         },
         Scanout::CpuCopy(copy) => {
-            copy.render(renderer, elements, color, &mut surface.inherited_flip)
+            if !copy.render(renderer, elements, color, &mut surface.inherited_flip)? {
+                return Ok(false);
+            }
         }
     }
+    if let Some(sync) = &mut surface.camera_sync {
+        if sync.in_flight.is_some() {
+            sync.deferred = Some(marked);
+        } else {
+            sync.submitted(&surface.output);
+            sync.in_flight = Some(marked);
+        }
+    }
+    Ok(true)
 }
 
 #[cfg(test)]

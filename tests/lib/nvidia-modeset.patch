@@ -1,0 +1,290 @@
+diff --git a/src/nvidia-modeset/src/nvkms-modeset.c b/src/nvidia-modeset/src/nvkms-modeset.c
+index f51f97b..a3dd054 100644
+--- a/src/nvidia-modeset/src/nvkms-modeset.c
++++ b/src/nvidia-modeset/src/nvkms-modeset.c
+@@ -2382,6 +2382,14 @@ KickoffModesetUpdateState(
+     nvkms_memset(modesetUpdateState, 0, sizeof(*modesetUpdateState));
+ }
+
++static void LogShutdownReason(const NVDispEvoRec *pDispEvo, NvU32 apiHead,
++                              const char *reason)
++{
++    nvEvoLog(EVO_LOG_INFO,
++             "HS-DP event=shutdown_reason gpu=%u sd=%u api_head=%u reason=%s",
++             pDispEvo->gpuLogIndex, pDispEvo->displayOwner, apiHead, reason);
++}
++
+ /*
+  * The hardware does not allow changing the tile/phywin ownership in a single
+  * update. NVKMS first needs to detach the tile/phywin from its existing owner
+@@ -2421,6 +2429,7 @@ static NvBool IsCurrentMultiTileConfigOneApiHeadIncompatible(
+             }
+
+             if ((pTmpMultiTileConfig->tilesMask & tilesMask) != 0x0) {
++                LogShutdownReason(pDispEvo, apiHead, "tile_reassigned");
+                 return TRUE;
+             }
+
+@@ -2428,6 +2437,7 @@ static NvBool IsCurrentMultiTileConfigOneApiHeadIncompatible(
+                     layer < pDevEvo->head[tmpHead].numLayers; layer++) {
+                 if ((pTmpMultiTileConfig->phywinsMask[layer] &
+                         phywinsMask) != 0x0) {
++                    LogShutdownReason(pDispEvo, apiHead, "phywin_reassigned");
+                     return TRUE;
+                 }
+             }
+@@ -2480,10 +2490,18 @@ IsProposedModeSetStateOneApiHeadIncompatible(
+      * NVKMS.
+      */
+
+-    if (nvConnectorUsesDPLib(pDpyEvo->pConnectorEvo) ||
+-            ((pProposedApiHead->hwHeadsMask != 0x0) &&
+-             (pProposedApiHead->hwHeadsMask != pApiHeadState->hwHeadsMask)) ||
+-            bCurrent2Heads1Or || bProposed2Heads1Or) {
++    if (nvConnectorUsesDPLib(pDpyEvo->pConnectorEvo)) {
++        LogShutdownReason(pDispEvo, apiHead, "dplib");
++        return TRUE;
++    }
++    if ((pProposedApiHead->hwHeadsMask != 0x0) &&
++        (pProposedApiHead->hwHeadsMask != pApiHeadState->hwHeadsMask)) {
++        LogShutdownReason(pDispEvo, apiHead, "hw_remap");
++        return TRUE;
++    }
++    if (bCurrent2Heads1Or || bProposed2Heads1Or) {
++        LogShutdownReason(pDispEvo, apiHead,
++                          bCurrent2Heads1Or ? "old_2heads1or" : "new_2heads1or");
+         return TRUE;
+     }
+
+@@ -2505,6 +2523,7 @@ IsProposedModeSetStateOneApiHeadIncompatible(
+         if ((pDpyEvoTmp != NULL) &&
+             nvDpyIdIsInDpyIdList(pDpyEvoTmp->pConnectorEvo->displayId,
+                                  pDpyEvo->pConnectorEvo->ddcPartnerDpyIdsList)) {
++            LogShutdownReason(pDispEvo, apiHead, "ddc_partner");
+             return TRUE;
+         }
+
+@@ -2522,6 +2541,7 @@ IsProposedModeSetStateOneApiHeadIncompatible(
+          */
+         if ((pTmpProposedApiHead->hwHeadsMask &
+              pApiHeadState->hwHeadsMask) != 0x0) {
++            LogShutdownReason(pDispEvo, apiHead, "hw_reassigned");
+             return TRUE;
+         }
+
+@@ -2532,6 +2552,7 @@ IsProposedModeSetStateOneApiHeadIncompatible(
+         dpyIdList = nvIntersectDpyIdListAndDpyIdList(pTmpProposedApiHead->dpyIdList,
+                                                      pApiHeadState->activeDpys);
+         if (!nvDpyIdListIsEmpty(dpyIdList)) {
++            LogShutdownReason(pDispEvo, apiHead, "dpy_reassigned");
+             return TRUE;
+         }
+     }
+@@ -2630,6 +2651,7 @@ ApplyProposedModeSetHwStateOneHeadShutDown(
+ /*!
+  * Send methods to shut down a api-head
+  *
++ * \param[in]      phase          UPDATE that will submit the shutdown.
+  * \param[in,out]  pDispEvo       The disp of the head.
+  * \param[in]      apiHead        The api head to consider.
+  * \param[in]      pProposedDisp  The requested configuration of the display
+@@ -2638,6 +2660,7 @@ ApplyProposedModeSetHwStateOneHeadShutDown(
+  */
+ static void
+ ApplyProposedModeSetStateOneApiHeadShutDown(
++    const char *phase,
+     NVDispEvoPtr pDispEvo,
+     NvU32 apiHead,
+     const
+@@ -2670,6 +2693,12 @@ ApplyProposedModeSetStateOneApiHeadShutDown(
+         return;
+     }
+
++    nvEvoLog(EVO_LOG_INFO,
++             "HS-DP event=shutdown_stage gpu=%u sd=%u api_head=%u "
++             "hw_mask=%u phase=%s",
++             pDispEvo->gpuLogIndex, pDispEvo->displayOwner, apiHead,
++             pApiHeadState->hwHeadsMask, phase);
++
+     nvAssert(pWorkArea->sd[pDispEvo->displayOwner].
+                         apiHead[apiHead].oldActiveRmId == 0);
+
+@@ -3359,6 +3388,40 @@ KickoffProposedModeSetStateIncompatibleApiHeadsShutDown(
+                 pProposedDpyEvo->pConnectorEvo->displayId :
+                 nvInvalidDpyId();
+
++        if (pProposedDisp->apiHead[apiHead].changed) {
++            const NVProposedModeSetStateOneApiHead *pNew =
++                &pProposedDisp->apiHead[apiHead];
++            const NVDispApiHeadStateEvoRec *pOld =
++                &pDispEvo->apiHeadState[apiHead];
++
++            nvEvoLog(EVO_LOG_INFO,
++                     "HS-DP event=head_change gpu=%u sd=%u api_head=%u "
++                     "active=%d new_active=%d connector=%u new_connector=%u "
++                     "dpys=%u new_dpys=%u hw_mask=%u new_hw_mask=%u",
++                     pDispEvo->gpuLogIndex, pDispEvo->displayOwner, apiHead,
++                     nvApiHeadIsActive(pDispEvo, apiHead),
++                     !nvDpyIdListIsEmpty(pNew->dpyIdList),
++                     nvDpyIdToNvU32(activeConnectorId),
++                     nvDpyIdToNvU32(proposedConnectorId),
++                     nvDpyIdListToNvU32(pOld->activeDpys),
++                     nvDpyIdListToNvU32(pNew->dpyIdList),
++                     pOld->hwHeadsMask, pNew->hwHeadsMask);
++
++            /* Boot heads may have no old timings. Only use validated modes. */
++            if (pProposedDpyEvo != NULL && pNew->hwHeadsMask != 0) {
++                const NVHwModeTimingsEvo *t = &pNew->timings;
++
++                nvEvoLog(EVO_LOG_INFO,
++                         "HS-DP event=proposed_mode gpu=%u sd=%u api_head=%u "
++                         "protocol=%u width=%u height=%u htotal=%u vtotal=%u "
++                         "pixel_khz=%u",
++                         pDispEvo->gpuLogIndex, pDispEvo->displayOwner, apiHead,
++                         (NvU32)t->protocol, nvEvoVisibleWidth(t),
++                         nvEvoVisibleHeight(t), t->rasterSize.x,
++                         t->rasterSize.y, t->pixelClock);
++            }
++        }
++
+         currActiveConnectorsList =
+             nvAddDpyIdToDpyIdList(activeConnectorId,
+                                   currActiveConnectorsList);
+@@ -3411,12 +3474,14 @@ KickoffProposedModeSetStateIncompatibleApiHeadsShutDown(
+             pDispEvo->pDevEvo->numHeads &&
+             nvDpyIdIsInDpyIdList(pCurrConnectorEvo->displayId,
+                                  proposedInactiveConnectorList)) {
++            LogShutdownReason(pDispEvo, apiHead, "sor_pressure");
+             thisHeadIncompatible = TRUE;
+         }
+
+         /* if the *new* timings are FRL, then we need to shut down the head. */
+         if (pProposedDisp->apiHead[apiHead].timings.protocol ==
+                 NVKMS_PROTOCOL_SOR_HDMI_FRL) {
++            LogShutdownReason(pDispEvo, apiHead, "new_frl");
+             thisHeadIncompatible = TRUE;
+         }
+
+@@ -3425,6 +3490,7 @@ KickoffProposedModeSetStateIncompatibleApiHeadsShutDown(
+         if (pDispEvo->apiHeadState[apiHead].timings.protocol ==
+                 NVKMS_PROTOCOL_SOR_HDMI_FRL) {
+             NvU32 head;
++            LogShutdownReason(pDispEvo, apiHead, "old_frl");
+             thisHeadIncompatible = TRUE;
+             /* cache the activeRmId since it will be cleared below, but
+              * we don't want to actually call into the HDMI library until
+@@ -3453,6 +3519,7 @@ KickoffProposedModeSetStateIncompatibleApiHeadsShutDown(
+         }
+
+         ApplyProposedModeSetStateOneApiHeadShutDown(
++            "incompatible",
+             pDispEvo,
+             apiHead,
+             pProposedDisp,
+@@ -3464,6 +3531,9 @@ KickoffProposedModeSetStateIncompatibleApiHeadsShutDown(
+     /* Submit UPDATE method and kick off, to shut down incompatible heads. */
+     if (foundIncompatibleHead) {
+         KickoffModesetUpdateState(pDispEvo, &pWorkArea->modesetUpdateState);
++        nvEvoLog(EVO_LOG_INFO,
++                 "HS-DP event=update_commit gpu=%u sd=%u phase=incompatible",
++                 pDispEvo->gpuLogIndex, pDispEvo->displayOwner);
+         for (NvU32 apiHead = 0; apiHead < pDevEvo->numHeads; apiHead++) {
+             if (clearHdmiFrlActiveRmId[apiHead] == 0) {
+                 continue;
+@@ -3500,6 +3570,7 @@ KickoffProposedModeSetHwState(
+     /* Send methods to shut down any other unused heads, but don't update yet. */
+     for (NvU32 apiHead = 0; apiHead < pDevEvo->numApiHeads; apiHead++) {
+         ApplyProposedModeSetStateOneApiHeadShutDown(
++            "main",
+             pDispEvo,
+             apiHead,
+             pProposedDisp,
+@@ -3529,6 +3600,9 @@ KickoffProposedModeSetHwState(
+     /* Submit UPDATE method and kick off. */
+     KickoffModesetUpdateState(pDispEvo,
+                               pModesetUpdateState);
++    nvEvoLog(EVO_LOG_INFO,
++             "HS-DP event=update_commit gpu=%u sd=%u phase=main",
++             pDispEvo->gpuLogIndex, pDispEvo->displayOwner);
+
+     if (decoupleFlipUpdates) {
+         NVEvoUpdateState flipUpdateState = { };
+@@ -3640,6 +3714,23 @@ ApplyProposedModeSetHwStateOneDisp(
+     }
+
+     if (updateCoreFirst) {
++        /* Firmware display IDs can differ from NVKMS connector IDs. */
++        for (head = 0; head < pDevEvo->numHeads; head++) {
++            const NVDispHeadStateEvoRec *pState = &pDispEvo->headState[head];
++            const NVConnectorEvoRec *pConnector = pState->pConnectorEvo;
++            const NvU32 vbiosDpys =
++                nvDpyIdListToNvU32(pDispEvo->vbiosDpyConfig[head]);
++
++            if (vbiosDpys != 0 || pConnector != NULL) {
++                nvEvoLog(EVO_LOG_INFO,
++                         "HS-DP event=boot_head gpu=%u sd=%u head=%u "
++                         "vbios_dpys=%u connector=%u rm_id=%u",
++                         pDispEvo->gpuLogIndex, sd, head, vbiosDpys,
++                         pConnector ? nvDpyIdToNvU32(pConnector->displayId) : 0,
++                         pConnector ? pState->activeRmId : 0);
++            }
++        }
++
+         /* If this is the first core update, initialize the window -> head
+          * mapping.
+          *
+@@ -4305,6 +4396,14 @@ NvBool nvSetDispModeEvo(NVDevEvoPtr pDevEvo,
+     pDevEvo->coreInitMethodsPending = FALSE;
+
+     FOR_ALL_EVO_DISPLAYS(pDispEvo, dispIndex, pDevEvo) {
++        nvEvoLog(EVO_LOG_INFO,
++                 "HS-DP event=modeset_begin gpu=%u sd=%u first_core=%d "
++                 "internal=%d owner_changed=%d requested_mask=%u",
++                 pDispEvo->gpuLogIndex, dispIndex, updateCoreFirst,
++                 pOpenDev == pDevEvo->pNvKmsOpenDev,
++                 pDevEvo->modesetOwnerOrSubOwnerChanged,
++                 (pRequest->requestedDispsBitMask & NVBIT(dispIndex)) ?
++                     pRequest->disp[dispIndex].requestedHeadsBitMask : 0);
+         ApplyProposedModeSetHwStateOneDisp(pDispEvo,
+                                            pProposed,
+                                            &pProposed->disp[dispIndex],
+@@ -4610,6 +4709,14 @@ void nvShutDownApiHeads(NVDevEvoPtr pDevEvo,
+                 dirty = TRUE;
+                 req->disp[dispIndex].requestedHeadsBitMask |= NVBIT(apiHead);
+             }
++            if (req->disp[dispIndex].requestedHeadsBitMask != 0) {
++                nvEvoLog(EVO_LOG_INFO,
++                         "HS-DP event=shutdown_request gpu=%u sd=%u "
++                         "selected_mask=%u filtered=%d first_core=%d",
++                         pDispEvo->gpuLogIndex, dispIndex,
++                         req->disp[dispIndex].requestedHeadsBitMask,
++                         pTestFunc != NULL, pDevEvo->coreInitMethodsPending);
++            }
+         }
+
+         if (dirty) {
+@@ -4633,12 +4740,21 @@ void nvShutDownApiHeads(NVDevEvoPtr pDevEvo,
+                 FOR_ALL_EVO_DISPLAYS(pDispEvo, dispIndex, pDevEvo) {
+                     req->disp[dispIndex].requestedHeadsBitMask |=
+                         NVBIT(pDevEvo->numApiHeads) - 1;
++                    nvEvoLog(EVO_LOG_INFO,
++                             "HS-DP event=shutdown_force_all gpu=%u sd=%u "
++                             "requested_mask=%u",
++                             pDispEvo->gpuLogIndex, dispIndex,
++                             req->disp[dispIndex].requestedHeadsBitMask);
+                 }
+             }
+
+-            nvSetDispModeEvo(pDevEvo, pOpenDev, req,
+-                             &params->reply, FALSE /* bypassComposition */,
+-                             doRasterLock);
++            const NvBool committed =
++                nvSetDispModeEvo(pDevEvo, pOpenDev, req,
++                                 &params->reply, FALSE /* bypassComposition */,
++                                 doRasterLock);
++            nvEvoLog(EVO_LOG_INFO,
++                     "HS-DP event=shutdown_result gpu=%u committed=%d",
++                     pDevEvo->gpuLogIndex, committed);
+         }
+
+         nvPreallocRelease(pDevEvo, PREALLOC_TYPE_SHUT_DOWN_HEADS_SET_MODE);

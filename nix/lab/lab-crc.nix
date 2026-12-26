@@ -1,4 +1,4 @@
-{ stdenv, libdrm, pkg-config }:
+{ stdenv, libdrm, pkg-config, systemd }:
 
 stdenv.mkDerivation {
   pname = "lab-crc";
@@ -10,11 +10,11 @@ stdenv.mkDerivation {
   dontConfigure = true;
 
   nativeBuildInputs = [ pkg-config ];
-  buildInputs = [ libdrm ];
+  buildInputs = [ libdrm systemd ];
 
   buildPhase = ''
     runHook preBuild
-    $CC -Wall -Wextra -Werror -O2 $src $(pkg-config --cflags --libs libdrm) -o lab-crc
+    $CC -Wall -Wextra -Werror -O2 $src $(pkg-config --cflags --libs libdrm libsystemd) -o lab-crc
     runHook postBuild
   '';
 

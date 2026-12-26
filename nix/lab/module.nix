@@ -5,9 +5,9 @@
 # The module declares no specialisation and adds no generation or boot entry.
 #
 # Lab instrumentation settings: netconsole from the initramfs, U2F off for
-# listed PAM services, the lab-crc scanout sampler, which runs in stage 1
-# and after switch-root, and the lab-vkms-crc vkms sampler, which has its own
-# option and runs the same way. The probe option loads uinput and defines
+# listed PAM services, the lab-crc scanout sampler, which survives switch-root,
+# and the separately gated lab-vkms-crc vkms sampler, which runs once per
+# stage. The probe option loads uinput and defines
 # lab-probe.service, an on-demand root oneshot that nothing starts on its own.
 # With probe.earlyKeyboard, the uinput keyboard holder runs from stage 1 across
 # switch-root. Then lab-probe-type, a root-only command on the rootfs PATH,
@@ -18,8 +18,9 @@
 # one journal line, identified by SYSLOG_IDENTIFIER. `t` is CLOCK_MONOTONIC in
 # microseconds. Hex values are 8 lowercase digits.
 #
-#   lab-crc (SYSLOG_IDENTIFIER=lab-crc; stage-1 unit lab-crc-initrd.service,
-#   rootfs unit lab-crc.service):
+#   lab-crc (SYSLOG_IDENTIFIER=lab-crc; lab-crc.service in both stages).
+#   LAB_CRC_STAGE=initrd or rootfs records where the process started, even
+#   when journald receives the datagram later:
 #     start t=<us>                  once, at process start
 #     sample card=<cardN> crtc=<id> t=<us> comp=<hex> rg=<hex> out=<hex> comp_sup=<0|1> rg_sup=<0|1> out_sup=<0|1>
 #                                   for a head's first sample, and whenever any
@@ -279,30 +280,44 @@ in
         };
       };
 
-      # CRC sampler. The stage-1 unit starts as early as stage 1 allows and is
-      # stopped by the switch-root isolate. The rootfs unit is started before the
-      # display manager; the sampler opens the card and drops DRM master within
-      # microseconds of starting, long before the greeter compositor opens it.
-      # Both restart the sampler when it exits nonzero.
-      boot.initrd.systemd.services.lab-crc-initrd = lib.mkIf cfg.crcSampler.enable {
+      # Like the early keyboard holder below, start only in stage 1.
+      # READY means the live mounts are anchored. Boot never waits for NVIDIA.
+      boot.initrd.systemd.services.lab-crc = lib.mkIf cfg.crcSampler.enable {
+        description = "Gnomon scanout CRC sampler";
         wantedBy = [ "sysinit.target" ];
-        unitConfig.DefaultDependencies = false;
+        before = [ "initrd-switch-root.service" ];
+        unitConfig = {
+          DefaultDependencies = false;
+          IgnoreOnIsolate = true;
+          SurviveFinalKillSignal = "yes";
+        };
         serviceConfig = {
+          Type = "notify";
           ExecStart = "${labCrc}/bin/lab-crc";
           SyslogIdentifier = "lab-crc";
           Restart = "on-failure";
+          NoNewPrivileges = true;
+          # Drop this last capability immediately after rooting at /run.
+          CapabilityBoundingSet = "CAP_SYS_CHROOT";
+          RestrictAddressFamilies = [ "AF_UNIX" ];
         };
       };
-      systemd.services.lab-crc = lib.mkIf cfg.crcSampler.enable {
-        wantedBy = [ "sysinit.target" ];
-        before = [ cfg.displayManagerUnit ];
-        unitConfig.DefaultDependencies = false;
-        serviceConfig = {
-          ExecStart = "${labCrc}/bin/lab-crc";
-          SyslogIdentifier = "lab-crc";
-          Restart = "on-failure";
+      # PID 1 reloads this definition at switch-root. No second start job.
+      # Keep isolation protection for the default target, but restore normal
+      # stop semantics explicitly since DefaultDependencies is off.
+      systemd.services.lab-crc =
+        let
+          initrdUnit = config.boot.initrd.systemd.services.lab-crc;
+        in
+        lib.mkIf cfg.crcSampler.enable {
+          inherit (initrdUnit) description serviceConfig;
+          unitConfig = {
+            inherit (initrdUnit.unitConfig) DefaultDependencies IgnoreOnIsolate;
+          };
+          before = [ cfg.displayManagerUnit "shutdown.target" ];
+          conflicts = [ "shutdown.target" ];
+          restartIfChanged = false;
         };
-      };
 
       # Keyboard probe. uinput loads at boot so the probe can create its virtual
       # keyboard on demand. lab-probe.service has no wantedBy, requiredBy,

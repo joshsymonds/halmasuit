@@ -15,12 +15,17 @@ neither anchor exists. A journal line takes `_SOURCE_MONOTONIC_TIMESTAMP` when
 present (kernel lines carry the kmsg time there) and `__MONOTONIC_TIMESTAMP`
 otherwise. A lab-crc `start`, `sample`, or `error` line takes its monotonic time
 from its own `t=` field, which wins over the journal timestamps; any other
-lab-crc line takes the journal timestamps.
+lab-crc line takes the journal timestamps. A shared lab-crc.service start
+carries LAB_CRC_STAGE from launch. A delayed delivery can cross switch-root,
+so neither receipt time nor the shared unit name alone proves an initrd start.
 
 Events. Firmware and loader times are events on the platform clock with a null
 `mono_us`. A kernel-transport line matching the display pattern is a
 `driver-display` event when it also matches the driver pattern and a
-`kernel-display` event otherwise. A lab-crc `start` is a `sampler-start` event;
+`kernel-display` event otherwise. Lab HS-DP kernel messages and renderer
+submit, completion, camera and dissolve markers use kind `handoff` with
+structured `fields`. Monotonic DRM flip times take precedence over journal
+delivery for completion and camera edges. A lab-crc `start` is a `sampler-start` event;
 a `sample` or `error` is a `crc` event. Any other lab-crc line is the sampler's
 own failure output (`lab-crc: <what>`, optionally `: <strerror>`), kept as a
 `crc` event whose source is its unit and which is attributed to no head. A
@@ -35,8 +40,8 @@ A lab-probe line is a `probe` event.
 A `halmasuit.service` line whose MESSAGE is a tracing JSON line carrying a
 halmasuit Event is a `halmasuit` event: its detail is the Event's `event` tag,
 its payload is the whole Event object, and its time is the line's monotonic
-time on the kernel clock. Every such line is kept, repeats included. Any other
-line from that unit is ignored, and lines from other units produce no
+time on the kernel clock. Every such line is kept, repeats included.
+Lines from other units produce no
 `halmasuit` or `gl` event.
 Every `halmasuit` event carries `pid`: the line's journal `_PID` as an int, or
 null when the line has none. A `halmasuit.service` line whose MESSAGE is a tracing
@@ -169,7 +174,8 @@ EFI_FRAMEBUFFER_TYPE = 0x70
 GREETD_STARTED_MESSAGE_ID = "39f53479d3a045ac8e11786248231fbf"
 GREETD_UNIT = "greetd.service"
 HALMASUIT_UNIT = "halmasuit.service"
-INITRD_SAMPLER_UNIT = "lab-crc-initrd.service"
+LEGACY_INITRD_SAMPLER_UNIT = "lab-crc-initrd.service"
+SAMPLER_UNIT = "lab-crc.service"
 CRC_VERBS = ("start", "sample", "error")
 VKMS_IDENTIFIER = "lab-vkms-crc"
 INITRD_VKMS_UNIT = "lab-vkms-crc-initrd.service"
@@ -180,6 +186,8 @@ GL_VENDOR_PREFIX = "GL Vendor: "
 OUTPUT_BOUND = "DRM output: connector bound to dedicated CRTC"
 ROUTE_PROBE = "DRM takeover: tested routing without ALLOW_MODESET"
 INHERITED_FLIP = "DRM takeover: inherited page flip completed"
+DRIVER_TRACE = re.compile(r"\bHS-DP event=(\w+)\b(.*)")
+OUTPUT_TRACES = ("handoff submit", "handoff complete", "camera sync")
 DISSOLVE_TRACES = {
     "firmware dissolve ready": "ready",
     "firmware dissolve started": "started",
@@ -213,6 +221,7 @@ class JournalEntry:
     boot_id: str
     mono_us: int | None
     pid: int | None
+    crc_stage: str | None = None
 
 
 @dataclass(frozen=True)
@@ -258,6 +267,7 @@ def read_journal(path: Path) -> list[JournalEntry]:
                 boot_id=fields.get("_BOOT_ID", ""),
                 mono_us=monotonic_us(fields),
                 pid=journal_pid(fields),
+                crc_stage=fields.get("LAB_CRC_STAGE"),
             )
         )
     return entries
@@ -363,6 +373,41 @@ def gl_detail(message: str) -> str | None:
     return text if isinstance(text, str) and text.startswith(GL_PREFIXES) else None
 
 
+def handoff_event(entry: JournalEntry, zero: KernelZero) -> dict[str, Any] | None:
+    """Keep driver decisions and flip observations separate from audited frames."""
+    message = entry.message or ""
+    mono = entry.mono_us
+    if entry.transport == "kernel":
+        match = DRIVER_TRACE.search(message)
+        if not match:
+            return None
+        source, detail = "kernel", match[1]
+        fields = dict(re.findall(r"(\w+)=(\S+)", match[2]))
+    elif entry.unit == HALMASUIT_UNIT and any(key in message for key in (*OUTPUT_TRACES, "firmware dissolve")):
+        source = HALMASUIT_UNIT
+        fields = tracing_fields(message, "halmasuit::drm")
+        if not fields:
+            fields = tracing_fields(message, "halmasuit::wallpaper::dissolve")
+        detail = fields.pop("message", None)
+        if not isinstance(detail, str) or detail not in (*OUTPUT_TRACES, *DISSOLVE_TRACES):
+            return None
+        if detail in OUTPUT_TRACES and not isinstance(fields.get("connector"), str):
+            return None
+        if detail == "camera sync" and not isinstance(fields.get("visible"), bool):
+            return None
+        flip = fields.get("flip_us")
+        if (
+            detail in ("camera sync", "handoff complete")
+            and type(flip) is int and flip > 0 and (mono is None or flip <= mono)
+        ):
+            fields["journal_us"] = mono
+            mono = flip
+    else:
+        return None
+    event = make_event(platform_us(zero, mono), mono, "handoff", source, detail)
+    return {**event, "fields": fields, "pid": entry.pid}
+
+
 def vkms_crc(value: str) -> str:
     if not HEX_CRC.fullmatch(value):
         raise ValueError(f"expected eight hex digits, got {value!r}")
@@ -427,6 +472,10 @@ def build_timeline(run: Path, *, entries: list[JournalEntry] | None = None) -> T
             events.append(make_event(t, mono, "unit", entry.identifier, "greetd.service started"))
         if entry.message is None:
             continue
+        trace = handoff_event(entry, zero)
+        if trace is not None:
+            events.append(trace)
+            continue
         if entry.unit == HALMASUIT_UNIT:
             payload = halmasuit_payload(entry.message)
             if payload is not None:
@@ -447,7 +496,10 @@ def build_timeline(run: Path, *, entries: list[JournalEntry] | None = None) -> T
             if verb == "start":
                 mono = int(fields["t"])
                 t = platform_us(zero, mono)
-                sampler_starts.append({"t_us": t, "mono_us": mono, "unit": entry.unit})
+                start = {"t_us": t, "mono_us": mono, "unit": entry.unit}
+                if entry.crc_stage in ("initrd", "rootfs"):
+                    start["stage"] = entry.crc_stage
+                sampler_starts.append(start)
                 events.append(make_event(t, mono, "sampler-start", entry.unit, entry.message))
             elif verb in ("sample", "error"):
                 mono = int(fields["t"])
@@ -561,8 +613,12 @@ def baseline_greetd(timeline: Timeline) -> list[str]:
         failures.append("no driver-display event")
     if not any(head["samples"] for head in timeline["heads"].values()):
         failures.append("no sample")
-    if not any(start["unit"] == INITRD_SAMPLER_UNIT for start in timeline["sampler_starts"]):
-        failures.append(f"no lab-crc start from {INITRD_SAMPLER_UNIT}")
+    if not any(
+        start["unit"] == LEGACY_INITRD_SAMPLER_UNIT
+        or (start["unit"] == SAMPLER_UNIT and start.get("stage") == "initrd")
+        for start in timeline["sampler_starts"]
+    ):
+        failures.append("no lab-crc start from the initrd")
     if timeline["greetd_started"] is None:
         failures.append("greetd start missing")
     if not timeline["greeter_first_appearance"]:
@@ -1042,18 +1098,10 @@ def handoff_traces(entries: list[JournalEntry], firmware: str | None) -> list[st
         (e.mono_us, e.message) for e in entries
         if e.unit == HALMASUIT_UNIT and e.mono_us is not None and e.message
         and any(s in e.message for s in (
-            OUTPUT_BOUND, "DRM takeover:", "firmware dissolve", "login1-watcher", "shutdown"
+            OUTPUT_BOUND, "DRM takeover:", "login1-watcher", "shutdown"
         ))
     )
     for mono, message in sorted(candidates, key=lambda item: item[0]):
-        if "firmware dissolve" in message:
-            fields = tracing_fields(message, "halmasuit::wallpaper::dissolve") or tracing_fields(
-                message, "halmasuit::drm"
-            )
-            detail = fields.get("message")
-            if isinstance(detail, str) and detail in DISSOLVE_TRACES:
-                cues.append(f"dissolve_{DISSOLVE_TRACES[detail]}_us={mono}")
-                continue
         fields = tracing_fields(message, "halmasuit")
         detail = fields.get("message")
         if isinstance(detail, str) and detail in SHUTDOWN_TRACES:
@@ -1101,6 +1149,15 @@ def handoff_report(timeline: Timeline, entries: list[JournalEntry]) -> list[str]
     placement = "{width}x{height} at ({xoffset}, {yoffset})".format(**logo) if logo else "unknown"
     lines = ["Handoff (kernel monotonic microseconds)", f"firmware {size or 'unknown'}  BGRT {placement}"]
     lines.extend(handoff_traces(entries, size))
+    markers = [e for e in timeline["events"] if e["kind"] == "handoff" and e["mono_us"] is not None]
+    if not any(e["source"] == "kernel" for e in markers):
+        lines.append("No HS-DP driver trace recorded")
+    for event in markers:
+        if event["detail"] in DISSOLVE_TRACES:
+            lines.append(f"dissolve_{DISSOLVE_TRACES[event['detail']]}_us={event['mono_us']}")
+            continue
+        fields = " ".join(f"{k}={v}" for k, v in event["fields"].items())
+        lines.append(f"{event['mono_us']} {event['source']} {event['detail']} {fields}".rstrip())
 
     timed = timed_halmasuit(timeline)
     _, master = drm_master_check(timed)
@@ -1145,9 +1202,23 @@ def handoff_report(timeline: Timeline, entries: list[JournalEntry]) -> list[str]
         f"shutdown_us={us(shutdown['mono_us'])} reason={shutdown['payload'].get('reason', 'unknown')}"
         if shutdown else "shutdown_us=unknown",
     ])
+    starts = [e["mono_us"] for e in markers if e["detail"] == "firmware dissolve started"]
+    ends = [e["mono_us"] for e in markers if e["detail"] == "firmware dissolve finished"]
+    for launch in timeline["sampler_starts"]:
+        lines.append(f"CRC sampler start_us={launch['mono_us']} unit={launch['unit']} stage={launch.get('stage', 'unknown')}")
+    for event in timeline["events"]:
+        if event["kind"] == "crc" and event["detail"].startswith("lab-crc:"):
+            lines.append(f"{event['mono_us']} {event['detail']}")
     for head, data in timeline["heads"].items():
         times = [s["mono_us"] for s in data["samples"]]
-        lines.append(f"CRC {head} first_us={us(min(times, default=None))} last_us={us(max(times, default=None))}")
+        lines.append(f"CRC {head} first_us={us(min(times, default=None))} "
+                     f"last_us={us(max(times, default=None))} errors={len(data['errors'])}")
+        # Repeated CRCs are suppressed. Silence cannot prove black.
+        if len(starts) == len(ends) == 1 and starts[0] < ends[0]:
+            inside = sorted(t for t in times if starts[0] <= t <= ends[0])
+            edges = [starts[0], *inside, ends[0]]
+            longest = max(b - a for a, b in pairwise(edges))
+            lines.append(f"CRC {head} dissolve_records={len(inside)} longest_silence_us={longest}")
     return lines
 
 

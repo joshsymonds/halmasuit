@@ -3,14 +3,17 @@
  *
  * Opens only the card whose driver is nvidia, drops DRM master right after
  * opening, and samples the private DRM_IOCTL_NVIDIA_GET_CRTC_CRC32_V2 for
- * every active CRTC. Prints the frozen lab-crc journal lines on stdout.
+ * every active CRTC. Send native journal datagrams across switch-root.
  */
+#define _GNU_SOURCE
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
+#include <linux/capability.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -18,6 +21,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <sys/un.h>
+#include <systemd/sd-daemon.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -61,12 +68,85 @@ struct head {
 	bool supported[3];
 };
 
+/*
+ * /run moves with us. Resolve the socket afresh for each datagram: the
+ * initrd stdout stream can die with journald. Keep a bounded FIFO through
+ * a socket outage, including quiet rounds when no CRC changes. Never wait
+ * for the journal in the sampling loop.
+ */
+#define JOURNAL_CAPACITY 1024
+static int journal_fd = -1;
+static const char *launch_stage;
+static char pending[JOURNAL_CAPACITY][512];
+static size_t first, queued;
+static unsigned long dropped;
+
+static void flush_journal(void)
+{
+	static const struct sockaddr_un addr = {
+		.sun_family = AF_UNIX, .sun_path = "systemd/journal/socket",
+	};
+
+	for (unsigned i = 0; queued && i < 16; i++) {
+		const char *line = pending[first];
+
+		if (sendto(journal_fd, line, strlen(line), MSG_NOSIGNAL,
+			   (const struct sockaddr *)&addr, sizeof addr) < 0)
+			return;
+		first = (first + 1) % JOURNAL_CAPACITY;
+		queued--;
+	}
+}
+
+static void enqueue(const char *message)
+{
+	char *line = pending[(first + queued) % JOURNAL_CAPACITY];
+
+	if (queued == JOURNAL_CAPACITY) {
+		dropped++;
+		return;
+	}
+	snprintf(line, sizeof pending[0],
+		 "SYSLOG_IDENTIFIER=lab-crc\nLAB_CRC_STAGE=%s\nMESSAGE=%s\n",
+		 launch_stage, message);
+	queued++;
+}
+
+static void service_journal(void)
+{
+	flush_journal();
+	if (dropped && queued < JOURNAL_CAPACITY) {
+		char warning[96];
+
+		snprintf(warning, sizeof warning, "lab-crc: journal queue dropped %lu records", dropped);
+		dropped = 0;
+		enqueue(warning);
+	}
+}
+
+__attribute__((format(printf, 1, 2)))
+static void record(const char *format, ...)
+{
+	char message[448];
+	va_list args;
+
+	va_start(args, format);
+	vsnprintf(message, sizeof message, format, args);
+	va_end(args);
+	if (journal_fd < 0) {
+		fprintf(stderr, "%s\n", message);
+		return;
+	}
+	enqueue(message);
+	service_journal();
+}
+
 static _Noreturn void fatal(const char *what, int err)
 {
 	if (err != 0)
-		fprintf(stderr, "lab-crc: %s: %s\n", what, strerror(err));
+		record("lab-crc: %s: %s", what, strerror(err));
 	else
-		fprintf(stderr, "lab-crc: %s\n", what);
+		record("lab-crc: %s", what);
 	exit(EXIT_FAILURE);
 }
 
@@ -127,15 +207,15 @@ static bool is_card_name(const char *name)
  * A card whose sysfs driver link is missing or unreadable is not yet the
  * nvidia card, so it is treated the same as a card bound to another driver.
  */
-static bool is_nvidia_card(const char *card)
+static bool is_nvidia_card(int sys, const char *card)
 {
-	char link[sizeof "/sys/class/drm/" + NAME_MAX + sizeof "/device/driver"];
+	char link[sizeof "class/drm/" + NAME_MAX + sizeof "/device/driver"];
 	char target[256];
 	ssize_t n;
 	const char *base;
 
-	snprintf(link, sizeof link, "/sys/class/drm/%s/device/driver", card);
-	n = readlink(link, target, sizeof target - 1);
+	snprintf(link, sizeof link, "class/drm/%s/device/driver", card);
+	n = readlinkat(sys, link, target, sizeof target - 1);
 	if (n < 0)
 		return false;
 	target[n] = '\0';
@@ -148,22 +228,24 @@ static bool is_nvidia_card(const char *card)
  * Returns the fd of the first nvidia card that opens, with its name copied
  * into card, or -1 when no nvidia card is openable yet.
  */
-static int open_nvidia_card(char *card, size_t card_len)
+static int open_nvidia_card(int dev, int sys, char *card, size_t card_len)
 {
 	DIR *dir;
 	struct dirent *ent;
 	int fd = -1;
+	int dri = openat(dev, "dri", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
 
-	dir = opendir("/dev/dri");
-	if (dir == NULL)
+	if (dri < 0)
 		return -1;
+	dir = fdopendir(dri);
+	if (dir == NULL) {
+		close(dri);
+		return -1;
+	}
 	while ((ent = readdir(dir)) != NULL) {
-		char path[sizeof "/dev/dri/" + NAME_MAX];
-
-		if (!is_card_name(ent->d_name) || !is_nvidia_card(ent->d_name))
+		if (!is_card_name(ent->d_name) || !is_nvidia_card(sys, ent->d_name))
 			continue;
-		snprintf(path, sizeof path, "/dev/dri/%s", ent->d_name);
-		fd = open(path, O_RDWR | O_CLOEXEC);
+		fd = openat(dri, ent->d_name, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
 		if (fd >= 0) {
 			snprintf(card, card_len, "%s", ent->d_name);
 			break;
@@ -173,12 +255,14 @@ static int open_nvidia_card(char *card, size_t card_len)
 	return fd;
 }
 
-static int wait_for_nvidia_card(char *card, size_t card_len)
+static int wait_for_nvidia_card(int dev, int sys, char *card, size_t card_len)
 {
 	int fd;
 
-	while ((fd = open_nvidia_card(card, card_len)) < 0)
+	while ((fd = open_nvidia_card(dev, sys, card, card_len)) < 0) {
+		service_journal();
 		sleep_until(add_ns(now_mono(), CARD_SCAN_PERIOD_NS));
+	}
 	return fd;
 }
 
@@ -244,7 +328,7 @@ static void sample_head(int fd, const char *card, struct head *h)
 		int err = errno;
 
 		if (!h->error_reported) {
-			printf("error card=%s crtc=%" PRIu32 " t=%" PRIu64 " errno=%d\n",
+			record("error card=%s crtc=%" PRIu32 " t=%" PRIu64 " errno=%d",
 			       card, h->id, t, err);
 			h->error_reported = true;
 		}
@@ -274,9 +358,9 @@ static void sample_head(int fd, const char *card, struct head *h)
 	if (!changed)
 		return;
 
-	printf("sample card=%s crtc=%" PRIu32 " t=%" PRIu64
+	record("sample card=%s crtc=%" PRIu32 " t=%" PRIu64
 	       " comp=%08" PRIx32 " rg=%08" PRIx32 " out=%08" PRIx32
-	       " comp_sup=%d rg_sup=%d out_sup=%d\n",
+	       " comp_sup=%d rg_sup=%d out_sup=%d",
 	       card, h->id, t, value[0], value[1], value[2],
 	       supported[0], supported[1], supported[2]);
 }
@@ -304,24 +388,57 @@ static _Noreturn void sample_forever(int fd, const char *card)
 			if (heads[i].active)
 				sample_head(fd, card, &heads[i]);
 		}
-		if (ferror(stdout))
-			fatal("stdout write", errno);
+		service_journal();
 		sleep_until(add_ns(now_mono(), PACING_NS));
 	}
+}
+
+/*
+ * Only the live mounts are needed. Anchor /dev and /sys for late card
+ * discovery, and use /run as both cwd and root. No initrd directory,
+ * private mount namespace or handle to PID 1's root is needed.
+ */
+static int prepare_sampler(char *card, size_t card_len)
+{
+	struct __user_cap_header_struct header = { .version = _LINUX_CAPABILITY_VERSION_3 };
+	struct __user_cap_data_struct empty[_LINUX_CAPABILITY_U32S_3] = { 0 };
+	const uint64_t start = monotonic_us();
+	int dev, sys, rc, fd;
+
+	launch_stage = access("/etc/initrd-release", F_OK) == 0 ? "initrd" : "rootfs";
+	dev = open("/dev", O_PATH | O_DIRECTORY | O_CLOEXEC);
+	if (dev < 0)
+		fatal("open /dev", errno);
+	sys = open("/sys", O_PATH | O_DIRECTORY | O_CLOEXEC);
+	if (sys < 0)
+		fatal("open /sys", errno);
+	if (chdir("/run") < 0)
+		fatal("chdir /run", errno);
+	/* NOTIFY_SOCKET still resolves here. All subsequent paths are relative. */
+	rc = sd_notify(1, "READY=1");
+	if (rc < 0)
+		fatal("sd_notify", -rc);
+	if (chroot(".") < 0)
+		fatal("chroot /run", errno);
+	if (syscall(SYS_capset, &header, empty) < 0)
+		fatal("capset", errno);
+	journal_fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+	if (journal_fd < 0)
+		fatal("journal socket", errno);
+	record("start t=%" PRIu64, start);
+
+	fd = wait_for_nvidia_card(dev, sys, card, card_len);
+	if (drmIsMaster(fd) && drmDropMaster(fd) != 0)
+		fatal("drmDropMaster", errno);
+	close(dev);
+	close(sys);
+	return fd;
 }
 
 int main(void)
 {
 	char card[NAME_MAX + 1];
-	int fd;
-
-	if (setvbuf(stdout, NULL, _IOLBF, 0) != 0)
-		fatal("setvbuf", errno);
-	printf("start t=%" PRIu64 "\n", monotonic_us());
-
-	fd = wait_for_nvidia_card(card, sizeof card);
-	if (drmIsMaster(fd) && drmDropMaster(fd) != 0)
-		fatal("drmDropMaster", errno);
+	int fd = prepare_sampler(card, sizeof card);
 
 	sample_forever(fd, card);
 }

@@ -1,0 +1,123 @@
+diff --git a/src/nvidia-modeset/src/nvkms-evo3.c b/src/nvidia-modeset/src/nvkms-evo3.c
+--- a/src/nvidia-modeset/src/nvkms-evo3.c
++++ b/src/nvidia-modeset/src/nvkms-evo3.c
+@@ -60,6 +60,8 @@
+ #include <class/clc87d.h> // NVC87D_HEAD_SET_HEAD_INFOFRAME
+ #include <class/clc873.h> // NVC873_DISP_CAPABILITIES
+ #include <class/clc87d.h> // NVC87D_CORE_CHANNEL_DMA
++#include <class/clc97d.h> // NVC97D_CORE_CHANNEL_DMA
++#include <class/clca7d.h> // NVCA7D_CORE_CHANNEL_DMA
+
+ #include <ctrl/ctrlc370/ctrlc370chnc.h>
+ #include <ctrl/ctrlc370/ctrlc370rg.h>
+@@ -1353,6 +1355,84 @@
+     return pDevEvo->headForWindow[win];
+ }
+
++/*
++ * InitWindowMapping precedes the first shutdown UPDATE.  It can recur
++ * after GC6 or channel reallocation, so consume the first opportunity
++ * even on timeout.  Modesets are serialized by the NVKMS lock.
++ */
++static void LogBootArmedRaster(const NVDevEvoRec *pDevEvo,
++                               const void *pCoreDma, NvBool isIdle)
++{
++    static NvBool attempted[NV_MAX_DEVICES];
++    const NvU32 device = pDevEvo->deviceId.rmDeviceId;
++    const NVEvoCoreChannelDmaRec *dma = &pDevEvo->coreChannelDma;
++    const NVDispEvoRec *pDispEvo = pDevEvo->pDispEvo[0];
++
++    if ((dma->coreChannelClass != NVC97D_CORE_CHANNEL_DMA &&
++         dma->coreChannelClass != NVCA7D_CORE_CHANNEL_DMA) ||
++        device >= NV_MAX_DEVICES || attempted[device]) {
++        return;
++    }
++    attempted[device] = TRUE;
++
++    /* The existing idle check and ARMED mapping are for subdevice 0. */
++    if (!isIdle || pCoreDma == NULL || pDevEvo->numSubDevices != 1 ||
++        pDispEvo == NULL || pDispEvo->displayOwner != 0) {
++        return;
++    }
++
++    for (NvU32 head = 0; head < pDevEvo->numHeads; head++) {
++        const NVDispHeadStateEvoRec *pState = &pDispEvo->headState[head];
++        NvU32 size, syncEnd, blankStart, blankEnd, clockLo, clockHi, output;
++
++        /* Match the single RM display imported by MarkConnectorBootHeadActive. */
++        if (pState->pConnectorEvo == NULL || pState->activeRmId == 0 ||
++            pState->activeRmId != nvDpyIdListToNvU32(pDispEvo->vbiosDpyConfig[head])) {
++            continue;
++        }
++
++        /*
++         * C97D and CA7D share these method offsets and fields.  The HI
++         * word is the last of the seven in the read-only ARMED mapping.
++         * Report raw cache fields only, not a measured scanout mode.
++         */
++        if (NVC97D_HEAD_SET_PIXEL_CLOCK_FREQUENCY_HI(head) + sizeof(NvU32) >
++            dma->dmaArmedSize) {
++            continue;
++        }
++
++        size = nvDmaLoadPioMethod(pCoreDma, NVC97D_HEAD_SET_RASTER_SIZE(head));
++        syncEnd = nvDmaLoadPioMethod(pCoreDma, NVC97D_HEAD_SET_RASTER_SYNC_END(head));
++        blankStart = nvDmaLoadPioMethod(pCoreDma, NVC97D_HEAD_SET_RASTER_BLANK_START(head));
++        blankEnd = nvDmaLoadPioMethod(pCoreDma, NVC97D_HEAD_SET_RASTER_BLANK_END(head));
++        clockLo = nvDmaLoadPioMethod(pCoreDma, NVC97D_HEAD_SET_PIXEL_CLOCK_FREQUENCY(head));
++        clockHi = nvDmaLoadPioMethod(pCoreDma, NVC97D_HEAD_SET_PIXEL_CLOCK_FREQUENCY_HI(head));
++        output = nvDmaLoadPioMethod(pCoreDma, NVC97D_HEAD_SET_CONTROL_OUTPUT_RESOURCE(head));
++
++        nvEvoLog(EVO_LOG_INFO, "HS-DP event=armed_raster device=%u core_class=0x%x "
++                 "head=%u connector_id=0x%x display_id=0x%x "
++                 "raster_width=%u raster_height=%u sync_end_x=%u sync_end_y=%u "
++                 "blank_start_x=%u blank_start_y=%u blank_end_x=%u blank_end_y=%u "
++                 "pixel_clock_hz_lo=%u pixel_clock_hz_hi=%u adj1000div1001=%u "
++                 "hsync_polarity=%u vsync_polarity=%u",
++                 device, dma->coreChannelClass, head,
++                 nvDpyIdToNvU32(pState->pConnectorEvo->displayId), pState->activeRmId,
++                 DRF_VAL(C97D, _HEAD_SET_RASTER_SIZE, _WIDTH, size),
++                 DRF_VAL(C97D, _HEAD_SET_RASTER_SIZE, _HEIGHT, size),
++                 DRF_VAL(C97D, _HEAD_SET_RASTER_SYNC_END, _X, syncEnd),
++                 DRF_VAL(C97D, _HEAD_SET_RASTER_SYNC_END, _Y, syncEnd),
++                 DRF_VAL(C97D, _HEAD_SET_RASTER_BLANK_START, _X, blankStart),
++                 DRF_VAL(C97D, _HEAD_SET_RASTER_BLANK_START, _Y, blankStart),
++                 DRF_VAL(C97D, _HEAD_SET_RASTER_BLANK_END, _X, blankEnd),
++                 DRF_VAL(C97D, _HEAD_SET_RASTER_BLANK_END, _Y, blankEnd),
++                 DRF_VAL(C97D, _HEAD_SET_PIXEL_CLOCK_FREQUENCY, _HERTZ, clockLo),
++                 DRF_VAL(C97D, _HEAD_SET_PIXEL_CLOCK_FREQUENCY_HI, _HERTZ, clockHi),
++                 DRF_VAL(C97D, _HEAD_SET_PIXEL_CLOCK_FREQUENCY, _ADJ1000DIV1001, clockLo),
++                 DRF_VAL(C97D, _HEAD_SET_CONTROL_OUTPUT_RESOURCE, _HSYNC_POLARITY, output),
++                 DRF_VAL(C97D, _HEAD_SET_CONTROL_OUTPUT_RESOURCE, _VSYNC_POLARITY, output));
++    }
++}
++
+ static void EvoInitWindowMapping3(NVDevEvoPtr pDevEvo,
+                                   NVEvoModesetUpdateState *pModesetUpdateState)
+ {
+@@ -1368,6 +1448,7 @@
+      */
+     const NvU32 timeout = 100000;
+     NvU64 startTime = 0;
++    NvBool isIdle;
+
+     nvUpdateUpdateState(pDevEvo, updateState, pChannel);
+
+@@ -1382,7 +1463,7 @@
+
+     /* This core channel must be idle before reading state cache */
+     do {
+-        NvBool isIdle = NV_FALSE;
++        isIdle = NV_FALSE;
+         if (!nvEvoIsChannelIdleC3(pDevEvo, pChannel, 0, &isIdle)) {
+             nvEvoLogDevDebug(pDevEvo, EVO_LOG_ERROR, "nvEvoIsChannelIdleC3() failed!");
+         }
+@@ -1395,6 +1476,8 @@
+             break;
+         }
+     } while (TRUE);
++
++    LogBootArmedRaster(pDevEvo, pCoreDma, isIdle);
+
+     for (win = 0; win < pDevEvo->numWindows; win++) {
+         NvU32 data = nvDmaLoadPioMethod(pCoreDma, NVC37D_WINDOW_SET_CONTROL(win));

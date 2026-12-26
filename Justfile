@@ -62,6 +62,10 @@ vis-selftest:
 lab-run +experiments:
     python3 -B tests/hw/lab.py {{experiments}}
 
+# Build the camera experiment on Gnomon without signing, installing or rebooting.
+lab-build-handoff:
+    bash tests/hw/build-handoff.sh . "$(git rev-parse HEAD)"
+
 # Launches one halmasuit-lab EC2 box from this checkout's HEAD, checks its greeter boot against
 # the ec2-greeter profile, and ends the box on every exit path. Pass --login to also log labuser
 # in at the greeter and check the ec2-login profile. Refuses while a halmasuit-lab box is already
@@ -74,6 +78,11 @@ lab-ec2-run *args:
 [positional-arguments]
 lab-timeline-check run *args:
     python3 -B tests/hw/timeline.py "$@"
+
+# Align a film of the panel with a lab boot. Requires ffmpeg and ffprobe.
+[positional-arguments]
+lab-camera run video *args:
+    python3 -B tests/hw/camera.py "$@"
 
 # Render PNGs at [WIDTHxHEIGHT fit|stretch|center] [MS ...]. Defaults to firmware size.
 [positional-arguments]

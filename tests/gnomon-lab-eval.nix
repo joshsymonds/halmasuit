@@ -147,6 +147,53 @@ let
     	return rounds_done + 1;
     }
 
+    /*
+     * Simulate journald losing its socket after start and returning in
+     * round 8, when no head changes. Every head that wakes does so by
+     * round 4. Change comp in rounds 6 and 9 to check ordered replay of
+     * both queued records, then live delivery without duplicates.
+     */
+    static unsigned delivered;
+    static bool journal_ok = true;
+
+    ssize_t sendto(int fd, const void *buf, size_t len, int flags,
+                   const struct sockaddr *dest, socklen_t addrlen)
+    {
+        const struct sockaddr_un *addr = (const struct sockaddr_un *)dest;
+        char want[512];
+        const char *header = "SYSLOG_IDENTIFIER=lab-crc\nLAB_CRC_STAGE=initrd\nMESSAGE=";
+        size_t head = active_scenario->active_from[0] ? 0 : 1;
+        uint32_t from = active_scenario->active_from[head];
+        uint32_t rounds[] = { 0, from, 6, 9 };
+
+        (void)fd;
+        (void)flags;
+        (void)addrlen;
+        if (addr->sun_family != AF_UNIX || strcmp(addr->sun_path, "systemd/journal/socket"))
+            journal_ok = false;
+        if (delivered == 0) {
+            snprintf(want, sizeof want, "%sstart t=100000000\n", header);
+        } else if (current_round() < 8) {
+            errno = ENOENT;
+            return -1;
+        } else if (delivered <= 3) {
+            snprintf(want, sizeof want,
+                     "%ssample card=card1 crtc=%u t=%u comp=%08x rg=00000000 out=00000000 "
+                     "comp_sup=1 rg_sup=1 out_sup=1\n",
+                     header, crtc_ids[head], 100000000 + (rounds[delivered] - 1) * 2000,
+                     delivered - 1);
+            if (current_round() != (delivered == 3 ? 9u : 8u))
+                journal_ok = false;
+        } else {
+            fprintf(stderr, "cadence: unexpected extra journal record\n");
+            exit(1);
+        }
+        if (len != strlen(want) || memcmp(buf, want, len))
+            journal_ok = false;
+        delivered++;
+        return (ssize_t)len;
+    }
+
     static size_t head_index(uint32_t crtc_id)
     {
     	for (size_t i = 0; i < CADENCE_HEADS; i++) {
@@ -213,6 +260,14 @@ let
     		if (!check_sampling(i))
     			ok = false;
     	}
+        unsigned expected = 1;
+        for (size_t i = 0; i < CADENCE_HEADS; i++)
+            expected += active_scenario->active_from[i] ? 3 : 0;
+        if (!journal_ok || queued || delivered != expected) {
+            fprintf(stderr, "FAIL %s: journal handoff lost, changed or duplicated evidence\n",
+                active_scenario->name);
+            ok = false;
+        }
     	if (ok)
     		printf("PASS %s\n", active_scenario->name);
     	exit(ok ? EXIT_SUCCESS : EXIT_FAILURE);
@@ -281,6 +336,7 @@ let
     	p = va_arg(ap, struct drm_nvidia_get_crtc_crc32_v2_params *);
     	va_end(ap);
     	sampled[head_index(p->crtc_id)][current_round()] = true;
+        p->comp.value = (current_round() >= 6) + (current_round() >= 9);
     	p->comp.supported = 1;
     	p->rg.supported = 1;
     	p->out.supported = 1;
@@ -324,6 +380,9 @@ let
     		fprintf(stderr, "lab-crc-cadence: unknown scenario %s\n", argv[1]);
     		return 2;
     	}
+        journal_fd = 42;
+        launch_stage = "initrd";
+        record("start t=%" PRIu64, monotonic_us());
     	sample_forever(-1, "card1");
     }
   '';
@@ -338,11 +397,11 @@ let
     dontConfigure = true;
 
     nativeBuildInputs = [ pkgs.pkg-config ];
-    buildInputs = [ pkgs.libdrm ];
+    buildInputs = [ pkgs.libdrm pkgs.systemd ];
 
     buildPhase = ''
       runHook preBuild
-      $CC -Wall -Wextra -Werror -O2 ${cadenceSource} $(pkg-config --cflags libdrm) -o lab-crc-cadence
+      $CC -Wall -Wextra -Werror -O2 ${cadenceSource} $(pkg-config --cflags libdrm) $(pkg-config --cflags --libs libsystemd) -o lab-crc-cadence
       runHook postBuild
     '';
 
@@ -425,8 +484,8 @@ let
   moduleSource = builtins.readFile labModule;
   journalContract = [
     "SYSLOG_IDENTIFIER=lab-crc"
-    "lab-crc-initrd.service"
-    "lab-crc.service"
+    "lab-crc.service in both stages"
+    "LAB_CRC_STAGE=initrd or rootfs"
     "start t=<us>"
     "sample card=<cardN> crtc=<id> t=<us> comp=<hex> rg=<hex> out=<hex> comp_sup=<0|1> rg_sup=<0|1> out_sup=<0|1>"
     "error card=<cardN> crtc=<id> t=<us> errno=<n>"
@@ -752,7 +811,7 @@ let
     faultChecks);
 
   # ── CRC sampler units: stage 1 and rootfs ────────────────────────────
-  crcInitrd = get cfg [ "boot" "initrd" "systemd" "services" "lab-crc-initrd" ] { };
+  crcInitrd = get cfg [ "boot" "initrd" "systemd" "services" "lab-crc" ] { };
   crcRoot = get cfg [ "systemd" "services" "lab-crc" ] { };
   crcUnitChecks = label: unit: [
     { ok = (unit.serviceConfig.ExecStart or null) == "${labCrc}/bin/lab-crc";
@@ -761,24 +820,45 @@ let
       msg = "${label} lacks SyslogIdentifier=lab-crc"; }
     { ok = (unit.serviceConfig.Restart or null) == "on-failure";
       msg = "${label} does not restart the sampler on failure"; }
-    { ok = (unit.unitConfig.DefaultDependencies or true) == false;
-      msg = "${label} lacks DefaultDependencies=no"; }
-    { ok = builtins.elem "sysinit.target" (unit.wantedBy or [ ]);
-      msg = "${label} is not wanted by sysinit.target"; }
+    { ok = (unit.serviceConfig.Type or null) == "notify";
+      msg = "${label} does not wait for the sampler to anchor its live mounts"; }
+    { ok = (unit.unitConfig.DefaultDependencies or true) == false
+        && (unit.unitConfig.IgnoreOnIsolate or false);
+      msg = "${label} lacks DefaultDependencies=no or IgnoreOnIsolate=yes"; }
+    { ok = (unit.serviceConfig.NoNewPrivileges or false)
+        && (unit.serviceConfig.CapabilityBoundingSet or null) == "CAP_SYS_CHROOT"
+        && (unit.serviceConfig.RestrictAddressFamilies or null) == [ "AF_UNIX" ];
+      msg = "${label} lacks the sampler's privilege and socket restrictions"; }
   ];
-  crcChecks = crcUnitChecks "lab-crc-initrd.service" crcInitrd
-    ++ crcUnitChecks "lab-crc.service" crcRoot ++ [
+  noLegacyCrc = c:
+    (get c [ "boot" "initrd" "systemd" "services" "lab-crc-initrd" ] null) == null
+    && (get c [ "systemd" "services" "lab-crc-initrd" ] null) == null;
+  crcAbsent = c: noLegacyCrc c
+    && (get c [ "boot" "initrd" "systemd" "services" "lab-crc" ] null) == null
+    && (get c [ "systemd" "services" "lab-crc" ] null) == null
+    && !(inStorePaths c labCrc);
+  crcChecks = crcUnitChecks "lab-crc.service (initrd)" crcInitrd
+    ++ crcUnitChecks "lab-crc.service (rootfs)" crcRoot ++ [
     { ok = inStorePaths cfg labCrc;
       msg = "the lab-crc sampler is not in boot.initrd.systemd.storePaths (stage 1 would miss it)"; }
+    { ok = noLegacyCrc cfg;
+      msg = "a separate lab-crc-initrd.service could compete with the surviving sampler"; }
+    { ok = builtins.elem "sysinit.target" (crcInitrd.wantedBy or [ ])
+        && builtins.elem "initrd-switch-root.service" (crcInitrd.before or [ ])
+        && (crcInitrd.unitConfig.SurviveFinalKillSignal or null) == "yes";
+      msg = "lab-crc must start at sysinit, before switch-root, and survive the initrd final kill"; }
+    { ok = lib.all (key: (crcRoot.${key} or [ ]) == [ ]) [ "wantedBy" "requiredBy" "upheldBy" ]
+        && (crcRoot.restartIfChanged or null) == false;
+      msg = "rootfs must adopt lab-crc without a start job or restart on configuration changes"; }
     { ok = builtins.elem labOptions.displayManagerUnit (crcRoot.before or [ ]);
-      msg = "lab-crc.service is not Before=${labOptions.displayManagerUnit} (the display manager's DRM master must follow the drop)"; }
-    { ok = (get crcOff [ "boot" "initrd" "systemd" "services" "lab-crc-initrd" ] null) == null
-        && (get crcOff [ "systemd" "services" "lab-crc" ] null) == null
-        && !(inStorePaths crcOff labCrc);
+      msg = "lab-crc.service is not Before=${labOptions.displayManagerUnit}"; }
+    { ok = builtins.elem "shutdown.target" (crcRoot.before or [ ])
+        && builtins.elem "shutdown.target" (crcRoot.conflicts or [ ])
+        && !(crcRoot.unitConfig ? SurviveFinalKillSignal);
+      msg = "rootfs lab-crc must stop before shutdown without final-kill protection"; }
+    { ok = crcAbsent crcOff;
       msg = "crcSampler.enable = false still defines a lab-crc unit or stages the sampler"; }
-    { ok = (get disabledNew [ "boot" "initrd" "systemd" "services" "lab-crc-initrd" ] null) == null
-        && (get disabledNew [ "systemd" "services" "lab-crc" ] null) == null
-        && !(inStorePaths disabledNew labCrc);
+    { ok = crcAbsent disabledNew;
       msg = "enable = false (with crcSampler.enable = true) still defines a lab-crc unit or stages the sampler"; }
   ];
 
