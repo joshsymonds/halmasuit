@@ -170,6 +170,8 @@ let
     if cfg.wallpaper == null then {} else {
       HALMASUIT_WALLPAPER_CONFIG = "${wallpaperConfigFile}";
       HALMASUIT_WALLPAPER_PATH   = "${cfg.wallpaper.source}";
+    } // lib.optionalAttrs (cfg.rendering.firmwareDissolve != null) {
+      HALMASUIT_FIRMWARE_DISSOLVE = cfg.rendering.firmwareDissolve;
     } // lib.optionalAttrs (cfg.wallpaper.type == "video") {
       HALMASUIT_DECODER_PATH = lib.getExe cfg.decoder.package;
     };
@@ -211,6 +213,18 @@ let
     if cfg.diagnostic.recordFrames == null
     then {}
     else { HALMASUIT_RECORD_FRAMES = cfg.diagnostic.recordFrames; };
+
+  # OpenFile gives the main process an independent, read-only descriptor.
+  # Using file:/dev/kmsg for both stdin and stdout would share a read-write
+  # descriptor. Leave the normal stdin alone if PID 1 couldn't open it.
+  kernelLogLauncher = pkgs.writeShellScript "halmasuit-kernel-log" ''
+    if [[ $LISTEN_PID == $$ && $LISTEN_FDS == 1 && $LISTEN_FDNAMES == kernel-log ]]; then
+      exec 0<&3 3<&-
+      unset LISTEN_PID LISTEN_FDS LISTEN_FDNAMES
+    fi
+    exec "$@"
+  '';
+  withKernelLog = lib.optionalString cfg.diagnostic.kernelLog "${kernelLogLauncher} ";
 
   # `systemd-udev-settle.service` is documented upstream as "not
   # recommended" (systemd-udev-settle.service(8): "There can be no
@@ -699,6 +713,11 @@ in
     };
 
     diagnostic = {
+      kernelLog = lib.mkEnableOption ''
+        a live kernel log window on Ctrl+Alt+K (Esc to close). This grants
+        the compositor read access to kernel messages and makes them visible
+        at the physical console, including before login and while locked
+      '';
       brokerTraceFrames = lib.mkOption {
         type        = lib.types.bool;
         default     = false;
@@ -868,18 +887,27 @@ in
         '';
       };
 
+      firmwareDissolve = lib.mkOption {
+        type = lib.types.nullOr (lib.types.enum [ "fit" "stretch" "center" ]);
+        default = null;
+        example = "fit";
+        description = ''
+          Dissolve the ACPI boot logo into the primary wallpaper over two
+          seconds from the first completed flip. Fit preserves the firmware
+          screen's aspect ratio, stretch fills the output and center keeps
+          the original pixel size. Missing or unusable boot data falls back
+          to the normal wallpaper. Null disables the effect.
+        '';
+      };
+
       primaryOutput = lib.mkOption {
         type    = lib.types.nullOr lib.types.str;
         default = null;
         example = "DP-3";
         description = ''
           Canonical Wayland short-name of the connector that should
-          be treated as the primary in halmasuit's multi-connector
-          kernel-clone scanout. Its mode becomes the cloned mode;
-          its handle leads the clone list. Other connected
-          connectors with compatible modes are cloned alongside,
-          showing the same scanout — `mirror` semantics at the
-          kernel level.
+          be treated as the primary. It is placed first in the extended
+          desktop and receives the optional firmware dissolve.
 
           Naming uses the canonical Wayland short forms: `DP-N` for
           DisplayPort, `HDMI-A-N` for HDMI Type-A, `eDP-N` for
@@ -1029,17 +1057,6 @@ in
     # `hardware.graphics.enable` is NixOS's canonical setup for both.
     hardware.graphics.enable = true;
 
-    # D-Bus system bus + policy for the test-only
-    # `org.halmasuit.Debug.Introspect` interface (the `Snapshot()`
-    # method, present only in the `frame_audit`/`halmasuit-debug`
-    # build). halmasuit's D-Bus server thread connects to the system
-    # bus BEFORE the in-process privilege drop, so it authenticates as
-    # root and requests the `org.halmasuit` name as root — hence the
-    # `user="root"` own-grant. The policy is completely inert for the
-    # production `halmasuit` package, which never links zbus and never
-    # requests the name; shipping it unconditionally keeps the module
-    # single-codepath. `services.dbus.enable` is required because the
-    # minimal VM-test images don't bring the system bus up otherwise.
     # Epic #47 R2.3: seatd is NOT enabled. halmasuit is a system
     # compositor that owns DRM master + input device fds for its
     # entire process lifetime; it opens the DRM device resolved by
@@ -1051,31 +1068,6 @@ in
     # collapsing the standing-root-daemon survival surface that
     # would otherwise have to be carried across the rootfs→
     # shutdownRamfs pivot.
-
-    services.dbus.enable = true;
-    services.dbus.packages = [
-      (pkgs.writeTextDir "share/dbus-1/system.d/org.halmasuit.conf" ''
-        <!DOCTYPE busconfig PUBLIC
-          "-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN"
-          "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
-        <busconfig>
-          <policy user="root">
-            <allow own="org.halmasuit"/>
-            <!-- Epic #71 R3.3: production observability surface. -->
-            <allow own="org.halmasuit.Compositor1"/>
-          </policy>
-          <policy context="default">
-            <allow send_destination="org.halmasuit"/>
-            <allow receive_sender="org.halmasuit"/>
-            <!-- Compositor1 read methods are unauthenticated per
-                 Epic #71 (no Set*/Force*/Inject*/Override*; the
-                 read/write split is enforced in code). -->
-            <allow send_destination="org.halmasuit.Compositor1"/>
-            <allow receive_sender="org.halmasuit.Compositor1"/>
-          </policy>
-        </busconfig>
-      '')
-    ];
 
     # No setuid wrapper: the compositor execs no privilege-drop helper.
     # Session launch is the privileged halmasuit-session broker
@@ -1152,7 +1144,7 @@ in
 
       serviceConfig = {
         Type           = "simple";
-        ExecStart      = lib.getExe cfg.package;
+        ExecStart      = withKernelLog + lib.getExe cfg.package;
         # `on-failure` rather than `always`: a clean Shutdown event
         # followed by exit 0 is a deliberate poweroff path, not a crash
         # to recover from.
@@ -1211,6 +1203,7 @@ in
         # and survives every userspace teardown, so writes land in
         # the kernel ring buffer (visible via dmesg and on the serial
         # console) all the way until the kernel halts.
+        OpenFile = lib.mkIf cfg.diagnostic.kernelLog "/dev/kmsg:kernel-log:read-only,graceful";
         StandardOutput = "file:/dev/kmsg";
         StandardError  = "journal";
         # RuntimeDirectory creates /run/halmasuit/ with the unit's UID.
@@ -1422,6 +1415,33 @@ in
    # greetd.sock files are bound with — without it, halmasuit can't
    # accept() on the sockets it bound while still root.
    (lib.mkIf (cfg.enable || cfg.fromInitrd.enable) {
+     # Both startup paths register on the rootfs bus after dropping
+     # privileges. The debug build also serves org.halmasuit.
+     services.dbus.enable = true;
+     services.dbus.packages = [
+       (pkgs.writeTextDir "share/dbus-1/system.d/org.halmasuit.conf" ''
+         <!DOCTYPE busconfig PUBLIC
+           "-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN"
+           "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+         <busconfig>
+           <policy user="${cfg.compositorUser}">
+             <allow own="org.halmasuit"/>
+             <!-- Epic #71 R3.3: production observability surface. -->
+             <allow own="org.halmasuit.Compositor1"/>
+           </policy>
+           <policy context="default">
+             <allow send_destination="org.halmasuit"/>
+             <allow receive_sender="org.halmasuit"/>
+             <!-- Compositor1 read methods are unauthenticated per
+                  Epic #71 (no Set*/Force*/Inject*/Override*; the
+                  read/write split is enforced in code). -->
+             <allow send_destination="org.halmasuit.Compositor1"/>
+             <allow receive_sender="org.halmasuit.Compositor1"/>
+           </policy>
+         </busconfig>
+       '')
+     ];
+
      # The kernel delivers keystrokes to the foreground VT's tty as well
      # as to halmasuit's libinput. That VT is the home VT, or tty1 when
      # none is configured; a getty there would read everything typed at
@@ -1767,32 +1787,6 @@ in
      # setup_libinput_direct, no libseat brokerage anywhere in the
      # runtime closure.
 
-     # System bus + halmasuit ownership policy for the post-pivot
-     # rootfs dbus-broker. halmasuit-debug's `Snapshot()` D-Bus thread
-     # connects to the rootfs system bus in `run_post_pivot_setup`
-     # (the initramfs system bus denied the name; this is the retry
-     # site that succeeds because the policy below grants it). The
-     # production `halmasuit` package never requests the name; this
-     # policy is inert there. Shipped from the fromInitrd block so the
-     # cfg.enable block above doesn't need to mkForce.
-     services.dbus.enable = true;
-     services.dbus.packages = [
-       (pkgs.writeTextDir "share/dbus-1/system.d/org.halmasuit.conf" ''
-         <!DOCTYPE busconfig PUBLIC
-           "-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN"
-           "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
-         <busconfig>
-           <policy user="root">
-             <allow own="org.halmasuit"/>
-           </policy>
-           <policy context="default">
-             <allow send_destination="org.halmasuit"/>
-             <allow receive_sender="org.halmasuit"/>
-           </policy>
-         </busconfig>
-       '')
-     ];
-
      # The initramfs has to be systemd's for `boot.initrd.systemd.services.*`
      # to take effect; the scripted one can't host a long-running unit.
      # nixpkgs from late October 2026 removed the scripted initrd and made
@@ -1885,6 +1879,10 @@ in
              "${pkgs.glibc}"
            ]
            else [ "${pkgs.mesa}" ])
+       ++ lib.optionals cfg.diagnostic.kernelLog [
+         "${kernelLogLauncher}"
+         "${pkgs.bash}"
+       ]
        ++ lib.optionals cfg.rendering.debugStrace [
          # DIAGNOSTIC: strace for the wrapped ExecStart above. ELF
          # binary, so make-initrd-ng follows its own RUNPATH closure.
@@ -2046,19 +2044,20 @@ in
          # which file/ioctl libEGL_nvidia trips on while registering
          # the GBM external platform; -y annotates fds with their
          # paths so openat/ioctl lines name the device/file.
-         ExecStart =
+         ExecStart = withKernelLog + (
            if cfg.rendering.debugStrace
            then "${pkgs.strace}/bin/strace -f -y -tt "
                 + "-e trace=openat,open,ioctl,read,access,stat,statx,newfstatat "
                 + "-o /run/halmasuit/egl-strace.log "
                 + "${lib.getExe cfg.package}"
-           else lib.getExe cfg.package;
+           else lib.getExe cfg.package);
          Restart        = "no";
          # `file:/dev/kmsg` for the same shutdown-liveness reason as
          # the rootfs unit (see the long comment in the `enable`
          # branch above): halmasuit writes liveness lines on stdout;
          # `file:/dev/kmsg` has systemd open the device directly so
          # the fd survives journald death and the rootfs pivot.
+         OpenFile = lib.mkIf cfg.diagnostic.kernelLog "/dev/kmsg:kernel-log:read-only,graceful";
          StandardOutput = "file:/dev/kmsg";
          StandardError  = "journal";
          # Cross-pivot per-process-root divergence: at switch_root
@@ -2330,6 +2329,8 @@ in
        wants       = [ "graphical-session-pre.target" "xdg-desktop-autostart.target" ];
        after       = [ "graphical-session-pre.target" ];
        environment = {
+         # Only the hosted build consumes this, on its winit output.
+         HALMASUIT_HOSTED = "1";
          XDG_CURRENT_DESKTOP = "niri";
          XDG_SESSION_TYPE    = "wayland";
        };

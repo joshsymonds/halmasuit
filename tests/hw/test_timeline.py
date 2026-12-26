@@ -400,7 +400,7 @@ def attended_frame_payloads():
 def attended_lines(*, drop=(), extra=(), frames=None):
     """An attended-login run's halmasuit lines: one started, the wallpaper's first frame and
     the greeter's foreground, then frames on both sides of session_opened at 2_000_000, and
-    the session's foreground and first frame after it."""
+    the session's first frame and foreground after it."""
     frames = attended_frame_payloads() if frames is None else frames
     named = {
         "started": halmasuit_line(STARTED_PAYLOAD, mono=1_000_000),
@@ -411,8 +411,8 @@ def attended_lines(*, drop=(), extra=(), frames=None):
             for frame_id, payload in enumerate(frames)
         },
         "opened": halmasuit_line(SESSION_OPENED_PAYLOAD, mono=2_000_000),
-        "session": halmasuit_line(SESSION_PAYLOAD, mono=2_000_500),
         "session_frame": halmasuit_line(SESSION_FIRST_FRAME_PAYLOAD, mono=2_010_000),
+        "session": halmasuit_line(SESSION_PAYLOAD, mono=2_020_000),
     }
     return [line for name, line in named.items() if name not in drop] + list(extra)
 
@@ -1396,6 +1396,14 @@ class AttendedLoginTest(unittest.TestCase):
     def test_complete_run_passes(self):
         self.assertEqual(attended_failures(attended_files()), [])
 
+    def test_swap_requires_both_keys_in_either_order_and_a_render_afterwards(self):
+        early = halmasuit_line(SESSION_FIRST_FRAME_PAYLOAD, mono=1_950_000)
+        self.assertEqual(attended_failures(attended_files(drop={"session_frame"}, extra=[early])), [])
+        self.assert_failures(attended_files(drop={"session"}), ["no session foreground"])
+        premature = halmasuit_line(SESSION_PAYLOAD, mono=2_000_500)
+        self.assert_failures(attended_files(extra=[premature]), ["no session_client_first_frame before session foreground"])
+        self.assert_failures(attended_files(drop={"frame2", "frame3"}), ["no frame_rendered after"])
+
     def test_session_events_are_required(self):
         cases = {
             "session_opened missing": (attended_files(drop={"opened"}), ["no session_opened"]),
@@ -1442,7 +1450,7 @@ class AttendedLoginTest(unittest.TestCase):
                 attended_files(frames=[frames[0], {**frames[1], "degenerate": True}, *frames[2:]]),
                 ["degenerate frame"],
             ),
-            "no frames": (attended_files(frames=()), ["no frame_rendered events"]),
+            "no frames": (attended_files(frames=()), ["no frame_rendered after", "no frame_rendered events"]),
         }
         for label, (files, fragments) in cases.items():
             with self.subTest(label):
@@ -1451,7 +1459,10 @@ class AttendedLoginTest(unittest.TestCase):
     def test_cli_runs_the_profile(self):
         with tempfile.TemporaryDirectory() as tmp:
             run = write_run(Path(tmp), attended_files())
-            code, out, _ = run_cli([str(run), "--expect", "attended-login"])
+            saved = run / "timeline.json"
+            saved.write_text("original")
+            code, out, _ = run_cli([str(run), "--expect", "attended-login", "--no-write"])
+            self.assertEqual(saved.read_text(), "original")
         self.assertEqual(code, 0, out)
         self.assertIn("PASS attended-login", out)
 
@@ -1461,6 +1472,112 @@ class AttendedLoginTest(unittest.TestCase):
             code, out, _ = run_cli([str(run), "--expect", "attended-login"])
         self.assertEqual(code, 1)
         self.assertIn("FAIL attended-login: no session_opened", out)
+
+
+class HandoffTest(unittest.TestCase):
+    def report(self, files, expected_code=0):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = write_run(Path(tmp), files)
+            saved = run / "timeline.json"
+            saved.write_text("original")
+            code, out, err = run_cli([str(run), "--expect", "attended-login", "--handoff", "--no-write"])
+            self.assertEqual((code, err), (expected_code, ""), out)
+            self.assertEqual(saved.read_text(), "original")
+            return out
+
+    def test_first_binding_per_connector_and_transition_times(self):
+        def output(name, width, height, mono, unit=HALMASUIT_UNIT):
+            fields = {
+                "message": "DRM output: connector bound to dedicated CRTC",
+                "connector": name, "mode_w": width, "mode_h": height, "mode_hz": 120,
+            }
+            return journal_line(json.dumps({"target": "halmasuit", "fields": fields}), unit=unit, mono=mono)
+
+        out = self.report(attended_files(extra=[
+            output("DP-1", 1024, 768, 1_020_000),
+            output("DP-1", 2560, 1440, 1_010_000),
+            output("DP-2", 1024, 768, 1_015_000),
+            output("DP-3", 1024, 768, 1_005_000, unit="other.service"),
+            halmasuit_line(PHASE_PAYLOAD, mono=1_050_000),
+            halmasuit_line({"event": "phase_entered", "phase": "scanout_active"}, mono=1_310_000),
+            crc_sample("card0", "42", 1_350_000, ROOTFS_UNIT),
+        ]))
+        self.assertIn("firmware 1024x768", out)
+        self.assertIn("BGRT 1024x768 at (100, 200)", out)
+        self.assertIn("DP-1 2560x1440 @ 120 Hz bound_us=1010000 resolution=different", out)
+        self.assertIn("DP-2 1024x768 @ 120 Hz bound_us=1015000 resolution=same", out)
+        self.assertEqual(out.count("DP-1"), 1)
+        self.assertNotIn("DP-3", out)
+        self.assertIn("first_frame_us=1300000", out)
+        self.assertIn("first_frame_cpu_reset_us=4550123 anchor=fpdt.exitbootservice_end", out)
+        self.assertIn("master_to_frame_us=250000", out)
+        self.assertIn("scanout_active_us=1310000", out)
+        self.assertIn("card0/crtc42 first_us=1350000", out)
+        self.assertIn("open_to_foreground_us=20000", out)
+        self.assertIn("shutdown_us=unknown", out)
+        self.assertIn("PASS attended-login", out)
+
+    def test_only_an_acknowledged_flip_proves_takeover(self):
+        def trace(connector, message, mono, **fields):
+            fields.update(connector=connector, message="DRM takeover: " + message)
+            return journal_line(json.dumps({"target": "halmasuit", "fields": fields}),
+                                unit=HALMASUIT_UNIT, mono=mono)
+
+        probe = "tested routing without ALLOW_MODESET"
+        out = self.report(attended_files(extra=[
+            trace("DP-1", probe, 1_010_000, prior_w=2560, prior_h=1440, prior_hz=120,
+                  route_ok=True, page_flip=True),
+            trace("DP-2", probe, 1_011_000, prior_w=0, prior_h=0, prior_hz=0,
+                  route_ok=False, page_flip=False),
+            trace("DP-1", "inherited page flip completed", 1_320_000),
+        ]))
+        self.assertIn("KMS DP-1 prior=2560x1440 @ 120 Hz", out)
+        self.assertIn("KMS DP-2 prior=unset", out)
+        self.assertIn("KMS DP-1 inherited_flip_completed_us=1320000", out)
+        self.assertNotIn("KMS DP-2 inherited_flip_completed_us", out)
+
+    def test_dissolve_markers_are_distinct_from_scanout(self):
+        def cue(target, event, mono):
+            fields = {"message": "firmware dissolve " + event}
+            return journal_line(json.dumps({"target": target, "fields": fields}),
+                                unit=HALMASUIT_UNIT, mono=mono)
+
+        out = self.report(attended_files(extra=[
+            cue("halmasuit::wallpaper::dissolve", "started", 1_350_000),
+            cue("halmasuit::drm", "finished", 3_360_000),
+            cue("other", "started", 1_100_000),
+        ]))
+        self.assertIn("dissolve_started_us=1350000", out)
+        self.assertIn("dissolve_finished_us=3360000", out)
+        self.assertEqual(out.count("dissolve_started_us"), 1)
+        self.assertNotIn("inherited_flip_completed_us", out)
+
+    def test_journal_only_and_shutdown_reason(self):
+        shutdown = halmasuit_line({"event": "shutdown", "reason": "prepare_for_shutdown"}, mono=2_400_000)
+        out = self.report({JOURNAL: journal_bytes(attended_lines(extra=[shutdown]))})
+        self.assertIn("firmware unknown", out)
+        self.assertIn("native unknown", out)
+        self.assertIn("master_to_frame_us=unknown", out)
+        self.assertIn("shutdown_us=2400000 reason=prepare_for_shutdown", out)
+        self.assertIn("last_frame_us=2500000", out)
+        self.assertIn("largest_journal_gap_us=400000 from_us=1300000 to_us=1700000", out)
+        self.assertNotIn("first_frame_cpu_reset_us", out)
+
+    def test_watcher_loss_and_abandoned_session_before_swap(self):
+        watcher = {"target": "halmasuit", "fields": {"message": "login1-watcher: signal stream ended"}}
+        out = self.report(attended_files(extra=[
+            journal_line(json.dumps(watcher), unit=HALMASUIT_UNIT, mono=1_150_000),
+            halmasuit_line(SESSION_OPENED_PAYLOAD, mono=1_400_000),
+            halmasuit_line({"event": "session_ended"}, mono=1_500_000),
+        ]))
+        self.assertIn("watcher_ended_us=1150000", out)
+        self.assertIn("shutdown_us=unknown", out)
+        self.assertIn("open_to_foreground_us=20000", out)
+
+    def test_missing_frames_keep_profile_failure(self):
+        out = self.report(attended_files(frames=()), expected_code=1)
+        self.assertIn("first_frame_us=unknown", out)
+        self.assertIn("FAIL attended-login", out)
 
 
 class CliTest(unittest.TestCase):
@@ -1644,7 +1761,10 @@ def with_session_first_frame(doc):
 
 
 def ec2_login_timeline():
-    return with_session_first_frame(with_session_opened(ec2_timeline()))
+    doc = with_session_first_frame(with_session_opened(ec2_timeline()))
+    with_session_foreground(doc, EC2_SESSION_MONO_US + EC2_FRAME_STEP_US + 1)
+    doc["events"].sort(key=lambda event: event["mono_us"])
+    return doc
 
 
 def with_superseded(doc, frame_id, pid=1184):
@@ -1883,11 +2003,11 @@ class EC2LoginProfileTest(unittest.TestCase):
         cases = {
             "session_opened missing": (
                 drop_events(ec2_login_timeline(), is_session_opened),
-                ["no session_opened"],
+                ["no session_opened before session foreground"],
             ),
             "session_client_first_frame missing": (
                 drop_events(ec2_login_timeline(), is_session_first_frame),
-                ["no session_client_first_frame"],
+                ["no session_client_first_frame before session foreground"],
             ),
         }
         for label, (doc, expected) in cases.items():
@@ -1918,6 +2038,14 @@ class LoginRecorderFailuresTest(unittest.TestCase):
         failures = timeline.login_recorder_failures(ec2_login_timeline(), frames, video)
         self.assertEqual(failures, [])
 
+    def test_recording_stops_between_session_open_and_swap(self):
+        frames = ec2_lines(range(18))
+        # Same greeter buffer, presented either before or just after the swap.
+        for when in (frames[-1]["mono_us"], EC2_SESSION_MONO_US + 1_000_000):
+            frames[-1]["mono_us"] = when
+            failures = timeline.login_recorder_failures(ec2_login_timeline(), frames, {RECORDER_OUTPUT: len(frames)})
+            self.assertEqual(failures, [f"{RECORDER_OUTPUT} has no recorded frame after session foreground"])
+
     def test_output_wholly_before_session_opened_fails(self):
         frames = ec2_lines() + ec2_lines(range(4), output=SECOND_OUTPUT)
         video = {RECORDER_OUTPUT: EC2_FRAME_COUNT, SECOND_OUTPUT: 4}
@@ -1928,7 +2056,10 @@ class LoginRecorderFailuresTest(unittest.TestCase):
         frames = ec2_lines() + ec2_lines(range(20, 24), output=SECOND_OUTPUT)
         video = {RECORDER_OUTPUT: EC2_FRAME_COUNT, SECOND_OUTPUT: 4}
         failures = timeline.login_recorder_failures(ec2_login_timeline(), frames, video)
-        self.assertEqual(failures, [span_failure(SECOND_OUTPUT)])
+        self.assertEqual(failures, [
+            f"no frame in the greeter foreground window for output(s): {SECOND_OUTPUT}",
+            span_failure(SECOND_OUTPUT),
+        ])
 
     def test_failure_names_every_output_that_does_not_span(self):
         frames = (
@@ -1938,7 +2069,10 @@ class LoginRecorderFailuresTest(unittest.TestCase):
         )
         video = {RECORDER_OUTPUT: EC2_FRAME_COUNT, SECOND_OUTPUT: 4, THIRD_OUTPUT: 4}
         failures = timeline.login_recorder_failures(ec2_login_timeline(), frames, video)
-        self.assertEqual(failures, [span_failure(SECOND_OUTPUT, THIRD_OUTPUT)])
+        self.assertEqual(failures, [
+            f"no frame in the greeter foreground window for output(s): {SECOND_OUTPUT}",
+            span_failure(SECOND_OUTPUT, THIRD_OUTPUT),
+        ])
 
     def test_recorder_failures_are_included(self):
         frames = ec2_lines() + ec2_lines(range(4), output=SECOND_OUTPUT)

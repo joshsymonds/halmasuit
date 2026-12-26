@@ -352,15 +352,22 @@ def wait_greeter_settled(machine, quiet: float = 2.0, timeout: float = 90.0) -> 
     seconds. DankGreeter is opaque, so an animated wallpaper behind it
     keeps frames coming without changing their phash.
     """
+    wait_scene_settled(machine, quiet, timeout, after_overlay=True)
+
+
+def wait_scene_settled(machine, quiet=2.0, timeout=90.0, *, after_overlay=False):
+    """Let a newly focused greeter or lock screen finish painting."""
     import time
 
-    def latest_greeter_phash():
+    def latest_phash():
         events = introspect_events(machine)
         start = next(
             (
                 i for i, e in enumerate(events)
-                if e.get("event") == "client_first_frame"
-                and e.get("role") == "overlay"
+                if not after_overlay or (
+                    e.get("event") == "client_first_frame"
+                    and e.get("role") == "overlay"
+                )
             ),
             None,
         )
@@ -373,18 +380,18 @@ def wait_greeter_settled(machine, quiet: float = 2.0, timeout: float = 90.0) -> 
         return frames[-1] if frames else None
 
     deadline = time.monotonic() + timeout
-    phash = latest_greeter_phash()
+    phash = latest_phash()
     while phash is None:
-        assert time.monotonic() < deadline, "the greeter never painted a frame"
+        assert time.monotonic() < deadline, "the scene never painted a frame"
         time.sleep(0.5)
-        phash = latest_greeter_phash()
+        phash = latest_phash()
     held_since = time.monotonic()
     while time.monotonic() - held_since < quiet:
         assert time.monotonic() < deadline, (
-            f"the greeter's frames never held still for {quiet}s"
+            f"the scene's frames never held still for {quiet}s"
         )
         time.sleep(0.5)
-        now = latest_greeter_phash()
+        now = latest_phash()
         if now != phash:
             phash, held_since = now, time.monotonic()
 

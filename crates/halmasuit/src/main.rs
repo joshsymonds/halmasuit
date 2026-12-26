@@ -42,9 +42,12 @@ mod drm;
 #[cfg(feature = "frame_audit")]
 mod frame_audit;
 mod input_hotplug;
+mod kernel_log;
 mod layer_focus;
 #[cfg(feature = "frame_audit")]
 mod offscreen;
+#[cfg(feature = "preview")]
+mod preview;
 #[cfg(feature = "frame_audit")]
 mod recorder;
 mod render_node;
@@ -121,9 +124,9 @@ const MAX_GREETD_CONNECTIONS: usize = 4;
 #[allow(
     clippy::struct_excessive_bools,
     reason = "frame_pending / shutdown_armed / shutting_down / \
-              session_first_frame_emitted are semantically distinct \
+              should_exit are semantically distinct \
               lifecycle bits (per-tick render coalesce / shutdown-signal \
-              arming / post-shutdown render gating / swap-gate key \
+              arming / post-shutdown render gating / explicit stop \
               signaling). Folding them into a bitflag enum would obscure \
               call-site intent without removing the per-flag cost."
 )]
@@ -251,10 +254,8 @@ struct HalmasuitState {
     /// no-ops protocol-side, smithay tracks the inhibitor set.
     _idle_inhibit_state: smithay::wayland::idle_inhibit::IdleInhibitManagerState,
     /// `zwp_keyboard_shortcuts_inhibit_manager_v1` state (Phase B).
-    /// halmasuit has no global keyboard shortcuts to intercept (all
-    /// keyboard input goes straight to the focused client), so the
-    /// protocol records inhibitor requests but they're effectively
-    /// no-ops. `pub`(crate) because the handler returns a `&mut`.
+    /// Physical console chords stay with the host. Inhibitors are
+    /// tracked but never activated.
     keyboard_shortcuts_inhibit_state:
         smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitState,
     /// `xdg_foreign_v2` state (Phase B). KDE / GNOME settings panels
@@ -386,11 +387,11 @@ struct HalmasuitState {
     /// fromInitrd) there is no boot pivot, so the flag starts true at
     /// construction.
     shutdown_armed: bool,
-    /// Epic #71 R3.1: diagnostic overlay open/closed state.
-    /// Toggled by `Ctrl+Alt+Shift+Esc` (the Linux SAK chord). Bare
-    /// `Esc` while open closes it. R3.2 reads this flag in the
-    /// render path to composite the overlay layer.
-    diag_overlay_open: bool,
+    /// Pair intercepted presses with their releases even if focus or
+    /// the modifier state changes while the key is down.
+    intercepted_keys: std::collections::HashSet<smithay::backend::input::Keycode>,
+    overlay: Option<Overlay>,
+    kernel_log: Option<kernel_log::KernelLog>,
     /// Epic #71 R-honest.6: last journal tail fetched off-thread for
     /// the diagnostic overlay (the last 20 `halmasuit.service` lines).
     /// Populated by the overlay-journal calloop channel; read by
@@ -497,29 +498,11 @@ struct HalmasuitState {
     /// consumed by the swap kill.
     greeter: Option<GreeterHandle>,
 
-    /// uid of the authenticated user session, recorded by
-    /// `record_session_started` once the broker has accepted the
-    /// relayed `StartSession` (the broker-launched session). The
-    /// Wayland accept path authorises a connecting peer when its
-    /// SO_PEERCRED uid is `greeter_uid` (pre-auth) or this value
-    /// (post-auth); the session connects under its own uid, distinct
-    /// from the greeter's. `None` until a session spawn succeeds.
-    session_uid: Option<u32>,
-
-    /// Amendment A5 two-key flash-free swap gate. The VISIBLE
-    /// greeter→session swap (SIGKILL greeter + `foreground = Session`)
-    /// fires only on AND(`SessionOpened`, the session client's first
-    /// non-empty frame). `session_uid` above is set EARLIER (on
-    /// `spawned`, so the session client can authorise+connect+paint);
-    /// this gate governs only WHEN that becomes visible, and the
-    /// revert (back to splash) on `SessionEnded`/disconnect.
-    swap: swap_gate::SwapGate,
-    /// Emit-once latch for `Event::SessionClientFirstFrame` (key 2):
-    /// the session client commits many frames; the introspect marker
-    /// and the gate input fire on the first non-empty one only.
-    session_first_frame_emitted: bool,
+    /// One swap gate per broker-launched session. Its keys and
+    /// authorisation expire together, even on a pre-swap disconnect.
+    session: Option<ActiveSession>,
     /// Epic #35 R1: two-key gate for the wallpaper→greeter visible
-    /// swap, symmetric with [`swap`] (greeter→session). The renderer-
+    /// swap, symmetric with the session gate (greeter→session). The renderer-
     /// visible foreground is `Wallpaper` until BOTH
     /// (`greeter_spawned`, `greeter_first_frame`) arrive. Reset to a
     /// fresh gate at each `broker_spawn_greeter` (a respawn starts a
@@ -551,14 +534,10 @@ struct GreeterHandle {
 /// `ClientData` impl so it's automatically cleaned up on disconnect.
 struct ClientState {
     compositor_state: CompositorClientState,
-    /// SO_PEERCRED uid of the connecting peer, captured at accept.
-    /// Lets the commit handler tell the session client (uid ==
-    /// `session_uid`) from the greeter (uid == `greeter_uid`) so the
-    /// Amendment-A5 key 2 (session client's first non-empty frame)
-    /// fires for the right client — connection identity is NOT
-    /// authority (R8), but it IS how the compositor knows whose pixels
-    /// just arrived.
-    uid: u32,
+    /// Broker episode that admitted this SO_PEERCRED uid at accept.
+    /// A connection left over from a previous login by the same user
+    /// cannot provide the next login's first frame or trigger its logout.
+    session_connection: Option<usize>,
     /// SO_PEERCRED pid of the connecting peer, captured at accept
     /// (Epic #71 R-honest.4). Surfaced via the `Compositor1`
     /// `ListWindows` snapshot — kernel-attested, NEVER client-asserted
@@ -599,6 +578,7 @@ impl HalmasuitState {
                 //         diagnostic overlay. Plain Esc resolves to
                 //         XK_Escape regardless of modifiers; we must
                 //         inspect ModifiersState explicitly.
+                //   Ctrl+Alt+K → toggle the optional live kernel log.
                 //   R3.1: bare Esc while the overlay is open → close
                 //         the overlay.
                 //
@@ -613,26 +593,52 @@ impl HalmasuitState {
                     time,
                     |state, mods, handle| {
                         if !chord_press {
+                            if state.intercepted_keys.remove(&code) {
+                                return FilterResult::Intercept(ChordAction::Release);
+                            }
                             return FilterResult::Forward;
                         }
                         let keysym = handle.modified_sym().raw();
+                        if state.kernel_log.is_some()
+                            && mods.ctrl
+                            && mods.alt
+                            && !mods.shift
+                            && !mods.logo
+                            && matches!(keysym, 0x6b | 0x4b)
+                        {
+                            return FilterResult::Intercept(ChordAction::OverlayToggle(
+                                Overlay::Kernel,
+                            ));
+                        }
+                        if state.overlay.is_some()
+                            && diagnostic::is_dismiss_key(keysym)
+                            && !mods.ctrl
+                            && !mods.alt
+                            && !mods.shift
+                            && !mods.logo
+                        {
+                            return FilterResult::Intercept(ChordAction::OverlayDismiss);
+                        }
+                        if state.shutting_down {
+                            return FilterResult::Forward; // no keyboard focus during teardown
+                        }
                         if let Some(vt) = vt_switch::detect_vt_chord(keysym) {
                             return FilterResult::Intercept(ChordAction::VtSwitch(vt));
                         }
                         if diagnostic::detect_overlay_chord(keysym, mods.ctrl, mods.alt, mods.shift)
                         {
-                            return FilterResult::Intercept(ChordAction::OverlayToggle);
-                        }
-                        if state.diag_overlay_open && diagnostic::is_dismiss_key(keysym) {
-                            return FilterResult::Intercept(ChordAction::OverlayDismiss);
+                            return FilterResult::Intercept(ChordAction::OverlayToggle(
+                                Overlay::Diagnostics,
+                            ));
                         }
                         FilterResult::Forward
                     },
                 );
                 if let Some(action) = action {
-                    self.handle_chord_action(action);
+                    self.handle_chord_action(code, action);
                 }
             }
+            _ if self.shutting_down => {}
             InputEvent::PointerMotion { event } => self.on_pointer_relative_motion(&event),
             InputEvent::PointerMotionAbsolute { event } => {
                 self.on_pointer_absolute_motion(&event);
@@ -657,12 +663,19 @@ impl HalmasuitState {
 /// it with `&mut self` access to the state.
 #[derive(Debug, Clone, Copy)]
 enum ChordAction {
+    Release,
     /// R2.1 Ctrl+Alt+F<N> → switch to VT N.
     VtSwitch(u8),
     /// R3.1 Ctrl+Alt+Shift+Esc → toggle the diagnostic overlay.
-    OverlayToggle,
+    OverlayToggle(Overlay),
     /// R3.1 bare Esc while overlay is open → close the overlay.
     OverlayDismiss,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Overlay {
+    Diagnostics,
+    Kernel,
 }
 
 impl HalmasuitState {
@@ -670,36 +683,58 @@ impl HalmasuitState {
     /// filter in `dispatch_libinput`. One method so the filter
     /// closure stays small + each action's implementation can
     /// borrow `&mut self` cleanly.
-    fn handle_chord_action(&mut self, action: ChordAction) {
+    fn handle_chord_action(&mut self, code: smithay::backend::input::Keycode, action: ChordAction) {
+        if !matches!(action, ChordAction::Release) {
+            self.intercepted_keys.insert(code);
+        }
         match action {
+            ChordAction::Release => {}
             ChordAction::VtSwitch(vt) => self.trigger_vt_switch(vt),
-            ChordAction::OverlayToggle => {
-                self.diag_overlay_open = !self.diag_overlay_open;
-                tracing::info!(open = self.diag_overlay_open, "diagnostic overlay toggled",);
+            ChordAction::OverlayToggle(kind) => {
+                self.overlay = (self.overlay != Some(kind)).then_some(kind);
                 self.apply_overlay_state();
             }
             ChordAction::OverlayDismiss => {
-                self.diag_overlay_open = false;
+                self.overlay = None;
                 tracing::info!("diagnostic overlay dismissed via Esc");
                 self.apply_overlay_state();
             }
         }
     }
 
-    /// Epic #71 R3.2/R-honest.6: apply the current `diag_overlay_open`
-    /// state to the DRM backend and render immediately so the overlay
-    /// appears/disappears without waiting for a natural commit.
-    ///
-    /// On open: compose the diagnostic text (phase / broker / window
-    /// list, read from the SAME observability store the Compositor1
-    /// DBus surface reads, plus the last-known journal tail), push it
-    /// to the backend, make the overlay visible, and kick an
-    /// off-thread `journalctl` fetch that recomposes + re-renders when
-    /// it lands (so the journal tail is never read on the render
-    /// thread). On close: hide the overlay. No-ops cleanly when the
-    /// headless test path has no DRM backend.
+    /// Refresh only while visible. The normal dispatch loop also runs
+    /// on static wallpapers and after the shutdown pivot.
+    fn refresh_kernel_log(&mut self, opening: bool) {
+        let Some(log) = self.kernel_log.as_mut() else {
+            return;
+        };
+        match log.refresh(opening) {
+            Ok(false) if !opening => return,
+            Ok(_) => tracing::info!(sequence = ?log.sequence(), "KERNEL_LOG_UPDATE"),
+            Err(e) => {
+                tracing::warn!(error = %e, "kernel log read failed");
+                self.kernel_log = None;
+                self.overlay = None;
+                if let Some(backend) = self.drm_backend.as_mut() {
+                    backend.set_overlay(None);
+                }
+                self.frame_pending = true;
+                return;
+            }
+        }
+        if let Some(backend) = self.drm_backend.as_mut() {
+            backend.set_overlay_text(log.text());
+        }
+        self.frame_pending = true;
+    }
+
     fn apply_overlay_state(&mut self) {
-        if self.diag_overlay_open {
+        if let Some(backend) = self.drm_backend.as_mut() {
+            backend.set_overlay(self.overlay);
+        }
+        if self.overlay == Some(Overlay::Kernel) {
+            self.refresh_kernel_log(true);
+        } else if self.overlay == Some(Overlay::Diagnostics) {
             let text = self.compose_overlay_text();
             // Marker for the VM test: headless renders black, so the
             // gate asserts THIS (overlay opened + real content built),
@@ -711,7 +746,6 @@ impl HalmasuitState {
             );
             if let Some(backend) = self.drm_backend.as_mut() {
                 backend.set_overlay_text(text);
-                backend.set_overlay_visible(true);
             }
             // Off-thread journal fetch; its calloop-channel handler
             // recomposes + re-renders with the journal tail.
@@ -720,19 +754,8 @@ impl HalmasuitState {
             }
         } else {
             tracing::info!("OVERLAY_CLOSE: diagnostic overlay hidden");
-            if let Some(backend) = self.drm_backend.as_mut() {
-                backend.set_overlay_visible(false);
-            }
         }
-        let fg = self
-            .foreground_toplevel
-            .as_ref()
-            .map(|t| t.wl_surface().clone());
-        if let Some(backend) = self.drm_backend.as_mut()
-            && let Err(e) = backend.render_layer_elements(fg.as_ref(), HALMASUIT_BRAND_CLEAR)
-        {
-            tracing::warn!(error = %e, "render_layer_elements on overlay toggle failed");
-        }
+        self.frame_pending = true;
     }
 
     /// Epic #71 R-honest.6: compose the diagnostic-overlay text from
@@ -1085,6 +1108,18 @@ impl HalmasuitState {
         }
     }
 
+    fn clear_focus_if(&mut self, surface: &WlSurface) {
+        if self
+            .seat
+            .get_keyboard()
+            .and_then(|kb| kb.current_focus())
+            .as_ref()
+            == Some(surface)
+        {
+            self.set_keyboard_focus(None);
+        }
+    }
+
     /// Point keyboard focus at `surface` (or clear it). No-op if it is
     /// already the focus, to avoid enter/leave churn.
     fn set_keyboard_focus(&mut self, surface: Option<WlSurface>) {
@@ -1095,7 +1130,28 @@ impl HalmasuitState {
             return;
         }
         let serial = SERIAL_COUNTER.next_serial();
+        self.on_touch_cancel();
         keyboard.set_focus(self, surface, serial);
+        // A handoff can happen with a stationary mouse. Retarget the
+        // pointer now so the next click or scroll reaches the new owner.
+        if let Some(pointer) = self.seat.get_pointer() {
+            let time = smithay::backend::input::InputTime::now();
+            if pointer.is_grabbed() {
+                pointer.unset_grab(self, serial, time);
+            }
+            let location = pointer.current_location();
+            let focus = self.pointer_focus(location);
+            pointer.motion(
+                self,
+                focus,
+                &MotionEvent {
+                    location,
+                    serial,
+                    time,
+                },
+            );
+            pointer.frame(self);
+        }
     }
 
     /// Apply the Amendment-A5 two-key swap-gate decision to the
@@ -1109,9 +1165,15 @@ impl HalmasuitState {
     /// (ARCHITECTURE.md), so this is flash-free in the same way the
     /// forward swap is. `None`: nothing changed on screen.
     fn apply_swap_action(&mut self, action: swap_gate::SwapAction) {
+        // The broker and pidfd can both report logout after poweroff
+        // has begun. Neither is a request to start another greeter.
+        if self.shutting_down || self.should_exit {
+            return;
+        }
         match action {
             swap_gate::SwapAction::None => return,
             swap_gate::SwapAction::Swap => {
+                self.foreground_toplevel = self.session.as_mut().and_then(|s| s.pending.take());
                 if let Some(g) = self.greeter.take() {
                     let pid = g.pid;
                     match pidfd_send_signal(&g.pidfd, libc::SIGKILL) {
@@ -1140,6 +1202,9 @@ impl HalmasuitState {
                 });
                 if let Some(t) = self.foreground_toplevel.as_ref() {
                     let s = t.wl_surface().clone();
+                    for output in &self.outputs {
+                        output.enter(&s);
+                    }
                     self.set_keyboard_focus(Some(s));
                 }
             }
@@ -1149,40 +1214,16 @@ impl HalmasuitState {
                     to: halmasuit_introspect::Foreground::Greeter,
                 });
                 self.set_keyboard_focus(None);
-                // Epic #47 R1: the previous session's uid lingered in
-                // `session_uid` and the swap_gate had transitioned to a
-                // terminal Reverted state — both blocked the next login
-                // from succeeding. Clear and re-arm.
-                self.session_uid = None;
-                self.swap = swap_gate::SwapGate::new();
+                if let Some(t) = self.foreground_toplevel.take() {
+                    for output in &self.outputs {
+                        output.leave(t.wl_surface());
+                    }
+                }
                 // Epic #35 R1: fresh wallpaper→greeter gate for the
                 // respawned greeter's episode.
                 self.greeter_swap = swap_gate::GreeterSwapGate::new();
-                // Respawn the greeter so the user can log back in. The
-                // SIGKILL at swap time left `state.greeter = None`;
-                // ask the broker (uid 998 compositor cannot setuid
-                // to greeter uid; broker is the policy authority).
-                // Degraded state on failure: log + continue, wallpaper
-                // stays visible, no greeter — operator can systemctl
-                // restart halmasuit to recover.
-                match broker_spawn_greeter() {
-                    Ok(handle) => {
-                        tracing::info!(
-                            greeter_pid = handle.pid,
-                            "greeter respawned via broker after session end"
-                        );
-                        emit(&Event::GreeterSpawned { pid: handle.pid });
-                        // Epic #35 R1: key 1 — greeter spawned.
-                        let _ = self.greeter_swap.greeter_spawned();
-                        self.greeter = Some(handle);
-                    }
-                    Err(e) => {
-                        tracing::error!(
-                            error = %e,
-                            "post-logout broker_spawn_greeter failed; halmasuit running \
-                             without a greeter until operator intervenes"
-                        );
-                    }
+                if let Err(e) = self.respawn_greeter() {
+                    tracing::error!(error = %e, "could not request a greeter after logout");
                 }
             }
         }
@@ -1204,6 +1245,32 @@ impl HalmasuitState {
         {
             tracing::warn!(error = %e, "render_layer_elements on swap/revert failed");
         }
+    }
+
+    /// Logout runs inside dispatch. Let the broker fork while we keep
+    /// presenting the wallpaper and draining the departing client.
+    fn respawn_greeter(&self) -> io::Result<()> {
+        let channel = request_greeter()?;
+        self.loop_handle
+            .insert_source(
+                calloop::generic::Generic::new(channel, Interest::READ, CalloopMode::Level),
+                |_, channel, state| {
+                    match receive_greeter(channel) {
+                        Ok(handle) if state.shutting_down || state.should_exit => {
+                            let _ = pidfd_send_signal(&handle.pidfd, libc::SIGKILL);
+                        }
+                        Ok(handle) => {
+                            emit(&Event::GreeterSpawned { pid: handle.pid });
+                            let _ = state.greeter_swap.greeter_spawned();
+                            state.greeter = Some(handle);
+                        }
+                        Err(e) => tracing::error!(error = %e, "greeter respawn failed"),
+                    }
+                    Ok(PostAction::Remove)
+                },
+            )
+            .map_err(|e| io::Error::other(e.error))?;
+        Ok(())
     }
 
     /// The primary output (leftmost, at x=0). `outputs` is always
@@ -1230,21 +1297,32 @@ impl HalmasuitState {
     /// instead of being stranded when we subsequently drop the Wayland
     /// socket. Dropping the socket from under a still-running nested
     /// compositor leaves it spinning on `EPIPE` writes — a journal/serial
-    /// flood that can starve our own exit. Returns whether a session
-    /// toplevel was actually asked to close; `false` means there is no
-    /// session client to drain (greeter-only / already gone), so the
-    /// caller can exit immediately without burning the grace window.
-    fn begin_graceful_session_close(&mut self) -> bool {
+    /// flood that can starve our own exit. Track the connection even
+    /// after the client destroys its last toplevel.
+    fn begin_graceful_session_close(&mut self) -> Option<ClientId> {
         if self.foreground != halmasuit_introspect::Foreground::Session {
-            return false;
+            return None;
         }
-        let Some(toplevel) = self.foreground_toplevel.as_ref() else {
-            return false;
-        };
+        let toplevel = self.foreground_toplevel.as_ref()?;
+        let client = toplevel.wl_surface().client()?;
         toplevel.send_close();
         let _ = self.display_handle.flush_clients();
         tracing::info!("graceful session close requested (xdg_toplevel.close)");
-        true
+        Some(client.id())
+    }
+
+    // Release frame throttling without reporting a presentation for
+    // any surface that has already left the scene.
+    fn finish_shutdown_callbacks(&self, surface: &WlSurface) {
+        if let Some(output) = self.outputs.first() {
+            smithay::desktop::utils::send_frames_surface_tree(
+                surface,
+                output,
+                self.start_time.elapsed(),
+                None,
+                |_, _| Some(output.clone()),
+            );
+        }
     }
 }
 
@@ -1284,6 +1362,10 @@ impl CompositorHandler for HalmasuitState {
         }
         let surface = &root;
 
+        if self.shutting_down {
+            self.finish_shutdown_callbacks(surface);
+            return;
+        }
         self.send_deferred_xdg_initial_configure(surface);
         self.handle_layer_shell_commit(surface);
         self.maybe_emit_session_first_frame(surface);
@@ -1418,6 +1500,12 @@ impl HalmasuitState {
             foreground = ?self.foreground,
             "layer-shell commit",
         );
+        if !has_buffer
+            || layer.cached_state().keyboard_interactivity
+                == smithay::wayland::shell::wlr_layer::KeyboardInteractivity::None
+        {
+            self.clear_focus_if(surface);
+        }
         if !has_buffer {
             return;
         }
@@ -1489,36 +1577,42 @@ impl HalmasuitState {
         }
     }
 
-    /// Amendment A5 key 2: the session Wayland client's first
-    /// committed buffer of non-zero size. The client is identified
-    /// by its SO_PEERCRED uid == `session_uid` — connection identity
-    /// is NOT authority (that is PAM-derived, R8), but it IS how the
-    /// compositor knows WHOSE pixels just arrived. Emit-once; feeds
-    /// the two-key `SwapGate` (key 1 is the broker's
-    /// `SessionOpened`). Swapping before this point would show the
-    /// session "window" before it has painted — the exact flash this
-    /// project deletes.
+    /// Stage only the session's mapped xdg toplevel. A cursor, popup,
+    /// or other surface from the same process cannot supply the frame.
+    /// Keep it out of rendering, focus and presentation callbacks until
+    /// the broker's SessionOpened has arrived too.
     fn maybe_emit_session_first_frame(&mut self, surface: &WlSurface) {
-        if self.session_first_frame_emitted {
-            return;
-        }
-        let Some(suid) = self.session_uid else {
+        let Some(session) = self.session.as_mut() else {
             return;
         };
-        if surface_client_uid(surface) != Some(suid) {
+        if self.foreground == halmasuit_introspect::Foreground::Session
+            || surface_session(surface) != Some(session.connection)
+        {
             return;
         }
-        let non_empty =
-            smithay::backend::renderer::utils::with_renderer_surface_state(surface, |s| {
-                s.buffer_size().is_some_and(|sz| sz.w > 0 && sz.h > 0)
-            })
-            .unwrap_or(false);
-        if !non_empty {
+        let mapped = smithay::backend::renderer::utils::with_renderer_surface_state(surface, |s| {
+            s.buffer_size().is_some_and(|sz| sz.w > 0 && sz.h > 0)
+        })
+        .unwrap_or(false);
+        if !mapped {
+            session.withdraw(surface);
             return;
         }
-        self.session_first_frame_emitted = true;
+        if !session.swap.awaiting_first_frame() {
+            return;
+        }
+        let Some(toplevel) = self
+            .xdg_shell_state
+            .toplevel_surfaces()
+            .iter()
+            .find(|t| t.wl_surface() == surface)
+            .cloned()
+        else {
+            return;
+        };
+        session.pending = Some(toplevel);
         emit(&Event::SessionClientFirstFrame);
-        let a = self.swap.session_first_frame();
+        let a = session.swap.session_first_frame();
         self.apply_swap_action(a);
     }
 
@@ -1544,29 +1638,31 @@ impl HalmasuitState {
                 s.buffer().is_some()
             })
             .unwrap_or(false);
-        if has_buffer {
-            // Emit a transition marker ONCE per focus change. The
-            // current_focus check avoids spamming the log on every
-            // VBlank-driven commit. VM tests poll this marker to
-            // synchronize on "halmasuit has delivered wl_keyboard.
-            // enter to the greeter" instead of sleeping a wall-clock
-            // window.
-            let already_focused = self
-                .seat
-                .get_keyboard()
-                .and_then(|kb| kb.current_focus())
-                .as_ref()
-                == Some(surface);
-            if !already_focused {
-                tracing::info!("FOREGROUND_TOPLEVEL_KEYBOARD_FOCUSED");
-            }
-            self.set_keyboard_focus(Some(surface.clone()));
-            // A toplevel with a buffer + foreground focus has set its
-            // title/app_id by now (clients set those before their
-            // first commit). Refresh the window snapshot so
-            // Compositor1.ListWindows reflects the live metadata.
-            self.refresh_window_snapshot();
+        if !has_buffer {
+            self.clear_focus_if(surface);
+            return;
         }
+        // Emit a transition marker ONCE per focus change. The
+        // current_focus check avoids spamming the log on every
+        // VBlank-driven commit. VM tests poll this marker to
+        // synchronize on "halmasuit has delivered wl_keyboard.
+        // enter to the greeter" instead of sleeping a wall-clock
+        // window.
+        let already_focused = self
+            .seat
+            .get_keyboard()
+            .and_then(|kb| kb.current_focus())
+            .as_ref()
+            == Some(surface);
+        if !already_focused {
+            tracing::info!("FOREGROUND_TOPLEVEL_KEYBOARD_FOCUSED");
+        }
+        self.set_keyboard_focus(Some(surface.clone()));
+        // A toplevel with a buffer + foreground focus has set its
+        // title/app_id by now (clients set those before their
+        // first commit). Refresh the window snapshot so
+        // Compositor1.ListWindows reflects the live metadata.
+        self.refresh_window_snapshot();
     }
 
     /// Epic #71 R-honest.4: snapshot the current nested-compositor
@@ -1719,6 +1815,7 @@ impl WlrLayerShellHandler for HalmasuitState {
     }
 
     fn layer_destroyed(&mut self, surface: LayerSurface) {
+        self.clear_focus_if(surface.wl_surface());
         // The surface is mapped on exactly one output's LayerMap; find
         // and unmap it. LayerMap doesn't expose a lookup-by-wire-surface
         // helper, so we walk each output's layers and match by
@@ -1795,6 +1892,15 @@ impl XdgShellHandler for HalmasuitState {
             });
             tracing::info!(w, h, "xdg_toplevel mapped as fullscreen foreground");
         }
+        // Creating an xdg role is not mapping it. A session toplevel
+        // enters the visible scene in apply_swap_action.
+        if self.shutting_down
+            || surface_session(surface.wl_surface()).is_some()
+            || self.foreground == halmasuit_introspect::Foreground::Session
+        {
+            self.refresh_window_snapshot();
+            return;
+        }
         // R6 (convergence epic): emit `wl_surface.enter` for the
         // toplevel so the client picks the correct buffer scale,
         // transform, and frame timing. The foreground toplevel is
@@ -1814,6 +1920,9 @@ impl XdgShellHandler for HalmasuitState {
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
+        if let Some(session) = self.session.as_mut() {
+            session.withdraw(surface.wl_surface());
+        }
         // R6 (convergence epic): mirror of the `enter` in
         // `new_toplevel` — pair the wl_surface.enter sent at mapping
         // with a wl_surface.leave on destruction. Smithay's
@@ -1837,11 +1946,7 @@ impl XdgShellHandler for HalmasuitState {
             // session_client_gone (which would inappropriately
             // disarm the swap gate while session_opened or
             // session_first_frame is still pending).
-            let surface_uid = surface_client_uid(surface.wl_surface());
-            let was_session = match (self.session_uid, surface_uid) {
-                (Some(sid), Some(suid)) => sid == suid,
-                _ => false,
-            };
+            let connection = surface_session(surface.wl_surface());
             self.foreground_toplevel = None;
             // The foreground is gone — clear keyboard focus and
             // re-composite so the layers beneath (splash) reappear
@@ -1852,14 +1957,16 @@ impl XdgShellHandler for HalmasuitState {
             {
                 tracing::warn!(error = %e, "render on toplevel_destroyed failed");
             }
-            if was_session && !self.should_exit {
-                let a = self.swap.session_client_gone();
+            if !self.should_exit
+                && let Some(id) = connection
+                && let Some(mut session) = ActiveSession::take_for(&mut self.session, id)
+            {
+                let a = session.swap.session_client_gone();
                 self.apply_swap_action(a);
             }
             // On a plain stop (`should_exit`) the session client closing
             // is the EXPECTED end of the graceful-exit handshake — do NOT
-            // revert/respawn the greeter; just let the loop observe the
-            // now-empty `foreground_toplevel` and exit.
+            // respawn the greeter. The loop waits for the disconnect.
         }
         // R-honest.4: toplevel gone — refresh regardless of whether it
         // was the foreground (it left `toplevel_surfaces()`).
@@ -2070,9 +2177,7 @@ impl smithay::wayland::idle_inhibit::IdleInhibitHandler for HalmasuitState {
     fn uninhibit(&mut self, _surface: WlSurface) {}
 }
 
-// Phase B: zwp_keyboard_shortcuts_inhibit — no global shortcuts in
-// v1; smithay tracks inhibitor objects, default trait methods are
-// fine (new_inhibitor / inhibitor_destroyed are no-ops).
+// Smithay tracks shortcut inhibitors. Leave them inactive.
 impl smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitHandler
     for HalmasuitState
 {
@@ -2502,7 +2607,7 @@ fn handle_connection_ready(
                         // + the session client's first frame) and
                         // happens on the broker/commit paths.
                         connstate.spawned = true;
-                        record_session_started(&spawn, &mut state.session_uid);
+                        record_session_started(id, &spawn, &mut state.session);
                     }
                     if out.terminate {
                         connstate.terminate = true;
@@ -2562,6 +2667,7 @@ fn handle_connection_ready(
     // `connstate`'s borrow of `state.connections` ends here.
 
     if episode_over {
+        ActiveSession::discard_pending(&mut state.session, id);
         // Full teardown. A8.2: deregister BOTH borrowed-fd sources
         // (broker channel + the A5.6 leader-pidfd backstop) BEFORE the
         // `ConnState` (the sole `OwnedFd` of each) drops.
@@ -2617,7 +2723,7 @@ fn handle_broker_ready(
         connstate.write_buf.extend(out.greeter_reply);
         if let Some(spawn) = out.spawned {
             connstate.spawned = true;
-            record_session_started(&spawn, &mut state.session_uid);
+            record_session_started(id, &spawn, &mut state.session);
         }
         if out.terminate {
             connstate.terminate = true;
@@ -2637,9 +2743,11 @@ fn handle_broker_ready(
     // re-composites the splash before the `ConnState` drops (no
     // black/stale intermediate — the no-flash invariant on the revert
     // side too).
-    if key1_session_opened {
+    if key1_session_opened
+        && let Some(session) = state.session.as_mut().filter(|s| s.connection == id)
+    {
         emit(&Event::SessionOpened);
-        let a = state.swap.session_opened();
+        let a = session.swap.session_opened();
         state.apply_swap_action(a);
         // A5.6: arm the poll-only leader-pidfd liveness backstop the
         // broker passed via SCM_RIGHTS on this same frame.
@@ -2649,11 +2757,15 @@ fn handle_broker_ready(
         emit(&Event::SessionEnded {
             outcome: session_exit_of(outcome),
         });
-        let a = state.swap.session_ended();
-        state.apply_swap_action(a);
+        if let Some(mut session) = ActiveSession::take_for(&mut state.session, id) {
+            state.apply_swap_action(session.swap.session_ended());
+        }
     }
 
     if terminate {
+        // Startup may fail after StartSession but before SessionOpened,
+        // leaving neither a leader pidfd nor a SessionEnded to clean up.
+        ActiveSession::discard_pending(&mut state.session, id);
         if greeter_attached {
             // The greeter source owns the write vehicle + the A8.2
             // teardown ordering; it will flush any fail-closed reply
@@ -2761,38 +2873,23 @@ fn handle_leader_pidfd_ready(
         cs.leader_pidfd_token = None;
     }
     emit(&Event::SessionLeaderExitedViaPidfd);
-    let a = state.swap.session_client_gone();
-    state.apply_swap_action(a);
+    if let Some(mut session) = ActiveSession::take_for(&mut state.session, id) {
+        state.apply_swap_action(session.swap.session_client_gone());
+    }
     // Deregister at end-of-dispatch; `ConnState` keeps the `OwnedFd`
     // (closed at its own teardown, AFTER this deregister — A8.2).
     Ok(PostAction::Remove)
 }
 
-/// Record that the broker has launched the session leader (it
-/// forked-then-dropped in a non-setuid child per R7 — the compositor
-/// never execs anything, R3/R15): set the session uid and emit
-/// `SessionRequested`. Amendment A5: identity bookkeeping ONLY — this
-/// authorises the session client to connect to the Wayland socket
-/// (`wayland_peer_authorized`) and paint, but does NOT kill the
-/// greeter or flip the foreground. The VISIBLE swap is deferred to the
-/// two-key gate (AND of `SessionOpened` and the session client's first
-/// non-empty frame); swapping here would reintroduce the flash.
-/// Idempotent — a second `spawned` (seen from both the greeter and
-/// broker sources) is a no-op.
+fn surface_session(surface: &WlSurface) -> Option<usize> {
+    let client = surface.client()?;
+    client.get_data::<ClientState>()?.session_connection
+}
+
 /// Map the wire [`halmasuit_session_ipc::SessionOutcome`] to the
 /// introspect [`halmasuit_introspect::SessionExit`]. The crash-vs-clean
 /// distinction is preserved (Amendment A5.2; GDM
 /// `SESSION_EXITED`/`SESSION_DIED` — NOT collapsed like greetd).
-/// The SO_PEERCRED uid captured for `surface`'s wl_client at accept
-/// (`ClientState::uid`). `None` if the surface has no live client or
-/// no `ClientState` (every client halmasuit inserts has one — see the
-/// Wayland accept handler).
-fn surface_client_uid(surface: &WlSurface) -> Option<u32> {
-    surface
-        .client()
-        .and_then(|c| c.get_data::<ClientState>().map(|cs| cs.uid))
-}
-
 const fn session_exit_of(
     outcome: halmasuit_session_ipc::SessionOutcome,
 ) -> halmasuit_introspect::SessionExit {
@@ -2806,15 +2903,55 @@ const fn session_exit_of(
     }
 }
 
-fn record_session_started(spawn: &SpawnRequest, session_uid: &mut Option<u32>) {
-    if session_uid.is_some() {
+/// The leader pidfd, Wayland disconnect and SessionEnded can arrive
+/// in any order. A late broker event belongs only to its own connection.
+struct ActiveSession {
+    connection: usize,
+    uid: u32,
+    swap: swap_gate::SwapGate,
+    pending: Option<ToplevelSurface>,
+}
+
+impl ActiveSession {
+    fn withdraw(&mut self, surface: &WlSurface) {
+        if self
+            .pending
+            .take_if(|t| t.wl_surface() == surface)
+            .is_some()
+        {
+            self.swap.withdraw_first_frame();
+        }
+    }
+
+    fn admit(&self, uid: u32) -> Option<usize> {
+        (uid == self.uid).then_some(self.connection)
+    }
+
+    fn take_for(slot: &mut Option<Self>, id: usize) -> Option<Self> {
+        slot.take_if(|s| s.connection == id)
+    }
+
+    fn discard_pending(slot: &mut Option<Self>, id: usize) {
+        slot.take_if(|s| s.connection == id && s.swap.awaiting_open());
+    }
+}
+
+/// Accept the session's Wayland connections now. Visibility still needs
+/// both SessionOpened and this session's first nonempty surface.
+fn record_session_started(id: usize, spawn: &SpawnRequest, session: &mut Option<ActiveSession>) {
+    if session.is_some() {
         return;
     }
     emit(&Event::SessionRequested {
         uid: spawn.uid,
         gid: spawn.gid,
     });
-    *session_uid = Some(spawn.uid);
+    *session = Some(ActiveSession {
+        connection: id,
+        uid: spawn.uid,
+        swap: swap_gate::SwapGate::new(),
+        pending: None,
+    });
 }
 
 /// Phase B post-pivot setup AFTER the process-root migration has
@@ -2927,33 +3064,6 @@ fn run_post_pivot_setup(state: &mut HalmasuitState) -> io::Result<()> {
         step_errors.push(format!("post-pivot start_input_hotplug: {e}"));
     }
 
-    // Start the D-Bus servers post-chroot: the observability
-    // `Compositor1` surface, and (frame_audit only) `Snapshot()`.
-    // `main` skips both in the initramfs, whose system bus has no
-    // halmasuit ownership policy. The post-chroot bus is rootfs's
-    // dbus-broker, whose policy grants both names to halmasuit. In
-    // rootfs-only `enable` deployments this never runs
-    // (`post_pivot_setup` is invoked only from the fromInitrd
-    // pivot-poll timer); `main` starts them there.
-    //
-    // Sync `serve` is the only correct shape here, even though we're
-    // inside the calloop dispatcher and zbus' SASL handshake can burn
-    // ~tens of ms. The connect MUST run on the caller thread with
-    // root euid: `drop_privileges` below is the next thing this
-    // function does, dbus-broker authenticates the connecting peer
-    // via SO_PEERCRED at `connect(2)` time, and that reads the
-    // *current* effective uid. Any thread-internal connect would
-    // race the drop and authenticate as the post-drop compositor uid,
-    // refused by the `<allow own user="root"/>` policy on
-    // org.halmasuit. The one-time post-pivot jitter is harmless: no
-    // frames are racing against it yet (the greeter is still loading
-    // QML when this fires).
-    dbus_compositor1::serve(state.dbus_state.clone());
-    #[cfg(feature = "frame_audit")]
-    if let Some(backend) = state.drm_backend.as_ref() {
-        dbus::serve(backend.snapshot_handle());
-    }
-
     // (3) Drop privileges. Compositor uid is now resolvable against
     // the rootfs /etc/passwd (the pivot completed). If drop fails
     // OR the env is missing while still root, return Err — the
@@ -2989,6 +3099,11 @@ fn run_post_pivot_setup(state: &mut HalmasuitState) -> io::Result<()> {
         }
     }
 
+    // The initrd system bus disappears during switch-root. Subscribe
+    // once, from the final filesystem and under the compositor UID.
+    spawn_bus_servers(state);
+    spawn_prepare_for_shutdown_watcher(&state.loop_handle);
+
     if !step_errors.is_empty() {
         // We dropped successfully but with prior step failures.
         // Surface the aggregate so the journal carries a single
@@ -3001,6 +3116,42 @@ fn run_post_pivot_setup(state: &mut HalmasuitState) -> io::Result<()> {
     }
 
     Ok(())
+}
+
+/// Start after the UID change, once the rootfs bus is reachable. Its
+/// socket can accept connections well before the daemon is ready to
+/// authenticate them. Keep that wait off the render thread.
+fn spawn_bus_servers(state: &HalmasuitState) {
+    let observability = state.dbus_state.clone();
+    #[cfg(feature = "frame_audit")]
+    let snapshots = state
+        .drm_backend
+        .as_ref()
+        .map(drm::DrmBackend::snapshot_handle);
+    let result = std::thread::Builder::new()
+        .name("halmasuit-dbus".to_owned())
+        .spawn(move || {
+            // Do not pass the main thread's CAP_KILL to zbus workers.
+            if let Err(e) = caps::clear(None, caps::CapSet::Permitted) {
+                tracing::error!(error = %e, "cannot clear D-Bus worker capabilities");
+                return;
+            }
+            // zbus runs each executor. The holder keeps both connections
+            // alive independently if just one name was available.
+            let compositor = dbus_compositor1::serve(observability);
+            #[cfg(feature = "frame_audit")]
+            let debug = snapshots.and_then(dbus::serve);
+            #[cfg(not(feature = "frame_audit"))]
+            let debug: Option<zbus::Connection> = None;
+            if compositor.is_some() || debug.is_some() {
+                loop {
+                    std::thread::park();
+                }
+            }
+        });
+    if let Err(e) = result {
+        tracing::warn!(error = %e, "D-Bus observability thread unavailable");
+    }
 }
 
 /// Phase B v2 process-root migration helpers — one non-blocking
@@ -3623,46 +3774,25 @@ fn wallpaper_config_from_env() -> io::Result<Option<wallpaper::WallpaperConfig>>
     wallpaper::config::from_env()
 }
 
-/// Spawn the greeter binary as a child process running under the
-/// greeter system user. Must be called while halmasuit is still
-/// root — the child uses `setresuid` between fork and exec.
-///
-/// The child inherits a minimal env: only what a greetd-protocol
-/// greeter actually needs to find halmasuit's sockets and identify
-/// itself. The Wayland socket lives at $XDG_RUNTIME_DIR/wayland-0
-/// per smithay's convention; `GREETD_SOCK` is the standard env
-/// variable greeters look up for the auth socket.
-///
-/// # Errors
-/// Ask the broker to spawn the greeter (Epic #47 R1).
-///
-/// Replaces the prior in-compositor `spawn_greeter`: the compositor
-/// no longer holds CAP_SETUID (it has empty bounding set), so it
-/// cannot setresuid to the greeter uid itself. The broker (already
-/// root, holds the privileges) does the fork-then-drop; the
-/// compositor sends `CompositorToBroker::SpawnGreeter` on a TRANSIENT
-/// broker connection and consumes the `BrokerToCompositor::
-/// GreeterSpawned { pid }` reply + the pidfd-via-SCM_RIGHTS.
-///
-/// Sync recv is correct here for the same reason `RequestRootFd`'s
-/// initial connect is sync: this only fires at startup + on Revert,
-/// not from the live render path; no calloop frame is racing. The
-/// broker side also doesn't block — it spawns + replies + closes.
-///
-/// # Errors
-/// Any error from `connect_broker`, `send`, `recv_with_fd`, or a
-/// broker reply that doesn't carry the SCM_RIGHTS pidfd attachment.
-fn broker_spawn_greeter() -> io::Result<GreeterHandle> {
-    use std::os::fd::AsFd;
-
-    use halmasuit_session_ipc::{BrokerToCompositor, CompositorToBroker};
-    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
-
+/// The broker forks the greeter and returns its pidfd on a transient
+/// connection, separate from the PAM conversation.
+fn request_greeter() -> io::Result<broker_session::SeqpacketChannel> {
+    use halmasuit_session_ipc::CompositorToBroker;
     let broker_path = broker_socket_path_from_env();
     let chan = connect_broker(&broker_path)
         .map_err(|e| io::Error::other(format!("connect_broker for SpawnGreeter: {e:?}")))?;
     chan.send(&CompositorToBroker::SpawnGreeter)
         .map_err(|e| io::Error::other(format!("send SpawnGreeter: {e:?}")))?;
+    Ok(chan)
+}
+
+/// The initial greeter is part of startup. The live logout path uses
+/// a calloop source instead (see `respawn_greeter`).
+fn broker_spawn_greeter() -> io::Result<GreeterHandle> {
+    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+    use std::os::fd::AsFd;
+
+    let chan = request_greeter()?;
     // `recv_with_fd` is MSG_DONTWAIT, so a fresh response isn't ready
     // until the broker has forked + sent. Poll with a generous
     // timeout — broker-side spawn is bounded by `fork() + exec()`
@@ -3680,6 +3810,11 @@ fn broker_spawn_greeter() -> io::Result<GreeterHandle> {
             "broker did not reply to SpawnGreeter within 5s",
         ));
     }
+    receive_greeter(&chan)
+}
+
+fn receive_greeter(chan: &broker_session::SeqpacketChannel) -> io::Result<GreeterHandle> {
+    use halmasuit_session_ipc::BrokerToCompositor;
     let (frame, pidfd) = chan
         .recv_with_fd()
         .map_err(|e| io::Error::other(format!("recv GreeterSpawned: {e:?}")))?
@@ -3828,12 +3963,20 @@ fn graceful_shutdown(state: &mut HalmasuitState, reason: ShutdownReason) {
             }
         }
     }
+    // Allow the nested EGL client to finish its swap and process close.
+    // Only the broker owns session lifecycle and reaping.
+    state.begin_graceful_session_close();
     // Drop the foreground toplevel reference so the wallpaper plane
     // composites alone. The session leader's lifecycle is the broker's
     // problem (it's the sole reaper); we just stop showing the
     // surface.
-    state.foreground_toplevel = None;
-    state.foreground = halmasuit_introspect::Foreground::Greeter;
+    state.set_keyboard_focus(None);
+    if let Some(toplevel) = state.foreground_toplevel.take() {
+        state.finish_shutdown_callbacks(toplevel.wl_surface());
+        for output in &state.outputs {
+            output.leave(toplevel.wl_surface());
+        }
+    }
 
     // Recomposite immediately so the wallpaper-only state is visible
     // this frame, not via a stale intermediate. From this point on the
@@ -3852,10 +3995,11 @@ fn graceful_shutdown(state: &mut HalmasuitState, reason: ShutdownReason) {
     // page-flip ioctls colliding with the systemd-shutdown takeover).
     // Those are logged at WARN and ignored — render_one_frame's
     // existing error path drops the failing frame and continues.
-    if let Some(backend) = state.drm_backend.as_mut()
-        && let Err(e) = backend.render_layer_elements(None, HALMASUIT_BRAND_CLEAR)
-    {
-        tracing::warn!(error = %e, "graceful_shutdown: render_layer_elements failed");
+    if let Some(backend) = state.drm_backend.as_mut() {
+        backend.begin_shutdown();
+        if let Err(e) = backend.render_layer_elements(None, HALMASUIT_BRAND_CLEAR) {
+            tracing::warn!(error = %e, "graceful_shutdown: render_layer_elements failed");
+        }
     }
 
     // R2.2 / R2.3: remove the libinput sources from the calloop loop.
@@ -3865,7 +4009,10 @@ fn graceful_shutdown(state: &mut HalmasuitState, reason: ShutdownReason) {
     // libinput context — removing the calloop sources stops dispatch
     // and the hotplug watch; dropping the last context handle closes
     // the fds.
-    if let Some(direct) = state.libinput.take() {
+    // When enabled, the physical console shortcut remains available.
+    if state.kernel_log.is_none()
+        && let Some(direct) = state.libinput.take()
+    {
         if let Some(tok) = direct.hotplug {
             state.loop_handle.remove(tok);
         }
@@ -3969,27 +4116,6 @@ fn write_kmsg(line: &str) {
     let _ = stdout.flush();
 }
 
-/// Spawn a background thread that subscribes to
-/// `org.freedesktop.login1.Manager.PrepareForShutdown` and posts each
-/// `(true,)` signal into a calloop channel back to the main loop, where
-/// the receiving callback triggers `graceful_shutdown`.
-///
-/// Why a thread + channel and not async-zbus inline: halmasuit's
-/// calloop is sync and smithay's reexports of calloop don't enable the
-/// `executor` feature, so the thread drives zbus with `zbus::block_on`
-/// for its whole life. The thread owns a Connection + signal stream;
-/// calloop receives only `bool` payloads. The thread exits naturally when the
-/// channel's receiver drops (which happens on compositor shutdown — at
-/// which point the system bus is also tearing down, so the iterator's
-/// next read would error anyway).
-///
-/// Failure to connect to the system bus or to subscribe is non-fatal:
-/// log + continue. halmasuit still works without PrepareForShutdown
-/// — it just doesn't get the graceful shutdown cue under
-/// `SurviveFinalKillSignal=yes`, and the wallpaper-only mode never
-/// engages. SIGTERM-driven paths (visual-shutdown-tear-down's `kill
-/// -TERM` test posture, and any operator-issued `systemctl stop`) are
-/// unaffected.
 /// Epic #71 R-honest.6: register the overlay-journal calloop channel.
 /// A detached `journalctl` worker (spawned on overlay-open) sends the
 /// last-20-lines tail here; the handler stores it and — if the
@@ -4007,7 +4133,7 @@ fn setup_overlay_journal_channel(
             return;
         };
         state.overlay_journal = journal;
-        if !state.diag_overlay_open {
+        if state.overlay != Some(Overlay::Diagnostics) {
             return; // overlay closed before the fetch landed; just cache.
         }
         let text = state.compose_overlay_text();
@@ -4057,11 +4183,29 @@ fn spawn_overlay_journal_fetch(tx: calloop::channel::Sender<String>) {
     }
 }
 
+enum ShutdownMessage {
+    Inhibitor(std::os::fd::OwnedFd),
+    Prepare(bool),
+}
+
+/// Subscribe and acquire the delay lock on one connection, off the
+/// render thread. FIFO delivery puts the lock in state before the signal
+/// that releases it. A closed connection must release a stale lock too.
 fn spawn_prepare_for_shutdown_watcher(loop_handle: &LoopHandle<'static, HalmasuitState>) {
-    let (tx, channel) = calloop::channel::channel::<bool>();
+    use calloop::channel::Event::{Closed, Msg};
+
+    let (tx, channel) = calloop::channel::channel();
     if let Err(e) = loop_handle.insert_source(channel, |event, (), state: &mut HalmasuitState| {
-        let calloop::channel::Event::Msg(arming) = event else {
-            return;
+        let arming = match event {
+            Msg(ShutdownMessage::Inhibitor(fd)) => {
+                state.shutdown_inhibitor = Some(fd);
+                return;
+            }
+            Closed => {
+                state.shutdown_inhibitor = None;
+                return;
+            }
+            Msg(ShutdownMessage::Prepare(arming)) => arming,
         };
         if !arming {
             // `PrepareForShutdown(false)` means a previously-scheduled
@@ -4116,60 +4260,31 @@ fn spawn_prepare_for_shutdown_watcher(loop_handle: &LoopHandle<'static, Halmasui
 /// back to the in-practice "PrepareForShutdown arrives ~seconds before
 /// the systemd-shutdown SIGTERM" ordering that the `graceful_shutdown`
 /// re-entry-bail already relies on.
-fn acquire_shutdown_delay_inhibitor() -> Option<std::os::fd::OwnedFd> {
-    zbus::block_on(async {
-        let conn = match zbus::Connection::system().await {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    "shutdown inhibitor: system bus unavailable; relying on PrepareForShutdown ordering"
-                );
-                return None;
-            }
-        };
-        let proxy = match zbus::Proxy::new(
-            &conn,
-            "org.freedesktop.login1",
-            "/org/freedesktop/login1",
-            "org.freedesktop.login1.Manager",
+async fn acquire_shutdown_delay_inhibitor(proxy: &zbus::Proxy<'_>) -> Option<std::os::fd::OwnedFd> {
+    // Inhibit(what, who, why, mode) -> h (fd). mode="delay".
+    let fd: zbus::OwnedFd = match proxy
+        .call(
+            "Inhibit",
+            &(
+                "shutdown",
+                "halmasuit",
+                "paint wallpaper until halt for flash-free shutdown",
+                "delay",
+            ),
         )
         .await
-        {
-            Ok(p) => p,
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    "shutdown inhibitor: Proxy::new failed; relying on PrepareForShutdown ordering"
-                );
-                return None;
-            }
-        };
-        // Inhibit(what, who, why, mode) -> h (fd). mode="delay".
-        let fd: zbus::OwnedFd = match proxy
-            .call(
-                "Inhibit",
-                &(
-                    "shutdown",
-                    "halmasuit",
-                    "paint wallpaper until halt for flash-free shutdown",
-                    "delay",
-                ),
-            )
-            .await
-        {
-            Ok(fd) => fd,
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    "shutdown inhibitor: Inhibit refused; relying on PrepareForShutdown ordering"
-                );
-                return None;
-            }
-        };
-        tracing::info!("shutdown delay inhibitor acquired");
-        Some(std::os::fd::OwnedFd::from(fd))
-    })
+    {
+        Ok(fd) => fd,
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "shutdown inhibitor: Inhibit refused; relying on PrepareForShutdown ordering"
+            );
+            return None;
+        }
+    };
+    tracing::info!("shutdown delay inhibitor acquired");
+    Some(std::os::fd::OwnedFd::from(fd))
 }
 
 /// Wire the reactive-wallpaper event consumer: a calloop channel fed by
@@ -4228,11 +4343,18 @@ fn spawn_wallpaper_event_consumer(loop_handle: &LoopHandle<'static, HalmasuitSta
 /// each `(arming: bool,)` payload through `tx`. Exits if the connection
 /// dies, the bus name vanishes, or `tx` is dropped — all of which are
 /// terminal for the watcher's purpose.
-fn run_prepare_for_shutdown_loop(tx: &calloop::channel::Sender<bool>) {
+fn run_prepare_for_shutdown_loop(tx: &calloop::channel::Sender<ShutdownMessage>) {
+    // This worker starts after the UID change, so it inherits the main
+    // thread's CAP_KILL. Clear both effective and permitted sets before
+    // connecting to login1 or creating any zbus executor threads.
+    if let Err(e) = caps::clear(None, caps::CapSet::Permitted) {
+        tracing::error!(error = %e, "login1-watcher: cannot drop thread capabilities");
+        return;
+    }
     zbus::block_on(prepare_for_shutdown_loop(tx));
 }
 
-async fn prepare_for_shutdown_loop(tx: &calloop::channel::Sender<bool>) {
+async fn prepare_for_shutdown_loop(tx: &calloop::channel::Sender<ShutdownMessage>) {
     use zbus::export::futures_core::Stream as _;
 
     let conn = match zbus::Connection::system().await {
@@ -4267,6 +4389,17 @@ async fn prepare_for_shutdown_loop(tx: &calloop::channel::Sender<bool>) {
     };
 
     tracing::info!("login1-watcher: subscribed to PrepareForShutdown");
+    // Subscribe first, then cover a shutdown already in progress when
+    // this thread connected. A queued duplicate is harmless.
+    if proxy.get_property::<bool>("PreparingForShutdown").await == Ok(true) {
+        let _ = tx.send(ShutdownMessage::Prepare(true));
+        return;
+    }
+    if let Some(fd) = acquire_shutdown_delay_inhibitor(&proxy).await
+        && tx.send(ShutdownMessage::Inhibitor(fd)).is_err()
+    {
+        return;
+    }
 
     while let Some(msg) =
         std::future::poll_fn(|cx| std::pin::Pin::new(&mut stream).poll_next(cx)).await
@@ -4278,7 +4411,7 @@ async fn prepare_for_shutdown_loop(tx: &calloop::channel::Sender<bool>) {
                 continue;
             }
         };
-        if tx.send(arming).is_err() {
+        if tx.send(ShutdownMessage::Prepare(arming)).is_err() {
             // Receiver gone → compositor is shutting down on its own
             // (or never made it past startup). Nothing left to do.
             tracing::info!("login1-watcher: channel closed; exiting");
@@ -4312,7 +4445,7 @@ fn reap_zombie_children(state: &mut HalmasuitState) {
                 classify_reaped_child(
                     pid,
                     state.greeter.as_ref().map(|g| g.pid),
-                    state.session_uid,
+                    state.session.as_ref().map(|s| s.uid),
                 ),
             )
         }) {
@@ -4675,6 +4808,85 @@ const fn should_log_degraded(n: u32) -> bool {
     n <= 5 || n.is_power_of_two()
 }
 
+fn notify_presented_clients(state: &mut HalmasuitState, output: &Output) {
+    // R2 (convergence epic): post-present frame-callback
+    // emission. Wayland spec Appendix A `wl_surface::frame`
+    // requires the server to notify clients when it's a good
+    // time to draw the next frame; Mesa's
+    // `dri2_wl_surface_throttle` (in `libEGL_mesa`) blocks
+    // `eglSwapBuffers` until that callback arrives, so a
+    // server that never fires wedges every EGL client on its
+    // second swap. Walk the surfaces visible on the just-
+    // presented output and send via smithay's canonical
+    // helpers; explicit clones drop the `LayerMap` guard
+    // before send_frame iterates.
+    let time = state.start_time.elapsed();
+    // P2 (review-round-3): the per-VBlank allocations below
+    // are bounded by design:
+    //  - `Vec<LayerSurface>::collect()` size ≤ 4 (Layer enum
+    //    cardinality: Background / Bottom / Top / Overlay).
+    //    One heap alloc / 16 ms.
+    //  - `output.clone()` is an Arc bump (~50 ns). Per-surface
+    //    invocations inside the closures below are bounded by
+    //    the foreground tree size; smithay's `Output` is
+    //    internally Arc-counted.
+    // Explicit collect-then-iter drops the LayerMap guard
+    // before `send_frame` runs (re-entering the LayerMap
+    // inside send_frame would deadlock).
+    let layers: Vec<smithay::desktop::LayerSurface> =
+        smithay::desktop::layer_map_for_output(output)
+            .layers()
+            .cloned()
+            .collect();
+    for layer in &layers {
+        layer.send_frame(output, time, None, |_, _| Some(output.clone()));
+    }
+    if let Some(toplevel) = state.foreground_toplevel.as_ref() {
+        smithay::desktop::utils::send_frames_surface_tree(
+            toplevel.wl_surface(),
+            output,
+            time,
+            None,
+            |_, _| Some(output.clone()),
+        );
+    }
+
+    // R9 (convergence): emit wp_presentation_feedback.presented
+    // for any surface that requested it on its last commit.
+    // smithay's `take_presentation_feedback_surface_tree` walks
+    // the cached feedback per surface; we drive it for the
+    // foreground tree + each layer. The primary-scanout-output
+    // closure returns the output that just flipped — the layers
+    // walked here are that output's, and the foreground toplevel
+    // is composited on every output.
+    let kind = smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::Kind::Vsync;
+    let mut feedback = smithay::desktop::utils::OutputPresentationFeedback::new(output);
+    if let Some(toplevel) = state.foreground_toplevel.as_ref() {
+        smithay::desktop::utils::take_presentation_feedback_surface_tree(
+            toplevel.wl_surface(),
+            &mut feedback,
+            |_, _| Some(output.clone()),
+            |_, _| kind,
+        );
+    }
+    for layer in &layers {
+        smithay::desktop::utils::take_presentation_feedback_surface_tree(
+            layer.wl_surface(),
+            &mut feedback,
+            |_, _| Some(output.clone()),
+            |_, _| kind,
+        );
+    }
+    let refresh = smithay::wayland::presentation::Refresh::fixed(state.refresh_period);
+    state.presentation_seq = state.presentation_seq.wrapping_add(1);
+    feedback.presented::<_, smithay::utils::Monotonic>(
+                time,
+                refresh,
+                state.presentation_seq,
+                smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::Kind::Vsync,
+            );
+}
+
 /// DRM vblank / error handler invoked by the calloop source registered
 /// inside `drm::setup_drm_backend` and `drm::setup_drm_direct`. Lifted
 /// to a free function so both DRM-bootstrap paths share the exact same
@@ -4686,26 +4898,10 @@ fn handle_drm_event(
     _meta: &mut Option<smithay::backend::drm::DrmEventMetadata>,
     state: &mut HalmasuitState,
 ) {
-    // Epic #47 R2.2: once `graceful_shutdown` has run, halmasuit is in
-    // the wallpaper-only paint-until-halt state. The last frame is
-    // already scanned out and the kernel keeps refreshing it from the
-    // bound framebuffer (probe phase 2 validated this). Skipping all
-    // per-VBlank ioctls + per-surface presentation-feedback + layer-
-    // map walks avoids interacting with any of the subsystems
-    // systemd-shutdown is concurrently dismantling (libseat, dbus,
-    // greeter/session client trees), which is where the post-SIGTERM
-    // unwrap panics that broke an earlier iteration of the
-    // pivot-survival test originated.
-    if state.shutting_down {
-        return;
-    }
+    // Keep completing flips until halt. Smithay advances a pending
+    // buffer on frame_submitted, including the first wallpaper-only one.
     match event {
         smithay::backend::drm::DrmEvent::VBlank(crtc) => {
-            // R5 (convergence epic): release dead popups before any
-            // per-frame work — once per VBlank is the smithay-
-            // recommended cadence and keeps the popup tree from
-            // accumulating zombies between commits.
-            state.popups.cleanup();
             // Acknowledge the page-flip on the output owning this CRTC
             // and recover WHICH output flipped, so the per-output
             // frame-callback / presentation-feedback work below targets
@@ -4722,82 +4918,10 @@ fn handle_drm_event(
             let Some(output) = flipped else {
                 return;
             };
-            // R2 (convergence epic): post-present frame-callback
-            // emission. Wayland spec Appendix A `wl_surface::frame`
-            // requires the server to notify clients when it's a good
-            // time to draw the next frame; Mesa's
-            // `dri2_wl_surface_throttle` (in `libEGL_mesa`) blocks
-            // `eglSwapBuffers` until that callback arrives, so a
-            // server that never fires wedges every EGL client on its
-            // second swap. Walk the surfaces visible on the just-
-            // presented output and send via smithay's canonical
-            // helpers; explicit clones drop the `LayerMap` guard
-            // before send_frame iterates.
-            let time = state.start_time.elapsed();
-            // P2 (review-round-3): the per-VBlank allocations below
-            // are bounded by design:
-            //  - `Vec<LayerSurface>::collect()` size ≤ 4 (Layer enum
-            //    cardinality: Background / Bottom / Top / Overlay).
-            //    One heap alloc / 16 ms.
-            //  - `output.clone()` is an Arc bump (~50 ns). Per-surface
-            //    invocations inside the closures below are bounded by
-            //    the foreground tree size; smithay's `Output` is
-            //    internally Arc-counted.
-            // Explicit collect-then-iter drops the LayerMap guard
-            // before `send_frame` runs (re-entering the LayerMap
-            // inside send_frame would deadlock).
-            let layers: Vec<smithay::desktop::LayerSurface> =
-                smithay::desktop::layer_map_for_output(&output)
-                    .layers()
-                    .cloned()
-                    .collect();
-            for layer in &layers {
-                layer.send_frame(&output, time, None, |_, _| Some(output.clone()));
+            if !state.shutting_down {
+                state.popups.cleanup();
+                notify_presented_clients(state, &output);
             }
-            if let Some(toplevel) = state.foreground_toplevel.as_ref() {
-                smithay::desktop::utils::send_frames_surface_tree(
-                    toplevel.wl_surface(),
-                    &output,
-                    time,
-                    None,
-                    |_, _| Some(output.clone()),
-                );
-            }
-
-            // R9 (convergence): emit wp_presentation_feedback.presented
-            // for any surface that requested it on its last commit.
-            // smithay's `take_presentation_feedback_surface_tree` walks
-            // the cached feedback per surface; we drive it for the
-            // foreground tree + each layer. The primary-scanout-output
-            // closure returns the output that just flipped — the layers
-            // walked here are that output's, and the foreground toplevel
-            // is composited on every output.
-            let kind = smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::Kind::Vsync;
-            let mut feedback = smithay::desktop::utils::OutputPresentationFeedback::new(&output);
-            if let Some(toplevel) = state.foreground_toplevel.as_ref() {
-                smithay::desktop::utils::take_presentation_feedback_surface_tree(
-                    toplevel.wl_surface(),
-                    &mut feedback,
-                    |_, _| Some(output.clone()),
-                    |_, _| kind,
-                );
-            }
-            for layer in &layers {
-                smithay::desktop::utils::take_presentation_feedback_surface_tree(
-                    layer.wl_surface(),
-                    &mut feedback,
-                    |_, _| Some(output.clone()),
-                    |_, _| kind,
-                );
-            }
-            let refresh = smithay::wayland::presentation::Refresh::fixed(state.refresh_period);
-            state.presentation_seq = state.presentation_seq.wrapping_add(1);
-            feedback.presented::<_, smithay::utils::Monotonic>(
-                time,
-                refresh,
-                state.presentation_seq,
-                smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::Kind::Vsync,
-            );
 
             // Epic #53: VBLANK-DRIVEN continuous render. Re-render the
             // just-flipped output so an animated wallpaper (shader/video)
@@ -4820,7 +4944,7 @@ fn handle_drm_event(
             let wants_continuous = state
                 .drm_backend
                 .as_ref()
-                .is_some_and(drm::DrmBackend::wallpaper_wants_continuous);
+                .is_some_and(|backend| backend.wallpaper_wants_continuous(&output));
             if let Some(backend) = state.drm_backend.as_mut() {
                 backend.note_vblank();
                 if wants_continuous
@@ -4843,6 +4967,11 @@ fn handle_drm_event(
               meaningfully helping reviewers"
 )]
 fn main() -> io::Result<()> {
+    #[cfg(feature = "preview")]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--preview")) {
+        return preview::run();
+    }
+
     let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::fmt()
         .json()
@@ -4913,6 +5042,11 @@ fn main() -> io::Result<()> {
     if compositor_uid_from_env()?.is_some() {
         clear_bounding_set()?;
     }
+
+    let kernel_log = kernel_log::KernelLog::inherited().unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "kernel log shortcut unavailable");
+        None
+    });
 
     // Phase B (boot-from-initrd) runtime detection. `/etc/initrd-release`
     // is the systemd-canonical signal that we're in the initramfs
@@ -5179,9 +5313,7 @@ fn main() -> io::Result<()> {
     let idle_inhibit_state = smithay::wayland::idle_inhibit::IdleInhibitManagerState::new::<
         HalmasuitState,
     >(&display_handle);
-    // Phase B: zwp_keyboard_shortcuts_inhibit_manager_v1 — halmasuit
-    // has no global keyboard shortcuts; inhibitor requests are
-    // tracked but inert.
+    // Accept shortcut inhibitor requests without activating them.
     let keyboard_shortcuts_inhibit_state =
         smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitState::new::<
             HalmasuitState,
@@ -5337,11 +5469,12 @@ fn main() -> io::Result<()> {
                     return;
                 }
             };
-            if !wayland_peer_authorized(creds.uid, state.greeter_uid, state.session_uid) {
+            let session_uid = state.session.as_ref().map(|s| s.uid);
+            if !wayland_peer_authorized(creds.uid, state.greeter_uid, session_uid) {
                 tracing::warn!(
                     peer_uid = creds.uid,
                     greeter_uid = state.greeter_uid,
-                    session_uid = ?state.session_uid,
+                    ?session_uid,
                     "rejected wayland connection from unauthorised uid",
                 );
                 drop(stream);
@@ -5349,7 +5482,7 @@ fn main() -> io::Result<()> {
             }
             let client_data = Arc::new(ClientState {
                 compositor_state: CompositorClientState::default(),
-                uid: creds.uid,
+                session_connection: state.session.as_ref().and_then(|s| s.admit(creds.uid)),
                 pid: creds.pid,
             });
             match state.display_handle.insert_client(stream, client_data) {
@@ -5564,28 +5697,15 @@ fn main() -> io::Result<()> {
                         .drm_backend
                         .as_ref()
                         .map_or(0, drm::DrmBackend::frame_counter);
+                    let flips = state.drm_backend.as_ref().map_or(0, drm::DrmBackend::shutdown_flips);
                     write_kmsg(&format!(
-                        "halmasuit-shutdown-liveness pid={pid} frames={frames}"
+                        "halmasuit-shutdown-liveness pid={pid} frames={frames} shutdown_flips={flips}"
                     ));
                     TimeoutAction::ToDuration(interval)
                 },
             )
             .map_err(|e| io::Error::other(format!("insert liveness timer: {e}")))?;
     }
-
-    // Epic #47 R2.4: org.freedesktop.login1.PrepareForShutdown(true)
-    // subscription. systemd-logind broadcasts this signal at the
-    // very start of every shutdown sequence (poweroff, reboot,
-    // suspend, hibernate, kexec) — BEFORE the unit-stop kill spree,
-    // before `SurviveFinalKillSignal=yes` could possibly become
-    // relevant. It's the canonical "shutdown is imminent" cue for
-    // long-lived system processes that need to clean up gracefully.
-    // halmasuit subscribes to it (via a dedicated zbus watcher
-    // thread that posts into a calloop channel back to the main
-    // loop) and treats it as the trigger for `graceful_shutdown` —
-    // greeter killed, wallpaper-only recomposite, `DrmDevice::pause`,
-    // and the rest of the wallpaper-only paint-until-halt path.
-    spawn_prepare_for_shutdown_watcher(&loop_handle);
 
     // Reactive wallpaper: forward lifecycle events to the wallpaper's
     // EventTime/EventValue uniforms. Registered here so it is live as
@@ -5748,7 +5868,9 @@ fn main() -> io::Result<()> {
         // Drives the LUKS-prompt windowing/emit path in `new_toplevel`.
         in_initramfs,
         // Epic #71 R3.1: overlay starts closed. Toggled by chord.
-        diag_overlay_open: false,
+        intercepted_keys: std::collections::HashSet::new(),
+        overlay: None,
+        kernel_log,
         // Epic #71 R-honest.6: overlay journal cache + channel sender.
         overlay_journal: String::new(),
         journal_tx,
@@ -5760,18 +5882,13 @@ fn main() -> io::Result<()> {
         dbus_state: dbus_compositor1::CompositorObservability::new(),
         shutting_down: false,
         should_exit: false,
-        // Task #21: hold a logind delay inhibitor so PrepareForShutdown
-        // latches `shutting_down` before any shutdown SIGTERM — keeping
-        // the plain-stop clean-exit path from ever firing mid-shutdown.
-        // Best-effort; `None` degrades to the in-practice signal ordering.
-        shutdown_inhibitor: acquire_shutdown_delay_inhibitor(),
+        // The watcher acquires this on the rootfs bus after subscribing.
+        shutdown_inhibitor: None,
         greetd_listener_token,
         drm_backend,
         _drm_token: drm_token,
         greeter,
-        session_uid: None,
-        swap: swap_gate::SwapGate::new(),
-        session_first_frame_emitted: false,
+        session: None,
         greeter_swap: swap_gate::GreeterSwapGate::new(),
         start_time: std::time::Instant::now(),
     };
@@ -5840,35 +5957,6 @@ fn main() -> io::Result<()> {
                 "initial render_frame produced no damage; ScanoutActive deferred until next vblank"
             );
         }
-    }
-
-    // Epic #71 R3.3: start the production observability D-Bus
-    // server (`org.halmasuit.Compositor1`). Read-only by design —
-    // no Set*, Force*, Inject*, or Override* methods. Always on
-    // (NOT feature-gated) so the production binary exposes its
-    // observability surface to the `halmasuit` CLI tool. Started
-    // before the privilege drop so the bus connection
-    // authenticates as the pre-drop euid (root) and the connection
-    // persists across the subsequent setresuid. Best-effort —
-    // `serve` logs and the thread exits if the bus is unreachable.
-    // In the initramfs both servers wait for the pivot
-    // (`post_pivot_setup`): that bus has no halmasuit policy.
-    let rootfs_bus = !context::is_initramfs();
-    if rootfs_bus {
-        dbus_compositor1::serve(state.dbus_state.clone());
-    }
-
-    // frame_audit only: start the D-Bus `Snapshot()` server, handing
-    // it a clone of the render loop's snapshot slot. Started before
-    // the privilege drop below, so the background thread's bus
-    // connection authenticates as the current euid (root in
-    // production deploys); the connection persists across the
-    // subsequent setresuid. Best-effort — `serve` logs and the
-    // thread exits if the bus is unreachable. Absent entirely from
-    // the production binary.
-    #[cfg(feature = "frame_audit")]
-    if rootfs_bus && let Some(backend) = state.drm_backend.as_ref() {
-        dbus::serve(backend.snapshot_handle());
     }
 
     // Wallpaper-engine KEEPALIVE tick: a calloop timer at 100 ms.
@@ -6049,6 +6137,8 @@ fn main() -> io::Result<()> {
                 );
             }
         }
+        spawn_bus_servers(&state);
+        spawn_prepare_for_shutdown_watcher(&loop_handle);
     }
 
     // Phase B (boot-from-initrd) pivot-poll. Calloop timer that
@@ -6279,12 +6369,15 @@ fn main() -> io::Result<()> {
     // latches `should_exit`; then we ask the session client to close and
     // pump the loop until it disconnects or `GRACEFUL_SESSION_CLOSE_GRACE`
     // elapses.
-    let mut graceful_deadline: Option<Instant> = None;
+    let mut closing: Option<(ClientId, Instant)> = None;
     loop {
         run_loop_iteration(&mut consecutive_errors, || {
             event_loop
                 .dispatch(Some(Duration::from_millis(16)), &mut state)
                 .map_err(io::Error::other)?;
+            if state.overlay == Some(Overlay::Kernel) {
+                state.refresh_kernel_log(false);
+            }
             // P1: drain coalesced commit-driven repaints. Many
             // wl_surface.commits in one dispatch cycle (root +
             // subsurfaces + popups) become a single repaint here.
@@ -6310,19 +6403,24 @@ fn main() -> io::Result<()> {
         // an EPIPE write-loop that floods the journal/serial console and
         // can starve our own clean exit past systemd's stop timeout.
         if state.should_exit {
-            match graceful_deadline {
-                None => {
-                    if state.begin_graceful_session_close() {
-                        graceful_deadline = Some(Instant::now() + GRACEFUL_SESSION_CLOSE_GRACE);
-                    } else {
-                        break;
-                    }
+            if let Some((client, deadline)) = &closing {
+                if state
+                    .display_handle
+                    .backend_handle()
+                    .get_client_data(client.clone())
+                    .is_err()
+                {
+                    tracing::info!("session Wayland client disconnected after close");
+                    break;
                 }
-                Some(deadline) => {
-                    if state.foreground_toplevel.is_none() || Instant::now() >= deadline {
-                        break;
-                    }
+                if Instant::now() >= *deadline {
+                    tracing::warn!("session Wayland client still connected at close deadline");
+                    break;
                 }
+            } else if let Some(client) = state.begin_graceful_session_close() {
+                closing = Some((client, Instant::now() + GRACEFUL_SESSION_CLOSE_GRACE));
+            } else {
+                break;
             }
         }
     }
@@ -6344,6 +6442,33 @@ fn main() -> io::Result<()> {
 mod tests {
     use super::*;
     use smithay::reexports::input::LibinputInterface as _;
+
+    #[test]
+    fn retries_ignore_the_previous_login_even_for_the_same_uid() {
+        let login = |connection| ActiveSession {
+            connection,
+            uid: 1001,
+            swap: swap_gate::SwapGate::new(),
+            pending: None,
+        };
+        let mut slot = Some(login(1));
+        let old_client = slot.as_ref().unwrap().admit(1001);
+        ActiveSession::discard_pending(&mut slot, 1);
+        assert!(slot.is_none());
+
+        slot = Some(login(2));
+        assert!(ActiveSession::take_for(&mut slot, 1).is_none());
+        ActiveSession::discard_pending(&mut slot, 1);
+        let current = slot.as_mut().unwrap();
+        assert_eq!(current.admit(999), None);
+        assert_ne!(old_client, current.admit(1001));
+        assert_eq!(current.swap.session_opened(), swap_gate::SwapAction::None);
+        ActiveSession::discard_pending(&mut slot, 2);
+        assert_eq!(
+            slot.unwrap().swap.session_first_frame(),
+            swap_gate::SwapAction::Swap
+        );
+    }
 
     // R4 port: the SIGCHLD reaper must distinguish which child died.
     // Greeter exit pre-auth (session_uid still None) is the wedge

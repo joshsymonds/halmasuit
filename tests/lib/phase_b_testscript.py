@@ -112,8 +112,14 @@ def run(machine, visual, *, cell_name, lukshape, no_flash_mode):
     # ── Crash + reboot ───────────────────────────────────────────────
     machine.crash()
     machine.start()
+    return check_boot(machine, visual, cell_name=cell_name, lukshape=lukshape,
+                      no_flash_mode=no_flash_mode)
+
+
+def check_boot(machine, visual, *, cell_name, lukshape, no_flash_mode,
+               interactive=False, greeter_ready=None, enter=None):
     machine.wait_for_unit("multi-user.target")
-    print("PASS: second boot reached multi-user.target")
+    print("PASS: encrypted volume boot reached multi-user.target")
 
     # The rootfs adopts the compositor that crossed the pivot: its unit
     # is loaded and active, and no job (the boot isolate's stop) is
@@ -152,8 +158,9 @@ def run(machine, visual, *, cell_name, lukshape, no_flash_mode):
     # cryptsetup ask-password. Grounds the unlock claim on the agent
     # side, not just the consumer side.
     raw = machine.succeed("journalctl -b --output=cat --no-pager")
-    assert "responded to ask-password request" in raw, (
-        "halmasuit-luks did NOT log `responded to ask-password request` — "
+    response = "passphrase submitted" if interactive else "responded to ask-password request"
+    assert response in raw, (
+        f"halmasuit-luks did NOT log `{response}` — "
         "the LUKS unlock may have happened via another agent.\n"
         + machine.execute(
             "journalctl -b -u halmasuit-luks --no-pager | tail -30"
@@ -218,13 +225,15 @@ def run(machine, visual, *, cell_name, lukshape, no_flash_mode):
     # DMS QML uses ONE TextField that toggles between username and
     # password mode on Enter. The username→password transition is
     # client-side state inside Quickshell — no journal-visible marker.
-    visual.wait_greeter_settled(machine)
-    machine.send_chars("alice")
-    machine.send_key("ret")
+    (greeter_ready or visual.wait_greeter_settled)(machine)
     import time
+    if enter is None:
+        def enter(text):
+            machine.send_chars(text)
+            machine.send_key("ret")
+    enter("alice")
     time.sleep(1)
-    machine.send_chars("testpassword")
-    machine.send_key("ret")
+    enter("testpassword")
 
     machine.wait_until_succeeds(
         "journalctl -b --output=cat --no-pager | grep -qF session_opened",
@@ -425,3 +434,4 @@ def run(machine, visual, *, cell_name, lukshape, no_flash_mode):
         print(f"PASS: phash progression for {cell_name} (frames are distinct, not frozen)")
 
     print(f"visual-{cell_name}: ALL ASSERTIONS PASSED")
+    return halmasuit_pid

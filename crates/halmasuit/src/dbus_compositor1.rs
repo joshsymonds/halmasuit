@@ -262,24 +262,9 @@ impl Compositor1 {
     }
 }
 
-/// Spawn the Compositor1 D-Bus server thread. Called by main()
-/// before the privilege drop so the bus connection authenticates
-/// as the pre-drop euid (root in production) deterministically.
-///
-/// Best-effort: a bus that is unreachable or a name that is
-/// policy-denied logs a warning and the thread exits — the
-/// compositor itself is unaffected.
-pub fn serve(state: CompositorObservability) {
-    let Some(conn) = build_connection(state) else {
-        return;
-    };
-    park_with_connection(conn);
-}
-
-fn build_connection(state: CompositorObservability) -> Option<zbus::Connection> {
-    // Built inside `zbus::block_on` on the caller's thread; once the
-    // call returns, zbus's runtime keeps serving the connection on its
-    // own helper thread.
+/// Register from the unprivileged D-Bus worker. Keep the returned
+/// connection alive for as long as the interface should be available.
+pub fn serve(state: CompositorObservability) -> Option<zbus::Connection> {
     match zbus::block_on(
         zbus::connection::Builder::system()
             .name("org.halmasuit.Compositor1")
@@ -301,22 +286,6 @@ fn build_connection(state: CompositorObservability) -> Option<zbus::Connection> 
             None
         }
     }
-}
-
-fn park_with_connection(conn: zbus::Connection) {
-    // Same pattern as dbus.rs serve() — zbus's runtime serves the
-    // connection on its own helper thread; this thread parks to keep
-    // the connection (and thus the served object) alive for the
-    // process lifetime.
-    std::thread::Builder::new()
-        .name("halmasuit-compositor1-dbus".to_owned())
-        .spawn(move || {
-            let _conn = conn;
-            loop {
-                std::thread::park();
-            }
-        })
-        .expect("spawn halmasuit-compositor1-dbus thread");
 }
 
 #[cfg(test)]

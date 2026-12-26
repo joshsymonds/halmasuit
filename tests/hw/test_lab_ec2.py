@@ -29,6 +29,7 @@ from unittest import mock
 
 import lab
 import lab_ec2
+from test_timeline import frame_payload
 
 HERE = Path(__file__).resolve().parent
 FIXTURE = HERE / "fixtures" / "synthetic-ec2-greeter" / "journal.json"
@@ -52,9 +53,9 @@ GREETER_PID = 1459
 PROBE_USER = "labuser"
 PAM_US = 33_200_000
 DEATH_US = 33_300_000
-SESSION_FOREGROUND_US = 33_500_000
 SESSION_OPENED_US = 34_000_000
 SESSION_FIRST_FRAME_US = 34_050_000
+SESSION_FOREGROUND_US = 34_060_000
 SESSION_FRAMES = ((64, 33_600_000), (65, 34_100_000), (66, 34_600_000), (67, 35_100_000))
 JOURNAL_BOOT_ID = "b007b007b007b007b007b007b007b007"
 REALTIME_OFFSET_US = 1_792_640_291_000_000
@@ -266,6 +267,8 @@ def boot_number():
 
 remote = sys.argv[-1]
 words = shlex.split(remote)
+if words == ["sudo", "-n", "-H", "-u", "labuser", "sh", "-c", 'cd "$HOME" && test -w .']:
+    sys.exit(0 if CONFIG["login"].get("home_writable", True) else 1)
 if remote == "sudo -n chpasswd":
     record_stdin("chpasswd", sys.stdin.read())
     if CONFIG["login"]["chpasswd"] == "fail":
@@ -325,7 +328,12 @@ if remote.startswith("sudo -n cat "):
     if not index.exists():
         print(f"cat: {words[3]}: No such file or directory", file=sys.stderr)
         sys.exit(1)
-    sys.stdout.buffer.write(index.read_bytes())
+    delayed = HERE / "early-index"
+    if delayed.exists():
+        sys.stdout.buffer.write(delayed.read_bytes())
+        delayed.unlink()
+    else:
+        sys.stdout.buffer.write(index.read_bytes())
     sys.exit(0)
 if remote.startswith("sudo -n tar "):
     frames = CONFIG["frames"]
@@ -351,6 +359,11 @@ if journal is not None:
     login = HERE / "login-journal.jsonl"
     if login.exists():
         sys.stdout.write(login.read_text())
+        delayed = HERE / "after-swap"
+        if boot_number() == 2 and delayed.exists():
+            with login.open("a") as log:
+                log.write(delayed.read_text())
+            delayed.unlink()
 '''
 
 DEFAULT_FRAMES_DIR = "/run/halmasuit-lab/frames"
@@ -552,9 +565,11 @@ def pam_entry(mono_us: int) -> str:
 
 
 SESSION_LINES = [
-    halmasuit_entry(SESSION_FOREGROUND_US, {"event": "foreground_changed", "to": "session"}),
+    halmasuit_entry(SESSION_FRAMES[0][1], frame_payload(SESSION_FRAMES[0][0])),
     halmasuit_entry(SESSION_OPENED_US, {"event": "session_opened"}),
     halmasuit_entry(SESSION_FIRST_FRAME_US, {"event": "session_client_first_frame"}),
+    halmasuit_entry(SESSION_FOREGROUND_US, {"event": "foreground_changed", "to": "session"}),
+    *(halmasuit_entry(mono, frame_payload(seq)) for seq, mono in SESSION_FRAMES[1:]),
 ]
 
 
@@ -1230,57 +1245,56 @@ class RunnerTest(unittest.TestCase):
         self.assertIn("could not list boxes after ending the run", self.run_log())
         self.assertEqual([call["argv"] for call in self.tools.ec2_calls("down")], [["down", BOX]])
 
-    def test_login_sets_the_password_then_types_the_wrong_one_then_the_right_one(self) -> None:
-        self.serve_login()
+    def test_login_through_both_boots(self) -> None:
+        # One run exercises the real runner and encoder. Inspect the same
+        # calls, journals and files for ordering, privacy and cleanup.
+        # First poll sees both keys. Next poll sees the swap and render.
+        # The first recorder read still lacks that rendered frame.
+        self.serve_login(login_boots=[2], right=SESSION_LINES[:3])
+        (self.tools.root / "after-swap").write_text("\n".join(SESSION_LINES[3:]) + "\n")
+        write_index(self.tools.root / "early-index", [index_line(seq) for seq in range(FRAME_COUNT)])
         code, out = self.run_runner("--login")
         self.assertEqual(code, 0, out)
-        self.assertEqual(
-            [call["command"] for call in self.tools.stdin_calls()],
-            ["chpasswd", "lab-probe-type", "lab-probe-type"],
-        )
-        (set_line,) = self.tools.stdins("chpasswd")
-        wrong_line, right_line = self.tools.stdins("lab-probe-type")
+        self.assert_box_ended()
+        self.assert_passwords_stay_private(out)
+
+        calls = self.tools.stdin_calls()
+        self.assertEqual([call["command"] for call in calls], ["chpasswd", "lab-probe-type", "lab-probe-type"])
+        self.assertEqual([call["boot"] for call in calls[1:]], [1, 2])
+        set_line, wrong_line, right_line = (call["stdin"] for call in calls)
         self.assertRegex(set_line, rf"\A{PROBE_USER}:[a-z]{{32}}\n\Z")
         self.assertRegex(wrong_line, rf"\A{PROBE_USER} [a-z]{{32}}\n\Z")
         right = set_line[len(PROBE_USER) + 1 : -1]
-        wrong = wrong_line[len(PROBE_USER) + 1 : -1]
-        self.assertNotEqual(wrong, right)
+        self.assertNotEqual(wrong_line[len(PROBE_USER) + 1 : -1], right)
         self.assertEqual(right_line, f"{PROBE_USER} {right}\n")
-        remotes = [call[-1] for call in self.tools.ssh_calls()]
-        self.assertIn("sudo -n chpasswd", remotes)
-        self.assertEqual(remotes.count("sudo -n lab-probe-type"), 2)
-        self.assert_box_ended()
 
-    def test_right_password_is_typed_once_in_the_second_boot_after_the_reboot(self) -> None:
-        self.serve_login()
-        code, out = self.run_runner("--login")
-        self.assertEqual(code, 0, out)
-        (set_line,) = self.tools.stdins("chpasswd")
-        right = set_line[len(PROBE_USER) + 1 : -1]
-        typed = [call for call in self.tools.stdin_calls() if call["command"] == "lab-probe-type"]
-        self.assertEqual([call["boot"] for call in typed], [1, 2])
-        self.assertEqual(typed[1]["stdin"], f"{PROBE_USER} {right}\n")
         commands = self.tools.remote_commands()
-        probes = [index for index, command in enumerate(commands) if command == "sudo -n lab-probe-type"]
+        self.assertIn("sudo -n chpasswd", commands)
+        self.assertEqual(len(self.tools.reboot_calls()), 1)
         reboot = commands.index(REBOOT_COMMAND)
-        self.assertEqual(len(probes), 2)
-        self.assertLess(probes[0], reboot)
-        self.assertLess(reboot, probes[1])
-        boot_id_reads = [index for index, command in enumerate(commands) if command == BOOT_ID_COMMAND]
-        self.assertTrue(any(reboot < index < probes[1] for index in boot_id_reads), commands)
-        self.assertIn("reboot after R1: boot boot-1 ended, boot boot-2 is up", self.run_log("ec2-login"))
-        self.assert_box_ended()
+        first_probe, second_probe = [i for i, cmd in enumerate(commands) if cmd == "sudo -n lab-probe-type"]
+        self.assertLess(first_probe, reboot)
+        self.assertIn(REMOTE_COMMAND, commands[first_probe:reboot])
+        self.assertIn(BOOT_ID_COMMAND, commands[:reboot])
+        self.assertIn(BOOT_ID_COMMAND, commands[reboot + 1:second_probe])
+        index = index_command(DEFAULT_FRAMES_DIR)
+        self.assertEqual(commands[second_probe:commands.index(index)].count(REMOTE_COMMAND), 2)
+        self.assertEqual(commands.count(index), 2)
+        self.assertLess(second_probe, commands.index(tar_command(DEFAULT_FRAMES_DIR)))
 
-    def test_login_passes_and_ends_the_box(self) -> None:
-        self.serve_login()
-        code, out = self.run_runner("--login")
-        self.assertEqual(code, 0, out)
+        run = self.run_dir("ec2-login")
+        first = (run / "journal-boot1.json").read_text()
+        second = (run / "journal.json").read_text()
+        self.assertIn(lab_ec2.PAM_MARKER, first)
+        self.assertIn(f"user={PROBE_USER}", first)
+        self.assertNotIn("session_opened", first)
+        self.assertIn("session_opened", second)
+        self.assertNotIn(lab_ec2.PAM_MARKER, second)
         log = self.run_log("ec2-login")
         self.assertIn("R1 matched: pam_unix(halmasuit:auth): authentication failure", log)
         self.assertIn(f"R1 greeter pid {GREETER_PID}: alive", log)
+        self.assertIn("reboot after R1: boot boot-1 ended, boot boot-2 is up", log)
         self.assertIn("PASS ec2-login", log)
-        self.assertTrue((self.run_dir("ec2-login") / "journal.json").is_file())
-        self.assert_box_ended()
 
     def test_r1_fails_after_one_typing_when_no_pam_line_appears(self) -> None:
         self.serve_login(wrong=[])
@@ -1325,51 +1339,6 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(len(self.tools.stdins("lab-probe-type")), 1)
         self.assert_box_ended()
 
-    def test_second_boot_login_passes_and_ends_the_box(self) -> None:
-        self.serve_login(login_boots=[2])
-        code, out = self.run_runner("--login")
-        self.assertEqual(code, 0, out)
-        self.assertEqual(
-            [call["command"] for call in self.tools.stdin_calls()],
-            ["chpasswd", "lab-probe-type", "lab-probe-type"],
-        )
-        (set_line,) = self.tools.stdins("chpasswd")
-        wrong_line, right_line = self.tools.stdins("lab-probe-type")
-        right = set_line[len(PROBE_USER) + 1 : -1]
-        self.assertNotEqual(wrong_line[len(PROBE_USER) + 1 : -1], right)
-        self.assertEqual(right_line, f"{PROBE_USER} {right}\n")
-        commands = self.tools.remote_commands()
-        probes = [index for index, command in enumerate(commands) if command == "sudo -n lab-probe-type"]
-        reboot = commands.index(REBOOT_COMMAND)
-        self.assertEqual(len(probes), 2)
-        self.assertEqual(len(self.tools.reboot_calls()), 1)
-        self.assertLess(probes[0], reboot)
-        self.assertLess(reboot, probes[1])
-        self.assertLess(reboot, commands.index(tar_command(DEFAULT_FRAMES_DIR)))
-        boot_id_reads = [index for index, command in enumerate(commands) if command == BOOT_ID_COMMAND]
-        self.assertLess(boot_id_reads[0], reboot)
-        self.assertGreater(boot_id_reads[-1], reboot)
-        journal = (self.run_dir("ec2-login") / "journal.json").read_bytes()
-        self.assertIn(b"session_opened", journal)
-        self.assertNotIn(lab_ec2.PAM_MARKER.encode(), journal)
-        log = self.run_log("ec2-login")
-        self.assertIn("reboot after R1: boot boot-1 ended, boot boot-2 is up", log)
-        self.assertIn("PASS ec2-login", log)
-        self.assert_box_ended()
-
-    def test_second_boot_login_writes_the_first_boot_journal(self) -> None:
-        self.serve_login(login_boots=[2])
-        code, out = self.run_runner("--login")
-        self.assertEqual(code, 0, out)
-        first = (self.run_dir("ec2-login") / "journal-boot1.json").read_text(encoding="utf-8")
-        self.assertIn(lab_ec2.PAM_MARKER, first)
-        self.assertIn(f"user={PROBE_USER}", first)
-        self.assertNotIn("session_opened", first)
-        self.assertIn(b"session_opened", (self.run_dir("ec2-login") / "journal.json").read_bytes())
-        commands = self.tools.remote_commands()
-        self.assertIn(REMOTE_COMMAND, commands[: commands.index(REBOOT_COMMAND)])
-        self.assert_box_ended()
-
     def test_failing_first_boot_journal_pull_fails_the_run_before_the_reboot(self) -> None:
         self.serve_login(boot1_journal="fail-after-r1")
         code, out = self.run_runner("--login")
@@ -1379,6 +1348,13 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(self.tools.reboot_calls(), [])
         self.assertNotIn(BOOT_ID_COMMAND, self.tools.remote_commands())
         self.assertFalse((self.run_dir("ec2-login") / "journal-boot1.json").exists())
+        self.assert_box_ended()
+
+    def test_unwritable_home_fails_after_swap(self) -> None:
+        self.serve_login(home_writable=False)
+        code, out = self.run_runner("--login")
+        self.assertEqual(code, 1, out)
+        self.assertIn("labuser needs a writable home", self.run_log("ec2-login"))
         self.assert_box_ended()
 
     def test_no_login_in_either_boot_fails_the_run(self) -> None:
@@ -1508,22 +1484,6 @@ class RunnerTest(unittest.TestCase):
             self.assertNotIn(password, out)
             for name, data in run_files.items():
                 self.assertNotIn(password.encode(), data, name)
-
-    def test_passwords_stay_out_of_argv_stdout_and_the_run_directory(self) -> None:
-        self.serve_login()
-        code, out = self.run_runner("--login")
-        self.assertEqual(code, 0, out)
-        self.assert_passwords_stay_private(out)
-        self.assert_box_ended()
-
-    def test_second_boot_passwords_stay_out_of_argv_stdout_and_the_run_directory(self) -> None:
-        self.serve_login(login_boots=[2])
-        code, out = self.run_runner("--login")
-        self.assertEqual(code, 0, out)
-        self.assertEqual(len(self.tools.stdins("lab-probe-type")), 2)
-        self.assertTrue((self.run_dir("ec2-login") / "journal-boot1.json").is_file())
-        self.assert_passwords_stay_private(out)
-        self.assert_box_ended()
 
     def test_sigterm_while_lab_probe_type_hangs_ends_the_box(self) -> None:
         self.serve_login(holder="hang")

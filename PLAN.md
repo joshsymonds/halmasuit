@@ -1,8 +1,342 @@
-# Plan
+# Halmasuit recovery plan
 
-How halmasuit v2 gets built. Companion to [`ARCHITECTURE.md`](ARCHITECTURE.md)
-(what we're building) and [`RESEARCH.md`](RESEARCH.md) (what's been
-empirically validated).
+## What we want to see
+
+The firmware logo dissolves in place into an animated shader. Disk unlock,
+login, desktop, logout and shutdown all use the same display. One halmasuit
+process owns the display from early Linux userspace through shutdown. Before
+that process can run, preserve the firmware picture. Move the start of the
+animation earlier as measurements justify it.
+
+Gnomon is a daily development and gaming machine. Develop on Vermissian and
+disposable machines. Reserve a scheduled Gnomon boot for a specific candidate
+and a physical question that remains after the other checks.
+
+## Step 0 — Make each run answer a question
+
+Use the smallest existing test that observes the change. Extend a scenario
+while its VM is already up. Keep real PAM, the login-flash gate and every
+frame assertion intact. Run independent checks in parallel where they do
+not compete for a timing measurement.
+
+| Question | Existing entry point from the dev shell |
+|---|---|
+| Does a change to the login check distinguish a real swap from an incomplete trace? | `just lab-timeline-check RUN --expect ec2-login --no-write` or `--expect attended-login` |
+| Does the simulated EC2 login wait for both the swap and its recorded frames? | `just lab-selftest test_lab_ec2.RunnerTest.test_login_through_both_boots` |
+| Is the no-flash assertion itself behaving correctly? | `just vis-selftest` |
+| Do the host tools and Rust workspace pass? | `just check` |
+| Can we log in twice, lock, reject a password, unlock and log out under niri? | `just test-vm-only login-flash halmasuit-session-handover` |
+| Does a client get the initial xdg configure at the right time, and does niri disconnect on service stop? | `just test-vm-only visual-deferred-configure visual-shutdown-tear-down` |
+| Can the shader inherit an active controller without boot artwork? Do the recorded vkms frames show the projected logo, partial dissolve and final wallpaper? | `just test-vm-only visual-wallpaper-event halmasuit-render-node` |
+| Does the shader path survive boot, real greeter input and shutdown? | `just test-vm-only visual-phase-b-side-shader visual-shutdown-pivot-survival` |
+| Does an integrated revision pass the complete VM suite? | `just test-vm` once at the task boundary. Reuse the Nix results for that revision. |
+| Does the candidate work on NVIDIA with the virtual display? | `just lab-ec2-run --login` launches a paid T4 instance from Git HEAD and tears it down. Use a committed candidate and record its nix-config revision too. |
+
+The two login VMs answer different questions. `login-flash` compares PIDs
+around a broker-launched sleep process. `halmasuit-session-handover` checks
+the visible foreground, logind, niri, DMS layers and the frame stream. The
+Phase B tests drive DankGreeter but use their own niri launch command.
+
+Journal replay checks the old event stream. It cannot validate new code on
+the GPU. A live EC2 login also checks for a writable home and matches frame
+IDs in the recording to session renders on each output.
+The EC2 runner currently tests rejection and success on **separate boots**.
+A same-boot retry remains an open user interaction to exercise with the
+existing greeter driver. Check the active input field after rejection before
+typing another username.
+
+## Desktop, preview and boot work
+
+### Recording a full boot
+
+Run `just capture-hexrain RUN OUT [SCENE]` in the dev shell on Vermissian.
+`RUN` is a lab run with firmware data. The VM receives the saved logo,
+its placement and screen dimensions. `OUT` is a new directory. The default
+scene is `~/nix-config/modules/desktop/chrome-hexrain`. The VM uses the
+host's render node at `/dev/dri/renderD128` through virgl.
+
+The driver boots a real initrd with a prepared LUKS side volume and types
+into the graphical prompt. It opens the live kernel log during boot and
+checks that new kernel records arrive before Esc dismisses the window.
+It reuses the Phase B login checks, locks and
+unlocks DMS, then checks the original PID and DRM flips during shutdown.
+`boot.mp4` contains the compositor's recorded frames at their original
+timestamps. `python3 -B tests/hw/recording.py OUT` can encode the saved
+PNGs again without booting a VM. The recording starts at the compositor's
+first queued frame. It cannot show earlier firmware output or monitor sync.
+
+For a nested desktop, select `packages.${system}.niri-hosted` as
+`services.halmasuit.niriSession.package` and use
+`packages.${system}.dms-hosted` for both the greeter and the user's shell.
+Only the hosted winit output omits niri's backdrop. During lock it excludes
+the workspace and saved transition textures. While DMS prepares its lock
+surface, only Halmasuit's wallpaper shows. If the locker dies while locked,
+niri retains its opaque failure colour. Halmasuit owns the shader and clock.
+
+### Live kernel output
+
+Enable `services.halmasuit.diagnostic.kernelLog = true;` for a machine
+where anyone at the keyboard may read kernel messages, including before
+login and while locked. The recording VM enables it. The default is off.
+
+**Ctrl+Alt+K** opens or closes the live tail. **Esc** dismisses it. The
+window belongs to Halmasuit and leaves input focus with the underlying
+client. **Ctrl+Alt+Shift+Esc** still opens compositor diagnostics.
+
+PID 1 opens a separate read-only handle to `/dev/kmsg` for the compositor
+at startup. The descriptor closes on exec. The window shows the most
+recent 32 rows of timestamped kernel output, excluding userspace writes
+to the ring buffer. It reads only while open, in bounded nonblocking
+batches. It requires no shell, journal service, or session broker changes.
+
+### Boot timing
+
+At the root pivot the system bus socket can accept a connection before
+the bus daemon is ready. A synchronous D-Bus handshake held the render
+thread for most of a 928 ms frame interval in the recording VM. The D-Bus
+worker now starts after the UID change and clears its inherited capability
+before connecting. Both startup paths grant the compositor account ownership
+of the two bus names. The recording driver checks the UID recorded by the
+bus against the running compositor for each name.
+
+The integrated recording on Vermissian captured 781 complete frames over
+78.2 seconds. The longest interval was 122 ms. The same compositor PID
+survived both pivots. The lock check matched keyboard focus, buffer
+commit and unlock to the DMS lock surface. The final indexed frame landed
+0.36 seconds before guest poweroff. The host QEMU process segfaulted
+during teardown after the guest powered off. The MP4 decoded fully and
+its timestamps matched the frame index. Physical monitor continuity on
+Gnomon is still unverified.
+
+### Desktop usability
+
+The handover VM reproduced a late `/home` mount hiding the directory made
+during activation. Setting `neededForBoot = true` on that mount puts it
+in place before activation. The test uses a fresh tmpfs, real PAM, niri
+and DMS. A key binding appends the current niri socket to a file as Alice.
+Logout and a second login happen in the same boot.
+
+This found another failure. On the second login the desktop accepted keys
+but the compositor never announced session foreground. The previous first
+frame was still latched, and a late session-end event could disarm the next
+swap. Each session now owns its own gate, keyed by broker connection.
+
+### Which Wayland server owns each transition?
+
+Login, logout and poweroff are system policy. The protocol checks follow
+the objects that change on each display.
+
+| Transition | Evidence |
+|---|---|
+| Greeter → niri | On Halmasuit's display, match the [xdg-shell](https://wayland.app/protocols/xdg-shell) initial commit, configure serial, acknowledgement and first buffered commit to the same toplevel. Check keyboard and stationary pointer enter. Check both login conditions against the foreground events. |
+| Desktop → lock → desktop | On niri's display, match DMS's [session lock](https://wayland.app/protocols/ext-session-lock-v1), lock surface, acknowledgement, first buffer, keyboard enter, `locked` and `unlock_and_destroy`. The outer foreground stays on the same niri. F8 writes a marker before and after the lock, and stays suppressed while locked. Avoid binding printable characters in this fixture. Niri intercepts them even when it suppresses the associated action. |
+| Logout → greeter → new desktop | The first session exits cleanly. The next greeter gets keyboard focus. A second PAM login uses a fresh logind session and niri socket. |
+| Service stop | The outer server asks the nested client to close. Wait for the connection to end, since the last toplevel can disappear first. |
+| Poweroff | The shader VM checks the original PID through the shutdown pivot and completed DRM flips late in poweroff. No new greeter or foreground transition may follow wallpaper takeover. |
+
+The handover VM filters client traces to surface and focus messages. It
+also saves compositor snapshots before lock, while locked and after
+unlock. These observations cover a single virtual output. An inner
+`locked` event does not tell us whether the outer KMS page flip has
+completed. To check that stronger guarantee, correlate the locked frame
+with completed scanout on each output. An outer lock would also need
+its own input isolation and locker-disconnect handling.
+
+In the December 26 VM run, PID 603 stayed up through both logins and the
+lock cycle. All 197 audited frames passed. The service-stop VM observed
+the nested Wayland connection close before DRM release. In the separate
+shader poweroff VM, PID 109 survived both pivots. All 798 frames audited
+before poweroff passed, and completed shutdown flips advanced from 39 to
+86 late in poweroff. The virtual display cannot measure monitor link
+retraining. The [session captures](https://vermissian.tail82223.ts.net:10018/#session)
+show the same DMS window before and after unlock.
+
+For the Gnomon **lab image only**, restore the labuser definition from
+`nix-config` revision `a3072d38` in `hosts/gnomon/lab-halmasuit.nix` and set
+`fileSystems."/home".neededForBoot = true;` in its common module. The local
+patch `target/gnomon-lab-home.patch` was checked against `d93ee93c`. The
+normal Gnomon configuration and installed systems are unchanged. Confirm
+the actual btrfs mount and the account's home in the eventual hardware run.
+
+### Preview a dissolve locally
+
+Run these from the repository root in the dev shell on Vermissian. The Nix
+expression reads the local lab wallpaper setting. It does not build a host
+system or contact Gnomon.
+
+```bash
+run=~/.local/state/halmasuit-lab/runs/20261107T072747Z-halmasuit
+out=target/firmware-preview
+mkdir -p "$out"
+nix eval --raw "$HOME/nix-config#labSystems.gnomon.halmasuit.config.systemd.services.halmasuit.environment.HALMASUIT_WALLPAPER_CONFIG" \
+  --override-input halmasuit "git+file://$PWD" --apply builtins.readFile > "$out/hexrain.json"
+just preview "$run" "$out/hexrain.json" "$out"
+just preview-video "$run" "$out/hexrain.json" "$out/preview.mp4"
+just preview "$run" "$out/hexrain.json" "$out/fit" 2560x1440 fit
+just preview-video "$run" "$out/hexrain.json" "$out/native.mp4" 2560x1440 fit
+just lab-timeline-check "$run" --expect attended-login --handoff --no-write
+```
+
+The developer-only `preview` feature uses the live shader backend and the
+frame audit's Smithay readback on surfaceless Mesa. It reconstructs the
+firmware image on black from the x86 boot parameters and an unrotated
+BGRT bitmap. The full Gnomon bitmap stays local. The VMs build a synthetic
+800×600 firmware screen with an asymmetric logo at a known offset.
+
+The default PNGs sample 0, 1000 and 2000 ms. The renderer compares the
+first and last frames byte for byte against the reconstructed firmware
+and unoccluded shader. Pass millisecond values after the output directory
+to inspect a different instant, or pass a GLSL file instead of wallpaper
+JSON. The MP4 adds one second of animation and can be scrubbed. Use a
+fresh movie name for each take. Preview and live scanout use the same
+projection, texture and GLSL code.
+
+At 2560×1440, `fit` projects the whole 1024×768 firmware screen into
+1920×1440 with 320 black pixels on either side. `stretch` fills the panel.
+`center` keeps each firmware pixel at 1:1. All three preserve the bitmap's
+offset within that screen and reveal a shader rendered at full resolution.
+Compare the first frames to the physical logo before choosing a mapping.
+
+### Live firmware dissolve
+
+For a lab image with a wallpaper configured, enable the effect with
+
+```nix
+services.halmasuit.rendering.firmwareDissolve = "fit";
+```
+
+The option defaults to `null`. Both initrd and rootfs units pass it through.
+At startup the compositor reads the displayed, unrotated ACPI BGRT logo
+and x86 firmware screen size from sysfs. If either is unavailable or the
+overlay cannot be prepared, startup continues with the normal wallpaper.
+Only a frame-audit build can substitute a saved fixture directory using
+`HALMASUIT_FIRMWARE_CAPTURE`.
+
+The primary screen starts with the reconstructed picture. The two-second
+dissolve begins on its first completed flip. Other displays show wallpaper
+immediately. Unlock and greeter surfaces always sit above the animation.
+Switching root keeps the compositor alive, so the effect runs once per
+compositor startup. Restarting the service can replay it. This does not
+change the signal during firmware or driver initialization.
+
+In `--handoff`, `dissolve_started_us` is logged on the first primary
+flip completion. `dissolve_finished_us` marks removal of the overlay
+when building the next frame. Use the scanout recording to confirm that
+the unobscured frame reached the output.
+
+### Display takeover
+
+Halmasuit opens Smithay without disabling connectors. It reserves configured
+controllers before routing new outputs. If pixel clock, sync timings and
+flags match the preferred mode, it keeps the kernel's mode object. Smithay
+also checks the active state, VRR and connector set. A different mode still
+gets the desktop's preferred timings with the first frame. Legacy KMS and
+incompatible routes such as cloned heads retain the previous reset path.
+
+Use the same `--handoff` report for new journals. The prior KMS mode is what
+the driver exposes when Halmasuit starts. A routing test keeps the current
+planes and asks the driver to validate the proposed configuration without
+allowing a modeset. Look for `inherited_flip_completed_us` on each output
+to confirm the actual replacement buffer flipped without modeset permission.
+The test alone cannot prove this. Neither observation tells us what the
+monitor displayed while the NVIDIA driver initialized.
+
+### Boot and shutdown
+
+The Nov 7 journal shows the initramfs login1 watcher ending at 7.084 s,
+before the root filesystem at 8.434 s. The watcher now starts after
+the UID change on the real system bus and requests a delay inhibitor
+on that same connection. The shutdown renderer keeps acknowledging DRM
+flips and skips client surfaces. The shader boot VM reuses the shutdown
+test to follow its original PID through poweroff. The late shutdown check
+compares completed page flips as well as queued frame counts.
+
+Both native outputs were 2560×1440 at 120 Hz. The firmware framebuffer
+was 1024×768. The signal timing at the monitors remains unknown.
+Mode-setting attempts were logged at 6.858 and 7.149 s. The first
+audited frame was 449 ms after acquiring DRM master. The first CRC
+samples arrived after 8 s. Neither source measures the physical gap.
+Next compare supported modes and display scaling before deciding whether
+to use a software framebuffer, an EFI component or a Linux patch.
+
+## Before asking for Gnomon time
+
+Bring the exact revisions, results for the affected paths, a full sweep
+for the integrated candidate, an EC2 login video and timeline, and a list
+of remaining hardware questions. Check that EC2 cleanup succeeded. Explain
+any configuration differences, especially the home mount, encrypted root,
+U2F, monitor count and the T4 render node with virtual KMS. Bundle related
+physical observations into one attended one-shot boot with the working
+default entry preserved. Coordinate the window with the owner before a
+reboot. The existing `lab-run` recipes **reboot Gnomon**.
+
+Film both monitors from firmware through native takeover and shutdown.
+Check actual input and responsiveness on the desktop. A clean frame log
+cannot rule out a monitor losing signal during a display mode change.
+Use the result to choose the next change, including whether to touch the
+kernel at all.
+
+## Evidence to resume from
+
+### Local checks on 2026-12-26
+
+The live dissolve kept all three 2560×1440 Gnomon preview samples
+byte-identical. `halmasuit-render-node` recorded 47 frames from the split
+render path, including the fitted logo at frame zero and both exposed
+wallpaper and the intact cyan block at frame 19. The final framebuffer matched
+the unobscured snapshot with a score of 100. The local comparison is
+`target/firmware-preview/vkms/sequence.png`. The production
+`visual-wallpaper-event` VM had no BGRT and went straight to its shader
+with the inherited display. `login-flash` passed unchanged.
+
+In `visual-phase-b-side-shader` the second boot kept PID 102 through the
+initrd, encrypted side-volume unlock, real PAM login, niri and shutdown.
+It inherited 1280×800 at 75 Hz and dissolved the synthetic firmware logo
+into the shader once. All 709 audited frames passed the strict no-flash
+check. Completed flips rose from 89 to 117 in the late shutdown window.
+For the next candidate, compare NVIDIA's inherited state and the real
+firmware geometry with these VM observations.
+
+`just check` passed with 628 Rust tests and 533 lab tests. The takeover
+change passed three targeted VMs. Before the change, `visual-wallpaper-event`
+issued a fresh 1280×800 modeset. Afterward both that VM and `login-flash`
+completed the first flip on the inherited 1280×800 at 75 Hz. In
+`halmasuit-render-node`, vkms rejected the routing test for 800×600 to
+1024×768, then presented the requested mode. The framebuffer scored 100
+against the compositor snapshot. The explicit mode-change assertion was
+replayed against the captured VM output. The VMs did not exercise an
+unexpected first-buffer rejection after a successful routing probe.
+
+Before the takeover change, both login VMs passed after the final session
+changes. The handover VM wrote two
+distinct niri socket names into the mounted home across two logins.
+
+The two shutdown VMs ran before the final change that associates Wayland
+clients with their login. In `visual-phase-b-side-shader`, PID 114 survived
+both pivots and completed DRM flips rose from 51 to 99 during late shutdown.
+In `visual-shutdown-pivot-survival`, PID 576 survived the shutdown pivot
+and flips rose from 30 to 81. These counts measure the virtual display.
+The full suite and a fresh EC2 login remain for the integrated candidate.
+
+### Saved hardware runs
+
+On Vermissian, under `~/.local/state/halmasuit-lab/runs/`:
+
+- `20261107T041443Z-ec2-login` contains both boot journals, recorder index
+  and video. Recheck it offline before paying for a new run.
+- `20261107T072747Z-halmasuit` contains the full logo in
+  `firmware/acpi/bgrt/image`. The firmware used 1024×768 with an 809×116
+  logo at (107, 326). The first audited frame arrived 7.29 seconds after
+  kernel entry. The session took foreground about 781 ms after opening.
+  The journal reports a nonempty `/home` being mounted over, followed by
+  permission errors under `/home/labuser`. The VM reproduced the mount issue.
+  The hardware runner did not log a complete return. This establishes the
+  swap. Desktop usability on Gnomon remains open.
+
+## Historical implementation notes
+
+The sections below describe earlier milestones and design decisions. Use
+the recovery plan above for current priorities and the source for behavior.
 
 ## Where we are
 

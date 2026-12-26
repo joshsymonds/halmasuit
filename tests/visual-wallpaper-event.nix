@@ -113,6 +113,9 @@ pkgs.testers.runNixOSTest {
         greeterGroup    = "halmasuit-greeter";
         compositorUid   = 998;
         greeterCommand  = "${testGreeter}";
+        # No firmware bitmap in this direct-kernel VM. Opting in must
+        # still allow the active display and reactive shader to work.
+        rendering.firmwareDissolve = "fit";
         # A shader wallpaper with a bus-driven EventTime uniform. The
         # consumer writes uLoginTime when halmasuit.session.opened fires.
         wallpaper = {
@@ -171,6 +174,16 @@ pkgs.testers.runNixOSTest {
         timeout=30,
     )
     machine.wait_until_succeeds("pgrep -u test -f /bin/sleep", timeout=60)
+
+    # virtio's fbcon already drives the preferred mode. The first shader
+    # frame should replace its primary plane without a display reset.
+    startup = machine.succeed("journalctl -b -u halmasuit -o cat --no-pager")
+    assert "firmware dissolve unavailable" in startup, "expected the no-BGRT fallback"
+    assert "Setting new mode:" not in startup, "shader startup reprogrammed the live display"
+    assert "DRM takeover: inherited page flip completed" in startup, (
+        "no completed first flip on the inherited display"
+    )
+    print("PASS: first shader frame completed on the inherited display")
 
     # session_opened fires SessionOpened → the wallpaper-event consumer
     # resolves it to halmasuit.session.opened, writes uLoginTime, and

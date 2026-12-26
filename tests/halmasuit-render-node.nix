@@ -12,6 +12,8 @@
 #     through the CPU-copy presenter (`copy_scanout` true).
 #   * The vkms CRTC is active, and the framebuffer it scans out is XRGB8888
 #     at the CRTC's mode size.
+#   * Presented frames start with the fitted 800x600 BGRT screen, reveal
+#     wallpaper under the logo, then match the unobscured wallpaper.
 #   * The pixels actually scanned out on vkms match halmasuit's own
 #     `Snapshot()` of the same scene: ssimulacra2 >= EXACT_IMAGE_THRESHOLD.
 #     A black or absent scan-out fails here.
@@ -32,6 +34,57 @@
 
 let
   pkgs = import nixpkgs { inherit system; };
+  python = pkgs.python3.withPackages (ps: [ ps.pillow ]);
+
+  firmwareCapture = import ./lib/firmware-fixture.nix { inherit pkgs; };
+
+  checkDissolve = pkgs.writeScript "check-dissolve" ''
+    #!${python}/bin/python3
+    import json
+    from pathlib import Path
+    from PIL import Image, ImageChops
+
+    root = Path("/run/hsnap")
+    frames = [json.loads(line) for line in (root / "index.jsonl").read_text().splitlines()]
+    assert len(frames) >= 3 and frames[0]["seq"] == 0, frames
+    # Frame zero was submitted before the vblank that starts the timer.
+    elapsed = frames[-1]["mono_us"] - frames[0]["mono_us"]
+    assert elapsed >= 2_000_000, f"only {elapsed} us from frame zero to final presentation"
+
+    def presented(entry):
+        return Image.open(root / entry["output"] / f"{entry['seq']:08d}.png").convert("RGB")
+
+    # Fit the entire firmware screen. Allow rounding differences at the
+    # bilinear edges between Pillow and the compositor's triangle filter.
+    screen = Image.new("RGB", (800, 600))
+    screen.paste(Image.open("${firmwareCapture}/acpi/bgrt/image"), (300, 175))
+    expected = screen.resize((1024, 768), Image.Resampling.BILINEAR)
+    first = presented(frames[0])
+    assert first.size == expected.size, first.size
+    error = ImageChops.difference(first, expected).getextrema()
+    assert all(high <= 2 for _, high in error), f"frame zero RGB errors: {error}"
+
+    wallpaper = Image.open(root / "wallpaper-only.png").convert("RGB")
+    final = presented(frames[-1])
+    assert final.size == wallpaper.size == first.size
+    assert final.tobytes() == wallpaper.tobytes(), "final vkms frame obscures wallpaper"
+
+    # Find a single presentation with exposed wallpaper on the left and
+    # the bright cyan part of the logo still intact. VM frame rates vary.
+    sky = (0, 0, 16, 16)
+    cyan = (672, 240, 688, 256)
+    assert first.crop(sky) != final.crop(sky), "black surround never cleared"
+    assert first.crop(cyan) != final.crop(cyan), "cyan logo never cleared"
+    for entry in frames[1:-1]:
+        frame = presented(entry)
+        if frame.crop(sky) == final.crop(sky) and frame.crop(cyan) == first.crop(cyan):
+            print(f"Partial BGRT reveal at seq {entry['seq']} in {len(frames)} presentations")
+            first.save(root / "firmware-first.png")
+            frame.save(root / "firmware-reveal.png")
+            break
+    else:
+        raise AssertionError(f"No partial BGRT reveal in {len(frames)} presentations")
+  '';
 
   vkmsScanoutCaptureSrc = pkgs.writeText "vkms-scanout-capture.c" ''
     #include <fcntl.h>
@@ -192,6 +245,10 @@ pkgs.testers.runNixOSTest {
         greeterGroup   = "halmasuit-greeter";
         compositorUid  = 998;
         rendering.renderNode = "/dev/dri/renderD128";
+        rendering.firmwareDissolve = "fit";
+        # The recorder creates this directory writable by the compositor
+        # under ProtectSystem=strict. Snapshot() and GETFB2 share it.
+        diagnostic.recordFrames = "/run/hsnap";
         wallpaper = {
           type   = "image";
           source = ./fixtures/wallpaper.png;
@@ -206,14 +263,11 @@ pkgs.testers.runNixOSTest {
       # vgem provides the render-only node renderD128; vkms provides the
       # scan-out card with the connected Virtual-1 connector.
       boot.kernelModules = [ "vkms" "vgem" ];
+      # Start fbcon below the preferred mode. Exercise a genuine change
+      # of scanout size before comparing the actual framebuffer pixels.
+      boot.kernelParams = [ "video=Virtual-1:800x600@60" ];
 
-      # Snapshot() runs inside halmasuit AFTER its privilege drop (uid
-      # 998) and halmasuit runs under ProtectSystem=strict, so it needs
-      # an explicitly-writable, non-PrivateTmp path to write the PNG.
-      # Kept in sync with visual.py's GUEST_SNAPSHOT_DIR. The scan-out raw
-      # capture is written to the same directory.
-      systemd.tmpfiles.rules = [ "d /run/hsnap 0777 root root -" ];
-      systemd.services.halmasuit.serviceConfig.ReadWritePaths = [ "/run/hsnap" ];
+      systemd.services.halmasuit.environment.HALMASUIT_FIRMWARE_CAPTURE = "${firmwareCapture}";
 
       users.users.halmasuit-greeter = {
         isSystemUser = true;
@@ -230,7 +284,7 @@ pkgs.testers.runNixOSTest {
 
       virtualisation = {
         memorySize = 1024;
-        cores      = 1;
+        cores      = 2;
         diskSize   = 1024;
         # No virtio-gpu or VGA device: Auto device selection must land on
         # vkms, the only card with a connected connector.
@@ -308,6 +362,17 @@ pkgs.testers.runNixOSTest {
         "| grep -Eq 'copy_scanout\\W*true'"
     )
 
+    # The two seconds begin on the first primary vblank. Wait for completion
+    # and for the asynchronous PNG writer before sampling the static scene.
+    machine.wait_until_succeeds(
+        "journalctl -b -u halmasuit -o cat | grep -F 'firmware dissolve finished'",
+        timeout=60,
+    )
+    visual.capture(machine, "wallpaper-only", scene="wallpaper-only")
+    print(machine.wait_until_succeeds("${checkDissolve}", timeout=20))
+    machine.copy_from_machine("/run/hsnap/firmware-first.png")
+    machine.copy_from_machine("/run/hsnap/firmware-reveal.png")
+
     # 2. The vkms CRTC is active and scans out an XRGB8888 framebuffer at
     #    the CRTC's mode size. The helper exits non-zero until a flip has
     #    put a framebuffer on the CRTC, so this is a state-based wait.
@@ -322,6 +387,15 @@ pkgs.testers.runNixOSTest {
     assert scan.get("driver") == "vkms", f"scan-out card is not vkms:\n{status}"
     mode = (int(scan["mode_w"]), int(scan["mode_h"]))
     fb = (int(scan["fb_w"]), int(scan["fb_h"]))
+    # A correct final image alone could also follow an unnecessary reset.
+    probe = machine.succeed(
+        "journalctl -b -u halmasuit -o cat --no-pager "
+        "| grep -F 'DRM takeover: tested routing without ALLOW_MODESET'"
+    )
+    route = json.loads(probe)["fields"]
+    prior = (route["prior_w"], route["prior_h"])
+    assert prior == (800, 600) and mode == (1024, 768), f"unexpected modes: {prior} -> {mode}"
+    assert route["route_ok"] is False and route["page_flip"] is False, probe
     assert fb == mode, (
         f"scan-out framebuffer {fb} does not match the CRTC mode {mode}:\n{status}"
     )

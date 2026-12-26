@@ -2,9 +2,8 @@
 //!
 //! Three layers, landing one sub-task at a time:
 //!
-//! - **R3.1 (this commit)** — chord-interception + a boolean
-//!   `diag_overlay_open` flag on `HalmasuitState`. No rendering.
-//!   Ctrl+Alt+Shift+Esc toggles the flag (the Linux Secure
+//! - **R3.1 (this commit)** — chord interception in `HalmasuitState`.
+//!   Ctrl+Alt+Shift+Esc toggles diagnostics (the Linux Secure
 //!   Attention Key, aligned with systemd PR #29542's
 //!   `SecureAttentionKey` direction). Bare Esc dismisses when open.
 //! - **R3.2** — actual overlay rendering layer composited on top

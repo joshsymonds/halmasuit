@@ -29,6 +29,8 @@ workspace = true
 # The exact-image audit math (`frame_audit`) is arithmetic over the
 # readback bytes; no `img_hash`.
 frame_audit = ["dep:png"]
+# Developer CLI only. Neither installed compositor enables it.
+preview = ["frame_audit"]
 
 [dependencies]
 halmasuit-introspect = { path = "../halmasuit-introspect", version = "0.1" }
@@ -109,8 +111,8 @@ nix = { workspace = true, features = ["user", "signal", "process", "socket", "ui
 # most wallpaper plane (epic G1/R3/R6). NON-optional production dep:
 # the wallpaper engine's ImageBackend always composites — there is
 # no pre-client solid phase. `default-features = false, features =
-# ["png"]` at the workspace level (no JPEG/GIF/… codecs pulled in).
-image = { workspace = true }
+# ["png"]` at workspace level. BMP is used for ACPI BGRT.
+image = { workspace = true, features = ["bmp"] }
 # R8b-render: load Xcursor themes for the visible-cursor render path.
 # Reads $XCURSOR_THEME and $XCURSOR_SIZE at startup; the NixOS module
 # sets these in halmasuit.service's env and the broker propagates them

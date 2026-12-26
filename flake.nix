@@ -79,11 +79,11 @@
       # overlay. The VM tests receive this in place of the raw input.
       # Drop once niri-flake moves to libdisplay-info_0_3.
       niriFlake = niri-flake // {
-        packages = niri-flake.packages // {
-          x86_64-linux = niri-flake.packages.x86_64-linux // {
+        packages = niri-flake.packages // forEachSystem (system:
+          niri-flake.packages.${system} // {
             niri-unstable =
               let
-                pkgs = nixpkgs.legacyPackages.x86_64-linux;
+                pkgs = nixpkgs.legacyPackages.${system};
                 niriPkgs = pkgs // {
                   callPackage = pkgs.lib.callPackageWith (pkgs // {
                     libdisplay-info_0_2 = pkgs.libdisplay-info_0_3 // { version = "0.2.0"; };
@@ -91,8 +91,7 @@
                 };
               in
               (niri-flake.lib.internal.make-package-set niriPkgs).niri-unstable;
-          };
-        };
+          });
       };
 
       # What the Rust package builds read: the workspace plus the one
@@ -106,7 +105,8 @@
           ./Cargo.toml
           ./Cargo.lock
           ./.cargo
-          ./crates
+          # Local preview changes should not invalidate any VM closure.
+          (nixpkgs.lib.fileset.difference ./crates ./crates/halmasuit/src/preview.rs)
           ./xtask
           ./vendor
           ./rust-toolchain.toml
@@ -242,6 +242,17 @@
         {
           # `nix build` with no attribute builds the compositor.
           default = self.packages.${system}.halmasuit;
+
+          # Opt in only for the nested session. Standalone niri retains
+          # its own backdrop and lock fallback.
+          niri-hosted = niriFlake.packages.${system}.niri-unstable.overrideAttrs (old: {
+            patches = (old.patches or [ ]) ++ [ ./nix/niri-hosted.patch ];
+          });
+
+          dms-hosted = import ./nix/dms-hosted.nix {
+            inherit pkgs;
+            dmsShell = dms.packages.${system}.dms-shell;
+          };
 
           # halmasuit compositor binary. Built with the rust-toolchain.toml-pinned
           # toolchain via rust-overlay so the workspace's 1.95 MSRV is satisfied
@@ -728,6 +739,14 @@
       # NixOS modules halmasuit exports. Consumers (a user's nix-config, the
       # gnomon host config, VM tests) import these.
       nixosModules.halmasuit = ./nix/module.nix;
+
+      # Opt-in local recording. The shader comes from the same Nix
+      # module used by the desktop, without another flake input.
+      lib.recordHexrain = hexrain: (import ./tests/record-hexrain.nix {
+        inherit nixpkgs hexrain dms dank-greeter;
+        niri-flake = niriFlake;
+        packages = self.packages.x86_64-linux;
+      }).driver;
 
       # Gnomon lab rescue settings (watchdog, deadlines, panic reboot, WoL).
       # Gated on halmasuit.lab.enable; checked by checks.gnomon-lab-eval.

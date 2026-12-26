@@ -166,30 +166,9 @@ impl Introspect {
     }
 }
 
-/// Spawn the D-Bus server thread. Owns `org.halmasuit` on the **system
-/// bus** (halmasuit runs as a system service) and serves the
-/// `Introspect` object at `/org/halmasuit/Debug/Introspect`. zbus's
-/// runtime serves the connection on its own helper thread; a holder
-/// thread parks to keep the connection (and thus the served object)
-/// alive for the process lifetime.
-///
-/// Best-effort: a bus that is unreachable or a name that is policy-
-/// denied logs a warning and the thread exits — frame_audit's
-/// `FrameRendered` stream is unaffected, only `Snapshot()` is.
-pub fn serve(bufs: SnapshotHandles) {
-    // Build the connection on the CALLER's thread, synchronously,
-    // before returning. main() calls this before the privilege drop,
-    // so the bus connection authenticates as the pre-drop euid (root
-    // in production deploys) deterministically — not racing the
-    // setresuid the way a thread-internal connect would. The D-Bus
-    // policy then only has to grant name ownership to root.
-    let Some(conn) = build_connection(bufs) else {
-        return;
-    };
-    park_with_connection(conn);
-}
-
-fn build_connection(bufs: SnapshotHandles) -> Option<zbus::Connection> {
+/// Register from the unprivileged D-Bus worker. Keep the returned
+/// connection alive for as long as the interface should be available.
+pub fn serve(bufs: SnapshotHandles) -> Option<zbus::Connection> {
     match zbus::block_on(
         zbus::connection::Builder::system()
             .name("org.halmasuit")
@@ -205,21 +184,6 @@ fn build_connection(bufs: SnapshotHandles) -> Option<zbus::Connection> {
             None
         }
     }
-}
-
-fn park_with_connection(conn: zbus::Connection) {
-    // Hand the established connection to a holder thread that parks to
-    // keep it (and the served object) alive for the process lifetime.
-    // zbus's runtime dispatches method calls on its helper thread.
-    std::thread::Builder::new()
-        .name("halmasuit-dbus".to_owned())
-        .spawn(move || {
-            let _conn = conn;
-            loop {
-                std::thread::park();
-            }
-        })
-        .expect("spawn halmasuit-dbus thread");
 }
 
 #[cfg(test)]

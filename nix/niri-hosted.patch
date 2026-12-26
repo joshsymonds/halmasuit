@@ -1,0 +1,134 @@
+--- a/src/backend/winit.rs
++++ b/src/backend/winit.rs
+@@ -47,7 +47,9 @@
+     ) -> Result<Self, winit::Error> {
+         let _span = tracy_client::span!("Winit::new");
+
++        let hosted = std::env::var_os("HALMASUIT_HOSTED").is_some();
+         let builder = WindowAttributes::default()
++            .with_transparent(hosted)
+             .with_surface_size(LogicalSize::new(1280.0, 800.0))
+             // .with_resizable(false)
+             .with_title("niri")
+@@ -67,6 +69,9 @@
+             },
+         );
+
++        if hosted {
++            output.user_data().insert_if_missing(|| crate::niri::Hosted);
++        }
+         let mode = Mode {
+             size: backend.window_size(),
+             refresh: 60_000,
+--- a/src/niri.rs
++++ b/src/niri.rs
+@@ -200,6 +200,9 @@
+
+ const CLEAR_COLOR_LOCKED: [f32; 4] = [0.3, 0.1, 0.1, 1.];
+
++/// Only the hosted winit output has a trusted wallpaper below it.
++pub(crate) struct Hosted;
++
+ // We'll try to send frame callbacks at least once a second. We'll make a timer that fires once a
+ // second, so with the worst timing the maximum interval between two frame callbacks for a surface
+ // should be ~1.995 seconds.
+@@ -4640,25 +4643,32 @@
+             push
+         };
+
+-        // The pointer goes on the top.
+-        if include_pointer && self.pointer_visibility.is_visible() {
+-            self.render_pointer(ctx.renderer, output, &mut |elem| push(elem.into()));
+-        }
+-
+-        // Next, the screen transition texture.
+-        {
+-            if let Some(transition) = &state.screen_transition {
+-                push(transition.render(ctx.target).into());
+-            }
+-        }
+-
+-        // Next, the exit confirm dialog.
+-        self.exit_confirm_dialog
+-            .render(ctx.renderer, output, &mut |elem| push(elem.into()));
+-
+-        // Next, the config error notification too.
+-        if let Some(element) = self.config_error_notification.render(ctx.renderer, output) {
+-            push(element.into());
++        let hosted = ctx.target == RenderTarget::Output
++            && output.user_data().get::<Hosted>().is_some();
++
++        // No saved transition textures, drag icons or desktop UI on
++        // the hosted lock screen. Only the host wallpaper is below it.
++        if !hosted || !self.is_locked() {
++            // The pointer goes on the top.
++            if include_pointer && self.pointer_visibility.is_visible() {
++                self.render_pointer(ctx.renderer, output, &mut |elem| push(elem.into()));
++            }
++
++            // Next, the screen transition texture.
++            {
++                if let Some(transition) = &state.screen_transition {
++                    push(transition.render(ctx.target).into());
++                }
++            }
++
++            // Next, the exit confirm dialog.
++            self.exit_confirm_dialog
++                .render(ctx.renderer, output, &mut |elem| push(elem.into()));
++
++            // Next, the config error notification too.
++            if let Some(element) = self.config_error_notification.render(ctx.renderer, output) {
++                push(element.into());
++            }
+         }
+
+         // If the session is locked, draw the lock surface.
+@@ -4673,6 +4683,14 @@
+                     Kind::ScanoutCandidate,
+                     &mut |elem| push(elem.into()),
+                 );
++            }
++
++            // During lock acquisition the locker can miss the initial
++            // deadline. Always exclude session content, even then. The
++            // trusted host paints the blank frame until the locker maps.
++            // Retain the failure colour if the locker disconnects.
++            if hosted && !matches!(&self.lock_state, LockState::Locked(lock) if !lock.is_alive()) {
++                return;
+             }
+
+             // Draw the solid color background.
+@@ -4830,7 +4848,9 @@
+
+             // We don't expect more than one workspace when render_above_top_layer().
+             if let Some((ws, _geo)) = mon.workspaces_with_render_geo().next() {
+-                push(ws.render_background().into());
++                if !hosted {
++                    push(ws.render_background().into());
++                }
+             }
+         } else {
+             push_popups_from_layer!(Layer::Top);
+@@ -4875,7 +4895,9 @@
+                 push_normal_from_layer!(Layer::Bottom, ns, xray_pos, process!(geo));
+                 push_normal_from_layer!(Layer::Background, ns, xray_pos, process!(geo));
+
+-                process!(geo)(ws.render_background());
++                if !hosted {
++                    process!(geo)(ws.render_background());
++                }
+             }
+         }
+
+@@ -4885,7 +4907,9 @@
+         push_popups_from_layer!(Layer::Background, true);
+         push_normal_from_layer!(Layer::Background, true);
+
+-        push(backdrop);
++        if !hosted {
++            push(backdrop);
++        }
+     }
+
+     pub fn fill_xray_elements(&self, mut ctx: RenderCtx<GlesRenderer>, output: &Output) {

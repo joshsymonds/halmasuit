@@ -22,9 +22,10 @@ greeter's process is alive 10 seconds later. The run then pulls the first boot's
 journal-boot1.json in the run directory, reads the boot id, reboots the box over ssh, and waits up to
 900 seconds for a different boot id. A failed pull fails the run with a `journal-boot1:` message and
 sends no reboot. In the new boot it holds the greeter as the first boot was held, types the right
-password once, and waits up to 120 seconds for the boot journal to hold session_opened and
-session_client_first_frame. Frames, the journal, and the checks then come from that second boot. A
-second boot that never comes, fails its hold, or shows no login fails the run with a `second boot:`
+password once, and waits up to 120 seconds for a rendered frame after the session swap.
+It checks that labuser can use its home directory. The frames and login journal come from
+that second boot. If the second boot never comes, fails its hold or shows no login,
+the run fails with a `second boot:`
 message. The run directory is `<stamp>-ec2-login`, and its checks are the recorder's session span,
 the ec2-greeter profile, and the ec2-login profile; run.log holds PASS or each `FAIL ec2-login:
 <message>` line. The passwords are generated in memory and sent only on ssh's stdin, so no argv,
@@ -62,6 +63,7 @@ from pathlib import Path
 from typing import IO, Any, TypeVar
 
 import lab
+import recording
 import timeline
 from lab import LabError
 
@@ -79,7 +81,6 @@ COPY_TIMEOUT_SECONDS = 600
 VIDEO_TIMEOUT_SECONDS = 600
 VIDEO_SUFFIX = ".nut"
 GREETER_SUFFIX = "-greeter.png"
-CONCAT_FRAMERATE = 1_000_000
 SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 FIRST_BOOT_JOURNAL_NAME = "journal-boot1.json"
 PROBE_USER = "labuser"
@@ -260,13 +261,14 @@ class Ec2Run:
             raise LabError(f"refused: {', '.join(listed)} already listed; nothing launched")
         name = self._up(run, launch, head)
         reason = self._hold(name)
+        first_session_frame = None
         if reason is None and self.login:
             try:
-                self._login(run, name)
+                first_session_frame = self._login(run, name)
             except LabError as err:
                 reason = str(err)
         try:
-            self._collect_frames(run, name)
+            self._collect_frames(run, name, first_session_frame)
         except LabError as err:
             if reason is None:
                 raise
@@ -471,7 +473,7 @@ class Ec2Run:
                 return None, problem
             self.clock.sleep(lab.POLL_SECONDS)
 
-    def _login(self, run: lab.RunLog, name: str) -> None:
+    def _login(self, run: lab.RunLog, name: str) -> int:
         """Types the wrong password, checks R1, reboots, and logs labuser in at the second boot's greeter."""
         wrong, right = _passwords()
         self._set_password(run, name, right)
@@ -482,7 +484,7 @@ class Ec2Run:
         self._reboot(run, name)
         current = self._await_new_boot(name, previous)
         run.say(f"reboot after R1: boot {previous} ended, boot {current} is up")
-        self._second_boot_login(run, name, right)
+        return self._second_boot_login(run, name, right)
 
     def _set_password(self, run: lab.RunLog, name: str, password: str) -> None:
         result = self._ssh_input(name, ("sudo", "-n", "chpasswd"), f"{PROBE_USER}:{password}\n")
@@ -554,7 +556,7 @@ class Ec2Run:
                 )
             self.clock.sleep(lab.POLL_SECONDS)
 
-    def _second_boot_login(self, run: lab.RunLog, name: str, right: str) -> None:
+    def _second_boot_login(self, run: lab.RunLog, name: str, right: str) -> int:
         """Holds the rebooted box's greeter, types the right password, and waits for the login events."""
         reason = self._hold(name)
         if reason is not None:
@@ -564,10 +566,15 @@ class Ec2Run:
         if found is None:
             detail = f"; last read problem: {problem}" if problem else ""
             raise LabError(
-                f"second boot: no login within {LOGIN_WAIT_SECONDS} seconds: no session_opened and "
-                f"session_client_first_frame in the boot journal{detail}"
+                f"second boot: no login within {LOGIN_WAIT_SECONDS} seconds: "
+                f"no complete greeter-to-session transition in the boot journal{detail}"
             )
-        run.say("login: session_opened and session_client_first_frame in the second boot's journal")
+        run.say("login: rendered a frame after the session swap on the second boot")
+        # On Gnomon niri started even though labuser had no writable home.
+        home = self._ssh(name, ("sudo", "-n", "-H", "-u", PROBE_USER, "sh", "-c", 'cd "$HOME" && test -w .'))
+        lab._ok(home, f"second boot: {PROBE_USER} needs a writable home")
+        run.say(f"login: {PROBE_USER} can enter and write its home directory")
+        return found
 
     def _collect_journal(self, run: lab.RunLog, name: str) -> None:
         text = self._journal(name, "collect the boot journal")
@@ -581,7 +588,7 @@ class Ec2Run:
             raise LabError(f"journal-boot1: {err}") from err
         (run.directory / FIRST_BOOT_JOURNAL_NAME).write_text(text, encoding="utf-8")
 
-    def _collect_frames(self, run: lab.RunLog, name: str) -> None:
+    def _collect_frames(self, run: lab.RunLog, name: str, first_session_frame: int | None) -> None:
         """Copies the recorder index snapshot and the PNGs its lines name into frames/, or raises.
 
         The index is read first, and only its newline-terminated lines are kept. The recorder
@@ -594,8 +601,21 @@ class Ec2Run:
         bounded by copy_timeout, and subprocess.run kills the ssh child on the timeout and on any
         exception escaping it. frames/ is created only once the archive has been copied.
         """
-        snapshot = self._index_snapshot(run, name)
-        names = _frame_names(snapshot)
+        # Rendering precedes the asynchronous PNG and index writes. Wait for
+        # each output to catch up. On timeout keep the evidence for _check,
+        # which matches exact frame IDs against the final journal.
+        deadline = self.clock.monotonic() + LOGIN_WAIT_SECONDS
+        while True:
+            snapshot = self._index_snapshot(run, name)
+            frames_index = _snapshot_frames(snapshot)
+            if first_session_frame is None or self.clock.monotonic() >= deadline:
+                break
+            outputs = {frame["output"] for frame in frames_index}
+            ready = {frame["output"] for frame in frames_index if frame["seq"] >= first_session_frame}
+            if outputs and ready == outputs:
+                break
+            self.clock.sleep(lab.POLL_SECONDS)
+        names = dict.fromkeys(f"{frame['output']}/{frame['seq']:08d}.png" for frame in frames_index)
         remote = ("sudo", "-n", "tar", "-C", self.frames_dir, "-cf", "-", "--null", "-T", "-")
         listing = b"".join(f"{frame}\0".encode() for frame in names)
         with tempfile.TemporaryFile(dir=run.directory) as archive:
@@ -689,10 +709,10 @@ class Ec2Run:
 
     def _write_video(self, run: lab.RunLog, output: str, lines: list[dict[str, Any]], video: Path) -> None:
         frames_dir = (run.directory / FRAMES_NAME).resolve()
-        paths = [_frame_path(frames_dir, frame) for frame in lines]
+        paths = [recording.frame_path(frames_dir, frame) for frame in lines]
         with tempfile.TemporaryDirectory(dir=run.directory) as scratch:
             listing = Path(scratch) / "frames.ffconcat"
-            listing.write_text(_concat_list(lines, paths), encoding="utf-8")
+            listing.write_text(recording.concat_list(lines, paths), encoding="utf-8")
             result = _program(
                 [
                     self.ffmpeg,
@@ -747,7 +767,7 @@ class Ec2Run:
         for output, frame in sorted(timeline.greeter_frames(document, frames).items()):
             target = run.directory / f"{output}{GREETER_SUFFIX}"
             try:
-                shutil.copyfile(_frame_path(frames_dir, frame), target)
+                shutil.copyfile(recording.frame_path(frames_dir, frame), target)
             except OSError as err:
                 raise LabError(f"copy greeter frame of {output} failed: {err}") from err
 
@@ -796,24 +816,12 @@ class Ec2Run:
         return f"could not terminate {name} (rc {result.returncode}): {detail}; terminate it by hand"
 
 
-def _frame_path(frames_dir: Path, frame: dict[str, Any]) -> Path:
-    return frames_dir / frame["output"] / f"{frame['seq']:08d}.png"
-
-
-def _frame_names(snapshot: bytes) -> list[str]:
-    """The frames/-relative PNG names the snapshot's index lines name, each once, in index order."""
+def _snapshot_frames(snapshot: bytes) -> list[dict[str, Any]]:
     try:
-        text = snapshot.decode("utf-8")
-    except UnicodeDecodeError as err:
+        lines = snapshot.decode("utf-8").split("\n")[:-1]
+        return [timeline.recorder_frame(line, number) for number, line in enumerate(lines, start=1)]
+    except ValueError as err:
         raise LabError(f"recorder index unreadable: {err}") from err
-    names: dict[str, None] = {}
-    for number, line in enumerate(text.split("\n")[:-1], start=1):
-        try:
-            frame = timeline.recorder_frame(line, number)
-        except ValueError as err:
-            raise LabError(f"recorder index unreadable: {err}") from err
-        names[f"{frame['output']}/{frame['seq']:08d}.png"] = None
-    return list(names)
 
 
 def _random_password() -> str:
@@ -858,29 +866,12 @@ def _greeter_pid(records: list[dict[str, Any]]) -> int:
     return pid
 
 
-def _login_events(records: list[dict[str, Any]]) -> frozenset[str] | None:
-    """The halmasuit event names in the boot journal, once it holds both login events; else None."""
-    names = {
-        event["event"]
-        for event in map(lab._halmasuit_event, records)
-        if event is not None and isinstance(event.get("event"), str)
-    }
-    return frozenset(names) if lab.LOGIN_EVENTS <= names else None
-
-
-def _ffconcat_quote(path: str) -> str:
-    return "'" + path.replace("'", "'\\''") + "'"
-
-
-def _concat_list(lines: list[dict[str, Any]], paths: list[Path]) -> str:
-    """An ffconcat list that shows each frame for the microseconds until the next frame's mono_us."""
-    text = ["ffconcat version 1.0"]
-    for index, (frame, path) in enumerate(zip(lines, paths, strict=True)):
-        text.append(f"file {_ffconcat_quote(str(path))}")
-        text.append(f"option framerate {CONCAT_FRAMERATE}")
-        if index + 1 < len(lines):
-            text.append(f"duration {lines[index + 1]['mono_us'] - frame['mono_us']}us")
-    return "\n".join(text) + "\n"
+def _login_events(records: list[dict[str, Any]]) -> int | None:
+    """Wait for the swap before taking the recorder snapshot."""
+    payloads = [event for event in map(lab._halmasuit_event, records) if event is not None]
+    if timeline.login_transition_failures(payloads):
+        return None
+    return min(timeline.session_frame_ids(payloads))
 
 
 def _known_hosts() -> Path:

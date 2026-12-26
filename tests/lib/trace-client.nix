@@ -1,0 +1,13 @@
+# Keep only surface lifecycle messages. Never record wl_keyboard.key
+# (including the test password), clipboard contents or the full trace.
+pkgs: name: cmd: pkgs.writeShellScriptBin name ''
+  export WAYLAND_DEBUG=client
+  exec ${cmd} "$@" 2> >(${pkgs.gawk}/bin/awk '
+    match($0, /(ext_session_lock(_manager|_surface)?_v1|xdg_(wm_base|surface|toplevel)|wl_surface|wl_keyboard|wl_pointer)[@#][0-9]+\.(get_xdg_surface|get_toplevel|lock|get_lock_surface|configure|ack_configure|attach|commit|locked|finished|unlock_and_destroy|enter|leave)\(/) {
+      msg = substr($0, RSTART)
+      gsub(/@/, "#", msg)
+      print msg
+      fflush()
+    }
+  ' > "$XDG_RUNTIME_DIR/${name}.wire")
+''

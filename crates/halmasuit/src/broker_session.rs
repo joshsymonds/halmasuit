@@ -357,7 +357,7 @@ fn connect_broker_inner(sock_path: &Path) -> Result<SeqpacketChannel, WireError>
     let fd = socket(
         AddressFamily::Unix,
         SockType::SeqPacket,
-        SockFlag::empty(),
+        SockFlag::SOCK_NONBLOCK | SockFlag::SOCK_CLOEXEC,
         None,
     )?;
     // Path-or-abstract: `@name` selects the kernel's net-namespace-

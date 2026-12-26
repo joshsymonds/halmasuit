@@ -136,6 +136,22 @@ def run(
         pre_shutdown_hook(machine, halmasuit_pid)
         print(f"PASS: pre-shutdown hook completed for {cell_name}")
 
+    shutdown_and_check(
+        machine, halmasuit_pid, assert_frame_advancement=assert_frame_advancement,
+        phash_min_distinct=phash_min_distinct, phash_min_hamming_max=phash_min_hamming_max,
+    )
+    print(f"visual-{cell_name}: ALL ASSERTIONS PASSED")
+
+
+def shutdown_and_check(
+    machine: Any,
+    halmasuit_pid: str,
+    *,
+    assert_frame_advancement: bool,
+    phash_min_distinct: int | None = None,
+    phash_min_hamming_max: int | None = None,
+) -> str:
+    """Power off the running guest and check survival against its original compositor PID."""
     # ── Trigger full system shutdown ────────────────────────────────
     # `machine.shutdown()` issues `systemctl poweroff` over the
     # backdoor and returns once the QEMU process exits. The driver's
@@ -249,6 +265,15 @@ def run(
             f"tick is driving renders through shutdown."
         )
 
+        # The renderer can queue new frames even if the compositor
+        # stops processing DRM page-flip completions.
+        flips = [int(n) for n in re.findall(
+            rf"halmasuit-shutdown-liveness pid={halmasuit_pid} frames=\d+ shutdown_flips=(\d+)",
+            console[shutdown_window_start:],
+        )]
+        assert flips and flips[-1] > flips[0], f"shutdown page flips stalled: {flips}"
+        print(f"PASS: completed DRM flips advanced from {flips[0]} to {flips[-1]}")
+
     # ── Optional: phash progression (shader/video) ─────────────────
     # Beyond "the counter is advancing", prove the RENDERED PIXELS
     # are actually different across frames. frame_audit emits
@@ -315,4 +340,4 @@ def run(
         f"throughout shutdown"
     )
 
-    print(f"visual-{cell_name}: ALL ASSERTIONS PASSED")
+    return console

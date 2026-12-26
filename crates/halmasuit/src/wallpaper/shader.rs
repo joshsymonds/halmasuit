@@ -308,6 +308,40 @@ impl ShaderBackend {
         })
     }
 
+    /// Build the same scene at wall-clock time or a selected preview instant.
+    pub(crate) fn frame(
+        &self,
+        output_size: Size<i32, Logical>,
+        time_secs: f32,
+        delta_secs: f32,
+        frame_id: i32,
+    ) -> SceneElement {
+        // Output dimensions are i32 logical pixels; f32 mantissa is
+        // 24 bits — exact for any realistic output size (< 2^24 px).
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "output dimensions fit in f32 mantissa"
+        )]
+        let resolution = (output_size.w as f32, output_size.h as f32);
+
+        let uniforms = self.current_uniforms(time_secs, delta_secs, frame_id, resolution);
+        let area = Rectangle::new(Point::from((0, 0)), output_size);
+
+        let element = PixelShaderElement::new(
+            self.program.clone(),
+            area,
+            // Opaque region = full area: the wallpaper plane is
+            // opaque-by-default (epic requirement R3). User shaders
+            // that want translucent regions are an explicit
+            // future-epic opt-in.
+            Some(vec![area]),
+            1.0,
+            uniforms,
+            Kind::Unspecified,
+        );
+        SceneElement::WallpaperShader(element)
+    }
+
     /// Build the current frame's uniform list from the binding
     /// table + per-frame engine state.
     fn current_uniforms(
@@ -384,34 +418,10 @@ impl WallpaperBackend for ShaderBackend {
         let time_secs = now.duration_since(self.frame_start).as_secs_f32();
         let delta_secs = now.duration_since(self.last_frame).as_secs_f32();
         let frame_id = i32::try_from(self.frame_counter).unwrap_or(i32::MAX);
-        // Output dimensions are i32 logical pixels; f32 mantissa is
-        // 24 bits — exact for any realistic output size (< 2^24 px).
-        #[allow(
-            clippy::cast_precision_loss,
-            reason = "output dimensions fit in f32 mantissa"
-        )]
-        let resolution = (output_size.w as f32, output_size.h as f32);
-
-        let uniforms = self.current_uniforms(time_secs, delta_secs, frame_id, resolution);
-        let area = Rectangle::new(Point::from((0, 0)), output_size);
-
         self.last_frame = now;
         self.frame_counter = self.frame_counter.saturating_add(1);
         self.last_output_size = output_size;
-
-        let element = PixelShaderElement::new(
-            self.program.clone(),
-            area,
-            // Opaque region = full area: the wallpaper plane is
-            // opaque-by-default (epic requirement R3). User shaders
-            // that want translucent regions are an explicit
-            // future-epic opt-in.
-            Some(vec![area]),
-            1.0,
-            uniforms,
-            Kind::Unspecified,
-        );
-        Ok(SceneElement::WallpaperShader(element))
+        Ok(self.frame(output_size, time_secs, delta_secs, frame_id))
     }
 }
 

@@ -22,7 +22,12 @@
 #   - the user's shell (DMS, a user unit wanted by
 #     graphical-session.target, as home-manager installs it) starts
 #     and maps its layer surfaces in the nested niri;
-#   - no flash frame across the swap.
+#   - keyboard input reaches niri and its child can write to the
+#     mounted home as alice;
+#   - DMS locks niri through ext-session-lock, consumes the keyboard
+#     during authentication, then returns it to the same desktop;
+#   - a clean logout returns to the greeter and a second login passes
+#     the same checks without a restart or flash.
 #
 # The session user is in the greeter group, as a production config
 # puts it, so niri can open halmasuit's 0660 socket; the SO_PEERCRED
@@ -47,6 +52,14 @@ let
   niri = niri-flake.packages.${system}.niri-unstable;
   dmsShell = dms.packages.${system}.dms-shell;
 
+  traceClient = import ./lib/trace-client.nix pkgs;
+
+  # The niri unit's PATH has no sh for spawn-sh. Use an absolute
+  # executable so the session itself writes the marker with its own HOME.
+  recordInput = pkgs.writeShellScript "record-input" ''
+    echo "$NIRI_SOCKET" >> "$HOME/handover"
+  '';
+
   # Minimal system niri config: no autostart, no animations.
   niriConfig = ''
     input {
@@ -61,6 +74,11 @@ let
 
     animations {
         off
+    }
+
+    binds {
+        F8 repeat=false { spawn "${recordInput}"; }
+        q { quit skip-confirmation=true; }
     }
   '';
 in
@@ -82,7 +100,7 @@ pkgs.testers.runNixOSTest {
       programs.niri.package = niri;
       services.halmasuit.niriSession = {
         enable  = true;
-        package = niri;
+        package = traceClient "niri" "${niri}/bin/niri";
       };
       environment.etc."niri/config.kdl".text = niriConfig;
 
@@ -127,6 +145,9 @@ pkgs.testers.runNixOSTest {
       };
 
       environment.systemPackages = [ halmasuit-vm-client ];
+      security.pam.services.dankshell = {};
+      systemd.tmpfiles.rules = [ "d /run/hsnap 0700 halmasuit-compositor halmasuit-greeter -" ];
+      systemd.services.halmasuit.serviceConfig.ReadWritePaths = [ "/run/hsnap" ];
 
       # The user's shell, as home-manager's DMS module installs it on
       # gnomon: started by graphical-session.target, so it starts only
@@ -144,7 +165,7 @@ pkgs.testers.runNixOSTest {
           [Service]
           Environment=QS_DISABLE_CRASH_HANDLER=1
           Environment=QT_QUICK_BACKEND=software
-          ExecStart=${dmsShell}/bin/dms run --session
+          ExecStart=${traceClient "dms" "${dmsShell}/bin/dms"}/bin/dms run --session
         '';
       };
 
@@ -160,6 +181,14 @@ pkgs.testers.runNixOSTest {
       };
 
       virtualisation = {
+        # Model a fresh @home. A late mount hides the directory that
+        # NixOS creates for alice during user activation.
+        fileSystems."/home" = {
+          neededForBoot = true;
+          device = "tmpfs";
+          fsType = "tmpfs";
+          options = [ "mode=0755" ];
+        };
         memorySize = 4096;
         cores      = 4;
         diskSize   = 4096;
@@ -171,27 +200,41 @@ pkgs.testers.runNixOSTest {
     };
 
   testScript = ''
+    import json
+    import shlex
     import sys
 
     sys.path.insert(0, "${./lib}")
     import visual
+    import wayland_handover
 
-    def fg_events():
-        return [
+    runtime = "/run/user/1001"
+
+    def wire(name):
+        return machine.succeed(f"cat {runtime}/{name}.wire")
+
+    def wait_for_event(name, count, timeout=60):
+        machine.wait_until_succeeds(
+            f"test $(journalctl -b -u halmasuit -o cat | grep -cF {name}) -ge {count}",
+            timeout=timeout,
+        )
+
+    def check_foreground(expected):
+        actual = [
             e["to"] for e in visual.introspect_events(machine)
             if e["event"] == "foreground_changed"
         ]
+        assert actual == expected, f"foreground ordering wrong: {actual}"
 
     machine.start()
     machine.wait_for_unit("multi-user.target")
+    machine.succeed("findmnt -M /home -t tmpfs", "test -d /home/alice")
     machine.wait_for_unit("halmasuit.service")
     machine.wait_until_succeeds(
         "journalctl -u halmasuit | grep -qF scanout_active", timeout=30
     )
-    machine.wait_until_succeeds(
-        "journalctl -u halmasuit -o cat | grep foreground_changed | grep -q greeter",
-        timeout=60,
-    )
+    wait_for_event("foreground_changed", 1)
+    check_foreground(["greeter"])
     halmasuit_pid = machine.succeed(
         "systemctl show -p MainPID --value halmasuit.service"
     ).strip()
@@ -199,68 +242,135 @@ pkgs.testers.runNixOSTest {
     machine.succeed("printf 'testpassword' > /tmp/alice.pw")
     machine.succeed("chown halmasuit-greeter:halmasuit-greeter /tmp/alice.pw")
     machine.succeed("chmod 600 /tmp/alice.pw")
-    machine.succeed(
-        "runuser -u halmasuit-greeter -- "
-        "halmasuit-vm-client full-auth /run/halmasuit/greetd.sock alice "
-        "--password-file /tmp/alice.pw "
-        "--cmd halmasuit-niri-session "
-        "--timeout 20"
-    )
 
-    machine.wait_until_succeeds(
-        "journalctl -u halmasuit -o cat | grep -qF session_opened", timeout=60
-    )
-    machine.wait_until_succeeds("pgrep -u alice -x niri", timeout=90)
-    machine.wait_until_succeeds(
-        "journalctl -u halmasuit -o cat | "
-        "grep foreground_changed | grep -q session",
-        timeout=90,
-    )
-    assert fg_events()[:2] == ["greeter", "session"], (
-        f"foreground ordering wrong: {fg_events()}"
-    )
-
-    # The user manager holds a `manager`-class session of its own; the
-    # login is the `user`-class one.
-    props = [
-        machine.succeed(
-            f"loginctl show-session {sid} -p Type -p Class -p Seat -p Active -p State"
+    def login(attempt):
+        machine.wait_until_succeeds(
+            "test $(journalctl -b -o cat | grep -cF 'layer-shell-test-client: keyboard enter')"
+            f" -ge {attempt}", timeout=30,
         )
-        for sid in machine.succeed(
-            "loginctl show-user alice -p Sessions --value"
-        ).split()
-    ]
-    logins = [p for p in props if "Class=user" in p.splitlines()]
-    assert len(logins) == 1, f"expected one user-class logind session for alice: {props}"
-    props = logins[0]
-    print(props)
-    for want in ("Type=wayland", "Class=user", "Seat=seat0", "Active=yes"):
-        assert want in props.splitlines(), f"alice's session lacks {want}: {props}"
+        machine.succeed(
+            "runuser -u halmasuit-greeter -- "
+            "halmasuit-vm-client full-auth /run/halmasuit/greetd.sock alice "
+            "--password-file /tmp/alice.pw "
+            "--cmd halmasuit-niri-session "
+            "--timeout 20"
+        )
 
-    user_env = machine.succeed("systemctl --user -M alice@ show-environment")
-    displays = [l for l in user_env.splitlines() if l.startswith("WAYLAND_DISPLAY=")]
-    assert len(displays) == 1 and displays[0].startswith("WAYLAND_DISPLAY=wayland-"), (
-        f"alice's user manager should hold niri's display: {displays}"
-    )
-    machine.wait_until_succeeds(
-        "systemctl --user -M alice@ is-active graphical-session.target", timeout=60
-    )
+        wait_for_event("session_opened", attempt)
+        machine.wait_until_succeeds("pgrep -u alice -x niri", timeout=90)
 
-    machine.wait_until_succeeds(
-        "systemctl --user -M alice@ is-active dms.service", timeout=60
+        # The user manager holds a `manager`-class session of its own; the
+        # login is the `user`-class one.
+        sessions = {
+            sid: machine.succeed(
+                f"loginctl show-session {sid} -p Type -p Class -p Seat -p Active -p State"
+            )
+            for sid in machine.succeed(
+                "loginctl show-user alice -p Sessions --value"
+            ).split()
+        }
+        logins = [sid for sid, p in sessions.items() if "Class=user" in p.splitlines()]
+        assert len(logins) == 1, f"expected one user-class logind session for alice: {sessions}"
+        session = logins[0]
+        props = sessions[session]
+        print(props)
+        for want in ("Type=wayland", "Class=user", "Seat=seat0", "Active=yes"):
+            assert want in props.splitlines(), f"alice's session lacks {want}: {props}"
+
+        # niri imports its display before the graphical target starts.
+        machine.wait_until_succeeds(
+            "systemctl --user -M alice@ is-active graphical-session.target", timeout=60
+        )
+        user_env = machine.succeed("systemctl --user -M alice@ show-environment")
+        displays = [l for l in user_env.splitlines() if l.startswith("WAYLAND_DISPLAY=")]
+        assert len(displays) == 1 and displays[0].startswith("WAYLAND_DISPLAY=wayland-"), (
+            f"alice's user manager should hold niri's display: {displays}"
+        )
+        machine.wait_until_succeeds(
+            "systemctl --user -M alice@ is-active dms.service", timeout=60
+        )
+        niri_socket = next(
+            l.split("=", 1)[1] for l in user_env.splitlines() if l.startswith("NIRI_SOCKET=")
+        )
+        # DMS draws its bar and widgets as layer surfaces of the nested niri.
+        layers = f"runuser -u alice -- env NIRI_SOCKET={shlex.quote(niri_socket)} niri msg layers"
+        machine.wait_until_succeeds(f"{layers} | grep -qi quickshell", timeout=120)
+        print(machine.succeed(layers))
+
+        wayland_handover.assert_session_map(wire("niri"))
+        # A stale file from the previous login cannot satisfy this keypress.
+        machine.send_key("f8")
+        machine.wait_until_succeeds(
+            f"grep -Fxq {shlex.quote(niri_socket)} /home/alice/handover", timeout=30
+        )
+        machine.succeed(
+            "test $(stat -c %U /home/alice/handover) = alice",
+            "test $(findmnt -n -o TARGET -T /home/alice/handover) = /home",
+        )
+        print(f"Session {session} wrote {niri_socket} to alice's mounted home")
+        return session, niri_socket
+
+    first_session, first_socket = login(1)
+    check_foreground(["greeter", "session"])
+
+    visual.wait_scene_settled(machine)
+    visual.capture(machine, "desktop")
+    lock = (
+        "systemd-run --user -M alice@ --quiet --pipe --wait --collect "
+        "${dmsShell}/bin/dms ipc call lock "
     )
-    niri_socket = next(
-        l.split("=", 1)[1] for l in user_env.splitlines() if l.startswith("NIRI_SOCKET=")
+    machine.wait_until_succeeds(lock + "isLocked | grep -x false", timeout=30)
+    machine.succeed(lock + "lock")
+    machine.wait_until_succeeds(f"grep -qF '.locked()' {runtime}/dms.wire", timeout=30)
+    machine.succeed(lock + "isLocked | grep -x true")
+    visual.wait_scene_settled(machine)
+    visual.capture(machine, "locked")
+    check_foreground(["greeter", "session"])
+    # Use a non-text binding. Niri intercepts bound letters even when
+    # the action itself is disabled during lock.
+    machine.send_key("f8")
+    machine.send_chars("badpassword")
+    machine.send_key("ret")
+    # Wait for the failed PAM conversation to finish (including its
+    # failure delay) before typing into the next prompt.
+    failure = (
+        "journalctl -b -o json --output-fields=_PID "
+        "--grep='pam_unix.dankshell:auth.*authentication failure' -n1"
     )
-    # DMS draws its bar and widgets as layer surfaces of the nested niri.
-    machine.wait_until_succeeds(
-        f"runuser -u alice -- env NIRI_SOCKET={niri_socket} niri msg layers "
-        "| grep -qi quickshell",
-        timeout=120,
+    machine.wait_until_succeeds(failure + " | grep -q _PID", timeout=20)
+    failed_prompt = int(json.loads(machine.succeed(failure))["_PID"])
+    machine.wait_until_fails(f"test -d /proc/{failed_prompt}", timeout=10)
+    machine.succeed(lock + "isLocked | grep -x true")
+    machine.fail(f"grep -qF '.unlock_and_destroy()' {runtime}/dms.wire")
+    visual.wait_scene_settled(machine)
+    machine.send_chars("testpassword")
+    machine.send_key("ret")
+    machine.wait_until_succeeds(f"grep -qF '.unlock_and_destroy()' {runtime}/dms.wire", timeout=30)
+    machine.succeed(lock + "isLocked | grep -x false")
+    wayland_handover.assert_lock_cycle(wire("dms"))
+    machine.succeed(
+        f"test -S {shlex.quote(first_socket)}",
+        f"test $(loginctl show-session {first_session} -p Active --value) = yes",
+        "test $(wc -l < /home/alice/handover) = 1",
     )
-    print(machine.succeed(
-        f"runuser -u alice -- env NIRI_SOCKET={niri_socket} niri msg layers"
-    ))
+    machine.send_key("f8")
+    machine.wait_until_succeeds("test $(wc -l < /home/alice/handover) -ge 2")
+    check_foreground(["greeter", "session"])
+
+    visual.wait_scene_settled(machine)
+    visual.capture(machine, "unlocked")
+    machine.send_key("q")
+    wait_for_event("session_ended", 1)
+    wait_for_event("greeter_spawned", 2)
+    check_foreground(["greeter", "session", "greeter"])
+    ended = [e for e in visual.introspect_events(machine) if e["event"] == "session_ended"]
+    assert [e["outcome"] for e in ended] == [{"exited": {"code": 0}}], ended
+    machine.wait_until_fails(f"loginctl show-session {first_session}", timeout=30)
+
+    second_session, second_socket = login(2)
+    assert second_session != first_session and second_socket != first_socket
+    writes = machine.succeed("cat /home/alice/handover").splitlines()
+    assert writes == [first_socket, first_socket, second_socket], writes
 
     pid_now = machine.succeed(
         "systemctl show -p MainPID --value halmasuit.service"
@@ -269,7 +379,18 @@ pkgs.testers.runNixOSTest {
         f"halmasuit restarted across the swap: {halmasuit_pid} -> {pid_now}"
     )
 
-    visual.assert_no_flash_stream(machine)
+    events = visual.introspect_events(machine)
+    visual.assert_no_flash_stream(machine, events=events)
+    transitions = [event["to"] for event in events if event["event"] == "foreground_changed"]
+    assert transitions == ["greeter", "session", "greeter", "session"], transitions
+    keys = []
+    for event in events:
+        if event["event"] in ("session_opened", "session_client_first_frame"):
+            keys.append(event["event"])
+        elif event["event"] == "foreground_changed":
+            if event["to"] == "session":
+                assert sorted(keys) == ["session_client_first_frame", "session_opened"], keys
+            keys.clear()
 
     print("halmasuit-session-handover: ALL ASSERTIONS PASSED")
   '';

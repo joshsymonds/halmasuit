@@ -103,6 +103,28 @@ impl SwapGate {
         }
     }
 
+    pub const fn awaiting_open(self) -> bool {
+        matches!(self.phase, Phase::Arming { opened: false, .. })
+    }
+
+    /// A pending frame stops being a candidate if the client unmaps it
+    /// or destroys the toplevel before the broker opens the session.
+    pub const fn withdraw_first_frame(&mut self) {
+        if let Phase::Arming { first_frame, .. } = &mut self.phase {
+            *first_frame = false;
+        }
+    }
+
+    pub const fn awaiting_first_frame(self) -> bool {
+        matches!(
+            self.phase,
+            Phase::Arming {
+                first_frame: false,
+                ..
+            }
+        )
+    }
+
     /// Key 1: the compositor received `SessionOpened` from the broker.
     pub const fn session_opened(&mut self) -> SwapAction {
         self.arm(true, false)
@@ -275,9 +297,11 @@ mod tests {
         let mut g = SwapGate::new();
         assert_eq!(g.session_opened(), SwapAction::None);
         assert_eq!(g, SwapGate::new().tap_opened());
+        assert!(g.awaiting_first_frame());
 
         let mut g = SwapGate::new();
         assert_eq!(g.session_first_frame(), SwapAction::None);
+        assert!(!g.awaiting_first_frame());
     }
 
     #[test]
@@ -295,6 +319,16 @@ mod tests {
         let mut g = SwapGate::new();
         assert_eq!(g.session_first_frame(), SwapAction::None);
         assert_eq!(g.session_opened(), SwapAction::Swap);
+    }
+
+    #[test]
+    fn withdrawn_frame_cannot_activate_a_session() {
+        let mut gate = SwapGate::new();
+        assert_eq!(gate.session_first_frame(), SwapAction::None);
+        gate.withdraw_first_frame();
+        assert_eq!(gate.session_opened(), SwapAction::None);
+        assert!(gate.awaiting_first_frame());
+        assert_eq!(gate.session_first_frame(), SwapAction::Swap);
     }
 
     #[test]

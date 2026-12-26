@@ -82,7 +82,8 @@ greeter-window checksum, or checksum after the first frame.
 
 Profile `attended-login` checks a run in which a person logs in at the greeter
 through halmasuit. It reads only halmasuit events. The checks, one message each
-when they fail: a `session_opened` exists; a `session_client_first_frame` exists;
+when they fail: the first greeter-to-session swap follows both `session_opened`
+and `session_client_first_frame`, then renders at least one frame in session;
 exactly one `started` exists; when it does and a `session_opened` exists, that
 `started` has a monotonic time no later than the first `session_opened` that has
 one; and `assert_no_flash_stream` passes over every halmasuit payload in timeline
@@ -125,7 +126,8 @@ output, so the absent-seq rule is over seqs, not per output.
 the monotonic time of the first `session_opened` that has one. When S exists, each
 output must hold an index line at or before S and one at or after S; one message names
 S and every output that fails that. Without such a `session_opened` the span check is
-not evaluated.
+not evaluated. When the session takes foreground, the recording must also
+include a frame rendered by the started compositor during that session on every output.
 """
 
 from __future__ import annotations
@@ -140,6 +142,7 @@ import sys
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
@@ -174,6 +177,21 @@ HEX_CRC = re.compile(r"[0-9a-f]{8}")
 GL_TARGET = "smithay::backend::renderer::gles"
 GL_PREFIXES = ("GL Vendor: ", "GL Renderer: ", "GL Version: ")
 GL_VENDOR_PREFIX = "GL Vendor: "
+OUTPUT_BOUND = "DRM output: connector bound to dedicated CRTC"
+ROUTE_PROBE = "DRM takeover: tested routing without ALLOW_MODESET"
+INHERITED_FLIP = "DRM takeover: inherited page flip completed"
+DISSOLVE_TRACES = {
+    "firmware dissolve ready": "ready",
+    "firmware dissolve started": "started",
+    "firmware dissolve finished": "finished",
+    "firmware dissolve unavailable, showing wallpaper directly": "unavailable",
+}
+SHUTDOWN_TRACES = {
+    "shutdown inhibitor: Inhibit refused; relying on PrepareForShutdown ordering": "inhibitor_refused",
+    "shutdown delay inhibitor acquired": "inhibitor_acquired",
+    "login1-watcher: subscribed to PrepareForShutdown": "watcher_subscribed",
+    "login1-watcher: signal stream ended": "watcher_ended",
+}
 DISPLAY_PATTERN = re.compile(
     r"efifb|simpledrm|simple-framebuffer|fbcon|Console: switching|\[drm\]|nvidia-drm|nvidia-modeset|NVRM"
 )
@@ -329,15 +347,19 @@ def crc_fields(message: str) -> tuple[str, dict[str, str]]:
     return verb, dict(token.split("=", 1) for token in tokens)
 
 
-def gl_detail(message: str) -> str | None:
+def tracing_fields(message: str, target: str) -> dict[str, Any]:
     try:
         outer = json.loads(message)
     except ValueError:
-        return None
-    if not isinstance(outer, dict) or outer.get("target") != GL_TARGET:
-        return None
+        return {}
+    if not isinstance(outer, dict) or outer.get("target") != target:
+        return {}
     fields = outer.get("fields")
-    text = fields.get("message") if isinstance(fields, dict) else None
+    return fields if isinstance(fields, dict) else {}
+
+
+def gl_detail(message: str) -> str | None:
+    text = tracing_fields(message, GL_TARGET).get("message")
     return text if isinstance(text, str) and text.startswith(GL_PREFIXES) else None
 
 
@@ -375,14 +397,15 @@ def make_event(
     return {"t_us": t_us, "mono_us": mono_us, "kind": kind, "source": source, "detail": detail}
 
 
-def build_timeline(run: Path) -> Timeline:
+def build_timeline(run: Path, *, entries: list[JournalEntry] | None = None) -> Timeline:
     firmware_dir = run / "firmware"
     efi_dir = firmware_dir / "efi" / "efivars"
     fpdt = read_fpdt(firmware_dir / "acpi" / "fpdt" / "boot")
     loader_init_us = read_loader_time(efi_dir, "LoaderTimeInitUSec")
     loader_exec_us = read_loader_time(efi_dir, "LoaderTimeExecUSec")
     zero = kernel_zero(fpdt, loader_exec_us)
-    entries = read_journal(run / JOURNAL_NAME)
+    if entries is None:
+        entries = read_journal(run / JOURNAL_NAME)
 
     events: list[dict[str, Any]] = []
     for name, us in (fpdt or {}).items():
@@ -859,21 +882,21 @@ def login_recorder_failures(
     timeline: Timeline, frames: list[dict[str, Any]], video_frames: Mapping[str, int]
 ) -> list[str]:
     failures = recorder_failures(timeline, frames, video_frames)
-    opened = next(
-        (
-            event["mono_us"]
-            for event in timed_halmasuit(timeline)
-            if payload_matches(event["payload"], "session_opened")
-        ),
-        None,
-    )
+    timed = timed_halmasuit(timeline)
+    opened = next((e["mono_us"] for e in timed if payload_matches(e["payload"], "session_opened")), None)
     if opened is None:
         return failures
+    _, swapped = foreground_window(timed)
+    _, pid = ec2_started(timed)
+    session_ids = session_frame_ids([e["payload"] for e in timed if from_pid(e, pid)])
+    recorded = {f["output"] for f in frames if f["seq"] in session_ids}
     unspanned: list[str] = []
     for output in sorted({frame["output"] for frame in frames}):
         monos = [frame["mono_us"] for frame in frames if frame["output"] == output]
         if not min(monos) <= opened <= max(monos):
             unspanned.append(output)
+        elif swapped is not None and output not in recorded:
+            failures.append(f"{output} has no recorded frame after session foreground")
     if unspanned:
         failures.append(
             f"recorder index does not span session_opened at {opened} us on output(s): {', '.join(unspanned)}"
@@ -950,17 +973,51 @@ def production(timeline: Timeline) -> list[str]:
     return failures
 
 
+def session_frame_ids(payloads: list[dict[str, Any]]) -> set[int]:
+    """A queued greeter buffer can reach the recorder after the foreground changes."""
+    session = False
+    ids = set()
+    for payload in payloads:
+        event = payload.get("event")
+        if session and event in ("foreground_changed", "session_ended"):
+            break
+        if event == "foreground_changed" and payload.get("to") == "session":
+            session = True
+        if session and event == "frame_rendered" and type(payload.get("frame_id")) is int:
+            ids.add(payload["frame_id"])
+    return ids
+
+
+def login_transition_failures(payloads: list[dict[str, Any]]) -> list[str]:
+    """Validate the first visible swap in journal order. Either key can arrive first."""
+    keys = ("session_opened", "session_client_first_frame")
+    seen: set[str] = set()
+    greeter = False
+    for payload in payloads:
+        event = payload.get("event")
+        if event == "foreground_changed" and payload.get("to") == "greeter":
+            greeter = True
+            seen.clear()
+        elif event == "session_ended":
+            seen.clear()
+        elif event in keys:
+            seen.add(event)
+        elif event == "foreground_changed" and payload.get("to") == "session":
+            if not greeter:
+                return ["no greeter foreground before session"]
+            missing = [f"no {key} before session foreground" for key in keys if key not in seen]
+            if missing:
+                return missing
+            return [] if session_frame_ids(payloads) else ["no frame_rendered after session foreground"]
+    return [f"no {key}" for key in keys if key not in seen] or ["no session foreground after login"]
+
+
 def attended_login(timeline: Timeline) -> list[str]:
     halmasuit = [event for event in timeline["events"] if event["kind"] == "halmasuit"]
     payloads = [event["payload"] for event in halmasuit]
     opened = [event for event in halmasuit if payload_matches(event["payload"], "session_opened")]
     started = [event for event in halmasuit if payload_matches(event["payload"], "started")]
-    failures: list[str] = []
-
-    if not opened:
-        failures.append("no session_opened")
-    if not any(payload_matches(payload, "session_client_first_frame") for payload in payloads):
-        failures.append("no session_client_first_frame")
+    failures = login_transition_failures(payloads)
     if len(started) != 1:
         failures.append(f"{len(started)} halmasuit started events; expected exactly one")
     opened_mono = next((event["mono_us"] for event in opened if event["mono_us"] is not None), None)
@@ -974,6 +1031,124 @@ def attended_login(timeline: Timeline) -> list[str]:
     except AssertionError as exc:
         failures.append(str(exc))
     return failures
+
+
+def handoff_traces(entries: list[JournalEntry], firmware: str | None) -> list[str]:
+    """Display and login1 diagnostics live outside the timeline's Event stream."""
+    outputs: dict[str, str] = {}
+    takeover = []
+    cues = []
+    candidates = (
+        (e.mono_us, e.message) for e in entries
+        if e.unit == HALMASUIT_UNIT and e.mono_us is not None and e.message
+        and any(s in e.message for s in (
+            OUTPUT_BOUND, "DRM takeover:", "firmware dissolve", "login1-watcher", "shutdown"
+        ))
+    )
+    for mono, message in sorted(candidates, key=lambda item: item[0]):
+        if "firmware dissolve" in message:
+            fields = tracing_fields(message, "halmasuit::wallpaper::dissolve") or tracing_fields(
+                message, "halmasuit::drm"
+            )
+            detail = fields.get("message")
+            if isinstance(detail, str) and detail in DISSOLVE_TRACES:
+                cues.append(f"dissolve_{DISSOLVE_TRACES[detail]}_us={mono}")
+                continue
+        fields = tracing_fields(message, "halmasuit")
+        detail = fields.get("message")
+        if isinstance(detail, str) and detail in SHUTDOWN_TRACES:
+            cues.append(f"{SHUTDOWN_TRACES[detail]}_us={mono}")
+            continue
+        name = fields.get("connector")
+        if not isinstance(name, str) or not name:
+            continue
+        if detail == ROUTE_PROBE:
+            w, h, hz = (fields.get(k) for k in ("prior_w", "prior_h", "prior_hz"))
+            if not all(type(v) is int and v >= 0 for v in (w, h, hz)):
+                continue
+            prior = f"{w}x{h}" if w and h else "unset"
+            if hz:
+                prior += f" @ {hz} Hz"
+            takeover.append(
+                f"KMS {name} prior={prior} route_test_us={mono} "
+                f"route_ok={fields.get('route_ok')} page_flip_planned={fields.get('page_flip')}"
+            )
+            continue
+        if detail == INHERITED_FLIP:
+            takeover.append(f"KMS {name} inherited_flip_completed_us={mono}")
+            continue
+        if detail != OUTPUT_BOUND or name in outputs:
+            continue
+        if not all(type(fields.get(k)) is int and fields[k] > 0 for k in ("mode_w", "mode_h")):
+            continue
+        native = f"{fields['mode_w']}x{fields['mode_h']}"
+        comparison = "unknown" if firmware is None else "same" if firmware == native else "different"
+        hz = fields.get("mode_hz")
+        refresh = f" @ {hz} Hz" if type(hz) is int and hz > 0 else ""
+        outputs[name] = f"native {name} {native}{refresh} bound_us={mono} resolution={comparison}"
+    lines = list(outputs.values()) or ["native unknown"]
+    lines.extend(takeover)
+    if cues:
+        lines.append(" ".join(cues))
+    return lines
+
+
+def handoff_report(timeline: Timeline, entries: list[JournalEntry]) -> list[str]:
+    """A queued frame cannot establish monitor signal continuity or survival through shutdown."""
+    mode = timeline["firmware_mode"]
+    logo = timeline["logo"]
+    size = f"{mode['width']}x{mode['height']}" if mode and mode["width"] and mode["height"] else None
+    placement = "{width}x{height} at ({xoffset}, {yoffset})".format(**logo) if logo else "unknown"
+    lines = ["Handoff (kernel monotonic microseconds)", f"firmware {size or 'unknown'}  BGRT {placement}"]
+    lines.extend(handoff_traces(entries, size))
+
+    timed = timed_halmasuit(timeline)
+    _, master = drm_master_check(timed)
+    greeter, session = foreground_window(timed)
+    frames = [e for e in timed if e["detail"] == "frame_rendered"]
+    first = frames[0]["mono_us"] if frames else None
+    last = frames[-1]["mono_us"] if frames else None
+    gaps = pairwise(e["mono_us"] for e in frames)
+    gap_start, gap_end = max(gaps, key=lambda pair: pair[1] - pair[0], default=(None, None))
+    shutdown = next((e for e in timed if e["detail"] == "shutdown"), None)
+
+    def when(name: str, **fields: Any) -> int | None:
+        return next((e["mono_us"] for e in timed if payload_matches(e["payload"], name, **fields)), None)
+
+    def us(value: int | None) -> str:
+        return str(value) if value is not None else "unknown"
+
+    def elapsed(start: int | None, end: int | None) -> str:
+        return us(end - start if start is not None and end is not None and end >= start else None)
+
+    # Only pair the swap with the opening from that greeter episode.
+    opened = None
+    for event in timed:
+        if event["mono_us"] == session and payload_matches(event["payload"], "foreground_changed", to="session"):
+            break
+        if event["detail"] in ("session_ended", "foreground_changed"):
+            opened = None
+        elif event["detail"] == "session_opened":
+            opened = event["mono_us"]
+    scanout = when("phase_entered", phase="scanout_active")
+    if frames and frames[0]["t_us"] is not None:
+        lines.append(f"first_frame_cpu_reset_us={frames[0]['t_us']} anchor={timeline['clock']['kernel_zero_source']}")
+    lines.extend([
+        f"started_us={us(when('started'))} drm_master_us={us(master)} first_frame_us={us(first)} "
+        f"master_to_frame_us={elapsed(master, first)} scanout_active_us={us(scanout)}",
+        f"rootfs_ready_us={us(when('phase_entered', phase='rootfs_ready'))} greeter_us={us(greeter)} "
+        f"overlay_us={us(when('client_first_frame', role='overlay'))}",
+        f"session_opened_us={us(opened)} session_foreground_us={us(session)} "
+        f"open_to_foreground_us={elapsed(opened, session)}",
+        f"audited_frames={len(frames)} last_frame_us={us(last)} "
+        f"largest_journal_gap_us={elapsed(gap_start, gap_end)} from_us={us(gap_start)} to_us={us(gap_end)}",
+        f"shutdown_us={us(shutdown['mono_us'])} reason={shutdown['payload'].get('reason', 'unknown')}"
+        if shutdown else "shutdown_us=unknown",
+    ])
+    for head, data in timeline["heads"].items():
+        times = [s["mono_us"] for s in data["samples"]]
+        lines.append(f"CRC {head} first_us={us(min(times, default=None))} last_us={us(max(times, default=None))}")
+    return lines
 
 
 PROFILES: dict[str, Profile] = {
@@ -995,6 +1170,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         metavar="PROFILE",
         help=f"profile to check (default: baseline-greetd; known: {', '.join(sorted(PROFILES))})",
     )
+    parser.add_argument("--no-write", action="store_true", help="check the journal without replacing timeline.json")
+    parser.add_argument("--handoff", action="store_true", help="print firmware, output and transition measurements")
     args = parser.parse_args(argv)
     profile = PROFILES.get(args.expect)
     if profile is None:
@@ -1004,11 +1181,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"timeline: no such run directory: {args.run}", file=sys.stderr)
         return 2
     try:
-        timeline = build_timeline(args.run)
+        entries = read_journal(args.run / JOURNAL_NAME) if args.handoff else None
+        timeline = build_timeline(args.run, entries=entries)
     except (KeyError, OSError, ValueError) as exc:
         print(f"timeline: {args.run}: malformed run: {exc!r}", file=sys.stderr)
         return 2
-    (args.run / TIMELINE_NAME).write_text(json.dumps(timeline, indent=2) + "\n")
+    if not args.no_write:
+        (args.run / TIMELINE_NAME).write_text(json.dumps(timeline, indent=2) + "\n")
+    if entries is not None:
+        print(*handoff_report(timeline, entries), sep="\n")
     failures = profile(timeline)
     for failure in failures:
         print(f"FAIL {args.expect}: {failure}")

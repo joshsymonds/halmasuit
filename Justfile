@@ -71,13 +71,65 @@ lab-ec2-run *args:
 
 # Builds timeline.json on the power-on clock for one lab run directory and
 # checks it against a profile (default baseline-greetd; pass --expect PROFILE).
+[positional-arguments]
 lab-timeline-check run *args:
-    python3 -B tests/hw/timeline.py {{run}} {{args}}
+    python3 -B tests/hw/timeline.py "$@"
+
+# Render PNGs at [WIDTHxHEIGHT fit|stretch|center] [MS ...]. Defaults to firmware size.
+[positional-arguments]
+preview run shader out *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export LD_LIBRARY_PATH="$(pkg-config --variable=libdir egl)${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    export LIBGL_ALWAYS_SOFTWARE=1
+    exec cargo run --quiet -p halmasuit --bin halmasuit --features preview -- --preview "$@"
+
+# Three seconds at 60 fps. Optional WIDTHxHEIGHT fit|stretch|center as for preview.
+[positional-arguments]
+preview-video run shader movie *geometry:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if (( $# != 3 )) && [[ $# != 5 || $4 != *x* ]]; then
+        echo "usage: just preview-video RUN SHADER MOVIE [WIDTHxHEIGHT fit|stretch|center]" >&2
+        exit 2
+    fi
+    frames=$(mktemp -d)
+    trap 'rm -rf "$frames"' EXIT
+    times=()
+    for ((i=0; i<180; i++)); do times+=("$(((i*1000+30)/60))"); done
+    just preview "$1" "$2" "$frames" "${@:4}" "${times[@]}"
+    ffmpeg -v error -n -framerate 60 -pattern_type glob -i "$frames/*.png" \
+        -c:v libx264 -crf 14 -g 15 -pix_fmt yuv420p -movflags +faststart "$3"
+
+# One VM boot with the desktop shader, saved firmware screen and live shell.
+[positional-arguments]
+capture-hexrain run out scene='':
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export HALMASUIT_CAPTURE_RUN="$(realpath "$1")"
+    export HALMASUIT_SCENE="$(realpath "${3:-$HOME/nix-config/modules/desktop/chrome-hexrain}")"
+    driver=$(nix build --no-link --print-out-paths --impure --expr \
+        '(builtins.getFlake (toString ./.)).lib.recordHexrain (builtins.toPath (builtins.getEnv "HALMASUIT_SCENE"))')
+    mkdir -m 700 "$2"
+    export HALMASUIT_CAPTURE_DIR="$(realpath "$2")"
+    vm=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/hexrain.XXXXXXXX")
+    trap 'rm -r -- "$vm"' EXIT
+    # The test driver appends -nographic when DISPLAY is unset, which
+    # overrides egl-headless. QEMU renders to the specified node only.
+    (cd "$vm" && DISPLAY= XDG_RUNTIME_DIR="$vm" "$driver/bin/nixos-test-driver") 2>&1 | tee "$2/driver.log"
+    python3 -B tests/hw/recording.py "$2"
 
 # Selftests for the lab tooling: every tests/hw/test_*.py, run against
 # simulated gnomons, fixtures, and temp trees (no ssh or nix). Part of `check`.
-lab-selftest:
-    python3 -B -m unittest discover -s tests/hw -t tests/hw -p 'test_*.py'
+[positional-arguments]
+lab-selftest *tests:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if (( $# )); then
+        cd tests/hw
+        exec python3 -B -m unittest "$@"
+    fi
+    exec python3 -B -m unittest discover -s tests/hw -t tests/hw -p 'test_*.py'
 
 # Lint everything (format + clippy + dep policy + spelling + dead deps).
 lint:
@@ -96,20 +148,27 @@ fmt:
 test:
     cargo nextest run --workspace --all-features --no-fail-fast --no-tests=pass
 
-# NixOS VM tests (headless, CI-style). Every gate is a hard gate,
-# including login-flash (halmasuit holds PID and frame continuity
-# across greeter→session).
+# Run selected headless gates from the same list and with the same
+# scheduling as CI. Example: just test-vm-only login-flash halmasuit-session-handover
+[positional-arguments]
+test-vm-only +names:
+    @just test-vm '' "$@"
+
+# Full headless sweep by default. login-flash checks PID continuity.
+# halmasuit-session-handover checks nested niri, DMS and the frame stream.
 #
-# All gates build in ONE `nix build`, so Nix boots independent VMs in
+# The main batch shares one `nix build`, so Nix boots independent VMs in
 # parallel. `jobs` caps the concurrency; it defaults to a quarter of
 # the host's CPUs because each VM takes 1–4 cores and up to 4 GiB.
 # `--keep-going` reports every failing gate in one pass; a gate's full
 # log is `nix log .#checks.x86_64-linux.<gate>`. Passing gates are
 # cached in the store, so a re-run only boots what changed.
-test-vm jobs="":
+[positional-arguments]
+test-vm jobs="" *only:
     #!/usr/bin/env bash
     set -euo pipefail
-    jobs="{{jobs}}"
+    jobs="$1"
+    shift
     [ -n "$jobs" ] || jobs=$(( ($(nproc) + 3) / 4 ))
     gates=(
         halmasuit-vm
@@ -197,10 +256,28 @@ test-vm jobs="":
         visual-wallpaper-render-rate
         visual-dankgreeter
     )
+    if (( $# )); then
+        declare -A batch=()
+        for name in "${gates[@]}"; do batch[$name]=parallel; done
+        for name in "${solo[@]}"; do batch[$name]=solo; done
+        gates=()
+        solo=()
+        for name in "$@"; do
+            case "${batch[$name]-}" in
+                parallel) gates+=("$name") ;;
+                solo) solo+=("$name") ;;
+                seen) continue ;;
+                *) echo "Unknown VM gate: $name" >&2; exit 2 ;;
+            esac
+            batch[$name]=seen
+        done
+    fi
     rc=0
-    echo "── test-vm: ${#gates[@]} gates, up to $jobs VMs at once ──"
-    nix build --keep-going --max-jobs "$jobs" --no-link -L \
-        "${gates[@]/#/.#checks.x86_64-linux.}" || rc=$?
+    if (( ${#gates[@]} )); then
+        echo "── test-vm: ${#gates[@]} gates, up to $jobs VMs at once ──"
+        nix build --keep-going --max-jobs "$jobs" --no-link -L \
+            "${gates[@]/#/.#checks.x86_64-linux.}" || rc=$?
+    fi
     for gate in "${solo[@]}"; do
         echo "── test-vm: $gate (alone) ──"
         nix build --no-link -L ".#checks.x86_64-linux.$gate" || rc=$?

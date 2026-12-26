@@ -19,8 +19,8 @@
 // Pattern lifted from niri's `src/backend/tty.rs` + smithay's anvil
 // example at the pinned `ff5fa7df` rev, simplified to:
 //
-//   * Single GPU, single output, single CRTC (no MultiRenderer, no
-//     udev hot-plug, no multi-monitor)
+//   * One scan-out device, one CRTC per output, optional separate
+//     render node. Output routing is resolved at startup.
 //   * Render loop driven by `DrmEvent::VBlank` from the
 //     `DrmDeviceNotifier` calloop source
 //   * The wallpaper plane is the bottom-most render element; the
@@ -34,7 +34,9 @@ use thiserror::Error;
 
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::allocator::gbm::{GbmAllocator, GbmBufferFlags, GbmDevice};
-use smithay::backend::drm::compositor::{DrmCompositor, FrameFlags};
+use smithay::backend::drm::compositor::{
+    DrmCompositor, FrameError, FrameFlags, PrimaryPlaneElement,
+};
 use smithay::backend::drm::exporter::gbm::GbmFramebufferExporter;
 use smithay::backend::drm::{
     CreateDrmNodeError, DrmDevice, DrmDeviceFd, DrmEvent, DrmNode, DrmSurface, NodeType,
@@ -54,12 +56,14 @@ use smithay::reexports::drm::control::Device as ControlDevice;
 use smithay::reexports::drm::control::{connector, crtc};
 use smithay::utils::DeviceFd;
 
+use crate::wallpaper::dissolve::Dissolve;
 use crate::wallpaper::{
     ImageBackend, ShaderBackend, VideoBackend, WallpaperBackend, WallpaperConfig, WallpaperEngine,
     wallpaper_slot,
 };
 
 mod scanout_copy;
+mod takeover;
 
 /// The transient GL clear color, as the RGB bytes of an `#0a0014`
 /// pixel: `red=0x0A, green=0x00, blue=0x14`. Under epic amendment
@@ -547,6 +551,7 @@ render_elements! {
     Surface         = WaylandSurfaceRenderElement<GlesRenderer>,
     Wallpaper       = TextureRenderElement<GlesTexture>,
     WallpaperShader = smithay::backend::renderer::gles::element::PixelShaderElement,
+    Firmware        = smithay::backend::renderer::gles::element::TextureShaderElement,
     Memory          = MemoryRenderBufferRenderElement<GlesRenderer>,
 }
 
@@ -604,6 +609,8 @@ struct OutputSurface {
     crtc: crtc::Handle,
     /// How this output's frames reach the CRTC.
     scanout: Scanout,
+    /// True until the first flip on an unchanged atomic display completes.
+    inherited_flip: bool,
     /// frame_audit only: the seq the render-node split's deferred frame
     /// carries when its flip completes.
     #[cfg(feature = "frame_audit")]
@@ -672,6 +679,9 @@ pub struct DrmBackend {
     /// non-visual integration tests; production/visual deployments
     /// always configure one.
     wallpaper: WallpaperEngine,
+    /// Boot artwork belongs only to the primary output. The secondary
+    /// outputs show their wallpapers directly.
+    dissolve: Option<Dissolve>,
     /// R8b-render cursor state. `theming` is the loaded xcursor theme
     /// (or procedural fallback); `status` is the latest client-
     /// requested CursorImageStatus; `pointer_loc` is the current
@@ -704,11 +714,10 @@ pub struct DrmBackend {
     /// shutdown gap) — so it never double-renders against a healthy
     /// per-vblank render loop. `None` until the first vblank.
     last_vblank: Option<std::time::Instant>,
-    /// Epic #71 R3.2: whether to composite the diagnostic overlay
-    /// element this frame. Toggled by `set_overlay_visible` from
-    /// `HalmasuitState::handle_chord_action` in response to
-    /// `Ctrl+Alt+Shift+Esc` / `Esc`-when-open.
-    overlay_visible: bool,
+    /// Set on entry to wallpaper-only shutdown. Count actual DRM flip
+    /// completions separately from frames queued by the render loop.
+    shutdown_flips: Option<u64>,
+    overlay: Option<crate::Overlay>,
     /// Epic #71 R-honest.6: the diagnostic text the overlay renders
     /// (phase / broker / windows / journal tail), composed on the
     /// calloop thread from the shared observability store + the
@@ -1023,6 +1032,26 @@ fn resolve_dmabuf_main_device(device_fd: &DrmDeviceFd) -> Option<libc::dev_t> {
     main_device
 }
 
+/// Smithay owns the display and its context for both GBM and surfaceless rendering.
+pub fn create_renderer(
+    native: impl smithay::backend::egl::native::EGLNativeDisplay + 'static,
+) -> io::Result<GlesRenderer> {
+    #[expect(
+        unsafe_code,
+        reason = "only Smithay creates or terminates EGL displays in this process"
+    )]
+    let egl_display = unsafe { EGLDisplay::new(native) }
+        .map_err(|e| io::Error::other(format!("EGLDisplay::new: {e}")))?;
+    let egl_context = EGLContext::new(&egl_display)
+        .map_err(|e| io::Error::other(format!("EGLContext::new: {e}")))?;
+    #[expect(
+        unsafe_code,
+        reason = "GlesRenderer::new is unsafe by smithay API contract; the EGLContext is owned and not made current on another thread"
+    )]
+    unsafe { GlesRenderer::new(egl_context) }
+        .map_err(|e| io::Error::other(format!("GlesRenderer::new: {e}")))
+}
+
 // reason: a single linear DRM→GBM→EGL→GLES→DrmCompositor→calloop
 // init sequence used by `setup_drm_direct`. The ordering is
 // load-bearing (master before GBM, EGL before GLES, surface before
@@ -1053,7 +1082,9 @@ where
         select_dmabuf_main_device(render_node_dev, || resolve_dmabuf_main_device(&device_fd));
     // DrmDevice + its event notifier. `drm` must be `mut` so we can
     // call `create_surface` on it below.
-    let (mut drm, notifier) = DrmDevice::new(device_fd.clone(), true)
+    // Snapshot before changing anything. Passing true here blanks every
+    // connector, including a live console already driving our chosen mode.
+    let (mut drm, notifier) = DrmDevice::new(device_fd.clone(), false)
         .map_err(|e| io::Error::other(format!("DrmDevice::new: {e}")))?;
 
     // SET_MASTER. drm-rs's `ControlDevice::acquire_master_lock` issues
@@ -1121,6 +1152,8 @@ where
         return Err(io::Error::other("no connected DRM connector"));
     }
 
+    let inherited = takeover::inherit(&mut drm, &res, &connected)?;
+
     // With a render node, GBM and GLES run on the render node and every
     // output is presented through the CPU-copy path. Without one, GBM
     // sits on the scan-out fd and each output scans out GLES-rendered
@@ -1134,25 +1167,7 @@ where
     let gbm = GbmDevice::new(render_fd.unwrap_or(device_fd))
         .map_err(|e| io::Error::other(format!("GbmDevice::new: {e}")))?;
 
-    // EGL display + context + GLES renderer, SHARED across all outputs.
-    // The two `unsafe`s are smithay's API contracts: EGLDisplay::new
-    // takes a native display pointer and trusts the caller it's a valid
-    // GBM device, and GlesRenderer::new requires the context not be
-    // active on another thread (it isn't — this is the main thread).
-    #[expect(
-        unsafe_code,
-        reason = "EGLDisplay::new is unsafe by smithay API contract; gbm is freshly constructed above and not handed to any other thread"
-    )]
-    let egl_display = unsafe { EGLDisplay::new(gbm.clone()) }
-        .map_err(|e| io::Error::other(format!("EGLDisplay::new: {e}")))?;
-    let egl_context = EGLContext::new(&egl_display)
-        .map_err(|e| io::Error::other(format!("EGLContext::new: {e}")))?;
-    #[expect(
-        unsafe_code,
-        reason = "GlesRenderer::new is unsafe by smithay API contract; the EGLContext is owned and not made current on another thread"
-    )]
-    let mut renderer = unsafe { GlesRenderer::new(egl_context) }
-        .map_err(|e| io::Error::other(format!("GlesRenderer::new: {e}")))?;
+    let mut renderer = create_renderer(gbm.clone())?;
 
     let render_formats = renderer
         .egl_context()
@@ -1172,7 +1187,7 @@ where
 
     for info in &connected {
         let name = connector_short_name(info);
-        let Some(mode) = info.modes().first().copied() else {
+        let Some(desired) = info.modes().first().copied() else {
             tracing::warn!(
                 target: "halmasuit",
                 connector = %name,
@@ -1181,16 +1196,15 @@ where
             continue;
         };
 
-        // Allocate a free CRTC reachable from one of this connector's
-        // encoders (the `possible_crtcs` mask), not already claimed by
-        // an earlier output. On NVIDIA each connector has exactly one
-        // candidate head, so this is effectively a 1:1 assignment.
-        let crtc_handle = info
-            .encoders()
-            .iter()
-            .filter_map(|&eh| drm.get_encoder(eh).ok())
-            .flat_map(|enc| res.filter_crtcs(enc.possible_crtcs()))
-            .find(|c| !used_crtcs.contains(c));
+        let current = inherited.get(&info.handle());
+        let mode = takeover::select_mode(current.and_then(crtc::Info::mode), desired);
+        let crtc_handle = current.map(crtc::Info::handle).or_else(|| {
+            info.encoders()
+                .iter()
+                .filter_map(|&eh| drm.get_encoder(eh).ok())
+                .flat_map(|enc| res.filter_crtcs(enc.possible_crtcs()))
+                .find(|c| !used_crtcs.contains(c) && !inherited.values().any(|h| h.handle() == *c))
+        });
         let Some(crtc_handle) = crtc_handle else {
             tracing::warn!(
                 target: "halmasuit",
@@ -1215,12 +1229,13 @@ where
             }
         };
         used_crtcs.push(crtc_handle);
+        let inherited_flip = takeover::probe(&surface, info);
 
         let (w, h) = mode.size();
         let output_mode = OutputMode {
             size: (i32::from(w), i32::from(h)).into(),
             // smithay's `Mode::refresh` is in mHz; DRM `vrefresh` is Hz.
-            refresh: i32::try_from(mode.vrefresh()).unwrap_or(60_000) * 1000,
+            refresh: i32::try_from(desired.vrefresh()).unwrap_or(60) * 1000,
         };
         let physical = PhysicalProperties {
             // (0, 0) signals "unknown" per the wl_output spec.
@@ -1290,7 +1305,7 @@ where
             x = x_offset,
             mode_w = w,
             mode_h = h,
-            mode_hz = mode.vrefresh(),
+            mode_hz = desired.vrefresh(),
             copy_scanout,
             "DRM output: connector bound to dedicated CRTC"
         );
@@ -1300,6 +1315,7 @@ where
             output,
             crtc: crtc_handle,
             scanout,
+            inherited_flip,
             #[cfg(feature = "frame_audit")]
             seqs: scanout_copy::SeqBook::default(),
         });
@@ -1349,6 +1365,18 @@ where
         None => WallpaperEngine::empty(),
     };
 
+    let dissolve = outputs
+        .first()
+        .filter(|_| wallpaper.has_backend())
+        .and_then(Output::current_mode)
+        .and_then(|mode| {
+            Some((
+                u32::try_from(mode.size.w).ok()?,
+                u32::try_from(mode.size.h).ok()?,
+            ))
+        })
+        .and_then(|size| Dissolve::from_env(&mut renderer, size));
+
     // Register the DRM event notifier with calloop. The notifier
     // emits `DrmEvent::VBlank(crtc)` on every page-flip ack and
     // `DrmEvent::Error(e)` on async DRM errors. The caller-provided
@@ -1363,6 +1391,7 @@ where
             renderer,
             dmabuf_main_device,
             wallpaper,
+            dissolve,
             cursor: CursorRenderState {
                 theming: crate::cursor::CursorTheming::load(),
                 status: smithay::input::pointer::CursorImageStatus::default_named(),
@@ -1378,8 +1407,9 @@ where
             frame_counter: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             // Epic #53: no vblank observed yet.
             last_vblank: None,
+            shutdown_flips: None,
             // Epic #71 R3.2: overlay starts hidden; chord toggles it.
-            overlay_visible: false,
+            overlay: None,
             overlay_text: String::new(),
             overlay_buffer: None,
             // Set by `main` via `set_in_initramfs` before the render
@@ -1456,12 +1486,10 @@ impl DrmBackend {
         Ok(())
     }
 
-    /// Epic #71 R3.2: toggle the diagnostic-overlay composition
-    /// element. Called from `HalmasuitState::handle_chord_action`
-    /// on `Ctrl+Alt+Shift+Esc` / `Esc`-when-open. Cheap state-only
-    /// flip; the visible effect lands on the next render tick.
-    pub const fn set_overlay_visible(&mut self, visible: bool) {
-        self.overlay_visible = visible;
+    pub fn set_overlay(&mut self, overlay: Option<crate::Overlay>) {
+        self.overlay = overlay;
+        self.overlay_buffer = None;
+        self.overlay_text.clear();
     }
 
     /// Epic #71 R-honest.6: set the diagnostic text the overlay
@@ -1654,6 +1682,19 @@ impl DrmBackend {
         use smithay::utils::Scale;
         use smithay::wayland::shell::wlr_layer::Layer as WlrLayer;
 
+        // Avoid client surfaces, diagnostics and cursor buffers as
+        // their owners disappear, including on timer-driven repaints.
+        if self.shutdown_flips.is_some() {
+            let mut elements = Vec::new();
+            if self.overlay == Some(crate::Overlay::Kernel)
+                && let Some(panel) = self.build_overlay_element(output)
+            {
+                elements.push(SceneElement::Memory(panel));
+            }
+            self.append_wallpaper(output, &mut elements)?;
+            return Ok(elements);
+        }
+
         let scale = Scale::from(1.0);
         let map = layer_map_for_output(output);
         // R8b-render: cursor goes at INDEX 0 (topmost — drawn LAST in
@@ -1742,21 +1783,13 @@ impl DrmBackend {
         }
         drop(map);
 
-        if let Some(slot) = wallpaper_slot(elements.len(), self.wallpaper.has_backend()) {
-            debug_assert_eq!(slot, elements.len(), "wallpaper is the bottom-most element");
-            let osize = output.current_mode().map(|m| m.size).unwrap_or_default();
-            let dst =
-                smithay::utils::Size::<i32, smithay::utils::Logical>::from((osize.w, osize.h));
-            if let Some(element) = self.wallpaper.render_element(&mut self.renderer, dst)? {
-                elements.push(element);
-            }
-        }
+        self.append_wallpaper(output, &mut elements)?;
         // Epic #71 R3.2/R-honest.6: diagnostic overlay composites
         // above every surface (so it covers the focused app cleanly)
         // but BELOW the cursor (so the user can still see their
         // pointer). Insert at index 0 of `elements` now — after the
         // cursor logic below it'll move to index 1 (one below cursor).
-        if self.overlay_visible
+        if self.overlay.is_some()
             && let Some(overlay) = self.build_overlay_element(output)
         {
             elements.insert(0, SceneElement::Memory(overlay));
@@ -1770,6 +1803,44 @@ impl DrmBackend {
             return Ok(combined);
         }
         Ok(elements)
+    }
+
+    fn append_wallpaper(
+        &mut self,
+        output: &Output,
+        elements: &mut Vec<SceneElement>,
+    ) -> io::Result<()> {
+        if let Some(slot) = wallpaper_slot(elements.len(), self.wallpaper.has_backend()) {
+            debug_assert_eq!(slot, elements.len(), "wallpaper is the bottom-most element");
+            let osize = output.current_mode().map(|m| m.size).unwrap_or_default();
+            let dst =
+                smithay::utils::Size::<i32, smithay::utils::Logical>::from((osize.w, osize.h));
+            if let Some(element) = self.wallpaper.render_element(&mut self.renderer, dst)? {
+                // Keep clients (including the LUKS prompt) above the dissolve.
+                // The wallpaper itself remains the final, full-screen layer.
+                if output == &self.outputs[0].output
+                    && let Some(dissolve) = &self.dissolve
+                {
+                    if let Some(frame) = dissolve.live_frame() {
+                        elements.push(frame);
+                    } else {
+                        self.dissolve = None;
+                        tracing::info!(connector = %output.name(), "firmware dissolve finished");
+                    }
+                }
+                elements.push(element);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn begin_shutdown(&mut self) {
+        self.dissolve = None;
+        self.shutdown_flips = Some(0);
+    }
+
+    pub fn shutdown_flips(&self) -> u64 {
+        self.shutdown_flips.unwrap_or(0)
     }
 
     /// Epic #71 R-honest.6: build the diagnostic-overlay render
@@ -1787,19 +1858,29 @@ impl DrmBackend {
     ) -> Option<MemoryRenderBufferRenderElement<GlesRenderer>> {
         use smithay::backend::renderer::element::Kind;
 
+        let size = output.current_mode()?.size;
+        let kernel = self.overlay == Some(crate::Overlay::Kernel);
+        let (w, h) = if kernel { (992, 436) } else { (size.w, size.h) };
+        let scale = if kernel && size.w >= 2400 { 2 } else { 1 };
+        let width = (w * scale).min(size.w);
+        let height = (h * scale).min(size.h);
+        let origin = (
+            f64::from(size.w - width) / 2.0,
+            f64::from(size.h - height) / 2.0,
+        );
         if self.overlay_buffer.is_none() {
-            self.overlay_buffer = Some(self.rasterize_overlay(output));
+            self.overlay_buffer = Some(self.rasterize_overlay(w, h));
         }
         // Disjoint field borrows: `buffer` borrows `self.overlay_buffer`,
         // `from_buffer` borrows `self.renderer` — different fields, OK.
         let buffer = self.overlay_buffer.as_ref()?;
         match MemoryRenderBufferRenderElement::from_buffer(
             &mut self.renderer,
-            smithay::utils::Point::from((0.0_f64, 0.0_f64)),
+            smithay::utils::Point::from(origin),
             buffer,
             None,
             None,
-            None,
+            Some((width, height).into()),
             Kind::Unspecified,
         ) {
             Ok(el) => Some(el),
@@ -1815,24 +1896,23 @@ impl DrmBackend {
     /// stays faintly visible — the Force-Quit look) with `overlay_text`
     /// blitted in light console-font glyphs at the top-left. Pure
     /// CPU work; called only when the cached buffer is invalidated.
-    fn rasterize_overlay(&self, output: &smithay::output::Output) -> MemoryRenderBuffer {
+    fn rasterize_overlay(&self, w: i32, h: i32) -> MemoryRenderBuffer {
         /// Backdrop: black at ~60% alpha. Premultiplied-safe (black is
         /// 0 in every channel regardless of alpha convention).
         const OVERLAY_BG: [u8; 4] = [0, 0, 0, 153];
         /// Text: opaque light grey (alpha 255 → premult == straight).
         const OVERLAY_FG: [u8; 4] = [220, 220, 220, 255];
 
-        let osize = output.current_mode().map(|m| m.size).unwrap_or_default();
-        let w = osize.w.max(1);
-        let h = osize.h.max(1);
         let wu = usize::try_from(w).expect("w >= 1");
         let hu = usize::try_from(h).expect("h >= 1");
 
         let mut px = vec![0_u8; wu * hu * 4];
-        for chunk in px.as_chunks_mut::<4>().0 {
-            chunk.copy_from_slice(&OVERLAY_BG);
+        if self.overlay == Some(crate::Overlay::Kernel) {
+            crate::kernel_log::draw_panel(&mut px, wu, hu, &self.overlay_text);
+        } else {
+            px.as_chunks_mut::<4>().0.fill(OVERLAY_BG);
+            crate::console_font::blit_str(&mut px, wu, hu, 8, 8, &self.overlay_text, OVERLAY_FG);
         }
-        crate::console_font::blit_str(&mut px, wu, hu, 8, 8, &self.overlay_text, OVERLAY_FG);
 
         // Same Fourcc/byte-order convention as the cursor path:
         // [R,G,B,A] bytes with Fourcc::Argb8888.
@@ -1900,12 +1980,12 @@ impl DrmBackend {
         for i in 0..self.outputs.len() {
             let output = self.outputs[i].output.clone();
             let elements = self.scene_elements(&output, foreground)?;
-            // Split borrow: `self.outputs[i].scanout` and
-            // `self.renderer` are disjoint fields.
-            let queued = {
-                let scanout = &mut self.outputs[i].scanout;
-                render_one_output(scanout, &mut self.renderer, &elements, clear_color)?
-            };
+            let queued = render_one_output(
+                &mut self.outputs[i],
+                &mut self.renderer,
+                &elements,
+                clear_color,
+            )?;
             any |= queued;
             #[cfg(feature = "frame_audit")]
             if queued {
@@ -1966,12 +2046,12 @@ impl DrmBackend {
         };
         let output = self.outputs[i].output.clone();
         let elements = self.scene_elements(&output, foreground)?;
-        let queued = {
-            // Split borrow: `self.outputs[i].scanout` and
-            // `self.renderer` are disjoint fields (mirrors render_all).
-            let scanout = &mut self.outputs[i].scanout;
-            render_one_output(scanout, &mut self.renderer, &elements, clear_color)?
-        };
+        let queued = render_one_output(
+            &mut self.outputs[i],
+            &mut self.renderer,
+            &elements,
+            clear_color,
+        )?;
         if queued {
             #[cfg(feature = "frame_audit")]
             self.record_queued(i, &output, &elements, clear_color);
@@ -1990,13 +2070,11 @@ impl DrmBackend {
         Ok(queued)
     }
 
-    /// Epic #53: does the active wallpaper backend want continuous
-    /// (per-frame) renders? The VBlank handler gates the per-vblank
-    /// re-render on this, so static (image / no) wallpapers never drive
-    /// a render loop. A pure query — does NOT run the wallpaper tick.
+    /// A static wallpaper needs flips only during the primary display's dissolve.
     #[must_use]
-    pub fn wallpaper_wants_continuous(&self) -> bool {
+    pub fn wallpaper_wants_continuous(&self, output: &Output) -> bool {
         self.wallpaper.wants_continuous_render()
+            || (self.dissolve.is_some() && output == &self.outputs[0].output)
     }
 
     /// Epic #53: record that a vblank was just observed. Called from the
@@ -2296,13 +2374,28 @@ impl DrmBackend {
         let Some(i) = self.outputs.iter().position(|o| o.crtc == crtc) else {
             return Ok(None);
         };
-        match &mut self.outputs[i].scanout {
-            Scanout::Compositor(compositor) => {
-                compositor
-                    .frame_submitted()
-                    .map_err(|e| io::Error::other(format!("frame_submitted: {e}")))?;
-            }
+        let surface = &mut self.outputs[i];
+        let completed = match &mut surface.scanout {
+            Scanout::Compositor(compositor) => compositor
+                .frame_submitted()
+                .map_err(|e| io::Error::other(format!("frame_submitted: {e}")))?
+                .is_some(),
             Scanout::CpuCopy(copy) => copy.frame_submitted(&mut self.renderer)?,
+        };
+        if !completed {
+            return Ok(None);
+        }
+        if i == 0
+            && let Some(dissolve) = &mut self.dissolve
+        {
+            dissolve.presented();
+        }
+        if std::mem::take(&mut surface.inherited_flip) {
+            tracing::info!(target: "halmasuit", connector = %surface.output.name(), ?crtc,
+                "DRM takeover: inherited page flip completed");
+        }
+        if let Some(flips) = &mut self.shutdown_flips {
+            *flips = flips.saturating_add(1);
         }
         #[cfg(feature = "frame_audit")]
         self.record_split_completed(i);
@@ -2334,18 +2427,19 @@ fn submit_presented(
 
 /// Composite `elements` over `clear_color` and queue the resulting frame
 /// for scanout on one output. Free function (not a method) so the caller
-/// can pass disjoint `&mut` borrows of `self.outputs[i].scanout` and
+/// can pass disjoint `&mut` borrows of `self.outputs[i]` and
 /// `self.renderer`. Returns `Ok(true)` if a frame was rendered with
 /// damage, `Ok(false)` if the composition had no damage.
 fn render_one_output(
-    scanout: &mut Scanout,
+    surface: &mut OutputSurface,
     renderer: &mut GlesRenderer,
     elements: &[SceneElement],
     clear_color: [u8; 4],
 ) -> io::Result<bool> {
     let color = xrgb_le_to_color32f(clear_color);
-    match scanout {
-        Scanout::Compositor(compositor) => {
+    let mut synchronous_retry = false;
+    match &mut surface.scanout {
+        Scanout::Compositor(compositor) => loop {
             let render_res = compositor
                 .render_frame::<_, SceneElement>(renderer, elements, color, FrameFlags::DEFAULT)
                 .map_err(|e| io::Error::other(format!("render_frame: {e}")))?;
@@ -2354,13 +2448,39 @@ fn render_one_output(
                 return Ok(false);
             }
 
-            compositor
-                .queue_frame(())
-                .map_err(|e| io::Error::other(format!("queue_frame: {e}")))?;
-
-            Ok(true)
+            if synchronous_retry {
+                // commit_frame permits modesetting without first disconnecting
+                // the display. It consumes the frame synchronously, with no
+                // VBlank event. Queue a full repaint to start the normal loop.
+                if render_res.needs_sync()
+                    && let PrimaryPlaneElement::Swapchain(ref slot) = render_res.primary_element
+                {
+                    slot.sync.wait().map_err(io::Error::other)?;
+                }
+                drop(render_res);
+                compositor.commit_frame().map_err(io::Error::other)?;
+                compositor.reset_state().map_err(io::Error::other)?;
+                synchronous_retry = false;
+                continue;
+            }
+            match compositor.queue_frame(()) {
+                Ok(()) => return Ok(true),
+                Err(FrameError::DrmError(error))
+                    if surface.inherited_flip && takeover::requires_modeset(&error) =>
+                {
+                    // A rejected submission consumes the prepared frame.
+                    tracing::warn!(%error, crtc = ?surface.crtc,
+                        "DRM takeover: first flip rejected, retrying with modeset");
+                    surface.inherited_flip = false;
+                    compositor.reset_buffers();
+                    synchronous_retry = true;
+                }
+                Err(error) => return Err(io::Error::other(format!("queue_frame: {error}"))),
+            }
+        },
+        Scanout::CpuCopy(copy) => {
+            copy.render(renderer, elements, color, &mut surface.inherited_flip)
         }
-        Scanout::CpuCopy(copy) => copy.render(renderer, elements, color),
     }
 }
 

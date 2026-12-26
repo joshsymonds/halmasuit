@@ -341,6 +341,8 @@ pub struct CopyScanout {
     /// buffer at this index is never the one on screen or in flight.
     back: usize,
     scheduler: FlipScheduler,
+    // Unused planes on this head are retired with the first primary buffer.
+    first_planes: Option<Vec<PlaneState<'static>>>,
     /// The flip accepted since the last [`Self::take_presented`]. Only
     /// exists in `halmasuit-debug`, for the frame recorder.
     #[cfg(feature = "frame_audit")]
@@ -379,6 +381,18 @@ impl CopyScanout {
         size: (u16, u16),
     ) -> io::Result<Self> {
         let fd = surface.device_fd().clone();
+        let mut retire = Vec::new();
+        if !surface.is_legacy() {
+            for handle in fd.plane_handles()? {
+                if handle != surface.plane() && fd.get_plane(handle)?.crtc() == Some(surface.crtc())
+                {
+                    retire.push(PlaneState {
+                        handle,
+                        config: None,
+                    });
+                }
+            }
+        }
         let buffers = [
             DumbFramebuffer::new(&fd, size)?,
             DumbFramebuffer::new(&fd, size)?,
@@ -398,6 +412,7 @@ impl CopyScanout {
             buffers,
             back: 0,
             scheduler: FlipScheduler::default(),
+            first_planes: Some(retire),
             #[cfg(feature = "frame_audit")]
             flipped: None,
         })
@@ -421,6 +436,7 @@ impl CopyScanout {
         renderer: &mut GlesRenderer,
         elements: &[E],
         clear_color: Color32F,
+        inherited_flip: &mut bool,
     ) -> io::Result<bool> {
         let age = usize::from(self.rendered);
         let mut target = Bind::bind(renderer, &mut self.texture)
@@ -438,7 +454,7 @@ impl CopyScanout {
             FrameAction::Nothing => Ok(false),
             FrameAction::Defer => Ok(true),
             FrameAction::Present => {
-                self.submit(renderer)?;
+                *inherited_flip &= self.submit(renderer)?;
                 Ok(true)
             }
         }
@@ -450,11 +466,12 @@ impl CopyScanout {
     /// # Errors
     ///
     /// Returns an error if the deferred frame cannot be read back or flipped.
-    pub fn frame_submitted(&mut self, renderer: &mut GlesRenderer) -> io::Result<()> {
-        match self.scheduler.flip_completed() {
-            FlipCompletion::Idle => Ok(()),
-            FlipCompletion::PresentPending => self.submit(renderer),
+    pub fn frame_submitted(&mut self, renderer: &mut GlesRenderer) -> io::Result<bool> {
+        let completed = self.scheduler.in_flight;
+        if self.scheduler.flip_completed() == FlipCompletion::PresentPending {
+            self.submit(renderer)?;
         }
+        Ok(completed)
     }
 
     /// The flip accepted since the last call, with its pixels read back from
@@ -474,7 +491,8 @@ impl CopyScanout {
 
     /// Present the texture on the scan-out device. A failed submission
     /// clears the scheduler so the next damaged frame presents again.
-    fn submit(&mut self, renderer: &mut GlesRenderer) -> io::Result<()> {
+    /// Returns true for a page flip, false for a full commit.
+    fn submit(&mut self, renderer: &mut GlesRenderer) -> io::Result<bool> {
         let result = self.flip_back(renderer);
         if result.is_err() {
             self.scheduler.flip_failed();
@@ -482,7 +500,7 @@ impl CopyScanout {
         result
     }
 
-    fn flip_back(&mut self, renderer: &mut GlesRenderer) -> io::Result<()> {
+    fn flip_back(&mut self, renderer: &mut GlesRenderer) -> io::Result<bool> {
         let index = self.back;
         let buffer = &mut self.buffers[index];
         readback(renderer, &mut self.texture, buffer)?;
@@ -502,11 +520,28 @@ impl CopyScanout {
                 fence: None,
             }),
         };
-        let flip = if self.surface.commit_pending() {
-            self.surface.commit([plane], true)
-        } else {
+        let mut page_flip = !self.surface.commit_pending();
+        let flip = if let Some(planes) = &mut self.first_planes {
+            planes.push(plane);
+            if page_flip {
+                match self.surface.page_flip(planes.iter().cloned(), true) {
+                    Err(error) if super::takeover::requires_modeset(&error) => {
+                        tracing::warn!(%error, crtc = ?self.surface.crtc(),
+                            "DRM takeover: first copy flip rejected, retrying with modeset");
+                        page_flip = false;
+                        self.surface.commit(planes.iter().cloned(), true)
+                    }
+                    result => result,
+                }
+            } else {
+                self.surface.commit(planes.iter().cloned(), true)
+            }
+        } else if page_flip {
             self.surface.page_flip([plane], true)
+        } else {
+            self.surface.commit([plane], true)
         };
+        self.first_planes = None;
         flip.map_err(|e| io::Error::other(format!("scan-out copy flip: {e}")))?;
         #[cfg(feature = "frame_audit")]
         {
@@ -516,7 +551,7 @@ impl CopyScanout {
             });
         }
         self.back = 1 - index;
-        Ok(())
+        Ok(page_flip)
     }
 }
 

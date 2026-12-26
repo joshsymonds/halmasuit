@@ -226,9 +226,8 @@ SESSION                niri                          (none — niri owns
                         launched by the                via its own protocols)
                         halmasuit-session broker)
 
-LOCKED                 ext-session-lock-v1 client    (lock client itself
-                       (swaylock / hyprlock / …)      drives re-auth via PAM
-                                                      brokered by halmasuit)
+LOCKED (inside niri)   same niri toplevel            DMS on niri's display
+                                                      handles PAM re-auth
 
 SHUTDOWN_SPLASH        halmasuit (internal           (none — awaits poweroff)
                         wallpaper plane;
@@ -277,26 +276,29 @@ Transitions:
   as the `greeter` user. As the greeter's first surface commit arrives,
   halmasuit crossfades from the splash buffer to the greeter surface (~250
   ms alpha blend).
-- **`GREETER → SESSION`**: triggered by PAM success in the privileged
-  `halmasuit-session` broker (the compositor relays the conversation;
-  libpam never runs in the compositor). halmasuit kills the greeter
-  `wl_client`; the broker — already root, holding the one
-  `pam_handle_t` for the whole lifecycle — forks once and the
-  non-setuid child drops privileges and execs niri as the
-  authenticated user, while the broker parent keeps the handle open
-  for `pam_close_session` at logout. halmasuit composites niri's
-  surface in the greeter's place. No DRM activity; halmasuit's mastery
-  is unchanged.
-- **`SESSION ↔ LOCKED`**: triggered by `loginctl lock-session` (D-Bus
-  signal halmasuit subscribes to), by an explicit `halmasuit msg lock`,
-  or by an idle timeout the session configures. halmasuit spawns the
-  configured `ext-session-lock-v1` client, makes it foreground; niri keeps
-  running in the background but is hidden. On successful re-auth, lock
-  client exits and niri returns to foreground.
-- **`SESSION → SHUTDOWN_SPLASH`**: triggered by `PrepareForShutdown` signal
-  from logind. halmasuit asks niri to exit; once niri has, halmasuit
-  presents its internal wallpaper plane again with a "shutting down" scene
-  and awaits the logind-driven power-off.
+- **`GREETER → SESSION`** — The privileged broker opens the PAM session
+  and its child starts the session as the authenticated user. Halmasuit
+  keeps the greeter in front until both `SessionOpened` and a nonempty
+  [xdg toplevel](https://wayland.app/protocols/xdg-shell) from this session
+  are present. An initial bufferless commit, a cursor buffer or a surface
+  withdrawn before the broker reply cannot activate the session. Keyboard
+  and pointer focus follow the swap.
+- **`SESSION ↔ LOCKED`** — On the current desktop, DMS speaks
+  [ext-session-lock-v1](https://wayland.app/protocols/ext-session-lock-v1)
+  to **niri**. Niri remains Halmasuit's foreground client throughout.
+  DMS handles PAM reauthentication and requests `unlock_and_destroy`.
+  A Halmasuit-owned lock is a future design. An inner `locked` event
+  alone cannot certify the physical scanout of the outer compositor.
+- **`SESSION → GREETER`** — The first session-end, leader-exit or session
+  toplevel destruction event reverts the swap. The wallpaper stays visible
+  while the broker starts the next greeter. A late notification from the
+  old session cannot revert a newer login.
+- **`SESSION → SHUTDOWN_SPLASH`** — On logind's `PrepareForShutdown`,
+  Halmasuit clears input focus, paints only the wallpaper, releases the
+  delay inhibitor and continues processing page flips. Session teardown
+  cannot trigger another greeter. A plain service stop is separate. It
+  sends `xdg_toplevel.close` and waits for the client connection to end
+  or the two-second grace period to expire. The client may ignore close.
 
 Two invariants hold across every transition:
 
@@ -351,9 +353,7 @@ threshold across any transition.
 │          • Wayland server   /run/halmasuit/wayland-0                 │
 │          • greetd-compat    /run/halmasuit/greetd.sock               │
 │          • control IPC      /run/halmasuit/control.sock              │
-│          • D-Bus consumer   → logind (PrepareForSleep,               │
-│                                       PrepareForShutdown,            │
-│                                       Lock signals)                  │
+│          • D-Bus consumer   → logind (PrepareForShutdown)            │
 │          • D-Bus server     → org.halmasuit.Compositor1              │
 │          • foreground wl_client over time:                            │
 │             ├─ PHASE rootfs-splash  halmasuit (wallpaper, internal)    │
@@ -362,7 +362,7 @@ threshold across any transition.
 │             ├─ PHASE session        niri                             │
 │             │                       (as authenticated user, launched │
 │             │                        by the halmasuit-session broker)│
-│             ├─ PHASE locked         ext-session-lock-v1 client       │
+│             ├─ PHASE locked         niri hosts the lock client       │
 │             └─ PHASE shutdown       halmasuit (wallpaper, internal)     │
 └──────────────────────────────────────────────────────────────────────┘
 ```
@@ -412,7 +412,7 @@ halmasuit (or a plug-in `wl_client`) adopts to absorb it.
 | **Greeter** | greetd JSON-over-Unix-socket ([spec](https://man.sr.ht/~kennylevinsen/greetd/protocol.md)) | `halmasuit-greetd` crate (in-process server) | Any greetd-compatible greeter binary: DankGreeter, regreet, tuigreet, gtkgreet, agreety |
 | **LUKS / dm-verity / password prompts during boot** | systemd password-agent protocol ([spec](https://systemd.io/PASSWORD_AGENTS/)) — `/run/systemd/ask-password/ask.*` inotify + response sockets | `halmasuit-luks` is a `wl_client` running during `INITRAMFS_SPLASH`; registers as a password agent | Replaceable by any other `wl_client` that implements the agent protocol |
 | **fsck progress + repair prompts** | systemd-fsckd progress protocol over `/run/systemd/fsck.progress` | `halmasuit-fsck` is a `wl_client` that renders progress overlays + Y/N prompts | Replaceable by any other `wl_client` speaking the same socket |
-| **Lock screen** | Wayland `ext-session-lock-v1` (halmasuit exposes), plus `org.freedesktop.login1.Manager.Lock` D-Bus signal (halmasuit subscribes) | halmasuit hosts the lock client and brokers session activation around it | Any existing `ext-session-lock-v1` client: swaylock, hyprlock, gtklock, custom |
+| **Lock screen** | `ext-session-lock-v1` on niri's Wayland display | niri owns the lock and DMS authenticates the user | DMS in the handover VM |
 | **Emergency / rescue UI** | `emergency.target` invokes a unit; today that unit is `sulogin` on a console | `halmasuit-emergency` is a `wl_client` that does PAM-as-root and execs a graphical terminal | Replaceable by any other `wl_client` registered for emergency.target |
 | **Fast user switching** | `org.freedesktop.login1.Manager.ActivateSession` D-Bus + multi-session logind support | halmasuit hosts multiple per-user `wl_client` session subtrees concurrently and swaps which is foreground | Switching UI itself is a session-level concern (lives in niri / DMS, not in halmasuit) |
 | **First-boot setup** | `systemd-firstboot` and related | Optional `halmasuit-firstboot` `wl_client`; low priority | Plug-in |
@@ -582,7 +582,7 @@ long-lived `wl_client`, the animation it renders can be *continuous*
 across every phase transition:
 
 ```
-INITRAMFS_SPLASH → ROOTFS_SPLASH → GREETER → LOCKED ↔ SESSION → SHUTDOWN
+INITRAMFS_SPLASH → ROOTFS_SPLASH → GREETER → SESSION ↔ LOCKED → SHUTDOWN
        │                │            │         │                  │
        └────────────────┴────────────┴─────────┴──────────────────┘
                 same splash animation runs through all of this
@@ -852,9 +852,9 @@ pwent cross-check) — never the pre-auth client-supplied string.
 
 ## Wayland protocol surface
 
-Halmasuit hosts a small Wayland surface. Its only Wayland client is one
-of `{greeter, niri, lock-client}` at a time, so it doesn't need the full
-layer-shell ecosystem the inner WM provides.
+The greeter and the nested desktop use Halmasuit's Wayland display.
+Applications, the desktop shell and the lock client use the nested
+compositor's display. Both displays have their own seats and outputs.
 
 **Implemented in v2:**
 - Core: `wl_display`, `wl_compositor`, `wl_subcompositor`, `wl_seat`,
@@ -862,7 +862,8 @@ layer-shell ecosystem the inner WM provides.
 - `xdg-shell` (for greeter and niri to map top-level windows)
 - `linux-dmabuf-v1` (for niri to share GPU buffers efficiently)
 - `presentation-time` (for frame timing)
-- `ext-session-lock-v1` (for lock screen clients)
+- `ext-session-lock-v1` is provided by the nested compositor today.
+  Support on the outer display remains planned.
 - `wp_viewporter`, `wp_fractional_scale_v1` (modern display support)
 
 **Out-of-scope for v2 (deferred to v3+):**
@@ -994,6 +995,23 @@ the `Compositor1` surface exposes (one source of truth, the overlay and
 `halmasuit status` can never disagree); the journal tail is fetched by a
 one-shot worker thread on open, never on the render/calloop thread.
 
+### Kernel log window
+
+With `services.halmasuit.diagnostic.kernelLog` enabled, PID 1 opens
+`/dev/kmsg` read-only via `OpenFile=`. The launcher moves that descriptor
+to stdin and execs Halmasuit. The compositor checks the device and access
+mode, sets close-on-exec and uses bounded nonblocking reads. Startup
+can continue without a reader. The shutdown heartbeat keeps its separate
+write-only stdout. The broker and session receive no kernel log handle.
+
+`Ctrl+Alt+K` toggles a read-only panel over the scene. It follows kernel
+records while visible and ignores userspace writes. The panel keeps the
+existing keyboard focus and has no shell. Both shortcut presses and their
+matching releases stay with Halmasuit. The host can show the panel during
+boot, at the greeter, over the nested lock and during shutdown. This
+extends access to kernel messages to anyone with physical console access,
+so the option defaults to off.
+
 ### Liveness watchdog (systemd-owned)
 
 The unit sets `WatchdogSec` (`services.halmasuit.watchdogSec`, default
@@ -1040,7 +1058,7 @@ Attackers, in order of likelihood:
 | 7 | Credential material lingers in halmasuit memory after auth | `zeroize` crate clears PAM challenge/response buffers immediately after auth completes. Only authenticated UID is retained. |
 | 8 | DRM master takeover by another process | The kernel enforces single-master-per-DRM-node: once halmasuit calls `DRM_IOCTL_SET_MASTER`, any other process's `SET_MASTER` returns `EACCES` until halmasuit closes the fd or calls `DROP_MASTER`. logind, if it tries to broker the device for another caller post-boot, will be denied the same way. Halmasuit takes master directly (no logind brokerage) — confirmed by [`RESEARCH.md`](RESEARCH.md). |
 | 9 | D-Bus method abuse — random user calls `RestartInnerWM` | polkit rules shipped with the NixOS module. Privileged methods require `wheel` group or interactive authentication. |
-| 10 | Lock-screen bypass | Lock screen is an `ext-session-lock-v1` client. Halmasuit refuses to release the lock until the client demonstrates a successful PAM round-trip. Same flow as greeter, in-session. |
+| 10 | Lock-screen bypass | The deployed lock relies on niri and its trusted locker. A future outer lock would need to cover every output before signalling `locked`, isolate input and stay locked on locker disconnect. The protocol provides no proof of PAM success to Halmasuit. |
 | 11 | Compromised halmasuit asks the broker to start a session as uid 0 / a system uid / `(uid_t)-1` | **UID floor**: the broker independently re-derives identity from PAM (`pam_get_user` → pwent) and refuses any `uid`/`gid < UID_MIN` (typically 1000), rejecting `(uid_t)-1`/negative/overflow (CVE-2019-14287 class) and a pwent (uid,gid,user) mismatch — *before* the group/uid drop. It never trusts a compositor-asserted "PAM succeeded for uid N" (`SO_PEERCRED` authenticates the peer, never authorizes the action). Worst case bounded to a session as a legitimate non-system user. **This is the load-bearing security property of the privilege split** — without it, the split is theater. |
 | 12 | Compromised halmasuit uses retained `CAP_KILL` to denial-of-service system services | halmasuit retains `CAP_KILL` in its effective set so it can SIGKILL the greeter on session start (the greeter runs under a different uid, and `kill(2)` requires either EUID match or `CAP_KILL`). `CAP_KILL` bypasses the EUID match check and lets the holder signal any process system-wide. A compromised compositor could SIGKILL `init`, `sshd`, or another user's session — a DoS primitive, not full RCE. Mitigations: `CAP_KILL` is the *only* capability halmasuit retains post-drop (`CapPrm=CapEff={CAP_KILL}`, everything else cleared); the compositor cannot ptrace, write `/proc/*/mem`, load kernel modules, or open `/dev/mem`. The compositor's **bounding set is empty on every thread** (`CapBnd=0`): it execs no setuid helper, so nothing it or any child execs can ever gain a capability (Epic R15 least-authority). Capabilities and the bounding set are per-thread, so `main` empties the bounding set before the first thread exists (EGL driver and zbus runtime threads inherit the empty set), and `drop_privileges` audits every `/proc/self/task/*/status` — uid, `CapBnd`, `CapPrm`/`CapEff` ⊆ {`CAP_KILL`} — failing the drop on any violation. `CAP_KILL` is retained via the post-drop `capset` (effective+permitted), not via bounding. The privilege split's primary defense is that halmasuit-the-process is unprivileged enough to bound a compromise to "DoS the system" rather than "own the system." |
 

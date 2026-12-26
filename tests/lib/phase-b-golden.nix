@@ -41,6 +41,8 @@
   # epic req 11). Default false = the non-interactive responder the
   # golden matrix cells use.
   interactive ? false,
+  hosted ? null,
+  gpu ? "virtio-gpu-pci",
   halmasuit-debug,
   halmasuit-luks,
   halmasuit-session,
@@ -61,8 +63,8 @@
 let
   inherit (pkgs) system;
 
-  niri = niri-flake.packages.${system}.niri-unstable;
-  dmsShell = dms.packages.${system}.dms-shell;
+  niri = if hosted == null then niri-flake.packages.${system}.niri-unstable else hosted.niri-hosted;
+  dmsShell = if hosted == null then dms.packages.${system}.dms-shell else hosted.dms-hosted;
   dmsQuickshell = dms.packages.${system}.quickshell;
 
   # Minimal niri config — empty workspace, no animations, no
@@ -77,11 +79,8 @@ let
   #     actually composed.
   #
   #   - `layout { background-color "transparent" }`: niri renders its
-  #     own workspace background by default; transparent lets the
-  #     halmasuit wallpaper plane underneath show through when niri
-  #     has no toplevel mapped (the brief window between niri spawn
-  #     and the test's session-scene capture, before any startup app
-  #     gets a chance — we don't autospawn anything).
+  #     own workspace background by default. The hosted package also
+  #     omits the opaque backdrop beneath that workspace.
   niriConfig = pkgs.writeText "phase-b-niri-config.kdl" ''
     input {
         keyboard {
@@ -137,7 +136,8 @@ let
   # There is no reliable "ours first" ordering — so determinism comes
   # from making this the ONLY discoverable session (we keep niri-flake's
   # niri.desktop out of the search path; see below), NOT from priority.
-  testSessions = pkgs.writeTextDir "share/wayland-sessions/phase-b-niri.desktop" ''
+  testSessions = if hosted != null then config.services.halmasuit.niriSession.sessionPackage
+    else pkgs.writeTextDir "share/wayland-sessions/phase-b-niri.desktop" ''
     [Desktop Entry]
     Name=phase-b-niri
     Comment=Phase B test niri session (Epic #35 golden-boot)
@@ -167,7 +167,7 @@ let
     export MESA_LOADER_DRIVER_OVERRIDE=llvmpipe
     export LIBGL_DRI3_DISABLE=1
     export QT_QPA_PLATFORM=wayland
-    export QT_QUICK_BACKEND=software
+    ${lib.optionalString (hosted == null) "export QT_QUICK_BACKEND=software"}
     export QT_WAYLAND_DISABLE_WINDOWDECORATION=1
     export HOME=/run/halmasuit-greeter
     export XDG_CACHE_HOME=$HOME/.cache
@@ -234,6 +234,7 @@ in
   # need to be available.
   programs.niri.enable = true;
   programs.niri.package = niri;
+  environment.etc."niri/config.kdl" = lib.mkIf (hosted != null) { source = niriConfig; };
 
   # DankGreeter (DMS Quickshell). compositor.name is metadata that
   # appears in DMS's About tab UI (not used for session selection,
@@ -523,7 +524,7 @@ in
     mountHostNixStore = true;
     qemu.options = [
       "-vga none"
-      "-device virtio-gpu-pci"
+      "-device ${gpu}"
     ];
   };
   boot.loader.systemd-boot.enable = true;

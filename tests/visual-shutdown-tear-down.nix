@@ -175,8 +175,8 @@ pkgs.testers.runNixOSTest {
     )
     machine.wait_until_succeeds("pgrep -x niri", timeout=60)
     machine.wait_until_succeeds(
-        "journalctl -u halmasuit | grep -qF "
-        "'xdg_toplevel mapped as fullscreen foreground'",
+        "journalctl -u halmasuit | grep -qE "
+        "'foreground_changed.*session'",
         timeout=60,
     )
 
@@ -234,6 +234,11 @@ pkgs.testers.runNixOSTest {
     )
     print(f"PASS: halmasuit exited cleanly on SIGTERM (ActiveState={active_state})")
 
+    log = machine.succeed(f"journalctl -b _PID={halmasuit_pid} -o cat")
+    assert log.index("graceful session close requested") < log.index(
+        "session Wayland client disconnected after close"
+    ) < log.index("releasing DRM master")
+    assert log.count("greeter_spawned") == 1, "plain stop respawned the greeter"
     print("visual-shutdown-tear-down: ALL ASSERTIONS PASSED")
   '';
 }
