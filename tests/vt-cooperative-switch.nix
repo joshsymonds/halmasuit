@@ -85,7 +85,11 @@ pkgs.testers.runNixOSTest {
       users.users.test.group = "test";
       users.groups.test.gid  = 1000;
 
-      environment.systemPackages = [ pkgs.kbd ]; # chvt
+      environment.systemPackages = [ pkgs.kbd ]; # chvt, kbd_mode
+      # Pin a non-default mode so a hardcoded Unicode reset fails.
+      systemd.services.halmasuit.preStart = ''
+        ${pkgs.kbd}/bin/kbd_mode -C /dev/tty8 -a
+      '';
 
       virtualisation = {
         memorySize = 2048;
@@ -100,6 +104,12 @@ pkgs.testers.runNixOSTest {
     };
 
   testScript = ''
+    def wait_keyboard(vt, mode):
+        machine.wait_until_succeeds(
+            f"LC_ALL=C kbd_mode -C /dev/tty{vt} 2>&1 | grep -F '{mode}'",
+            timeout=30,
+        )
+
     machine.start()
     machine.wait_for_unit("multi-user.target")
     machine.wait_for_unit("halmasuit.service")
@@ -119,6 +129,7 @@ pkgs.testers.runNixOSTest {
     machine.wait_until_succeeds(
         '[ "$(cat /sys/class/tty/tty0/active)" = tty8 ]', timeout=30
     )
+    wait_keyboard(8, "Disabled")
     print("halmasuit owns tty8 (VT_PROCESS) and it is the foreground VT")
 
     # ── 1. Chord-driven switch AWAY to tty2 → relsig → RELEASE ──
@@ -135,6 +146,8 @@ pkgs.testers.runNixOSTest {
     machine.wait_until_succeeds(
         '[ "$(cat /sys/class/tty/tty0/active)" = tty2 ]', timeout=30
     )
+    wait_keyboard(8, "ASCII")
+    wait_keyboard(2, "Unicode")
     print("relsig handled: DRM paused + VT_RELDISP(release) → switched to tty2 (getty)")
 
     # ── 2. Switch BACK (chvt 8) → acqsig → reacquire ──
@@ -148,6 +161,7 @@ pkgs.testers.runNixOSTest {
     machine.wait_until_succeeds(
         '[ "$(cat /sys/class/tty/tty0/active)" = tty8 ]', timeout=30
     )
+    wait_keyboard(8, "Disabled")
     print("acqsig handled: DRM resumed + VT_RELDISP(ackacq) → back on tty8")
 
     # ── 3. Second chord switch (multi-switch: both take effect) ──
@@ -160,11 +174,18 @@ pkgs.testers.runNixOSTest {
     machine.wait_until_succeeds(
         '[ "$(cat /sys/class/tty/tty0/active)" = tty3 ]', timeout=30
     )
+    wait_keyboard(8, "ASCII")
+    # The next acquire must save the current mode afresh.
+    machine.succeed("kbd_mode -C /dev/tty8 -u")
     machine.succeed("timeout 15 chvt 8 || true")
     machine.wait_until_succeeds(
         '[ "$(cat /sys/class/tty/tty0/active)" = tty8 ]', timeout=30
     )
+    wait_keyboard(8, "Disabled")
     print("second chord switch (tty8→tty3→tty8) also took effect")
+
+    machine.succeed("systemctl stop halmasuit.service")
+    wait_keyboard(8, "Unicode")
 
     print("=" * 70)
     print("PASS: home-VT cooperative loop — halmasuit owns tty8, a chord")

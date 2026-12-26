@@ -135,16 +135,16 @@ pub fn sanitize_env(env: Vec<(String, String)>) -> Vec<(String, String)> {
 fn with_passwd_identity(
     mut env: Vec<(String, String)>,
     username: &str,
-    home: &str,
-    shell: &str,
+    home: String,
+    shell: String,
 ) -> Vec<(String, String)> {
     const IDENTITY: [&str; 4] = ["USER", "LOGNAME", "HOME", "SHELL"];
     env.retain(|(k, _)| !IDENTITY.contains(&k.as_str()));
     env.extend([
         ("USER".to_owned(), username.to_owned()),
         ("LOGNAME".to_owned(), username.to_owned()),
-        ("HOME".to_owned(), home.to_owned()),
-        ("SHELL".to_owned(), shell.to_owned()),
+        ("HOME".to_owned(), home),
+        ("SHELL".to_owned(), shell),
     ]);
     env
 }
@@ -178,6 +178,18 @@ pub fn validate(
     cmd: Vec<String>,
     env: Vec<(String, String)>,
 ) -> Result<SessionSpec, SpecError> {
+    let (home, shell) = validate_launch(username, uid, gid, &cmd)?;
+    Ok(SessionSpec {
+        username: username.to_owned(),
+        uid,
+        gid,
+        cmd,
+        env: with_passwd_identity(sanitize_env(env), username, home, shell),
+    })
+}
+
+/// Shared by post-auth account resolution and session launch.
+pub(crate) const fn validate_ids(uid: u32, gid: u32) -> Result<(), SpecError> {
     // (uid_t)-1 sentinel / overflow FIRST: setres*(-1) means "no
     // change"; u32::MAX is that bit pattern (CVE-2019-14287 class).
     if uid == u32::MAX {
@@ -193,6 +205,18 @@ pub fn validate(
     if gid < UID_MIN {
         return Err(SpecError::GidFloor(gid));
     }
+    Ok(())
+}
+
+/// Check StartSession and return the passwd home and login shell.
+/// Repeat the lookup in `validate` when building the leader's environment.
+pub(crate) fn validate_launch(
+    username: &str,
+    uid: u32,
+    gid: u32,
+    cmd: &[String],
+) -> Result<(String, String), SpecError> {
+    validate_ids(uid, gid)?;
     // Command shape.
     let first = cmd.first().ok_or(SpecError::EmptyCommand)?;
     if !first.starts_with('/') {
@@ -214,19 +238,13 @@ pub fn validate(
             user.gid.as_raw()
         )));
     }
-    let home = user.dir.to_str().ok_or_else(|| {
+    let home = user.dir.into_os_string().into_string().map_err(|_| {
         SpecError::PwentMismatch(format!("{username:?} has a non-UTF-8 home directory"))
     })?;
-    let shell = user.shell.to_str().ok_or_else(|| {
+    let shell = user.shell.into_os_string().into_string().map_err(|_| {
         SpecError::PwentMismatch(format!("{username:?} has a non-UTF-8 login shell"))
     })?;
-    Ok(SessionSpec {
-        username: username.to_owned(),
-        uid,
-        gid,
-        cmd,
-        env: with_passwd_identity(sanitize_env(env), username, home, shell),
-    })
+    Ok((home, shell))
 }
 
 fn dedup_push(out: &mut Vec<u32>, g: u32) {
@@ -353,8 +371,8 @@ mod tests {
         let out = with_passwd_identity(
             env,
             "alice",
-            "/home/alice",
-            "/run/current-system/sw/bin/zsh",
+            "/home/alice".into(),
+            "/run/current-system/sw/bin/zsh".into(),
         );
         let get = |k: &str| {
             out.iter()

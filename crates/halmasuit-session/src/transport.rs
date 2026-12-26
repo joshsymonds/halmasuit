@@ -10,6 +10,17 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use halmasuit_session_ipc::{CodecError, MAX_MESSAGE_SIZE, encode, try_decode};
 use nix::sys::socket::{MsgFlags, recv, send, sockopt};
 use thiserror::Error;
+use zeroize::{Zeroize, Zeroizing};
+
+/// Wipe just the occupied part of the reusable scratch, including on
+/// decode errors and unwinding. The next recv still needs the full Vec.
+struct Datagram<'a>(&'a mut [u8]);
+
+impl Drop for Datagram<'_> {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
 
 /// Errors from the SEQPACKET transport. Framing/codec, peer closure, or
 /// the underlying syscall — never a panic on hostile bytes.
@@ -87,7 +98,7 @@ impl SeqpacketChannel {
     /// if the kernel accepted only part of the datagram (a SEQPACKET
     /// message cannot be meaningfully continued).
     pub fn send<M: serde::Serialize>(&self, msg: &M) -> Result<(), TransportError> {
-        let bytes = encode(msg)?;
+        let bytes = Zeroizing::new(encode(msg)?);
         let n = send(self.fd.as_raw_fd(), &bytes, MsgFlags::empty())?;
         if n == bytes.len() {
             Ok(())
@@ -114,7 +125,8 @@ impl SeqpacketChannel {
         if n == 0 {
             return Err(TransportError::Closed);
         }
-        match try_decode::<T>(&buf[..n])? {
+        let datagram = Datagram(&mut buf[..n]);
+        match try_decode::<T>(datagram.0)? {
             Some((msg, consumed)) if consumed == n => Ok(msg),
             // Short prefix (`None`) or trailing bytes after one message:
             // the whole datagram is here, so this is malformed.
@@ -216,6 +228,9 @@ mod tests {
             }
             other => panic!("expected ConvResponse, got {other:?}"),
         }
+        let buf = rx.recv_scratch();
+        assert_eq!(buf.len(), size_of::<u32>() + MAX_MESSAGE_SIZE as usize);
+        assert!(buf.iter().all(|&byte| byte == 0));
     }
 
     #[test]
@@ -232,13 +247,14 @@ mod tests {
         // a malformed message, not a wait condition.
         nix::sys::socket::send(
             std::os::fd::AsRawFd::as_raw_fd(&raw_tx),
-            &[0u8, 0, 0],
+            &[1, 2, 3],
             nix::sys::socket::MsgFlags::empty(),
         )
         .expect("raw send");
         let rx = SeqpacketChannel::new(raw_rx);
         let r = rx.recv::<CompositorToBroker>();
         assert!(matches!(r, Err(TransportError::Malformed)), "got: {r:?}");
+        assert!(rx.recv_scratch()[..3].iter().all(|&byte| byte == 0));
     }
 
     #[test]
@@ -260,6 +276,11 @@ mod tests {
         let rx = SeqpacketChannel::new(raw_rx);
         let r = rx.recv::<CompositorToBroker>();
         assert!(matches!(r, Err(TransportError::Codec(_))), "got: {r:?}");
+        assert!(
+            rx.recv_scratch()[..size_of::<u32>()]
+                .iter()
+                .all(|&byte| byte == 0)
+        );
     }
 
     #[test]

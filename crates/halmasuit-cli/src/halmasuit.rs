@@ -30,27 +30,41 @@ use std::process::ExitCode;
 use anyhow::{Context, Result, bail};
 
 fn main() -> ExitCode {
-    match run() {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("halmasuit: {e:#}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
-fn run() -> Result<()> {
     let argv: Vec<String> = std::env::args().skip(1).collect();
-    match argv.first().map(String::as_str) {
+    let result = match argv.first().map(String::as_str) {
         Some("status") => cmd_status(),
         Some("windows") => cmd_windows(),
         Some("logs") => cmd_logs(&argv[1..]),
         Some("--help" | "-h" | "help") | None => {
             print_help();
-            Ok(())
+            return ExitCode::SUCCESS;
         }
-        Some(other) => bail!("unknown subcommand: {other}\n\n{HELP}"),
+        Some(other) => {
+            let other = terminal_field(other);
+            eprintln!("halmasuit: unknown subcommand: {other}\n\n{HELP}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("halmasuit: {}", terminal_field(&format!("{e:#}")));
+            ExitCode::FAILURE
+        }
     }
+}
+
+/// Keep field contents separate from the CLI's own tabs and line breaks.
+fn terminal_field(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if ch.is_control() {
+            escaped.extend(ch.escape_debug());
+        } else {
+            escaped.push(ch);
+        }
+    }
+    escaped
 }
 
 const HELP: &str = "\
@@ -102,10 +116,10 @@ fn cmd_status() -> Result<()> {
         anyhow::Ok((phase, uptime, frame_counter, broker_status))
     })?;
 
-    println!("phase={phase}");
+    println!("phase={}", terminal_field(&phase));
     println!("uptime_secs={uptime}");
     println!("frame_counter={frame_counter}");
-    println!("broker_status={broker_status}");
+    println!("broker_status={}", terminal_field(&broker_status));
     Ok(())
 }
 
@@ -126,7 +140,11 @@ fn cmd_windows() -> Result<()> {
         return Ok(());
     }
     for (pid, app_id, title) in windows {
-        println!("pid={pid}\tapp_id={app_id}\ttitle={title}");
+        println!(
+            "pid={pid}\tapp_id={}\ttitle={}",
+            terminal_field(&app_id),
+            terminal_field(&title)
+        );
     }
     Ok(())
 }
@@ -177,6 +195,16 @@ async fn compositor1_proxy(conn: &zbus::Connection) -> Result<zbus::Proxy<'stati
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn terminal_field_escapes_controls_only() {
+        let text = "Café — 東京 👩‍💻 \"notes\" \\";
+        assert_eq!(super::terminal_field(text), text);
+        assert_eq!(
+            super::terminal_field("\t\n\r\x1b\x7f\u{9b}"),
+            r"\t\n\r\u{1b}\u{7f}\u{9b}"
+        );
+    }
+
     /// `cmd_logs` arg parsing — `-f` / `--follow` recognized;
     /// unknown flags error.
     #[test]

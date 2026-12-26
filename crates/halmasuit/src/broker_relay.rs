@@ -191,6 +191,8 @@ impl BrokerRelay {
         &mut self,
         response: Option<String>,
     ) -> Result<Option<CompositorToBroker>, RelayError> {
+        // Protect the original allocation even when we swallow or reject it.
+        let response = Secret::new(response.unwrap_or_default());
         match self.phase {
             Phase::PreAuth => {
                 self.phase = Phase::Authing;
@@ -208,9 +210,9 @@ impl BrokerRelay {
                     // next conv message or PAM step.
                     Ok(None)
                 }
-                Some(PendingResponse::Forward) => Ok(Some(CompositorToBroker::ConvResponse {
-                    response: Secret::new(response.unwrap_or_default()),
-                })),
+                Some(PendingResponse::Forward) => {
+                    Ok(Some(CompositorToBroker::ConvResponse { response }))
+                }
                 None => Err(RelayError::OutOfPhase),
             },
             Phase::Authed | Phase::Starting | Phase::Running | Phase::Done => {
@@ -275,6 +277,12 @@ impl BrokerRelay {
             // Anything else is out of sequence — fail closed.
             _ => Err(RelayError::OutOfPhase),
         }
+    }
+
+    /// The broker still owns the authenticated handle until StartSession
+    /// or Cancel arrives.
+    pub const fn awaiting_start(&self) -> bool {
+        matches!(self.phase, Phase::Authed)
     }
 
     /// Translate the greetd `Spawning { cmd, env }` terminal (reached

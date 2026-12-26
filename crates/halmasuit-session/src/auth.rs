@@ -18,6 +18,7 @@ use thiserror::Error;
 
 use crate::pam_ffi::{self, ConvCtx, PamError};
 use crate::responder::ChannelResponder;
+use crate::session_leader::validate_ids;
 use crate::transport::SeqpacketChannel;
 
 /// PAM's canonical post-stack identity.
@@ -39,11 +40,8 @@ pub enum AuthError {
     /// `get_user`).
     #[error("PAM step failed: {0}")]
     Pam(#[from] PamError),
-    /// Post-auth pwent lookup of the PAM-resolved name failed (absent
-    /// or NSS error). The message is intentionally identical for both
-    /// causes — distinguishing them would leak whether the name exists
-    /// in the local passwd db vs only in the PAM stack (account
-    /// enumeration). Mirrors halmasuit-pam's posture.
+    /// No eligible passwd entry for the PAM-resolved name. Keep NSS
+    /// failure, missing accounts and disallowed IDs indistinguishable.
     #[error("post-auth account lookup failed")]
     AccountLookup,
 }
@@ -66,6 +64,14 @@ fn resolve_identity(resolved_name: &str) -> Result<ResolvedIdentity, AuthError> 
     })
 }
 
+/// Check the IDs directly from PAM's resolved passwd entry before
+/// reporting success on either the auth-only or session path.
+fn login_identity(resolved_name: &str) -> Result<ResolvedIdentity, AuthError> {
+    let id = resolve_identity(resolved_name)?;
+    validate_ids(id.uid, id.gid).map_err(|_| AuthError::AccountLookup)?;
+    Ok(id)
+}
+
 /// Run one PAM auth transaction over `ch`, returning PAM's resolved
 /// identity (Epic R8). The conversation is relayed to the
 /// compositor/greeter via [`ChannelResponder`].
@@ -77,7 +83,7 @@ fn resolve_identity(resolved_name: &str) -> Result<ResolvedIdentity, AuthError> 
 ///
 /// [`AuthError::Pam`] for any libpam-step failure (wrong password is
 /// `pam_authenticate` failure); [`AuthError::AccountLookup`] if the
-/// resolved name has no pwent.
+/// resolved name has no eligible pwent.
 pub fn run_pam_auth(
     ch: &SeqpacketChannel,
     service: &str,
@@ -101,12 +107,12 @@ pub fn run_pam_auth(
 /// # Errors
 ///
 /// [`AuthError::Pam`] on any libpam step; [`AuthError::AccountLookup`]
-/// if the PAM-resolved name has no pwent.
+/// if the PAM-resolved name has no eligible pwent.
 pub(crate) fn run_auth_phase(pam: &mut pam_ffi::Pam<'_>) -> Result<ResolvedIdentity, AuthError> {
     pam.authenticate()?;
     pam.acct_mgmt()?;
     let resolved = pam.get_user()?;
-    resolve_identity(&resolved)
+    login_identity(&resolved)
 }
 
 #[cfg(test)]
@@ -126,6 +132,14 @@ mod tests {
         let pw = nix::unistd::User::from_name("root").unwrap().unwrap();
         assert_eq!(id.uid, pw.uid.as_raw());
         assert_eq!(id.gid, pw.gid.as_raw());
+    }
+
+    #[test]
+    fn below_floor_account_cannot_report_auth_success() {
+        assert!(matches!(
+            login_identity("root"),
+            Err(AuthError::AccountLookup)
+        ));
     }
 
     #[test]

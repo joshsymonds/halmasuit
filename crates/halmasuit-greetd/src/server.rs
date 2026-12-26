@@ -22,13 +22,13 @@
 //! never blocks on a privileged-peer round-trip.
 
 use crate::{
-    Action, CodecError, MAX_MESSAGE_SIZE, PamStep, Request, Response, SessionState, encode,
+    Action, CodecError, GuardedRequest, MAX_MESSAGE_SIZE, PamStep, Response, SessionState, encode,
     try_decode,
 };
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Hard cap on `Connection::read_buf` length. A full message body is
 /// at most [`MAX_MESSAGE_SIZE`]; the 4-byte length prefix is the only
@@ -44,8 +44,8 @@ const MAX_READ_BUF: usize = MAX_MESSAGE_SIZE as usize + 4;
 // ── Peer credentials ────────────────────────────────────────────────────
 
 /// Credentials of the connecting peer, as reported by `SO_PEERCRED`.
-/// The compositor uses `uid` to verify the connection came from the
-/// configured greeter user; `pid` is mostly diagnostic.
+/// The compositor authorizes greetd connections by matching `uid` to
+/// the configured greeter UID. It does not check PID ancestry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PeerCredentials {
     pub pid: u32,
@@ -64,39 +64,16 @@ pub struct Listener {
 }
 
 impl Listener {
-    /// Bind `path` and chmod it to `mode` (typically `0o660`).
-    ///
-    /// The bind itself only sets the socket's create mode (via the
-    /// process umask); we chmod afterwards so the resulting file
-    /// matches exactly. Ownership (chown) is left to the caller —
-    /// production runs from systemd which sets up `RuntimeDirectory`
-    /// with the right owner/group.
+    /// Bind via [`bind_socket`], with automatic cleanup on drop.
     ///
     /// # Security
     ///
-    /// Defense-in-depth: `mode` is rejected if it grants any
-    /// world-access bits (`mode & 0o007 != 0`). The compositor's
-    /// greetd socket has no business being world-accessible.
-    ///
-    /// # Bind/chmod TOCTOU window
-    ///
-    /// The kernel creates the bound socket file with permissions
-    /// `0o666 & !umask` *before* this function's `set_permissions`
-    /// runs. In the brief window between the two syscalls, a process
-    /// with traverse permission on the parent directory could
-    /// `connect()` to the socket. This is acceptable in production
-    /// because the production socket lives under
-    /// `RuntimeDirectory=halmasuit` (typically mode `0o755`, owned
-    /// by `compositor:greeter`) so the parent-directory ACL bounds
-    /// the attack surface to root and the compositor itself. If a
-    /// future caller binds the socket in a world-traversable
-    /// directory, this assumption breaks — make sure the parent
-    /// directory is restricted before relying on the socket mode
-    /// alone.
+    /// Authorize each accepted peer via [`Self::accept_authorized`]
+    /// or check the UID returned by [`Self::accept_with_creds`].
     ///
     /// # Errors
     ///
-    /// `io::ErrorKind::InvalidInput` if `mode` grants world access.
+    /// `io::ErrorKind::InvalidInput` if a filesystem mode grants world access.
     /// Otherwise any `io::Error` from `UnixListener::bind` or
     /// `set_permissions`.
     pub fn bind(path: &Path, mode: u32) -> std::io::Result<Self> {
@@ -184,12 +161,8 @@ impl Listener {
 
 /// Bind a greetd Unix socket and return the raw [`UnixListener`].
 ///
-/// Performs the same validation as [`Listener::bind`] (rejects mode
-/// bits granting world access, chmod's to the requested mode after
-/// bind) but does NOT wrap the result in the [`Listener`] auto-unlink
-/// guard. Production callers (the halmasuit binary integrating with
-/// calloop) use this; tests use [`Listener::bind`] to get the
-/// auto-unlink-on-drop guard.
+/// The compositor uses this directly with calloop. [`Listener::bind`]
+/// adds an auto-unlink guard for tests.
 ///
 /// `path` accepts two shapes:
 /// - A filesystem path (e.g., `/run/halmasuit/greetd.sock`). The
@@ -208,6 +181,16 @@ impl Listener {
 /// The caller is responsible for the bound path's lifecycle —
 /// typically, production runs under systemd's `RuntimeDirectory=`
 /// (filesystem path case) or has nothing to clean up (abstract case).
+///
+/// # Authorization
+///
+/// The production runtime directory (0755) is world-traversable. The
+/// socket's initial permissions depend on umask until chmod. Even after
+/// chmod to 0660, the configured greeter group can include session users.
+/// For both filesystem and abstract sockets, the compositor checks
+/// [`peer_credentials`] on every accept and requires the configured
+/// greeter UID before processing any bytes or connecting to the broker.
+/// The broker separately checks the compositor's relay UID.
 ///
 /// # Errors
 ///
@@ -312,7 +295,8 @@ pub enum Demand {
     /// [`PamStep`] back via [`Connection::resume_pam`]. Until then it
     /// must NOT feed more greeter bytes — the greetd protocol is
     /// strict request/response, so a well-behaved greeter sends
-    /// nothing while suspended.
+    /// nothing while suspended. The recipient owns the answer and must
+    /// wipe it even if the relay discards it.
     Pam { response: Option<String> },
     /// Terminal: PAM completed and the greeter asked to start the
     /// session. Forward this as `StartSession` to the broker, then
@@ -340,9 +324,8 @@ pub struct Outcome {
 /// If a peer pushes more than that without producing a decodable
 /// message, [`Self::feed_greeter`] returns
 /// [`CodecError::OversizedMessage`] and the caller should close the
-/// connection. The buffer's backing memory is wrapped in [`Zeroizing`]
-/// so plaintext credentials are wiped when `Connection` drops (greetd
-/// `PostAuthMessageResponse` bodies carry passwords).
+/// connection. Consumed bytes are wiped before returning to the caller.
+/// [`Zeroizing`] covers partial frames on disconnect or cancellation.
 ///
 /// # Suspend/resume contract
 ///
@@ -360,12 +343,10 @@ pub struct Outcome {
 /// silent mid-message — `halmasuit-greetd` imposes no deadline.
 pub struct Connection {
     state: SessionState,
-    // Zeroizing wipes the backing memory on drop, covering credential
-    // residue in PostAuthMessageResponse bodies that haven't been
-    // consumed yet (the consumed bytes are deserialized into the
-    // Request enum and relayed onward, where they meet the broker
-    // side's own Zeroizing).
-    read_buf: Zeroizing<Vec<u8>>,
+    // Fixed storage so extending a partial password frame can never
+    // reallocate and leave the old allocation unwiped.
+    read_buf: Zeroizing<Box<[u8]>>,
+    filled: usize,
     /// `true` between emitting [`Demand::Pam`] and the matching
     /// [`Self::resume_pam`]. While set, no greeter bytes are processed.
     awaiting_pam: bool,
@@ -388,7 +369,8 @@ impl Connection {
     pub fn new() -> Self {
         Self {
             state: SessionState::default(),
-            read_buf: Zeroizing::new(Vec::new()),
+            read_buf: Zeroizing::new(vec![0; MAX_READ_BUF].into_boxed_slice()),
+            filled: 0,
             awaiting_pam: false,
             closed: false,
         }
@@ -419,7 +401,8 @@ impl Connection {
 
     /// Append `new_bytes` to the read buffer and process every
     /// complete greeter message that's now decodable, advancing the
-    /// state machine with NO I/O.
+    /// state machine with NO I/O. The caller must wipe its own read
+    /// scratch after this call, including on error.
     ///
     /// Returns the bytes to write back to the greeter plus a
     /// [`Demand`] telling the I/O layer what to do next (suspend for a
@@ -444,7 +427,7 @@ impl Connection {
             // Response it will produce. The greetd protocol is strict
             // request/response, so unsolicited bytes here mean a
             // buggy/hostile greeter — fail closed.
-            self.closed = true;
+            self.close();
             let reply = encode(&Response::Error {
                 error_type: crate::ErrorType::Error,
                 description: "greeter sent data while a PAM round was in flight".into(),
@@ -454,14 +437,17 @@ impl Connection {
                 demand: Demand::Close,
             });
         }
-        self.read_buf.extend_from_slice(new_bytes);
-        if self.read_buf.len() > MAX_READ_BUF {
+        let len = self.filled.saturating_add(new_bytes.len());
+        if len > MAX_READ_BUF {
+            self.close();
             return Err(CodecError::OversizedMessage(
-                u32::try_from(self.read_buf.len()).unwrap_or(u32::MAX),
+                u32::try_from(len).unwrap_or(u32::MAX),
                 MAX_MESSAGE_SIZE,
             ));
         }
-        self.drive()
+        self.read_buf[self.filled..len].copy_from_slice(new_bytes);
+        self.filled = len;
+        self.drive(Vec::new()).inspect_err(|_| self.close())
     }
 
     /// Resume a suspended connection with the broker's PAM result.
@@ -484,7 +470,7 @@ impl Connection {
             });
         }
         if !self.awaiting_pam {
-            self.closed = true;
+            self.close();
             let reply = encode(&Response::Error {
                 error_type: crate::ErrorType::Error,
                 description: "resume_pam called without an outstanding PAM round".into(),
@@ -496,18 +482,12 @@ impl Connection {
         }
         self.awaiting_pam = false;
         let resp = self.state.on_pam_result(step);
-        let mut reply = encode(&resp)?;
-        // Auth failure is NOT terminal for the connection: the state
-        // machine is back in Idle and a well-behaved greeter starts
-        // over with a fresh CreateSession on the same connection
-        // (greetd protocol). Success/AuthMessage are likewise
-        // non-terminal. So in every case continue draining whatever
-        // the greeter has already buffered.
-        let mut out = self.drive()?;
-        let mut all = std::mem::take(&mut reply);
-        all.extend(out.reply);
-        out.reply = all;
-        Ok(out)
+        // Failure resets this protocol machine to Idle. The compositor's
+        // broker relay is terminal after Failure, so a live greeter must
+        // reconnect for a new broker episode.
+        encode(&resp)
+            .and_then(|reply| self.drive(reply))
+            .inspect_err(|_| self.close())
     }
 
     /// Feed in broker-side EOF / connection loss. Fail closed: the
@@ -522,8 +502,7 @@ impl Connection {
                 demand: Demand::Close,
             };
         }
-        self.closed = true;
-        self.awaiting_pam = false;
+        self.close();
         let reply = if matches!(self.state, SessionState::Spawning { .. }) {
             // Already past auth: the session leader is launched and the
             // greeter conversation is over — nothing to tell it.
@@ -542,41 +521,34 @@ impl Connection {
         }
     }
 
+    fn close(&mut self) {
+        self.closed = true;
+        self.awaiting_pam = false;
+        self.read_buf[..self.filled].zeroize();
+        self.filled = 0;
+    }
+
     /// Decode and apply buffered greeter requests until the buffer is
     /// exhausted or the connection suspends/terminates. No I/O.
-    fn drive(&mut self) -> Result<Outcome, CodecError> {
-        let mut reply = Vec::new();
-        loop {
-            if self.closed {
-                return Ok(Outcome {
-                    reply,
-                    demand: Demand::Close,
-                });
-            }
-            let Some((req, consumed)) = try_decode::<Request>(&self.read_buf)? else {
-                return Ok(Outcome {
-                    reply,
-                    demand: Demand::Continue,
-                });
+    fn drive(&mut self, mut reply: Vec<u8>) -> Result<Outcome, CodecError> {
+        let mut consumed = 0;
+        let demand = loop {
+            let Some((mut req, size)) =
+                try_decode::<GuardedRequest>(&self.read_buf[consumed..self.filled])?
+            else {
+                break Demand::Continue;
             };
-            match self.state.on_request(req) {
-                Ok(Action::Reply(r)) => {
-                    append_encoded(&r, &mut reply)?;
-                    self.read_buf.drain(..consumed);
-                }
+            consumed += size;
+            match self.state.apply(&mut req) {
+                Ok(Action::Reply(r)) => append_encoded(&r, &mut reply)?,
                 Ok(Action::Pam { response }) => {
-                    self.read_buf.drain(..consumed);
                     self.awaiting_pam = true;
-                    return Ok(Outcome {
-                        reply,
-                        demand: Demand::Pam { response },
-                    });
+                    break Demand::Pam { response };
                 }
                 Ok(Action::Spawn(spawn)) => {
                     // greetd acks StartSession before the leader runs.
                     append_encoded(&Response::Success, &mut reply)?;
-                    self.read_buf.drain(..consumed);
-                    self.closed = true;
+                    self.close();
                     return Ok(Outcome {
                         reply,
                         demand: Demand::Spawn(spawn),
@@ -586,10 +558,18 @@ impl Connection {
                     // Protocol violation: surface as a wire error but
                     // keep the connection open (the greeter may retry).
                     append_encoded(&sm_err.to_response(), &mut reply)?;
-                    self.read_buf.drain(..consumed);
                 }
             }
+        };
+        if consumed != 0 {
+            // Preserve only unprocessed input, including a partial next
+            // frame. Wipe the vacated tail even when the ranges overlap.
+            let remaining = self.filled - consumed;
+            self.read_buf.copy_within(consumed..self.filled, 0);
+            self.read_buf[remaining..self.filled].zeroize();
+            self.filled = remaining;
         }
+        Ok(Outcome { reply, demand })
     }
 }
 
@@ -611,7 +591,7 @@ fn append_encoded(resp: &Response, reply: &mut Vec<u8>) -> Result<(), CodecError
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{AuthMessageType, ErrorType};
+    use crate::{AuthMessageType, ErrorType, Request};
     use std::io::{Read, Write};
     use std::os::unix::fs::FileTypeExt;
     use tempfile::TempDir;
@@ -895,7 +875,14 @@ mod tests {
             response: Some("hunter2".into()),
         })
         .unwrap();
-        let o3 = conn.feed_greeter(&pmr).unwrap();
+        let split = pmr.len() - 3;
+        assert_eq!(
+            conn.feed_greeter(&pmr[..split]).unwrap().demand,
+            Demand::Continue
+        );
+        let o3 = conn.feed_greeter(&pmr[split..]).unwrap();
+        assert_eq!(conn.filled, 0);
+        assert!(conn.read_buf[..pmr.len()].iter().all(|&byte| byte == 0));
         assert_eq!(o3.reply, [] as [u8; 0]);
         assert_eq!(
             o3.demand,
@@ -962,15 +949,65 @@ mod tests {
     }
 
     #[test]
+    fn cancellation_preserves_partial_next_frame_then_wipes_rejected_answer() {
+        let mut conn = Connection::new();
+        conn.state = SessionState::Authenticating {
+            username: "alice".into(),
+        };
+        let mut bytes = encode(&Request::CancelSession).unwrap();
+        let answer = encode(&Request::PostAuthMessageResponse {
+            response: Some("example".into()),
+        })
+        .unwrap();
+        let (last, partial) = answer.split_last().unwrap();
+        bytes.extend_from_slice(partial);
+
+        let out = conn.feed_greeter(&bytes).unwrap();
+        assert_eq!(drain_responses(&out.reply), vec![Response::Success]);
+        assert_eq!(conn.state, SessionState::Idle);
+        assert_eq!(&conn.read_buf[..conn.filled], partial);
+        assert!(
+            conn.read_buf[conn.filled..bytes.len()]
+                .iter()
+                .all(|&byte| byte == 0)
+        );
+
+        let out = conn.feed_greeter(&[*last]).unwrap();
+        assert_eq!(out.demand, Demand::Continue);
+        assert!(matches!(
+            drain_responses(&out.reply).as_slice(),
+            [Response::Error { .. }]
+        ));
+        assert_eq!(conn.filled, 0);
+        assert!(conn.read_buf[..bytes.len()].iter().all(|&byte| byte == 0));
+    }
+
+    #[test]
+    fn connection_wipes_frame_on_trailing_json_error() {
+        let mut conn = Connection::new();
+        let body = br#"{"type":"post_auth_message_response","response":"example"}!"#;
+        let mut frame = u32::try_from(body.len()).unwrap().to_ne_bytes().to_vec();
+        frame.extend_from_slice(body);
+        assert!(matches!(
+            conn.feed_greeter(&frame),
+            Err(CodecError::Json(_))
+        ));
+        assert_eq!(conn.filled, 0);
+        assert!(conn.read_buf[..frame.len()].iter().all(|&byte| byte == 0));
+    }
+
+    #[test]
     fn connection_rejects_oversized_read_buf() {
         let mut conn = Connection::new();
         // Push past MAX_READ_BUF without ever completing a message.
-        let oversize: Vec<u8> = vec![0; MAX_READ_BUF + 1];
+        let oversize: Vec<u8> = vec![1; MAX_READ_BUF + 1];
         let r = conn.feed_greeter(&oversize);
         assert!(
             matches!(r, Err(CodecError::OversizedMessage(_, _))),
             "got: {r:?}"
         );
+        assert_eq!(conn.filled, 0);
+        assert_eq!(conn.read_buf[0], 0);
     }
 
     #[test]
@@ -978,14 +1015,22 @@ mod tests {
         // CreateSession suspends for PAM; the broker dies before it
         // answers. greetd must fail the auth closed (Amendment A7.4).
         let mut conn = Connection::new();
-        let create = encode(&Request::CreateSession {
+        let mut create = encode(&Request::CreateSession {
             username: "alice".into(),
         })
         .unwrap();
+        let answer = encode(&Request::PostAuthMessageResponse {
+            response: Some("example".into()),
+        })
+        .unwrap();
+        create.extend_from_slice(&answer);
         let o1 = conn.feed_greeter(&create).unwrap();
         assert_eq!(o1.demand, Demand::Pam { response: None });
+        assert_eq!(&conn.read_buf[..conn.filled], answer.as_slice());
 
         let o2 = conn.broker_closed();
+        assert_eq!(conn.filled, 0);
+        assert!(conn.read_buf[..create.len()].iter().all(|&byte| byte == 0));
         assert_eq!(o2.demand, Demand::Close);
         match &drain_responses(&o2.reply)[..] {
             [
@@ -1045,8 +1090,8 @@ mod tests {
 
     #[test]
     fn connection_auth_failure_keeps_connection_open() {
-        // A failed PAM round returns an AuthError but does NOT close —
-        // the greeter may CreateSession again on the same connection.
+        // Only the protocol layer is exercised here. The live relay
+        // ends its episode on Failure.
         let mut conn = Connection::new();
         let create = encode(&Request::CreateSession {
             username: "alice".into(),
@@ -1067,7 +1112,7 @@ mod tests {
         );
         assert_eq!(o.demand, Demand::Continue);
 
-        // Retry works: a fresh CreateSession suspends for PAM again.
+        // A fresh CreateSession suspends the protocol machine again.
         let o2 = conn.feed_greeter(&create).unwrap();
         assert_eq!(o2.demand, Demand::Pam { response: None });
     }

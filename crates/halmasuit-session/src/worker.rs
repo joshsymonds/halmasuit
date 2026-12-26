@@ -17,12 +17,17 @@
 //! memory `project-pidfd-over-raw-kill`): signal via pidfd, never
 //! `kill(pid)` (pid-reuse race); `ESRCH` ⇒ already-exited ⇒ benign.
 
+use std::ffi::{CStr, CString};
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+use std::sync::OnceLock;
 
 use halmasuit_session_ipc::{SessionOutcome, encode, try_decode};
+use nix::fcntl::{FcntlArg, FdFlag, fcntl};
+use nix::sys::resource::{Resource::RLIMIT_CPU, getrlimit, setrlimit};
 use nix::sys::socket::{ControlMessage, ControlMessageOwned, MsgFlags, recvmsg, sendmsg};
 use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::auth::run_pam_auth;
 use crate::transport::{SeqpacketChannel, TransportError};
@@ -197,15 +202,52 @@ fn pidfd_send_signal(pidfd: &OwnedFd, sig: i32) -> io::Result<()> {
     Ok(())
 }
 
-/// RLIMIT_CPU bound (seconds) applied in the disposable child before
-/// it runs PAM. Auth is interactive-scale; the kernel kills a
-/// CPU-spinning wedged module at this bound. AS/NPROC are deliberately
-/// NOT tightened here — pam_unix forks `unix_chkpwd` and libpam
-/// allocates; an over-tight bound that breaks real modules is worse
-/// than the structural isolation. The parent's SIGKILL-anytime plus
-/// the global single slot (Epic R5, later) are the other bounds
+/// RLIMIT_CPU soft bound (seconds) applied in the disposable child before
+/// it runs PAM. SIGXCPU terminates a CPU-spinning wedged module at
+/// this bound. AS/NPROC stay unchanged because pam_unix forks
+/// `unix_chkpwd` and libpam allocates. The parent can also SIGKILL
+/// the single active worker at any time
 /// (HANDOFF §0.4: failure cost stays delegated to the PAM stack).
-const RLIMIT_CPU_SECS: u64 = 30;
+const RLIMIT_CPU_SECS: libc::rlim_t = 30;
+
+// Set only in the worker after fork. The broker and direct callers of
+// spawn_session_leader never see another process's saved limit.
+static ORIGINAL_CPU_SOFT: OnceLock<libc::rlim_t> = OnceLock::new();
+
+fn clear_signal_mask() -> nix::Result<()> {
+    use nix::sys::signal::{SigSet, SigmaskHow, sigprocmask};
+    sigprocmask(SigmaskHow::SIG_SETMASK, Some(&SigSet::empty()), None)
+}
+
+fn bound_worker_cpu() -> nix::Result<()> {
+    use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction};
+
+    // Ensure SIGXCPU is fatal even if inherited ignored or blocked.
+    let default = SigAction::new(SigHandler::SigDfl, SaFlags::empty(), SigSet::empty());
+    // SAFETY: restore the kernel default in the single-threaded worker.
+    #[expect(
+        unsafe_code,
+        reason = "reset SIGXCPU before applying the worker soft limit"
+    )]
+    unsafe {
+        sigaction(Signal::SIGXCPU, &default)?;
+    }
+    clear_signal_mask()?;
+    let (soft, hard) = getrlimit(RLIMIT_CPU)?;
+    ORIGINAL_CPU_SOFT
+        .set(soft)
+        .map_err(|_| nix::errno::Errno::EINVAL)?;
+    // Restoring a lowered hard limit would require CAP_SYS_RESOURCE.
+    setrlimit(RLIMIT_CPU, soft.min(RLIMIT_CPU_SECS), hard)
+}
+
+fn child_exit(code: i32) -> ! {
+    // SAFETY: _exit is async-signal-safe and skips parent atexit/Drop.
+    #[expect(unsafe_code, reason = "terminate the forked child without unwinding")]
+    unsafe {
+        libc::_exit(code)
+    }
+}
 
 /// Accept ONE connection on the systemd-passed `SOCK_SEQPACKET`
 /// listening fd (Epic R6 socket activation) and wrap it as a
@@ -213,22 +255,23 @@ const RLIMIT_CPU_SECS: u64 = 30;
 ///
 /// `listener_fd` is the inherited activation fd
 /// (`SD_LISTEN_FDS_START`); systemd already did `socket`/`bind`/
-/// `listen`, so this only `accept(2)`s. The accepted fd is adopted
+/// `listen`, so this only `accept4(2)`s. The accepted fd is adopted
 /// into an `OwnedFd` here — the single `unsafe` socket activation
 /// needs — kept in this already-quarantined module so the binary
 /// stays `#![forbid(unsafe_code)]`.
 ///
 /// # Errors
 ///
-/// Any errno from `accept(2)`.
+/// Any errno from `accept4(2)`.
 pub fn accept_seqpacket(listener_fd: std::os::fd::RawFd) -> io::Result<SeqpacketChannel> {
-    let accepted = nix::sys::socket::accept(listener_fd).map_err(io::Error::from)?;
-    // SAFETY: `accepted` is a fresh fd just returned by accept(2);
+    use nix::sys::socket::{SockFlag, accept4};
+    let accepted = accept4(listener_fd, SockFlag::SOCK_CLOEXEC).map_err(io::Error::from)?;
+    // SAFETY: `accepted` is a fresh fd just returned by accept4(2);
     // nothing else owns it. Adopting it into OwnedFd gives it RAII
     // close — the same idiom as the pidfd adoption above.
     #[expect(
         unsafe_code,
-        reason = "adopt the fresh accept(2) fd into OwnedFd (RAII close); \
+        reason = "adopt the fresh accept4(2) fd into OwnedFd (RAII close); \
                   nothing else holds it. Quarantined here so the bin and \
                   transport stay #![forbid(unsafe_code)]."
     )]
@@ -244,6 +287,9 @@ pub fn accept_seqpacket(listener_fd: std::os::fd::RawFd) -> io::Result<Seqpacket
 /// re-activates). The only `unsafe` socket activation needs;
 /// quarantined here so the bin / `broker` event loop stay
 /// `#![forbid(unsafe_code)]`.
+///
+/// # Panics
+/// Stops broker startup if the listener cannot be marked close-on-exec.
 pub fn own_raw_fd(fd: std::os::fd::RawFd) -> OwnedFd {
     // SAFETY: `fd` is a valid open fd owned by this process (handed by
     // systemd via LISTEN_FDS, validated by the caller's LISTEN_PID
@@ -255,9 +301,12 @@ pub fn own_raw_fd(fd: std::os::fd::RawFd) -> OwnedFd {
                   (RAII); PID1 keeps its own copy. Quarantined so the \
                   bin/broker stay #![forbid(unsafe_code)]."
     )]
-    unsafe {
-        OwnedFd::from_raw_fd(fd)
-    }
+    let listener = unsafe { OwnedFd::from_raw_fd(fd) };
+    // Systemd passes this fd through exec. Stop startup if we cannot
+    // prevent it from passing through subsequent PAM helper execs.
+    fcntl(&listener, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))
+        .expect("set FD_CLOEXEC on the activation listener");
+    listener
 }
 
 /// Amendment A5.6 — send one framed message with an OPTIONAL single
@@ -278,7 +327,7 @@ pub fn send_frame_with_fd<M: Serialize>(
     msg: &M,
     fd: Option<BorrowedFd<'_>>,
 ) -> Result<(), TransportError> {
-    let bytes = encode(msg)?;
+    let bytes = Zeroizing::new(encode(msg)?);
     let iov = [io::IoSlice::new(&bytes)];
     let raw = [fd.map_or(-1, |f| f.as_raw_fd())];
     let cmsgs: &[ControlMessage] = if fd.is_some() {
@@ -327,11 +376,31 @@ pub fn recv_frame_with_fd<T: serde::de::DeserializeOwned>(
         chan.as_fd().as_raw_fd(),
         &mut iov,
         Some(&mut cmsg),
-        MsgFlags::empty(),
+        MsgFlags::MSG_CMSG_CLOEXEC,
     )
     .map_err(TransportError::Io)?;
-    // Adopt every received fd into an OwnedFd IMMEDIATELY (before the
-    // fallible decode below) so no error path can leak a kernel fd.
+    let n = r.bytes;
+    let fd = received_fd(&r);
+    let frame = &mut buf[..n];
+    let result = fd.and_then(|fd| {
+        if n == 0 {
+            return Err(TransportError::Closed);
+        }
+        match try_decode::<T>(frame)? {
+            Some((msg, consumed)) if consumed == n => Ok((msg, fd)),
+            _ => Err(TransportError::Malformed),
+        }
+    });
+    // Wipe only the bytes filled by recvmsg, including on ancillary or
+    // codec errors. Keep the channel's scratch allocation and length.
+    frame.zeroize();
+    result
+}
+
+fn received_fd(
+    r: &nix::sys::socket::RecvMsg<'_, '_, ()>,
+) -> Result<Option<OwnedFd>, TransportError> {
+    // Adopt every received fd before the caller decodes the frame.
     let mut fds: Vec<OwnedFd> = Vec::new();
     for c in r.cmsgs().map_err(TransportError::Io)? {
         if let ControlMessageOwned::ScmRights(raws) = c {
@@ -351,20 +420,11 @@ pub fn recv_frame_with_fd<T: serde::de::DeserializeOwned>(
             }
         }
     }
-    let n = r.bytes;
-    if n == 0 {
-        return Err(TransportError::Closed);
-    }
     if fds.len() > 1 {
         // Extra fds drop (close) here. Fail closed.
         return Err(TransportError::Malformed);
     }
-    let fd = fds.into_iter().next();
-    match try_decode::<T>(&buf[..n])? {
-        Some((msg, consumed)) if consumed == n => Ok((msg, fd)),
-        // `fd` drops (closes) here — no leak on the malformed path.
-        _ => Err(TransportError::Malformed),
-    }
+    Ok(fds.into_iter().next())
 }
 
 /// A NON-owning `AsFd` over a raw fd.
@@ -428,7 +488,7 @@ where
         AddressFamily::Unix,
         SockType::SeqPacket,
         None,
-        SockFlag::empty(),
+        SockFlag::SOCK_CLOEXEC,
     )
     .map_err(io::Error::from)?;
 
@@ -443,21 +503,9 @@ where
     match fork {
         nix::unistd::ForkResult::Child => {
             drop(parent_fd);
-            // memory project-pre-exec-signal-mask: an inherited block
-            // mask must not survive into the child. Harmless here
-            // (we only ever SIGKILL it) but the documented, correct
-            // idiom for any child of the (later) systemd/calloop
-            // broker.
-            let _ = nix::sys::signal::sigprocmask(
-                nix::sys::signal::SigmaskHow::SIG_SETMASK,
-                Some(&nix::sys::signal::SigSet::empty()),
-                None,
-            );
-            let _ = nix::sys::resource::setrlimit(
-                nix::sys::resource::Resource::RLIMIT_CPU,
-                RLIMIT_CPU_SECS,
-                RLIMIT_CPU_SECS,
-            );
+            if bound_worker_cpu().is_err() {
+                child_exit(88);
+            }
             let chan = SeqpacketChannel::new(child_fd);
             let code = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 child_main(chan);
@@ -465,15 +513,7 @@ where
                 Ok(()) => 0,
                 Err(_) => 101,
             };
-            // SAFETY: _exit skips the parent's atexit/Drop (incl. the
-            // test harness) in the forked child.
-            #[expect(
-                unsafe_code,
-                reason = "_exit the forked child without parent atexit/Drop"
-            )]
-            unsafe {
-                libc::_exit(code)
-            }
+            child_exit(code)
         }
         nix::unistd::ForkResult::Parent { child } => {
             drop(child_fd);
@@ -524,9 +564,9 @@ pub fn spawn_auth_worker(
 /// Spawn the broker worker running the FULL one-handle lifecycle.
 ///
 /// (Epic R1 + Amendment A1): `crate::session::run_session` in the
-/// disposable fork — auth → setcred(ESTABLISH) → emit `AuthOk` and
-/// BLOCK reading the greeter's `StartSession` from the channel →
-/// `pam_putenv` env → open_session → fork-not-exec the session leader
+/// disposable fork — auth → emit `AuthOk` → wait for `StartSession` →
+/// validate identity and command → setcred(ESTABLISH) → `pam_putenv`
+/// registration fields → open_session → fork the session leader
 /// → wait → close_session → setcred(DELETE) → pam_end. The session
 /// program/env are NOT parameters (Amendment A1.1: read post-auth
 /// from the channel). Distinct from [`spawn_auth_worker`] (auth-only;
@@ -597,6 +637,34 @@ fn prefork_gates(spec: &crate::session_leader::SessionSpec) -> io::Result<()> {
     Ok(())
 }
 
+/// Both pointer arrays borrow their CString storage through execve.
+/// Build them before fork because nix::unistd::execve allocates them.
+struct ExecArgs<'a> {
+    path: &'a CStr,
+    argv: Vec<*const libc::c_char>,
+    envp: Vec<*const libc::c_char>,
+}
+
+impl<'a> ExecArgs<'a> {
+    fn new(args: &'a [CString], env: &'a [CString]) -> io::Result<Self> {
+        let path = args
+            .first()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "empty session command"))?;
+        let pointers = |strings: &[CString]| {
+            strings
+                .iter()
+                .map(|s| s.as_ptr())
+                .chain([std::ptr::null()])
+                .collect()
+        };
+        Ok(Self {
+            path,
+            argv: pointers(args),
+            envp: pointers(env),
+        })
+    }
+}
+
 /// The Design-A session leader (Epic R7).
 ///
 /// The already-root broker `fork()`s; the NON-setuid child does the
@@ -621,7 +689,7 @@ fn prefork_gates(spec: &crate::session_leader::SessionSpec) -> io::Result<()> {
 /// bypasses [`crate::session_leader::validate`]; CVE-2019-14287
 /// class); [`io::ErrorKind::InvalidInput`] on an empty command /
 /// interior NUL in an arg or env entry; any errno from
-/// `fork`/`pidfd_open`. The CHILD never returns through this `Result`
+/// `getrlimit`/`fork`/`pidfd_open`. The CHILD never returns through this `Result`
 /// — on ANY drop/exec failure it `libc::_exit`s (never `?`/return —
 /// that would re-enter the root parent with duplicated state; Epic R7
 /// anti-pattern).
@@ -629,8 +697,6 @@ pub fn spawn_session_leader(
     spec: &crate::session_leader::SessionSpec,
     groups: &[u32],
 ) -> io::Result<WorkerHandle> {
-    use std::ffi::CString;
-
     use nix::unistd::{Gid, Uid};
 
     // Pre-fork fail-closed gates (floor/sentinel re-check + EUID==0).
@@ -647,11 +713,6 @@ pub fn spawn_session_leader(
             )
         })
     };
-    let first = spec
-        .cmd
-        .first()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "empty session command"))?;
-    let path = to_c(first)?;
     let argv: Vec<CString> = spec
         .cmd
         .iter()
@@ -662,6 +723,16 @@ pub fn spawn_session_leader(
         .iter()
         .map(|(k, v)| to_c(&format!("{k}={v}")))
         .collect::<io::Result<_>>()?;
+    let args = ExecArgs::new(&argv, &envv)?;
+    // Undo the worker clamp only if the soft limit still matches it.
+    // Preserve a different PAM soft limit and never raise the hard limit.
+    let restore_cpu = if let Some(&original) = ORIGINAL_CPU_SOFT.get() {
+        let (soft, hard) = getrlimit(RLIMIT_CPU)?;
+        (soft == RLIMIT_CPU_SECS && original > soft).then_some((original.min(hard), hard))
+    } else {
+        None
+    };
+    // Only the PAM-resolved user's getgrouplist (Amendment A9).
     let gids: Vec<Gid> = groups.iter().map(|&g| Gid::from_raw(g)).collect();
     let uid = Uid::from_raw(spec.uid);
     let gid = Gid::from_raw(spec.gid);
@@ -681,54 +752,12 @@ pub fn spawn_session_leader(
 
     match fork {
         nix::unistd::ForkResult::Child => {
-            // Distinct exit codes for post-mortem. NEVER `?`/return.
-            let die = |code: i32| -> ! {
-                // SAFETY: _exit is async-signal-safe; the child must
-                // not run atexit/Drop nor return into the parent.
-                #[expect(unsafe_code, reason = "child _exit on drop/exec failure (Epic R7)")]
-                unsafe {
-                    libc::_exit(code)
-                }
-            };
-            if nix::unistd::setsid().is_err() {
-                die(81);
+            if let Some((soft, hard)) = restore_cpu
+                && setrlimit(RLIMIT_CPU, soft, hard).is_err()
+            {
+                child_exit(88);
             }
-            if nix::unistd::setresgid(gid, gid, gid).is_err() {
-                die(82);
-            }
-            // Supplementary groups = getgrouplist(resolved user) only
-            // (Amendment A9) — caller passed session_leader::user_groups;
-            // never the handle-owner's ambient getgroups().
-            if nix::unistd::setgroups(&gids).is_err() {
-                die(83);
-            }
-            if nix::unistd::setresuid(uid, uid, uid).is_err() {
-                die(84);
-            }
-            // Re-verify the drop actually happened — a successful
-            // setres* does NOT guarantee it (Epic R7).
-            match nix::unistd::getresuid() {
-                Ok(r) if r.real == uid && r.effective == uid && r.saved == uid => {}
-                _ => die(85),
-            }
-            match nix::unistd::getresgid() {
-                Ok(r) if r.real == gid && r.effective == gid && r.saved == gid => {}
-                _ => die(86),
-            }
-            if nix::sys::prctl::set_no_new_privs().is_err() {
-                die(87);
-            }
-            // memory project-pre-exec-signal-mask: empty the inherited
-            // block mask so the session is signal-deliverable.
-            let _ = nix::sys::signal::sigprocmask(
-                nix::sys::signal::SigmaskHow::SIG_SETMASK,
-                Some(&nix::sys::signal::SigSet::empty()),
-                None,
-            );
-            match nix::unistd::execve(path.as_c_str(), &argv, &envv) {
-                Ok(_) => unreachable!("execve returns Infallible on success"),
-                Err(_) => die(127),
-            }
+            child_exec(uid, gid, &gids, &args)
         }
         nix::unistd::ForkResult::Parent { child } => {
             let pid = u32::try_from(child.as_raw())
@@ -806,7 +835,8 @@ pub fn spawn_greeter(spec: &GreeterSpec) -> io::Result<WorkerHandle> {
     use nix::unistd::{Gid, Uid};
 
     greeter_prefork_gates(spec)?;
-    let (path, argv, envv) = build_greeter_cstrings(spec)?;
+    let (argv, envv) = build_greeter_cstrings(spec)?;
+    let args = ExecArgs::new(&argv, &envv)?;
     let uid = Uid::from_raw(spec.uid);
     let gid = Gid::from_raw(spec.gid);
 
@@ -820,7 +850,9 @@ pub fn spawn_greeter(spec: &GreeterSpec) -> io::Result<WorkerHandle> {
     let fork = unsafe { nix::unistd::fork() }.map_err(io::Error::from)?;
 
     match fork {
-        nix::unistd::ForkResult::Child => greeter_child_exec(uid, gid, &path, &argv, &envv),
+        // Greeter is a system user, not a PAM principal. Only its
+        // primary gid, never the broker's ambient groups.
+        nix::unistd::ForkResult::Child => child_exec(uid, gid, &[gid], &args),
         nix::unistd::ForkResult::Parent { child } => {
             let pid = u32::try_from(child.as_raw())
                 .map_err(|_| io::Error::other("child pid out of range"))?;
@@ -935,14 +967,7 @@ fn greeter_child_env_pairs(spec: &GreeterSpec, home_str: &str) -> Vec<(&'static 
     env
 }
 
-fn build_greeter_cstrings(
-    spec: &GreeterSpec,
-) -> io::Result<(
-    std::ffi::CString,
-    Vec<std::ffi::CString>,
-    Vec<std::ffi::CString>,
-)> {
-    use std::ffi::CString;
+fn build_greeter_cstrings(spec: &GreeterSpec) -> io::Result<(Vec<CString>, Vec<CString>)> {
     let to_c = |s: &str| -> io::Result<CString> {
         CString::new(s).map_err(|_| {
             io::Error::new(
@@ -959,7 +984,7 @@ fn build_greeter_cstrings(
     })?)?;
     // argv = [command]. Greeters take no positional args; the
     // launcher reads its config from env.
-    let argv: Vec<CString> = vec![path.clone()];
+    let argv = vec![path];
     let home_str = spec.home.to_str().ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "greeter HOME path is non-UTF8")
     })?;
@@ -967,67 +992,62 @@ fn build_greeter_cstrings(
         .iter()
         .map(|(k, v)| to_c(&format!("{k}={v}")))
         .collect::<io::Result<_>>()?;
-    Ok((path, argv, envv))
+    Ok((argv, envv))
 }
 
-/// Child-side privilege drop + execve. NEVER returns into Rust —
-/// on ANY failure, `libc::_exit`s with a distinct code. Same exit
-/// code band (81-87, 127) as `spawn_session_leader::run_child` for
-/// post-mortem consistency. NO `?`/return in the child path
-/// (Epic R7 — re-entering the root parent with duplicated state).
-fn greeter_child_exec(
+/// Final child only. Never return to the privileged parent or run its
+/// destructors, even on failure. Keep exit codes distinct for diagnostics.
+fn child_exec(
     uid: nix::unistd::Uid,
     gid: nix::unistd::Gid,
-    path: &std::ffi::CString,
-    argv: &[std::ffi::CString],
-    envv: &[std::ffi::CString],
+    groups: &[nix::unistd::Gid],
+    args: &ExecArgs<'_>,
 ) -> ! {
-    let die = |code: i32| -> ! {
-        #[expect(unsafe_code, reason = "child _exit on drop/exec failure (Epic #47 R1)")]
-        unsafe {
-            libc::_exit(code)
-        }
-    };
     if nix::unistd::setsid().is_err() {
-        die(81);
+        child_exit(81);
     }
     if nix::unistd::setresgid(gid, gid, gid).is_err() {
-        die(82);
+        child_exit(82);
     }
-    // Greeter has NO supplementary groups (system user, not a PAM
-    // principal). Only the primary gid — matches the existing
-    // pre-drop spawn_greeter in main.rs. Crucially NOT
-    // getgrouplist(name) and NOT getgroups()/handle-owner's groups
-    // (latter leaks `shadow` per CVE-2021-41617).
-    if nix::unistd::setgroups(&[gid]).is_err() {
-        die(83);
+    if nix::unistd::setgroups(groups).is_err() {
+        child_exit(83);
     }
     if nix::unistd::setresuid(uid, uid, uid).is_err() {
-        die(84);
+        child_exit(84);
     }
     // Re-verify the drop actually happened (Epic R7).
     match nix::unistd::getresuid() {
         Ok(r) if r.real == uid && r.effective == uid && r.saved == uid => {}
-        _ => die(85),
+        _ => child_exit(85),
     }
     match nix::unistd::getresgid() {
         Ok(r) if r.real == gid && r.effective == gid && r.saved == gid => {}
-        _ => die(86),
+        _ => child_exit(86),
     }
     if nix::sys::prctl::set_no_new_privs().is_err() {
-        die(87);
+        child_exit(87);
     }
-    // memory project-pre-exec-signal-mask: empty the inherited block
-    // mask so the greeter is signal-deliverable.
-    let _ = nix::sys::signal::sigprocmask(
-        nix::sys::signal::SigmaskHow::SIG_SETMASK,
-        Some(&nix::sys::signal::SigSet::empty()),
-        None,
-    );
-    match nix::unistd::execve(path.as_c_str(), argv, envv) {
-        Ok(_) => unreachable!("execve returns Infallible on success"),
-        Err(_) => die(127),
+    if clear_signal_mask().is_err() {
+        child_exit(89);
     }
+
+    // Linux 5.9+ required. Fail closed even on ENOSYS: a loop bounded
+    // by the current NOFILE limit could miss descriptors opened before
+    // PAM lowered it. Include all broker and PAM fds, even without CLOEXEC.
+    // SAFETY: the fork child owns a private fd table and will only exec
+    // or _exit, so no Rust owner can subsequently use a closed fd.
+    #[expect(unsafe_code, reason = "close all non-stdio fds in the final child")]
+    let rc = unsafe { libc::syscall(libc::SYS_close_range, 3_u32, u32::MAX, 0_u32) };
+    if rc != 0 {
+        child_exit(90);
+    }
+    // SAFETY: ExecArgs borrows live NUL-terminated strings and holds
+    // both NULL-terminated pointer arrays prepared before fork.
+    #[expect(unsafe_code, reason = "execve without allocating in the fork child")]
+    unsafe {
+        libc::execve(args.path.as_ptr(), args.argv.as_ptr(), args.envp.as_ptr());
+    }
+    child_exit(127)
 }
 
 #[cfg(test)]
@@ -1142,6 +1162,9 @@ mod tests {
             recv_frame_with_fd(&rx).expect("recv with fd");
         assert_eq!(got, opened);
         let received = fd.expect("an fd must come through SCM_RIGHTS");
+        let flags = fcntl(&received, FcntlArg::F_GETFD).expect("received fd flags");
+        assert!(FdFlag::from_bits_retain(flags).contains(FdFlag::FD_CLOEXEC));
+        assert!(rx.recv_scratch().iter().all(|&byte| byte == 0));
 
         nix::unistd::write(&pipe_w, b"Z").expect("write original");
         let mut byte = [0u8; 1];
@@ -1216,23 +1239,18 @@ mod tests {
 
     #[test]
     fn child_runs_under_rlimit_cpu_30s() {
+        let (soft, hard) = getrlimit(RLIMIT_CPU).expect("parent getrlimit");
         let (handle, chan) = spawn_worker(|chan| {
-            let lim = nix::sys::resource::getrlimit(nix::sys::resource::Resource::RLIMIT_CPU)
-                .expect("getrlimit");
-            chan.send(&WorkerOutcome::Failure {
-                reason: format!("{}:{}", lim.0, lim.1),
-            })
-            .expect("child send");
+            let limits = getrlimit(RLIMIT_CPU).expect("child getrlimit");
+            chan.send(&limits).expect("child send");
         })
         .expect("spawn_worker");
 
-        let outcome: WorkerOutcome = chan.recv().expect("parent recv");
+        let limits: (libc::rlim_t, libc::rlim_t) = chan.recv().expect("parent recv");
+        assert_eq!(limits, (soft.min(30), hard));
         assert_eq!(
-            outcome,
-            WorkerOutcome::Failure {
-                reason: "30:30".into()
-            },
-            "RLIMIT_CPU soft:hard must be the bound spawn_worker set"
+            getrlimit(RLIMIT_CPU).expect("parent getrlimit"),
+            (soft, hard)
         );
         let _ = handle.wait();
     }

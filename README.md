@@ -24,8 +24,8 @@ the broker reports it open and the client commits a nonempty buffer.
 | Crate | Role |
 |---|---|
 | `halmasuit` | The compositor binary. smithay-based Wayland server; drives the greetd protocol via calloop; asks the broker to spawn the greeter; relays the auth/session lifecycle to the `halmasuit-session` broker (per-greeter `BrokerEpisode`, non-blocking broker calloop source). Holds no PAM, no credentials, no escalation capability post-drop (keeps only `CAP_KILL`). Runs in both initramfs (via `services.halmasuit.fromInitrd.enable`) and rootfs. |
-| `halmasuit-luks` | systemd password-agent Wayland client. Registers with `/run/systemd/ask-password/`, prompts the user for LUKS passphrases via a layer-shell surface over halmasuit's wallpaper plane, returns the answer to systemd-cryptsetup. Runs as root in the initramfs (no userdb yet) — highest-risk Phase B surface because it sees passphrases. |
-| `halmasuit-session` | **The single privileged surface.** Host-ns PAM/session broker: one `pam_handle_t` whole-lifecycle, `pam_authenticate` in an ephemeral SIGKILL-able `setrlimit`-bounded fork, non-setuid fork-then-drop session leader, identity independently PAM-re-derived, UID floor in the leader child, socket-activated with idle-exit, relay-peer `SO_PEERCRED` gate. `unsafe` confined to its `pam_ffi`/`worker` modules. |
+| `halmasuit-luks` | Initramfs password agent. It monitors systemd requests, displays a layer-shell prompt and replies through the requesting socket. |
+| `halmasuit-session` | Socket-activated root broker. It selects the PAM service, owns the authentication worker and launches the greeter. One worker owns one PAM handle through session teardown. |
 | `halmasuit-session-ipc` | Pure wire contract (types + codec) for the compositor↔broker relay, incl. the one-way `BrokerToCompositor` session-lifecycle frames. `#![forbid(unsafe_code)]`. |
 | `halmasuit-introspect` | Schema-stable `Event` enum + `tracing-subscriber` JSON sink. Every state transition lands in journald as one JSON line. `#![forbid(unsafe_code)]`. |
 | `halmasuit-greetd` | Clean-room greetd wire protocol + fully sans-IO state machine + `Listener` (SO_PEERCRED authz, 0660 mode) + per-fd `Connection`. Links no libpam; relays to the broker. `#![forbid(unsafe_code)]`. |
@@ -41,8 +41,8 @@ for the workspace list.
 1. Halmasuit clears its capability bounding set before starting threads,
    acquires the display and draws the wallpaper. In initramfs mode it
    hosts the disk unlock prompt and survives the move to the real root.
-2. It prepares the Wayland and greetd sockets, requests a greeter from
-   the session broker, drops privileges and audits the resulting threads.
+2. It prepares the Wayland and greetd sockets, drops privileges, audits
+   all threads and asks the session broker to start a greeter asynchronously.
 3. The greeter talks to halmasuit. The event loop relays the authentication
    conversation to the broker, which manages PAM and launches the session
    as the authenticated user.
@@ -51,6 +51,20 @@ for the workspace list.
    compositor can show the greeter again.
 5. On system shutdown the compositor continues rendering the wallpaper.
    An explicit service stop releases the display to the console.
+
+## Boot and session security
+
+The [security model](ARCHITECTURE.md#security-analysis) describes the
+privileged boot window and which process owns each decision. Use a shader
+such as Hexrain for animation through disk unlock. Video decoding waits
+for the compositor to drop privileges.
+
+Leave the LUKS file options unset for keyboard entry. For unattended
+unlock, provision a root-only file in the initramfs before the agent starts
+and set `services.halmasuit.luks.passphraseRuntimePath` to its absolute
+path as a string. The old `passphraseFile` option copied its input into the
+world-readable Nix store. Only public test data belongs in its replacement
+`insecureTestPassphraseFile`.
 
 ## Console shortcuts
 

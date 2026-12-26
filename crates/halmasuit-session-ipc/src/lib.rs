@@ -18,7 +18,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::fmt;
+use std::{fmt, io};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
@@ -309,27 +309,51 @@ pub enum CodecError {
     Json(#[from] serde_json::Error),
 }
 
+/// Serialize straight into the frame. Growing a Vec may leave
+/// its old allocation unwiped, so copy into a fresh buffer on growth
+/// and let the old guard wipe it. This also covers partial JSON writes.
+struct FrameWriter(Zeroizing<Vec<u8>>);
+
+impl io::Write for FrameWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let needed = self.0.len() + bytes.len();
+        if needed > self.0.capacity() {
+            let capacity = needed.max(2 * self.0.capacity());
+            let mut next = Zeroizing::new(Vec::with_capacity(capacity));
+            next.extend_from_slice(&self.0);
+            self.0 = next;
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Encode a message to `[length_prefix:4][json_body:N]` wire bytes.
 ///
 /// One logical message per `SOCK_SEQPACKET` datagram; the length prefix
 /// is belt-and-suspenders against a partial read and keeps the codec
 /// identical in shape to `halmasuit-greetd`.
+/// The caller owns the returned bytes and must wipe them after use.
 ///
 /// # Errors
 ///
 /// [`CodecError::OversizedMessage`] if the body exceeds
 /// [`MAX_MESSAGE_SIZE`]; [`CodecError::Json`] if serialization fails.
 pub fn encode<M: Serialize>(msg: &M) -> Result<Vec<u8>, CodecError> {
-    let body = serde_json::to_vec(msg)?;
-    let len = u32::try_from(body.len())
+    let mut frame = FrameWriter(Zeroizing::new(Vec::with_capacity(128)));
+    frame.0.resize(LENGTH_PREFIX_SIZE, 0);
+    serde_json::to_writer(&mut frame, msg)?;
+    let len = u32::try_from(frame.0.len() - LENGTH_PREFIX_SIZE)
         .map_err(|_| CodecError::OversizedMessage(u32::MAX, MAX_MESSAGE_SIZE))?;
     if len > MAX_MESSAGE_SIZE {
         return Err(CodecError::OversizedMessage(len, MAX_MESSAGE_SIZE));
     }
-    let mut out = Vec::with_capacity(LENGTH_PREFIX_SIZE + body.len());
-    out.extend_from_slice(&len.to_ne_bytes());
-    out.extend(body);
-    Ok(out)
+    frame.0[..LENGTH_PREFIX_SIZE].copy_from_slice(&len.to_ne_bytes());
+    Ok(std::mem::take(&mut *frame.0))
 }
 
 /// Attempt to decode one message from the front of `buf`.
@@ -954,5 +978,16 @@ mod tests {
             }
             other => panic!("expected ConvResponse, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn escaped_response_roundtrips_across_frame_growth() {
+        let msg = CompositorToBroker::ConvResponse {
+            response: Secret::new("☃\n\"\\".repeat(128)),
+        };
+        let bytes = Zeroizing::new(encode(&msg).unwrap());
+        let (decoded, consumed) = try_decode::<CompositorToBroker>(&bytes).unwrap().unwrap();
+        assert_eq!(consumed, bytes.len());
+        assert_eq!(decoded, msg);
     }
 }

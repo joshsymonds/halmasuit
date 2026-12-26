@@ -26,20 +26,21 @@
 //!    home-VT fd — `setsid` + `TIOCSCTTY` + `VT_SETMODE(VT_PROCESS,
 //!    relsig, acqsig)`. The controlling-tty designation survives the
 //!    privilege drop, so the VT ioctls keep working unprivileged
-//!    (Phase 0 verdict — no `CAP_SYS_TTY_CONFIG`).
+//!    (Phase 0 verdict — no `CAP_SYS_TTY_CONFIG`). Mute only that VT's
+//!    kernel keyboard translation. libinput still receives the keys.
 //! 2. Chord `Ctrl+Alt+F<n>` ([`detect_vt_chord`]) → [`vt_activate`] on
 //!    the home fd. Non-blocking; the kernel sends relsig async.
 //! 3. relsig (RT signal, [`vt_relsig`]) on a dedicated [signalfd]
 //!    ([`create_vt_signalfd`]) → drop DRM master + [`vt_reldisp`]
-//!    `RELEASE` → the kernel completes the switch.
+//!    `RELEASE` → restore the home keyboard mode after the switch.
 //! 4. acqsig ([`vt_acqsig`], delivered when the kernel's own
-//!    Ctrl+Alt+F<home> binding switches back) → reacquire master +
+//!    Ctrl+Alt+F<home> binding switches back) → mute, reacquire master +
 //!    `vt_reldisp` `ACKACQ`.
 //!
 //! [signalfd]: https://man7.org/linux/man-pages/man2/signalfd.2.html
 
 use std::io;
-use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 
 /// Map a keysym to a VT switch target VT number, if the keysym is one
 /// of the `XF86Switch_VT_N` cooperative-switching keysyms xkb
@@ -80,6 +81,8 @@ pub fn detect_vt_chord(keysym_raw: u32) -> Option<u8> {
 const TIOCNOTTY: u64 = 0x5422;
 /// TIOCSCTTY ioctl number, per `asm-generic/ioctls.h`.
 const TIOCSCTTY: u64 = 0x540E;
+/// VT_GETMODE ioctl number, per `linux/vt.h`.
+const VT_GETMODE: libc::c_ulong = 0x5601;
 /// VT_SETMODE ioctl number, per `linux/vt.h`.
 const VT_SETMODE: u64 = 0x5602;
 /// VT_ACTIVATE ioctl number, per `linux/vt.h`.
@@ -88,6 +91,75 @@ const VT_ACTIVATE: u64 = 0x5606;
 const VT_RELDISP: u64 = 0x5605;
 /// VT_SETMODE mode value: cooperative-switching with kernel signals.
 const VT_PROCESS: u8 = 0x01;
+
+// Per-console keyboard translation, linux/kd.h. Independent of the
+// display mode (in particular the initrd's existing KD_GRAPHICS).
+const KDGKBMODE: libc::c_ulong = 0x4B44;
+const KDSKBMODE: libc::c_ulong = 0x4B45;
+const K_UNICODE: libc::c_int = 3;
+const K_OFF: libc::c_int = 4;
+
+fn keyboard_mode(fd: BorrowedFd<'_>) -> io::Result<libc::c_int> {
+    let mut mode: libc::c_int = 0;
+    // SAFETY: KDGKBMODE writes one int to the supplied stack slot.
+    #[expect(unsafe_code, reason = "raw KDGKBMODE ioctl via libc")]
+    let rc = unsafe { libc::ioctl(fd.as_raw_fd(), KDGKBMODE, &raw mut mode) };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(mode)
+}
+
+fn set_keyboard_mode(fd: BorrowedFd<'_>, mode: libc::c_int) -> io::Result<()> {
+    // SAFETY: KDSKBMODE takes an integer by value, no pointer.
+    #[expect(unsafe_code, reason = "raw KDSKBMODE ioctl via libc")]
+    let rc = unsafe { libc::ioctl(fd.as_raw_fd(), KDSKBMODE, mode) };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Keep the saved mode with the numbered controlling tty. Never restore
+/// through /dev/tty0, which could now refer to the recovery console.
+pub struct VtController {
+    fd: OwnedFd,
+    saved_mode: Option<libc::c_int>,
+}
+
+impl AsFd for VtController {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.fd.as_fd()
+    }
+}
+
+impl VtController {
+    pub fn mute(&mut self) -> io::Result<()> {
+        // VT_ACTIVATE at startup can queue an extra acqsig. Do not
+        // overwrite the original mode with our own K_OFF.
+        if self.saved_mode.is_none() {
+            let mode = keyboard_mode(self.as_fd())?;
+            set_keyboard_mode(self.as_fd(), K_OFF)?;
+            self.saved_mode = Some(mode);
+        }
+        Ok(())
+    }
+
+    pub fn restore(&mut self) {
+        if let Some(mode) = self.saved_mode {
+            match set_keyboard_mode(self.as_fd(), mode) {
+                Ok(()) => self.saved_mode = None,
+                Err(e) => tracing::warn!(error = %e, "could not restore VT keyboard mode"),
+            }
+        }
+    }
+}
+
+impl Drop for VtController {
+    fn drop(&mut self) {
+        self.restore();
+    }
+}
 
 /// `VT_RELDISP` arg for the RELEASE half (relsig): `1` = "release
 /// acknowledged, permit the switch away". Sent after dropping DRM
@@ -107,8 +179,8 @@ pub const VT_RELDISP_ACKACQ: libc::c_long = 2;
 /// controlling tty — no `CAP_SYS_TTY_CONFIG` needed, per Phase 0).
 ///
 /// # Errors
-/// Any errno from `setsid` / `TIOCSCTTY` / `VT_SETMODE`.
-pub fn setup_home_vt_controller(fd: BorrowedFd<'_>) -> io::Result<()> {
+/// Any errno from `setsid` / `TIOCSCTTY` / VT setup.
+pub fn setup_home_vt_controller(fd: OwnedFd) -> io::Result<VtController> {
     detach_existing_ctty();
     // `setsid()` is best-effort. The compositor is typically a session
     // leader already (systemd unit); the EPERM-on-already-leader case
@@ -118,8 +190,15 @@ pub fn setup_home_vt_controller(fd: BorrowedFd<'_>) -> io::Result<()> {
         Err(e) => return Err(io::Error::other(format!("setsid: {e}"))),
     }
     tiocsctty(fd.as_raw_fd())?;
+    // SIGKILL bypasses Drop. A switch away from a dead VT_PROCESS
+    // controller resets the kernel mode, but a watchdog restart can
+    // arrive first. Only recover K_OFF left with our own signal pair.
+    let inherited_mute = keyboard_mode(fd.as_fd())? == K_OFF && previous_controller(fd.as_fd())?;
     vt_setmode_process(fd.as_raw_fd(), vt_relsig(), vt_acqsig())?;
-    Ok(())
+    Ok(VtController {
+        fd,
+        saved_mode: inherited_mute.then_some(K_UNICODE),
+    })
 }
 
 /// Issue `VT_ACTIVATE(target_vt)` on our home-VT controlling-tty fd to
@@ -205,6 +284,7 @@ fn tiocsctty(fd: RawFd) -> io::Result<()> {
 }
 
 /// `struct vt_mode` from `linux/vt.h` (repr(C)).
+#[derive(Default)]
 #[repr(C)]
 struct VtMode {
     mode: u8,
@@ -212,6 +292,19 @@ struct VtMode {
     relsig: u16,
     acqsig: u16,
     frsig: u16,
+}
+
+fn previous_controller(fd: BorrowedFd<'_>) -> io::Result<bool> {
+    let mut mode = VtMode::default();
+    // SAFETY: VT_GETMODE writes one repr(C) struct vt_mode.
+    #[expect(unsafe_code, reason = "raw VT_GETMODE ioctl via libc")]
+    let rc = unsafe { libc::ioctl(fd.as_raw_fd(), VT_GETMODE, &raw mut mode) };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(mode.mode == VT_PROCESS
+        && libc::c_int::from(mode.relsig) == vt_relsig()
+        && libc::c_int::from(mode.acqsig) == vt_acqsig())
 }
 
 /// Issue `VT_SETMODE(fd, &VtMode{PROCESS, relsig, acqsig})` to switch
@@ -426,8 +519,6 @@ pub fn read_vt_signals(fd: BorrowedFd<'_>) -> io::Result<Vec<VtSignal>> {
 
 #[cfg(test)]
 mod tests {
-    use std::os::fd::AsFd as _;
-
     use super::*;
 
     /// R2.1 chord detection: `XF86Switch_VT_1..=12` map to target VT

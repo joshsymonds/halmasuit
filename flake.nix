@@ -190,15 +190,16 @@
               # libinput.pc for smithay's backend_libinput (input-sys)
               # under the same feature.
               libinput
+              # Match the checked-in bindings and rsmpeg ffmpeg8 feature.
               # FFmpeg headers + libs for the halmasuit-decoder
               # subsystem (Epic #12). rsmpeg's link_system_ffmpeg
               # feature probes pkg-config for libavformat /
               # libavcodec / libavutil / libswscale at build time.
-              # Without ffmpeg-headless here, devShell `cargo check`
+              # Without ffmpeg_8-headless here, devShell `cargo check`
               # of anything depending on rsmpeg fails at the
               # pkg-config probe. Production halmasuit-decoder has
               # its own derivation below with this in buildInputs.
-              ffmpeg-headless
+              ffmpeg_8-headless
             ];
 
             # libclang is required ONLY by the dev-deps-only pam-sys
@@ -443,7 +444,7 @@
           # (production must stay bindgen-free)" and Epic #5's
           # commitment to a libclang-free production closure.
           #
-          # Regenerating ffmpeg_binding.rs (when ffmpeg-headless pins
+          # Regenerating ffmpeg_binding.rs (when ffmpeg_8-headless pins
           # bump):  just regenerate-decoder-bindings  (runs cargo
           # build inside the devShell with libclang, captures the
           # generated binding.rs from target/, copies it back). The
@@ -459,7 +460,7 @@
             };
             cargoBuildFlags   = [ "-p" "halmasuit-decoder" ];
             nativeBuildInputs = [ pkgs.pkg-config ];
-            buildInputs       = [ pkgs.ffmpeg-headless ];
+            buildInputs       = [ pkgs.ffmpeg_8-headless ];
             env = {
               # Use the checked-in pre-generated bindings; this makes
               # rusty_ffmpeg's build.rs skip its bindgen invocation

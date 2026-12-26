@@ -47,6 +47,7 @@ pub mod server;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use zeroize::{Zeroize, Zeroizing};
 
 // ── Wire types ──────────────────────────────────────────────────────────
 //
@@ -64,13 +65,28 @@ pub enum Request {
     CreateSession { username: String },
     /// Answer the most recent `AuthMessage` challenge. `response` is
     /// `None` for `Info`/`Error` challenge kinds where the spec
-    /// doesn't require a reply.
+    /// doesn't require a reply. Callers decoding directly must wipe
+    /// discarded answers or transfer ownership to [`SessionState::on_request`].
     PostAuthMessageResponse { response: Option<String> },
     /// Start the user's session after PAM completed. `cmd` is the
     /// argv to exec; `env` is `KEY=VALUE` strings to set.
     StartSession { cmd: Vec<String>, env: Vec<String> },
     /// Abort the in-flight session. Valid in any non-Idle state.
     CancelSession,
+}
+
+// Guard the daemon's decoded request through JSON end-of-input validation
+// and state-machine dispatch. Keep Request itself movable for callers.
+#[derive(Deserialize)]
+#[serde(transparent)]
+struct GuardedRequest(Request);
+
+impl Drop for GuardedRequest {
+    fn drop(&mut self) {
+        if let Request::PostAuthMessageResponse { response } = &mut self.0 {
+            response.zeroize();
+        }
+    }
 }
 
 /// A greetd protocol response, sent daemon → greeter.
@@ -218,7 +234,7 @@ pub enum Action {
     /// SUSPEND. Drive exactly one PAM round with `response` (`None` =
     /// the initial round right after `CreateSession`; `Some` = the
     /// answer to the last `Challenge`). Resume with the broker's
-    /// [`PamStep`].
+    /// [`PamStep`]. The caller takes responsibility for wiping the answer.
     Pam { response: Option<String> },
     /// PAM completed and the greeter sent `StartSession`. The I/O layer
     /// sends `Response::Success` to the greeter, forwards this as
@@ -283,6 +299,10 @@ impl SessionState {
     /// This call performs NO I/O and NO PAM work: a PAM round is
     /// requested by returning [`Action::Pam`] and suspending in
     /// [`SessionState::AuthPending`].
+    pub fn on_request(&mut self, request: Request) -> Result<Action, StateMachineError> {
+        self.apply(&mut GuardedRequest(request))
+    }
+
     #[allow(
         clippy::match_same_arms,
         reason = "match arms are organized by (state, request) — \
@@ -291,11 +311,13 @@ impl SessionState {
                   explicitly. Collapsing arms with `|` would obscure \
                   which transitions are forbidden in which states."
     )]
-    pub fn on_request(&mut self, request: Request) -> Result<Action, StateMachineError> {
-        match (&*self, request) {
+    fn apply(&mut self, request: &mut GuardedRequest) -> Result<Action, StateMachineError> {
+        match (&*self, &mut request.0) {
             // ── Idle ────────────────────────────────────────────────────
             (Self::Idle, Request::CreateSession { username }) => {
-                *self = Self::AuthPending { username };
+                *self = Self::AuthPending {
+                    username: std::mem::take(username),
+                };
                 Ok(Action::Pam { response: None })
             }
             (Self::Idle, Request::StartSession { .. }) => Err(StateMachineError::StartBeforeAuth),
@@ -326,7 +348,9 @@ impl SessionState {
             (Self::Authenticating { username }, Request::PostAuthMessageResponse { response }) => {
                 let username = username.clone();
                 *self = Self::AuthPending { username };
-                Ok(Action::Pam { response })
+                Ok(Action::Pam {
+                    response: response.take(),
+                })
             }
             (Self::Authenticating { .. }, Request::CancelSession) => {
                 *self = Self::Idle;
@@ -352,8 +376,8 @@ impl SessionState {
                     username: spawn.username.clone(),
                     uid: spawn.uid,
                     gid: spawn.gid,
-                    cmd,
-                    env,
+                    cmd: std::mem::take(cmd),
+                    env: std::mem::take(env),
                 };
                 Ok(Action::Spawn(spawn))
             }
@@ -493,15 +517,20 @@ pub enum CodecError {
 }
 
 /// Encode a `Request` or `Response` to wire bytes. The result is a
-/// `Vec<u8>` of `[length_prefix:4][json_body:N]`.
+/// `Vec<u8>` of `[length_prefix:4][json_body:N]`. The caller must wipe
+/// credential-bearing frames after use.
 ///
 /// # Errors
 ///
-/// [`CodecError::Json`] if `serde_json::to_vec` fails (shouldn't
+/// [`CodecError::Json`] if `serde_json::to_writer` fails (shouldn't
 /// happen for our types; included for completeness).
 pub fn encode<M: serde::Serialize>(msg: &M) -> Result<Vec<u8>, CodecError> {
-    let body = serde_json::to_vec(msg)?;
-    let len = u32::try_from(body.len()).map_err(|_| {
+    // Serialize directly into the frame. A partial or oversized encoding
+    // is wiped on error, and success transfers just one buffer.
+    let mut out = Zeroizing::new(Vec::with_capacity(128));
+    out.extend_from_slice(&[0; LENGTH_PREFIX_SIZE]);
+    serde_json::to_writer(&mut *out, msg)?;
+    let len = u32::try_from(out.len() - LENGTH_PREFIX_SIZE).map_err(|_| {
         // Vec<u8> longer than u32::MAX is implausible but guard
         // anyway so we never silently truncate the prefix.
         CodecError::OversizedMessage(u32::MAX, MAX_MESSAGE_SIZE)
@@ -509,10 +538,8 @@ pub fn encode<M: serde::Serialize>(msg: &M) -> Result<Vec<u8>, CodecError> {
     if len > MAX_MESSAGE_SIZE {
         return Err(CodecError::OversizedMessage(len, MAX_MESSAGE_SIZE));
     }
-    let mut out = Vec::with_capacity(LENGTH_PREFIX_SIZE + body.len());
-    out.extend_from_slice(&len.to_ne_bytes());
-    out.extend(body);
-    Ok(out)
+    out[..LENGTH_PREFIX_SIZE].copy_from_slice(&len.to_ne_bytes());
+    Ok(std::mem::take(&mut *out))
 }
 
 /// Attempt to decode one message from the front of `buf`.
@@ -624,17 +651,26 @@ mod tests {
         );
 
         // greeter answers the challenge → another suspended PAM round.
+        let answer = String::from("hunter2");
+        let allocation = answer.as_ptr();
         let action = state
             .on_request(Request::PostAuthMessageResponse {
-                response: Some("hunter2".into()),
+                response: Some(answer),
             })
             .unwrap();
+        let Action::Pam {
+            response: Some(mut forwarded),
+        } = action
+        else {
+            panic!("expected a PAM answer");
+        };
+        assert_eq!(forwarded, "hunter2");
         assert_eq!(
-            action,
-            Action::Pam {
-                response: Some("hunter2".into())
-            }
+            forwarded.as_ptr(),
+            allocation,
+            "move the answer without cloning"
         );
+        forwarded.zeroize();
         let r2 = state.on_pam_result(PamStep::Success {
             username: "alice".into(),
             uid: 1000,

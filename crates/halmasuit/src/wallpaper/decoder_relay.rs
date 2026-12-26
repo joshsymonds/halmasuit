@@ -8,37 +8,23 @@
 //!
 //! ## Lifecycle
 //!
-//! 1. `DecoderRelay::spawn(wallpaper_path)` — create
-//!    socketpair(SOCK_SEQPACKET), fork-exec `halmasuit-decoder`
-//!    with the child end dup2'd to fd 3, open pidfd for signaling,
-//!    open the wallpaper file, send `LoadFile { loop_playback:
-//!    true }` with the wallpaper fd via SCM_RIGHTS.
-//! 2. `poll_frames()` — called from VideoBackend's `render_element`
-//!    on every render tick. Non-blockingly drains the socket;
-//!    parses headers, validates, reads payloads, keeps only the
-//!    LATEST validated frame. Older frames are discarded (Phase A
-//!    pacing model: decoder runs at max speed, compositor consumes-
-//!    and-discards).
-//! 3. `latest_frame()` — accessor for the last validated RGBA8
-//!    frame.
-//! 4. Restart on decoder exit / fatal error: in-place respawn — the
-//!    relay re-runs the fork-exec dance, swaps the new IPC socket
-//!    and pidfd in over interior-mutability slots, and resets the
-//!    Ready handshake. Bounded by
-//!    `MAX_RESTARTS_PER_WINDOW = 3` in `RESTART_WINDOW = 10s` (the
-//!    4th failure within the window marks the relay dead instead of
-//!    respawning). Exhausted → relay is dead; VideoBackend keeps
-//!    rendering the last good frame (or the 1×1 black placeholder)
-//!    and stops polling.
-//! 5. `Drop` — send `Shutdown`, brief wait, `pidfd_send_signal
-//!    SIGKILL` if the child hasn't exited.
+//! 1. Check the compositor's identity before every launch. The
+//!    decoder inherits its IPC socket on fd 3. Send the wallpaper
+//!    via SCM_RIGHTS only after acquiring a pidfd.
+//! 2. Each render or keepalive poll consumes a bounded batch of
+//!    datagrams and retains the newest validated frame.
+//! 3. On failure, retire the session before attempting a replacement.
+//!    Allow three restarts in ten seconds. A terminal failure leaves
+//!    the last good frame available until any configured fallback.
+//! 4. Session drop sends Shutdown and signals via pidfd. The main
+//!    loop's SIGCHLD handler reaps children without blocking renders.
 //!
 //! ## Hard rules honored
 //!
 //! - Single `OwnedFd` for the IPC socket (A6/A8); no
 //!   `dup`/`Rc`/`Arc`.
-//! - All recv via `recvmsg` with cmsg buffer (truncating SCM_RIGHTS
-//!   leaks fds with MSG_CTRUNC).
+//! - Decoder replies carry no fds. Supply no ancillary buffer so
+//!   the kernel discards any rights.
 //! - All send/recv are MSG_DONTWAIT (compositor never blocks on
 //!   decoder IPC).
 //! - Pidfd-based signaling, never raw `kill(pid, sig)` (CLAUDE.md
@@ -50,7 +36,7 @@
 use std::cell::{Cell, RefCell};
 use std::ffi::OsStr;
 use std::fs::File;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -63,12 +49,17 @@ use halmasuit_decoder_ipc::{
 use nix::sys::socket::{
     AddressFamily, ControlMessage, MsgFlags, SockFlag, SockType, recvmsg, sendmsg, socketpair,
 };
+use nix::unistd::{ResGid, ResUid, getresgid, getresuid};
 use thiserror::Error;
 use tracing::{debug, error, info, warn};
 
 /// fd number the parent dup2's the child's IPC socket end to before
 /// exec. Mirrors `halmasuit_decoder::IPC_FD`.
 const IPC_CHILD_FD: RawFd = 3;
+
+/// A Ready and a frame can arrive together. Count control messages
+/// too, and bound copying to at most two maximum-size datagrams.
+const MAX_DATAGRAMS_PER_POLL: usize = 2;
 
 /// Restart policy: at most this many decoder restarts per window
 /// before the relay gives up and the wallpaper engine falls back.
@@ -79,6 +70,10 @@ const RESTART_WINDOW_SECS: u64 = 10;
 /// Errors from the relay's setup and per-frame loop.
 #[derive(Debug, Error)]
 pub enum RelayError {
+    #[error("waiting for compositor privilege drop")]
+    AwaitingDrop,
+    #[error("cannot check decoder identity: {0}")]
+    Identity(nix::Error),
     #[error("socketpair failed: {0}")]
     Socketpair(nix::Error),
     #[error("setsockopt SO_SNDBUF/SO_RCVBUF failed: {0}")]
@@ -123,7 +118,7 @@ pub struct LatestFrame {
     pub width: u32,
     pub height: u32,
     pub bytes: Vec<u8>,
-    /// Monotonic counter from the decoder; reset on each LoadFile.
+    /// Relay-local monotonic counter, preserved across respawns.
     pub frame_idx: u64,
 }
 
@@ -301,18 +296,33 @@ struct FrameMeta {
     height: u32,
 }
 
-/// Per-video-wallpaper relay. Owns the IPC socket, the decoder
-/// pidfd, the restart-budget bookkeeping, and the last validated
-/// frame.
-///
-/// `chan`, `pidfd`, and `decoder_pid` sit behind interior mutability
-/// so [`Self::respawn`] can swap them in place on a failure under
-/// budget; the relay's outer identity (and its borrow by
-/// `VideoBackend`) stays stable across respawns.
+/// Own the socket and signaling authority together, including while
+/// setup is fallible. No file is sent until pidfd_open succeeds.
+struct DecoderSession {
+    chan: DecoderChannel,
+    pidfd: Option<OwnedFd>,
+}
+
+impl Drop for DecoderSession {
+    fn drop(&mut self) {
+        let _ = self.chan.send_control(&CompositorToDecoder::Shutdown);
+        // On pidfd_open failure the decoder is still awaiting LoadFile.
+        // Closing the channel also delivers EOF. Never signal a raw PID.
+        if let Some(pidfd) = &self.pidfd
+            && let Err(err) = crate::pidfd_send_signal(pidfd, libc::SIGKILL)
+            && err.raw_os_error() != Some(libc::ESRCH)
+        {
+            warn!(error = %err, "wallpaper: failed to terminate decoder");
+        }
+        // main's SIGCHLD source drains waitpid(-1, WNOHANG), including
+        // children that exit after this callback returns.
+    }
+}
+
+/// The last validated frame and restart budget survive replacement
+/// of the decoder session. An empty slot means the relay is dead.
 pub struct DecoderRelay {
-    chan: RefCell<DecoderChannel>,
-    pidfd: RefCell<OwnedFd>,
-    decoder_pid: Cell<nix::unistd::Pid>,
+    session: RefCell<Option<DecoderSession>>,
     /// Wallpaper source path, kept so [`Self::respawn`] can re-open
     /// the file and re-send `LoadFile` after a decoder failure.
     source: PathBuf,
@@ -335,9 +345,6 @@ pub struct DecoderRelay {
     next_frame_idx: Cell<u64>,
     /// Sliding-window restart bookkeeping.
     restart_history: RefCell<Vec<Instant>>,
-    /// True once the restart budget is exhausted; VideoBackend
-    /// queries via [`Self::is_dead`] and switches to fallback.
-    dead: RefCell<bool>,
     /// True once Ready handshake received; spuriously-arriving frames
     /// before Ready are protocol violations.
     ready: RefCell<bool>,
@@ -346,63 +353,46 @@ pub struct DecoderRelay {
 impl DecoderRelay {
     /// Spawn the decoder, send LoadFile + wallpaper fd, return relay.
     pub fn spawn(wallpaper_path: &Path) -> Result<Self, RelayError> {
-        let (chan, pidfd, decoder_pid) = spawn_decoder_session(wallpaper_path)?;
+        let session = spawn_decoder_session(wallpaper_path)?;
+        Ok(Self::new(wallpaper_path, session))
+    }
 
-        Ok(Self {
-            chan: RefCell::new(chan),
-            pidfd: RefCell::new(pidfd),
-            decoder_pid: Cell::new(decoder_pid),
+    fn new(wallpaper_path: &Path, session: DecoderSession) -> Self {
+        Self {
+            session: RefCell::new(Some(session)),
             source: wallpaper_path.to_path_buf(),
             payload_scratch: RefCell::new(Vec::new()),
             latest_frame: RefCell::new(None),
             next_frame_idx: Cell::new(0),
             restart_history: RefCell::new(Vec::new()),
-            dead: RefCell::new(false),
             ready: RefCell::new(false),
-        })
+        }
     }
 
-    /// In-place respawn: re-run the fork-exec dance, swap the new
-    /// chan/pidfd/decoder_pid in over the RefCells, and reset the
-    /// Ready handshake so the next poll re-syncs with the new
-    /// decoder. The old chan + pidfd drop here, which closes the
-    /// old IPC socket (the old decoder, if still alive, sees EOF
-    /// and exits) and the old pidfd (the kernel still has the
-    /// process — auto-reap when it exits since SIGCHLD is default).
+    /// Start a fresh handshake, retaining the last good frame.
     fn respawn(&self) -> Result<(), RelayError> {
-        let (new_chan, new_pidfd, new_pid) = spawn_decoder_session(&self.source)?;
-        *self.chan.borrow_mut() = new_chan;
-        *self.pidfd.borrow_mut() = new_pidfd;
-        self.decoder_pid.set(new_pid);
+        let session = spawn_decoder_session(&self.source)?;
+        *self.session.borrow_mut() = Some(session);
         *self.ready.borrow_mut() = false;
-        // Keep `latest_frame` so VideoBackend keeps painting the last
-        // good content while the new decoder warms up.
-        info!(
-            decoder_pid = new_pid.as_raw(),
-            "wallpaper: decoder respawned in-place"
-        );
+        info!("wallpaper: decoder respawned in-place");
         Ok(())
     }
 
-    /// Drain pending decoder messages non-blockingly. Updates
+    /// Read a bounded batch without blocking. Updates
     /// `latest_frame` to the newest validated frame. Returns `true`
     /// if at least one frame was received this call.
     pub fn poll_frames(&self) -> bool {
-        if *self.dead.borrow() {
-            return false;
-        }
         let mut got_frame = false;
-        loop {
-            // Pull the result into a local so the RefCell borrow on
-            // `chan` is released before any [`Self::note_failure`]
-            // call below — note_failure's respawn path needs
-            // `borrow_mut` on the same cell. recv_one writes the
-            // payload bytes into `payload_scratch` if it returns a
-            // Frame; we swap that Vec into latest_frame.bytes below
-            // so capacity is preserved across calls.
+        for _ in 0..MAX_DATAGRAMS_PER_POLL {
+            // Release the borrow before note_failure retires this session.
             let recv = {
-                let mut scratch = self.payload_scratch.borrow_mut();
-                self.chan.borrow().recv_one(&mut scratch)
+                let slot = self.session.borrow();
+                let Some(session) = slot.as_ref() else {
+                    break;
+                };
+                session
+                    .chan
+                    .recv_one(&mut self.payload_scratch.borrow_mut())
             };
             match recv {
                 Ok(None) => break, // EAGAIN: drained
@@ -472,14 +462,16 @@ impl DecoderRelay {
         }
     }
 
-    /// True if the restart budget is exhausted and the wallpaper
+    /// True if recovery failed or the budget ran out and the wallpaper
     /// engine should fall back. Consumed by `VideoBackend` after each
     /// poll to short-circuit the "keep rendering forever" path.
     pub fn is_dead(&self) -> bool {
-        *self.dead.borrow()
+        self.session.borrow().is_none()
     }
 
     fn note_failure(&self) {
+        // Retire the old child even on exhaustion or a failed respawn.
+        drop(self.session.take());
         let now = Instant::now();
         let count_after = {
             let mut hist = self.restart_history.borrow_mut();
@@ -492,64 +484,35 @@ impl DecoderRelay {
                 count = count_after,
                 "wallpaper: decoder restart budget exhausted; relay dead"
             );
-            *self.dead.borrow_mut() = true;
             return;
         }
-        match self.respawn() {
-            Ok(()) => {}
-            Err(err) => {
-                error!(
-                    error = %err,
-                    "wallpaper: decoder respawn failed; relay dead"
-                );
-                *self.dead.borrow_mut() = true;
-            }
+        if let Err(err) = self.respawn() {
+            error!(error = %err, "wallpaper: decoder respawn failed; relay dead");
         }
     }
 }
 
-impl Drop for DecoderRelay {
-    fn drop(&mut self) {
-        // Best-effort clean shutdown.
-        let _ = self
-            .chan
-            .borrow()
-            .send_control(&CompositorToDecoder::Shutdown);
-        // SIGKILL via pidfd as a backstop. We don't wait — the
-        // broker isn't reaping our child here; the kernel will
-        // wait4-style auto-reap if we ever set SIGCHLD to ignore,
-        // which halmasuit doesn't. Realistically: the child sees
-        // Shutdown, exits cleanly, and pidfd_send_signal SIGKILL
-        // on an already-exited pid is a no-op (ESRCH).
-        #[expect(
-            unsafe_code,
-            reason = "pidfd_send_signal via the libc syscall wrapper; the pidfd is owned and valid"
-        )]
-        unsafe {
-            libc::syscall(
-                libc::SYS_pidfd_send_signal,
-                self.pidfd.borrow().as_raw_fd(),
-                libc::SIGKILL,
-                std::ptr::null::<libc::c_void>(),
-                0_u32,
-            );
-        }
-        debug!(
-            decoder_pid = self.decoder_pid.get().as_raw(),
-            "wallpaper: relay dropped, decoder signaled"
-        );
-    }
+// The saved input gid may differ from the primary gid. No component
+// of the compositor's identity may still be root.
+const fn decoder_identity_ready(uid: ResUid, gid: ResGid) -> bool {
+    !uid.real.is_root()
+        && !uid.effective.is_root()
+        && !uid.saved.is_root()
+        && gid.real.as_raw() != 0
+        && gid.effective.as_raw() != 0
+        && gid.saved.as_raw() != 0
 }
 
-/// Fork-exec one halmasuit-decoder session: build a socketpair,
-/// open the wallpaper file, fork-exec the decoder with the child
-/// socket on fd 3, open a pidfd to the child, and send LoadFile.
-/// Returns the parent-side channel + pidfd + child pid. Used by
-/// both [`DecoderRelay::spawn`] (initial) and
-/// [`DecoderRelay::respawn`] (recovery within budget).
-fn spawn_decoder_session(
-    wallpaper_path: &Path,
-) -> Result<(DecoderChannel, OwnedFd, nix::unistd::Pid), RelayError> {
+/// Shared by the initial launch and every respawn. Check before even
+/// opening the wallpaper, as ticks can run throughout the initrd.
+fn spawn_decoder_session(wallpaper_path: &Path) -> Result<DecoderSession, RelayError> {
+    if !decoder_identity_ready(
+        getresuid().map_err(RelayError::Identity)?,
+        getresgid().map_err(RelayError::Identity)?,
+    ) {
+        return Err(RelayError::AwaitingDrop);
+    }
+
     let (parent_end, child_end) = socketpair(
         AddressFamily::Unix,
         SockType::SeqPacket,
@@ -566,31 +529,23 @@ fn spawn_decoder_session(
     // full-frame datagram without EMSGSIZE. Capped by the kernel's
     // wmem_max / rmem_max sysctls — nix/module.nix raises those to
     // MAX_FRAME_BYTES when wallpaper.type = "video".
-    set_socket_buffers(parent_end.as_raw_fd())?;
-    set_socket_buffers(child_end.as_raw_fd())?;
+    set_socket_buffers(&parent_end)?;
+    set_socket_buffers(&child_end)?;
 
     let wallpaper_file = File::open(wallpaper_path).map_err(|err| RelayError::OpenWallpaper {
         path: wallpaper_path.to_path_buf(),
         err,
     })?;
 
-    let child_raw = child_end.into_raw_fd();
-    let child_pid = fork_exec_decoder(child_raw)?;
-
-    // The child has its own copy of child_raw; close our reference.
-    #[expect(
-        unsafe_code,
-        reason = "child_raw was duplicated by the kernel into the child's fd table; we close our parent-side reference"
-    )]
-    unsafe {
-        libc::close(child_raw);
-    }
-
-    let chan = DecoderChannel::new(parent_end);
-    let pidfd = pidfd_open(child_pid)?;
-
-    chan.send_load_file(true, wallpaper_file.as_fd())
-        .map_err(RelayError::Ipc)?;
+    // Keep the parent's fd owned through all spawn error paths.
+    let child_pid = fork_exec_decoder(child_end.as_fd())?;
+    drop(child_end);
+    let mut session = DecoderSession {
+        chan: DecoderChannel::new(parent_end),
+        pidfd: None,
+    };
+    session.pidfd = Some(pidfd_open(child_pid)?);
+    session.chan.send_load_file(true, wallpaper_file.as_fd())?;
     // `wallpaper_file` drops here; the kernel-dup'd copy in the
     // decoder process keeps the underlying inode open.
 
@@ -598,23 +553,18 @@ fn spawn_decoder_session(
         decoder_pid = child_pid.as_raw(),
         "wallpaper: spawned halmasuit-decoder"
     );
-    Ok((chan, pidfd, child_pid))
+    Ok(session)
 }
 
 /// Increase the socket buffers so a 1080p RGBA frame fits in one
 /// SOCK_SEQPACKET datagram without ENOBUFS. The kernel doubles the
 /// requested value internally; we ask for the frame cap.
-fn set_socket_buffers(fd: RawFd) -> Result<(), RelayError> {
+fn set_socket_buffers(fd: &OwnedFd) -> Result<(), RelayError> {
     use nix::sys::socket::setsockopt;
     use nix::sys::socket::sockopt::{RcvBuf, SndBuf};
-    #[expect(
-        unsafe_code,
-        reason = "BorrowedFd::borrow_raw on a fd we own (just returned from socketpair); the borrow lives only inside this scope"
-    )]
-    let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
     let target = MAX_FRAME_BYTES as usize;
-    setsockopt(&borrowed, SndBuf, &target).map_err(RelayError::SetSockOpt)?;
-    setsockopt(&borrowed, RcvBuf, &target).map_err(RelayError::SetSockOpt)?;
+    setsockopt(fd, SndBuf, &target).map_err(RelayError::SetSockOpt)?;
+    setsockopt(fd, RcvBuf, &target).map_err(RelayError::SetSockOpt)?;
     Ok(())
 }
 
@@ -641,11 +591,9 @@ fn pidfd_open(pid: nix::unistd::Pid) -> Result<OwnedFd, RelayError> {
 
 /// Fork+exec `halmasuit-decoder` with `child_socket_fd` dup2'd to
 /// fd 3. Returns the child's pid.
-fn fork_exec_decoder(child_socket_fd: RawFd) -> Result<nix::unistd::Pid, RelayError> {
-    // Locate the decoder binary. In production this is the systemd-
-    // unit-resolved path (set by nix module). For dev/test we look
-    // up via $HALMASUIT_DECODER_PATH env var, with a sensible
-    // fallback to the workspace's target/debug build.
+fn fork_exec_decoder(child_socket: BorrowedFd<'_>) -> Result<nix::unistd::Pid, RelayError> {
+    let child_socket_fd = child_socket.as_raw_fd();
+    // The NixOS module supplies an absolute path. Otherwise use PATH.
     let binary: std::path::PathBuf = std::env::var_os("HALMASUIT_DECODER_PATH").map_or_else(
         || std::path::PathBuf::from("halmasuit-decoder"),
         std::path::PathBuf::from,
@@ -654,17 +602,19 @@ fn fork_exec_decoder(child_socket_fd: RawFd) -> Result<nix::unistd::Pid, RelayEr
     let mut cmd = Command::new(binary);
     cmd.arg0(OsStr::new("halmasuit-decoder"));
 
-    // SAFETY: the closure runs after fork(2) in the child only — no
-    // allocator, no mutex, no thread-affecting syscall beyond what's
-    // here. We dup2 the socket to fd 3 and reset the signal mask
-    // (memory: `project-pre-exec-signal-mask`: calloop's signalfd
-    // would otherwise have SIGTERM blocked in the child).
+    // SAFETY: only credential checks, prctl, signal mask and fd
+    // operations in the forked child. No allocation or locking.
     #[expect(
         unsafe_code,
-        reason = "Command::pre_exec runs the closure in the forked child between fork and exec; ONLY async-signal-safe operations are valid (dup2, sigprocmask)"
+        reason = "pre_exec runs in the child between fork and exec"
     )]
     unsafe {
         cmd.pre_exec(move || {
+            if !decoder_identity_ready(getresuid()?, getresgid()?) {
+                return Err(std::io::Error::from_raw_os_error(libc::EPERM));
+            }
+            // Prevent the exec itself from granting privileges.
+            nix::sys::prctl::set_no_new_privs()?;
             // Reset the signal mask: calloop's signalfd in the parent
             // blocks SIGTERM/SIGINT; an inherited block is poison in
             // the child (memory: project-pre-exec-signal-mask).
@@ -674,13 +624,15 @@ fn fork_exec_decoder(child_socket_fd: RawFd) -> Result<nix::unistd::Pid, RelayEr
                 std::ptr::from_ref(&empty),
                 std::ptr::null_mut(),
             );
-            // dup2 the inherited socket to fd 3.
-            if libc::dup2(child_socket_fd, IPC_CHILD_FD) < 0 {
+            // dup2(fd, fd) is a no-op and would leave SOCK_CLOEXEC
+            // set. The original socket otherwise closes on exec.
+            let rc = if child_socket_fd == IPC_CHILD_FD {
+                libc::fcntl(child_socket_fd, libc::F_SETFD, 0)
+            } else {
+                libc::dup2(child_socket_fd, IPC_CHILD_FD)
+            };
+            if rc < 0 {
                 return Err(std::io::Error::last_os_error());
-            }
-            // Close the original fd; the child only needs fd 3 + stdio.
-            if child_socket_fd != IPC_CHILD_FD {
-                libc::close(child_socket_fd);
             }
             Ok(())
         });
@@ -697,10 +649,103 @@ fn fork_exec_decoder(child_socket_fd: RawFd) -> Result<nix::unistd::Pid, RelayEr
 mod tests {
     use super::*;
 
-    // NOTE: full end-to-end coverage (spawn → frames flowing → frame
-    // upload) lands in the VM test (Epic #12 task #9). The unit-test
-    // layer below covers pure-Rust adapter logic that doesn't need a
-    // live decoder binary.
+    // The visual-wallpaper-video VM covers the live decoder and GPU.
+    #[test]
+    fn decoder_requires_a_complete_drop_but_allows_the_saved_input_gid() {
+        use nix::unistd::{Gid, ROOT, Uid};
+
+        let uid = ResUid {
+            real: Uid::from_raw(998),
+            effective: Uid::from_raw(998),
+            saved: Uid::from_raw(998),
+        };
+        let gid = ResGid {
+            real: Gid::from_raw(997),
+            effective: Gid::from_raw(997),
+            saved: Gid::from_raw(174),
+        };
+        assert!(!decoder_identity_ready(ResUid { real: ROOT, ..uid }, gid));
+        assert!(!decoder_identity_ready(
+            ResUid {
+                effective: ROOT,
+                ..uid
+            },
+            gid
+        ));
+        assert!(!decoder_identity_ready(ResUid { saved: ROOT, ..uid }, gid));
+        assert!(!decoder_identity_ready(
+            uid,
+            ResGid {
+                effective: Gid::from_raw(0),
+                ..gid
+            }
+        ));
+        assert!(decoder_identity_ready(uid, gid));
+    }
+
+    fn relay_pair() -> (DecoderRelay, OwnedFd) {
+        let (parent, child) = socketpair(
+            AddressFamily::Unix,
+            SockType::SeqPacket,
+            None,
+            SockFlag::SOCK_CLOEXEC,
+        )
+        .unwrap();
+        let session = DecoderSession {
+            chan: DecoderChannel::new(parent),
+            pidfd: None,
+        };
+        // Opening an empty path fails before any attempt to fork.
+        (DecoderRelay::new(Path::new(""), session), child)
+    }
+
+    #[test]
+    fn poll_counts_ready_and_leaves_excess_frames_for_the_next_tick() {
+        use halmasuit_decoder_ipc::{FrameFormat, encode_frame_datagram};
+        use nix::sys::socket::send;
+
+        let (relay, child) = relay_pair();
+        let ready = encode_control(&DecoderToCompositor::Ready {
+            wire_version: WIRE_VERSION,
+        })
+        .unwrap();
+        send(child.as_raw_fd(), &ready, MsgFlags::MSG_DONTWAIT).unwrap();
+        for frame_idx in 0..3 {
+            let header = DecoderToCompositor::FrameHeader {
+                frame_idx,
+                pts_us: 0,
+                width: 1,
+                height: 1,
+                format: FrameFormat::Rgba8,
+                bytes_len: 4,
+            };
+            let frame = encode_frame_datagram(&header, &[0; 4]).unwrap();
+            send(child.as_raw_fd(), &frame, MsgFlags::MSG_DONTWAIT).unwrap();
+        }
+        assert!(relay.poll_frames());
+        assert_eq!(relay.latest_frame().unwrap().frame_idx, 0);
+        assert!(relay.poll_frames());
+        assert_eq!(relay.latest_frame().unwrap().frame_idx, 2);
+        assert!(!relay.poll_frames());
+    }
+
+    #[test]
+    fn failed_respawn_retires_the_old_channel_while_relay_is_still_alive() {
+        use nix::sys::socket::recv;
+
+        let (relay, child) = relay_pair();
+        relay.note_failure();
+        assert!(relay.is_dead());
+        let mut buf = [0; 128];
+        let n = recv(child.as_raw_fd(), &mut buf, MsgFlags::MSG_DONTWAIT).unwrap();
+        let shutdown = encode_control(&CompositorToDecoder::Shutdown).unwrap();
+        assert_eq!(&buf[..n], shutdown.as_slice());
+        assert_eq!(
+            recv(child.as_raw_fd(), &mut buf, MsgFlags::MSG_DONTWAIT),
+            Ok(0)
+        );
+        assert!(!relay.poll_frames());
+    }
 
     #[test]
     fn relay_error_display_for_open_failure() {

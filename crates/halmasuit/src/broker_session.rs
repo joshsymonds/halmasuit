@@ -32,13 +32,14 @@ use std::fmt;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::path::Path;
 
-use halmasuit_greetd::PamStep;
 use halmasuit_greetd::server::{Connection, Demand, SpawnRequest};
+use halmasuit_greetd::{PamStep, Response, try_decode as greetd_try_decode};
 use halmasuit_session_ipc::{
     BrokerToCompositor, CodecError, CompositorToBroker, MAX_MESSAGE_SIZE, SessionOutcome, encode,
     try_decode,
 };
 use nix::sys::socket::{ControlMessageOwned, MsgFlags, recvmsg, send};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::broker_relay::{BrokerRelay, RelayError, RelayEvent};
 
@@ -155,7 +156,7 @@ pub fn resolve_command_path(cmd: Vec<String>) -> Option<Vec<String>> {
 /// surfaced to the greeter as anything but an auth error.
 #[derive(Debug)]
 pub enum WireError {
-    /// `send`/`recv` syscall failed.
+    /// Broker socket operation failed, including peer authentication.
     Io(nix::Error),
     /// Body failed framing/JSON decode (incl. an oversized prefix).
     Codec(CodecError),
@@ -214,7 +215,7 @@ pub struct SeqpacketChannel {
 
 impl SeqpacketChannel {
     #[must_use]
-    pub fn new(fd: OwnedFd) -> Self {
+    fn new(fd: OwnedFd) -> Self {
         Self {
             fd,
             recv_buf: std::cell::RefCell::new(vec![
@@ -233,7 +234,8 @@ impl SeqpacketChannel {
     /// A7.4); [`WireError::Malformed`] if the kernel accepted only part
     /// of the datagram (a SEQPACKET message cannot be continued).
     pub fn send(&self, msg: &CompositorToBroker) -> Result<(), WireError> {
-        let bytes = encode(msg)?;
+        // The serialized ConvResponse is a second copy of the secret.
+        let bytes = Zeroizing::new(encode(msg)?);
         let n = send(self.fd.as_raw_fd(), &bytes, MsgFlags::MSG_DONTWAIT)?;
         if n == bytes.len() {
             Ok(())
@@ -277,16 +279,36 @@ impl SeqpacketChannel {
             self.fd.as_raw_fd(),
             &mut iov,
             Some(&mut cmsg),
-            MsgFlags::MSG_DONTWAIT,
+            MsgFlags::MSG_DONTWAIT | MsgFlags::MSG_CMSG_CLOEXEC,
         ) {
             Ok(r) => r,
             Err(nix::errno::Errno::EAGAIN) => return Ok(None),
             Err(e) => return Err(WireError::Io(e)),
         };
+        let n = r.bytes;
+        let fd = Self::received_fd(&r);
+        // Wipe only the bytes written this turn, including on ancillary
+        // data and decode errors. The decoded frame owns its strings.
+        let result = fd.and_then(|fd| {
+            if n == 0 {
+                return Err(WireError::Closed);
+            }
+            match try_decode::<BrokerToCompositor>(&buf[..n])? {
+                Some((msg, consumed)) if consumed == n => Ok(Some((msg, fd))),
+                _ => Err(WireError::Malformed),
+            }
+        });
+        buf[..n].zeroize();
+        result
+    }
+
+    fn received_fd(
+        r: &nix::sys::socket::RecvMsg<'_, '_, ()>,
+    ) -> Result<Option<OwnedFd>, WireError> {
         // Adopt every received fd into an OwnedFd IMMEDIATELY (before
         // the fallible decode) so no error path leaks a kernel fd.
         let mut fds: Vec<OwnedFd> = Vec::new();
-        for c in r.cmsgs().map_err(WireError::Io)? {
+        for c in r.cmsgs()? {
             if let ControlMessageOwned::ScmRights(raws) = c {
                 for raw in raws {
                     // SAFETY: `raw` was just produced by
@@ -303,19 +325,10 @@ impl SeqpacketChannel {
                 }
             }
         }
-        let n = r.bytes;
-        if n == 0 {
-            return Err(WireError::Closed);
-        }
         if fds.len() > 1 {
             return Err(WireError::Malformed); // extra fds drop/close here
         }
-        let fd = fds.into_iter().next();
-        match try_decode::<BrokerToCompositor>(&buf[..n])? {
-            Some((msg, consumed)) if consumed == n => Ok(Some((msg, fd))),
-            // `fd` drops (closes) here — no leak on the malformed path.
-            _ => Err(WireError::Malformed),
-        }
+        Ok(fds.pop())
     }
 }
 
@@ -332,7 +345,7 @@ impl AsFd for SeqpacketChannel {
 /// whole episode (Amendment A6 single-owner).
 ///
 /// # Errors
-/// [`WireError::Io`] if `socket`/`connect` fails.
+/// [`WireError::Io`] if setup fails or the connected peer is not root.
 ///
 /// Epic #71 R-honest.3: this is the single chokepoint every broker
 /// connection flows through (per-greeter episode + one-shot
@@ -343,7 +356,7 @@ impl AsFd for SeqpacketChannel {
 pub fn connect_broker(sock_path: &Path) -> Result<SeqpacketChannel, WireError> {
     use crate::dbus_compositor1::{BrokerConnectionState, record_broker_state};
     record_broker_state(BrokerConnectionState::Connecting);
-    let result = connect_broker_inner(sock_path);
+    let result = connect_broker_inner(sock_path, 0);
     record_broker_state(if result.is_ok() {
         BrokerConnectionState::Connected
     } else {
@@ -352,8 +365,13 @@ pub fn connect_broker(sock_path: &Path) -> Result<SeqpacketChannel, WireError> {
     result
 }
 
-fn connect_broker_inner(sock_path: &Path) -> Result<SeqpacketChannel, WireError> {
-    use nix::sys::socket::{AddressFamily, SockFlag, SockType, UnixAddr, connect, socket};
+fn connect_broker_inner(
+    sock_path: &Path,
+    expected_uid: u32,
+) -> Result<SeqpacketChannel, WireError> {
+    use nix::sys::socket::{
+        AddressFamily, SockFlag, SockType, UnixAddr, connect, getsockopt, socket, sockopt,
+    };
     let fd = socket(
         AddressFamily::Unix,
         SockType::SeqPacket,
@@ -371,6 +389,11 @@ fn connect_broker_inner(sock_path: &Path) -> Result<SeqpacketChannel, WireError>
         UnixAddr::new(sock_path).map_err(WireError::Io)?
     };
     connect(fd.as_raw_fd(), &addr)?;
+    // Authenticate the connected socket for both filesystem and abstract
+    // addresses before any broker request or descriptor transfer.
+    if getsockopt(&fd, sockopt::PeerCredentials)?.uid() != expected_uid {
+        return Err(WireError::Io(nix::errno::Errno::EACCES));
+    }
     Ok(SeqpacketChannel::new(fd))
 }
 
@@ -502,11 +525,36 @@ impl BrokerEpisode {
         self.chan.as_fd()
     }
 
+    // greetd reports CancelSession as a normal reply. After auth, it is
+    // the only successful non-spawn request. Check complete replies so
+    // fragmentation and earlier protocol errors cannot hide a cancel.
+    fn acknowledged_cancel(&self, mut replies: &[u8]) -> bool {
+        if !self.relay.as_ref().is_some_and(BrokerRelay::awaiting_start) {
+            return false;
+        }
+        while let Ok(Some((reply, consumed))) = greetd_try_decode::<Response>(replies) {
+            if reply == Response::Success {
+                return true;
+            }
+            replies = &replies[consumed..];
+        }
+        false
+    }
+
     /// Greeter bytes arrived: drive the sans-IO greetd machine, then
     /// act on its [`Demand`] with NO blocking I/O.
     pub fn on_greeter_bytes(&mut self, bytes: &[u8]) -> EpisodeOutcome {
         let mut out = EpisodeOutcome::default();
         match self.conn.feed_greeter(bytes) {
+            Ok(o) if matches!(o.demand, Demand::Continue) && self.acknowledged_cancel(&o.reply) => {
+                // Best effort. Teardown closes the channel even on EAGAIN.
+                let _ = self.chan.send(&CompositorToBroker::Cancel);
+                // Latch the connection closed so broker EOF cannot append
+                // an AuthError while the acknowledgement is being drained.
+                let _ = self.conn.broker_closed();
+                out.greeter_reply = o.reply;
+                out.terminate = true;
+            }
             Ok(o) => self.act_on_demand(o.reply, o.demand, &mut out),
             Err(_codec) => {
                 // The greeter is the untrusted nested client; a
@@ -698,12 +746,10 @@ impl BrokerEpisode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use halmasuit_greetd::{
-        AuthMessageType, Request, Response, encode as greetd_encode,
-        try_decode as greetd_try_decode,
-    };
+    use halmasuit_greetd::{AuthMessageType, Request, encode as greetd_encode};
     use halmasuit_session_ipc::{PromptStyle, SessionOutcome};
-    use nix::sys::socket::{AddressFamily, SockFlag, SockType, recv, socketpair};
+    use nix::fcntl::{FcntlArg, FdFlag, OFlag, fcntl};
+    use nix::sys::socket::{AddressFamily, SockFlag, SockType, UnixAddr, recv, socketpair};
 
     /// Absolute commands pass through `resolve_command_path` unchanged.
     /// This is the production-recommended posture for greeter wire
@@ -774,9 +820,6 @@ mod tests {
     /// /run/ isn't visible from initramfs's surviving process-root.
     #[test]
     fn connect_broker_abstract_round_trip() {
-        use nix::sys::socket::{AddressFamily, SockFlag, SockType, UnixAddr, bind, listen};
-        use std::os::fd::AsRawFd;
-
         let name = format!(
             "halmasuit-broker-test-{}-{}",
             std::process::id(),
@@ -786,29 +829,46 @@ mod tests {
                 .as_nanos()
         );
 
-        // Bind an abstract SEQPACKET listener and accept on a worker
-        // thread; assert connect_broker reaches us.
-        let server = nix::sys::socket::socket(
+        let addr = UnixAddr::new_abstract(name.as_bytes()).expect("abstract addr");
+        assert_broker_peer(Path::new(&format!("@{name}")), &addr);
+    }
+
+    #[test]
+    fn connect_broker_filesystem_checks_peer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("broker.sock");
+        assert_broker_peer(&path, &UnixAddr::new(&path).unwrap());
+    }
+
+    fn assert_broker_peer(path: &Path, addr: &UnixAddr) {
+        use nix::sys::socket::{Backlog, accept4, bind, listen, socket};
+
+        let server = socket(
             AddressFamily::Unix,
             SockType::SeqPacket,
-            SockFlag::empty(),
+            SockFlag::SOCK_NONBLOCK | SockFlag::SOCK_CLOEXEC,
             None,
         )
         .expect("server socket");
-        let addr = UnixAddr::new_abstract(name.as_bytes()).expect("abstract addr");
-        bind(server.as_raw_fd(), &addr).expect("bind abstract");
-        listen(&server, nix::sys::socket::Backlog::new(1).unwrap()).expect("listen");
+        bind(server.as_raw_fd(), addr).expect("bind");
+        listen(&server, Backlog::new(1).unwrap()).expect("listen");
 
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let accepted = nix::sys::socket::accept(server.as_raw_fd()).expect("accept");
-            tx.send(accepted).unwrap();
-        });
+        let uid = nix::unistd::geteuid().as_raw();
+        let client = connect_broker_inner(path, uid).expect("matching peer");
+        let accepted = accept4(server.as_raw_fd(), SockFlag::SOCK_CLOEXEC).expect("accept");
+        nix::unistd::close(accepted).unwrap();
+        assert_cloexec(client.as_fd());
+        let flags = fcntl(client.as_fd(), FcntlArg::F_GETFL).unwrap();
+        assert!(OFlag::from_bits_retain(flags).contains(OFlag::O_NONBLOCK));
+        assert!(matches!(
+            connect_broker_inner(path, uid.wrapping_add(1)),
+            Err(WireError::Io(nix::errno::Errno::EACCES))
+        ));
+    }
 
-        let abstract_path = std::path::PathBuf::from(format!("@{name}"));
-        let _client = connect_broker(&abstract_path).expect("connect to @-prefixed broker");
-        rx.recv_timeout(std::time::Duration::from_secs(2))
-            .expect("server accepted abstract connection");
+    fn assert_cloexec(fd: BorrowedFd<'_>) {
+        let flags = fcntl(fd, FcntlArg::F_GETFD).unwrap();
+        assert!(FdFlag::from_bits_retain(flags).contains(FdFlag::FD_CLOEXEC));
     }
 
     /// (compositor channel, broker end) connected SEQPACKET pair. The
@@ -826,9 +886,58 @@ mod tests {
         (SeqpacketChannel::new(a), SeqpacketChannel::new(b))
     }
 
+    #[test]
+    fn received_rights_are_close_on_exec() {
+        use nix::sys::socket::{ControlMessage, sendmsg};
+
+        let (comp, broker) = pair();
+        let file = tempfile::tempfile().unwrap();
+        let bytes = encode(&BrokerToCompositor::RootFd).unwrap();
+        sendmsg::<()>(
+            broker.fd.as_raw_fd(),
+            &[std::io::IoSlice::new(&bytes)],
+            &[ControlMessage::ScmRights(&[file.as_raw_fd()])],
+            MsgFlags::MSG_DONTWAIT,
+            None,
+        )
+        .unwrap();
+        let (frame, fd) = comp.recv_with_fd().unwrap().unwrap();
+        assert_eq!(frame, BrokerToCompositor::RootFd);
+        assert_cloexec(fd.unwrap().as_fd());
+    }
+
+    #[test]
+    fn receive_scratch_is_wiped_after_success_and_decode_error() {
+        let (comp, broker) = pair();
+        let frame = BrokerToCompositor::ConvPrompt {
+            style: PromptStyle::Secret,
+            message: "Password: ".into(),
+        };
+        let mut bytes = encode(&frame).unwrap();
+        broker_send(&broker, &frame);
+        assert_eq!(comp.recv_with_fd().unwrap().unwrap().0, frame);
+        assert!(
+            comp.recv_buf.borrow()[..bytes.len()]
+                .iter()
+                .all(|&b| b == 0)
+        );
+
+        *bytes.last_mut().unwrap() = 0;
+        send(broker.fd.as_raw_fd(), &bytes, MsgFlags::MSG_DONTWAIT).unwrap();
+        assert!(matches!(comp.recv_with_fd(), Err(WireError::Codec(_))));
+        assert!(
+            comp.recv_buf.borrow()[..bytes.len()]
+                .iter()
+                .all(|&b| b == 0)
+        );
+    }
+
     fn broker_recv(end: &SeqpacketChannel) -> CompositorToBroker {
-        let mut buf = vec![0u8; std::mem::size_of::<u32>() + MAX_MESSAGE_SIZE as usize];
-        let n = recv(end.fd.as_raw_fd(), &mut buf, MsgFlags::empty()).expect("recv");
+        let mut buf = Zeroizing::new(vec![
+            0u8;
+            std::mem::size_of::<u32>() + MAX_MESSAGE_SIZE as usize
+        ]);
+        let n = recv(end.fd.as_raw_fd(), &mut buf, MsgFlags::MSG_DONTWAIT).expect("recv");
         assert!(n > 0, "compositor closed the broker channel");
         let (msg, consumed): (CompositorToBroker, usize) =
             try_decode(&buf[..n]).expect("decode").expect("complete");
@@ -837,7 +946,7 @@ mod tests {
     }
 
     fn broker_send(end: &SeqpacketChannel, msg: &BrokerToCompositor) {
-        let bytes = encode(msg).expect("encode");
+        let bytes = Zeroizing::new(encode(msg).expect("encode"));
         let nn = send(end.fd.as_raw_fd(), &bytes, MsgFlags::empty()).expect("send");
         assert_eq!(nn, bytes.len());
     }
@@ -974,10 +1083,12 @@ mod tests {
         assert!(!o.terminate);
 
         // Greeter answers → episode forwards ConvResponse.
-        let pmr = greetd_encode(&Request::PostAuthMessageResponse {
-            response: Some("hunter2".into()),
-        })
-        .unwrap();
+        let pmr = Zeroizing::new(
+            greetd_encode(&Request::PostAuthMessageResponse {
+                response: Some("hunter2".into()),
+            })
+            .unwrap(),
+        );
         let o = ep.on_greeter_bytes(&pmr);
         assert_eq!(o.greeter_reply, [] as [u8; 0]);
         match broker_recv(&broker) {
@@ -1099,8 +1210,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn immediate_success_no_challenge_then_spawn() {
+    fn authenticated_episode() -> (BrokerEpisode, SeqpacketChannel) {
         let (mut ep, broker) = episode();
         ep.on_greeter_bytes(&create("bob"));
         assert!(matches!(
@@ -1117,7 +1227,30 @@ mod tests {
         );
         let o = ep.on_broker_readable();
         assert_eq!(greeter_responses(&o.greeter_reply), vec![Response::Success]);
+        assert!(!o.terminate);
+        (ep, broker)
+    }
 
+    #[test]
+    fn cancel_after_auth_acknowledges_then_releases_episode() {
+        let (mut ep, broker) = authenticated_episode();
+        let cancel = greetd_encode(&Request::CancelSession).unwrap();
+        assert_eq!(ep.on_greeter_bytes(&cancel[..2]), EpisodeOutcome::default());
+        let out = ep.on_greeter_bytes(&cancel[2..]);
+        assert_eq!(
+            greeter_responses(&out.greeter_reply),
+            vec![Response::Success]
+        );
+        assert!(out.terminate);
+        assert!(out.spawned.is_none());
+        assert_eq!(broker_recv(&broker), CompositorToBroker::Cancel);
+        drop(broker);
+        assert_eq!(ep.on_broker_readable().greeter_reply, [] as [u8; 0]);
+    }
+
+    #[test]
+    fn immediate_success_no_challenge_then_spawn() {
+        let (mut ep, broker) = authenticated_episode();
         let ss = greetd_encode(&Request::StartSession {
             cmd: vec!["/usr/bin/sway".into()],
             env: vec![],

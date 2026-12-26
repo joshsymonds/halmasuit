@@ -621,6 +621,7 @@ dependencies = [
  "tracing-subscriber",
  "xcursor",
  "zbus",
+ "zeroize",
 ]
 
 [[package]]
@@ -635,6 +636,7 @@ dependencies = [
 name = "halmasuit-decoder"
 version = "0.1.0"
 dependencies = [
+ "caps",
  "halmasuit-decoder-ipc",
  "libc",
  "memmap2",
@@ -713,6 +715,7 @@ dependencies = [
  "anyhow",
  "calloop",
  "calloop-wayland-source",
+ "nix",
  "smithay-client-toolkit",
  "tempfile",
  "tracing",

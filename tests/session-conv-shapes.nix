@@ -54,7 +54,7 @@ let
   emptyU2fAuthfile = pkgs.writeText "halmasuit-conv-u2f-empty" "";
   u2fCueSufficient = "auth sufficient ${pamModule "pam_u2f"} cue interactive=false authfile=${emptyU2fAuthfile}";
 
-  # The corpus: eleven conv sequences. Each entry maps service-name →
+  # The corpus: ten conv sequences. Each entry maps service-name →
   # (PAM stack, expected wire frame sequence). The python driver
   # iterates and asserts.
   #
@@ -295,7 +295,7 @@ let
     }) corpus
   ));
 
-  # The python driver: iterates over the corpus, for each sequence
+  # For each configured service the unprivileged python client
   # opens a fresh broker connection, sends `begin_auth { service }`,
   # then steps through the expected frame list. Each `D` frame is
   # consumed without a wire response (Epic #24 R5: display is
@@ -303,19 +303,8 @@ let
   # this test models). Each `P` frame is answered with the
   # configured `resp` string. Each `S`/`F` is the terminal.
   client = pkgs.writeText "conv-shapes-client.py" ''
-    import json, socket, struct, sys, time
+    import json, socket, struct, sys
     PATH = "/run/halmasuit-session.sock"
-
-    # The broker's AuthSlot enforces a GLOBAL churn throttle (Epic R5):
-    # DEFAULT_MAX_PER_WINDOW=5 connections per DEFAULT_WINDOW=10s,
-    # tracked in a single VecDeque<Instant> on AuthSlot (not keyed by
-    # uid — see crates/halmasuit-session/src/slot.rs). Sequential
-    # corpus runs WILL trip it unless we spread out. 2.5s between
-    # connections caps us at 4 per 10s sliding window — comfortably
-    # under the bound while keeping total test time under ~30s. The
-    # window-prune check uses `>=` (slot.rs:170) so exact-boundary
-    # moments do NOT collide.
-    THROTTLE_GAP_SECS = 2.5
 
     with open("${corpusJson}") as f:
         CORPUS = json.load(f)
@@ -342,10 +331,7 @@ let
             return None
         return json.loads(data[4:4 + ln])
 
-    overall_ok = True
-    for idx, entry in enumerate(CORPUS):
-        if idx > 0:
-            time.sleep(THROTTLE_GAP_SECS)
+    def run_case(entry):
         svc = entry["service"]
         seq = entry["sequence"]
         print(f"── {svc} ──")
@@ -390,6 +376,10 @@ let
                         local_ok = False
                         break
                 elif kind == "F":
+                    if got.get("reason") == "PAM service mismatch":
+                        print(f"  FAIL[{i}]: broker service misconfigured for {svc}")
+                        local_ok = False
+                        break
                     if got.get("type") != "failure":
                         print(f"  FAIL[{i}]: expected failure, got {got}")
                         local_ok = False
@@ -400,19 +390,17 @@ let
                     break
 
             s.close()
-            if local_ok:
-                print(f"  PASS: {svc}")
-            else:
-                overall_ok = False
-                print(f"  FAIL: {svc}")
+            return local_ok
         except Exception as e:
             print(f"  FAIL ({svc}): exception {e!r}")
-            overall_ok = False
+            return False
 
-    if overall_ok:
-        print("OVERALL_PASS: all corpus sequences completed")
+    svc = sys.argv[1]
+    entry = next(c for c in CORPUS if c["service"] == svc)
+    if run_case(entry):
+        print(f"  PASS: {svc}")
         sys.exit(0)
-    print("OVERALL_FAIL: at least one corpus sequence broke the contract")
+    print(f"  FAIL: {svc}")
     sys.exit(1)
   '';
 in
@@ -434,10 +422,6 @@ pkgs.testers.runNixOSTest {
       users.users.test = { group = "test"; };
 
       # Register every corpus service under security.pam.services.
-      # The broker uses the service from the wire-provided
-      # `BeginAuth { service }`, not the configured default, so each
-      # corpus sequence drives its own PAM stack via its `service`
-      # field.
       security.pam.services = pamServices;
 
       services.halmasuit.session = {
@@ -448,9 +432,14 @@ pkgs.testers.runNixOSTest {
       # Broker-only deployment; no compositor → no halmasuit-greeter
       # group exists. Pin to test's group for eval.
       services.halmasuit.greeterGroup = "test";
-      # The configured default service is never used by this test;
-      # each connection wire-specifies its own.
       services.halmasuit.pamService = "halmasuit-conv-prompt-only-success";
+
+      # PID 1 reads this root-owned override on each broker start.
+      # Allow one start per case even when the entire corpus runs fast.
+      systemd.services.halmasuit-session = {
+        serviceConfig.EnvironmentFile = "/run/halmasuit-conv.env";
+        unitConfig.StartLimitBurst = builtins.length corpus;
+      };
 
       environment.systemPackages = [ pkgs.python3 ];
 
@@ -465,22 +454,27 @@ pkgs.testers.runNixOSTest {
     machine.wait_for_unit("sockets.target")
     machine.wait_until_succeeds("systemctl is-active halmasuit-session.socket")
 
-    # Drive the full corpus from one python invocation. `execute`
-    # not `succeed` so we always read /tmp/client.out — per-sequence
-    # FAIL lines name the exact frame that broke.
-    machine.execute(
-        "runuser -u test -- python3 ${client} > /tmp/client.out 2>&1; "
-        "echo CLIENT_EXIT=$? >> /tmp/client.out"
-    )
+    # Only the VM driver changes broker policy. Run every wire client
+    # as the same unprivileged relay and collect all case diagnostics.
+    services = ${builtins.toJSON (builtins.attrNames pamServices)}
+    failed = []
+    for service in services:
+        machine.succeed(
+            f"echo HALMASUIT_PAM_SERVICE={service} > /run/halmasuit-conv.env && "
+            "systemctl restart halmasuit-session.service"
+        )
+        code, out = machine.execute(
+            f"runuser -u test -- python3 ${client} {service} 2>&1"
+        )
+        print(out)
+        if code != 0 or f"PASS: {service}" not in out:
+            failed.append(service)
 
-    out = machine.succeed("cat /tmp/client.out")
-    print("─── corpus client output ───")
-    print(out)
     print("─── broker journal tail ───")
     print(machine.succeed("journalctl -u halmasuit-session --no-pager | tail -40 || true"))
 
-    assert "OVERALL_PASS:" in out, (
-        "session-conv-shapes corpus FAILED. The broker did not "
+    assert len(services) == 10 and not failed, (
+        f"session-conv-shapes corpus FAILED ({failed}). The broker did not "
         "satisfy the libpam conv contract for one or more of the 10 "
         "regression-gated sequences: prompt-only-success, "
         "info-then-prompt-success, info-info-then-prompt-success, "
@@ -494,7 +488,6 @@ pkgs.testers.runNixOSTest {
         "swallow the greetd-side response for a display. References: "
         "pam_conv(3), Linux-PAM AppDev Guide §6.2."
     )
-    assert "CLIENT_EXIT=0" in out, f"client did not exit cleanly: {out}"
 
     print(
         "session-conv-shapes: 10/10 conv sequences satisfied the "

@@ -1,36 +1,11 @@
 # Phase B: real cryptsetup + real password-agent wire VM gate for
 # halmasuit-luks.
 #
-# Asserts that halmasuit-luks, running in non-interactive responder
-# mode (--passphrase-from PATH), observes a real systemd-cryptsetup
-# ask-password request, sends the passphrase via the systemd
-# password-agent wire, and the LUKS volume unlocks.
-#
-# Scope: this test ISOLATES the agent ↔ cryptsetup wire contract.
-# It does NOT exercise the boot-from-initrd survival mechanics
-# (which `initrd-survival.nix` gates) or the Wayland-keyboard
-# interactive UI path (which the deployment full-stack
-# `full-boot-flash.nix` exercises). The shape is:
-#
-#   1. Boot a normal rootfs VM (no fromInitrd, no specialisation).
-#   2. luksFormat /dev/vdb with a canonical passphrase.
-#   3. Touch /etc/initrd-release so halmasuit-luks's pivot-exit
-#      condition stays unmet (the binary checks for that marker's
-#      presence and exits when it goes away — by default it doesn't
-#      exist in rootfs, so without this the responder exits at
-#      startup before cryptsetup ever asks).
-#   4. Start halmasuit-luks as a transient `systemd-run` unit with
-#      --passphrase-from pointing at a file containing the canonical
-#      passphrase.
-#   5. Run `systemd-cryptsetup attach test-luks-data /dev/vdb`. It
-#      writes an ask-password request to /run/systemd/ask-password/
-#      and blocks on the agent socket.
-#   6. halmasuit-luks polls the dir at 200ms, sees the request,
-#      reads the response_socket, sends `+<passphrase>`. cryptsetup
-#      unlocks, creates /dev/mapper/test-luks-data, exits 0.
-#   7. Assertions: /dev/mapper/test-luks-data exists + readable +
-#      halmasuit-luks's journal shows the wire-level "responded"
-#      message.
+# Two checks share a disposable fixture. systemd-ask-password proves
+# that the noninteractive agent replies on the real password-agent
+# socket. cryptsetup then opens the keyslot with the same file.
+# visual-phase-b-luks-interactive exercises boot and keyboard input
+# through the compositor and systemd-cryptsetup together.
 
 {
   system,
@@ -80,7 +55,7 @@ pkgs.testers.runNixOSTest {
     # Stage the canonical passphrase in a file the responder will read.
     # NO trailing newline — cryptsetup matches the keyslot against
     # exact bytes; a stray newline would mismatch.
-    machine.succeed("printf '${passphrase}' > /run/halmasuit-luks-key")
+    machine.succeed("umask 077; printf '${passphrase}' > /run/halmasuit-luks-key")
     machine.succeed("chmod 0400 /run/halmasuit-luks-key")
 
     # luksFormat /dev/vdb with the canonical passphrase. `--iter-time 1`
@@ -115,7 +90,7 @@ pkgs.testers.runNixOSTest {
     # parsed the ask-file and submitted a wire-correct
     # `+<passphrase>` datagram.
     returned = machine.succeed(
-        "systemd-ask-password --no-tty --timeout=15 'test prompt:'"
+        "systemd-ask-password --id=cryptsetup:/dev/vdb --no-tty --timeout=15 'test prompt:'"
     ).rstrip("\n")
     assert returned == "${passphrase}", (
         f"systemd-ask-password got back {returned!r}, "

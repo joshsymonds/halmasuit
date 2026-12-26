@@ -20,7 +20,7 @@
 //!
 //! - h264 + AV1 codecs (FFmpeg's stock libavcodec; AV1 via libdav1d
 //!   when the system FFmpeg was built with `--enable-libdav1d`,
-//!   which `pkgs.ffmpeg-headless` is).
+//!   which `pkgs.ffmpeg_8-headless` is).
 //! - Up to 1080p RGBA8 output (`MAX_FRAME_BYTES = 16 MiB`).
 //! - Wallpaper file size bounded by [`MAX_WALLPAPER_BYTES`] — we
 //!   mmap the entire file, so very large inputs would balloon the
@@ -45,18 +45,51 @@
     clippy::cast_possible_wrap
 )]
 
-use std::os::fd::{FromRawFd, RawFd};
+use std::ffi::CString;
+use std::fs::File;
+use std::os::fd::{AsRawFd, RawFd};
 use std::sync::{Arc, Mutex};
 
 use memmap2::Mmap;
-use rsmpeg::avcodec::AVCodecContext;
+use rsmpeg::avcodec::{AVCodec, AVCodecContext};
 use rsmpeg::avformat::{AVFormatContextInput, AVIOContextContainer, AVIOContextCustom};
-use rsmpeg::avutil::AVMem;
+use rsmpeg::avutil::{AVDictionary, AVMem, AvVersion};
 use rsmpeg::error::RsmpegError;
 use rsmpeg::ffi;
 use rsmpeg::swscale::SwsContext;
 use thiserror::Error;
-use tracing::info;
+use tracing::{error, info};
+
+const SUPPORTED_CODECS: [ffi::AVCodecID; 2] = [ffi::AV_CODEC_ID_H264, ffi::AV_CODEC_ID_AV1];
+
+fn ffmpeg_versions() -> [(&'static str, AvVersion, AvVersion); 4] {
+    use rsmpeg::{avcodec, avformat, avutil, swscale};
+
+    [
+        ("libavutil", avutil::VERSION, avutil::version()),
+        ("libavcodec", avcodec::VERSION, avcodec::version()),
+        ("libavformat", avformat::VERSION, avformat::version()),
+        ("libswscale", swscale::VERSION, swscale::version()),
+    ]
+}
+
+/// Check the linked libraries and populate libavutil's CPU feature
+/// cache before seccomp closes access to filesystem paths.
+pub fn init_ffmpeg() -> Result<(), ()> {
+    for (library, bindings, linked) in ffmpeg_versions() {
+        if bindings.major != linked.major {
+            error!(library, %bindings, %linked, "FFmpeg ABI major mismatch");
+            return Err(());
+        }
+    }
+
+    // SAFETY: no arguments or caller-owned state. Runs once at startup.
+    #[expect(unsafe_code, reason = "libavutil CPU detection has no rsmpeg wrapper")]
+    unsafe {
+        ffi::av_get_cpu_flags();
+    }
+    Ok(())
+}
 
 /// Hard ceiling on the wallpaper file size we'll mmap. The decoder's
 /// RLIMIT_AS is 512 MiB; we leave room for the codec's working set
@@ -138,10 +171,12 @@ struct DstFrameCacheEntry {
 /// the wire.
 #[derive(Debug, Error)]
 pub enum DecodeError {
-    #[error("invalid wallpaper fd {0} for /dev/fd path conversion")]
+    #[error("wallpaper fd {0} is not a regular file")]
     InvalidFd(RawFd),
     #[error("libavformat open failed: {0}")]
     OpenFailed(RsmpegError),
+    #[error("libavformat did not consume the wallpaper input restrictions")]
+    UnusedInputOptions,
     #[error("no video stream found in input")]
     NoVideoStream,
     #[error("unsupported codec id {0:?}")]
@@ -166,7 +201,7 @@ impl DecodeError {
         use halmasuit_decoder_ipc::DecoderErrorCode as W;
         match self {
             Self::InvalidFd(_) => W::Internal,
-            Self::OpenFailed(_) | Self::NoVideoStream => W::OpenFailed,
+            Self::OpenFailed(_) | Self::UnusedInputOptions | Self::NoVideoStream => W::OpenFailed,
             Self::UnsupportedCodec(_) => W::UnsupportedCodec,
             Self::Codec(_) | Self::SwsScale(_) => W::ParseError,
             Self::SwsAllocFailed
@@ -248,6 +283,27 @@ fn build_avio(wallpaper: &Arc<Mmap>) -> AVIOContextCustom {
     )
 }
 
+/// The custom AVIO supplies all bytes. Disable URL protocols, including
+/// file, and constrain stream discovery to the same codecs as playback.
+/// Resolve decoder names from this FFmpeg build (e.g. AV1 via libdav1d).
+fn input_options() -> AVDictionary {
+    let names = SUPPORTED_CODECS
+        .into_iter()
+        .filter_map(AVCodec::find_decoder)
+        .map(|codec| codec.name().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join(",");
+    let codecs = CString::new(names).expect("decoder names are C strings");
+    // FFmpeg groups MP4 and Matroska/WebM under these demuxer aliases.
+    AVDictionary::new(c"protocol_whitelist", c"", 0)
+        .set(
+            c"format_whitelist",
+            c"mov,mp4,m4a,3gp,3g2,mj2,matroska,webm",
+            0,
+        )
+        .set(c"codec_whitelist", &codecs, 0)
+}
+
 /// Build a fresh `AVFormatContextInput` over a given wallpaper mmap.
 /// Called by [`open_video_input`] (initial open) and [`rewind`]
 /// (loop-on-EOF restart). Each call produces a brand-new
@@ -255,10 +311,15 @@ fn build_avio(wallpaper: &Arc<Mmap>) -> AVIOContextCustom {
 /// never sees any state from a previous iteration.
 fn build_state(wallpaper: Arc<Mmap>) -> Result<DecoderState, DecodeError> {
     let avio = build_avio(&wallpaper);
+    let mut options = Some(input_options());
     let ictx = AVFormatContextInput::builder()
+        .options(&mut options)
         .io_context(AVIOContextContainer::Custom(avio))
         .open()
         .map_err(DecodeError::OpenFailed)?;
+    if options.is_some() {
+        return Err(DecodeError::UnusedInputOptions);
+    }
 
     let (stream_idx, decoder) = ictx
         .find_best_stream(ffi::AVMEDIA_TYPE_VIDEO)
@@ -267,7 +328,7 @@ fn build_state(wallpaper: Arc<Mmap>) -> Result<DecoderState, DecodeError> {
 
     // Accept h264 and AV1; reject anything else (Phase A scope).
     let codec_id = decoder.id;
-    if codec_id != ffi::AV_CODEC_ID_H264 && codec_id != ffi::AV_CODEC_ID_AV1 {
+    if !SUPPORTED_CODECS.contains(&codec_id) {
         return Err(DecodeError::UnsupportedCodec(codec_id));
     }
 
@@ -290,40 +351,13 @@ fn build_state(wallpaper: Arc<Mmap>) -> Result<DecoderState, DecodeError> {
     })
 }
 
-/// Open the wallpaper file at `fd` (received via SCM_RIGHTS from
-/// the compositor): dup the fd, mmap the underlying file once, and
-/// drive libavformat through a custom-callback AVIO context over
-/// the mmap'd slice.
-///
-/// The dup ensures we own a private fd whose drop closes correctly
-/// without disturbing the caller's fd table. The mmap pins the file
-/// for the decoder's lifetime; subsequent [`rewind`] calls reuse
-/// the SAME mmap without touching the fd again.
-///
-/// # Errors
-///
-/// - [`DecodeError::InvalidFd`] if `dup` fails (EMFILE / EBADF).
-/// - [`DecodeError::WallpaperTooLarge`] if the file exceeds
-///   [`MAX_WALLPAPER_BYTES`].
-/// - [`DecodeError::MmapFailed`] if `mmap(2)` rejects the file
-///   (non-regular, sealed, etc.).
-/// - Plus the usual rsmpeg errors from `build_state`.
-pub fn open_video_input(fd: RawFd) -> Result<DecoderState, DecodeError> {
-    // Dup the fd so the Mmap owns its own File handle independent
-    // of the caller's fd table.
-    #[expect(
-        unsafe_code,
-        reason = "dup gives us a fresh fd we own; from_raw_fd takes ownership of it"
-    )]
-    let file = {
-        let raw = unsafe { libc::dup(fd) };
-        if raw < 0 {
-            return Err(DecodeError::InvalidFd(fd));
-        }
-        unsafe { std::fs::File::from_raw_fd(raw) }
-    };
-
+/// Consume the SCM_RIGHTS file. The mapping pins the inode across
+/// rewinds, so we can close the fd before calling libavformat.
+pub fn open_video_input(file: File) -> Result<DecoderState, DecodeError> {
     let metadata = file.metadata().map_err(DecodeError::MmapFailed)?;
+    if !metadata.is_file() {
+        return Err(DecodeError::InvalidFd(file.as_raw_fd()));
+    }
     let size = metadata.len();
     if size > MAX_WALLPAPER_BYTES {
         return Err(DecodeError::WallpaperTooLarge {
@@ -332,19 +366,9 @@ pub fn open_video_input(fd: RawFd) -> Result<DecoderState, DecodeError> {
         });
     }
 
-    // SAFETY: the file is a private dup of the wallpaper fd; nothing
-    // else holds a handle to it. memmap2's Mmap::map(&file) requires
-    // unsafe because the OS file could be modified externally — for
-    // wallpaper files that's a non-issue (the operator wouldn't
-    // mutate a wallpaper mid-playback; even if they did, the worst
-    // case is libavformat seeing corrupted bytes and the relay's
-    // restart-budget machinery kicks in).
-    #[expect(
-        unsafe_code,
-        reason = "Mmap::map's unsafety is about the file being externally mutated; \
-                  wallpaper files aren't mutated mid-playback, and corruption is \
-                  handled by the relay's restart budget"
-    )]
+    // SAFETY: the configured wallpaper must remain immutable during
+    // playback. Closing the fd leaves the read-only mapping valid.
+    #[expect(unsafe_code, reason = "memmap2 requires a stable backing file")]
     let mmap = unsafe { Mmap::map(&file) }.map_err(DecodeError::MmapFailed)?;
     drop(file);
     let wallpaper = Arc::new(mmap);
@@ -590,6 +614,10 @@ mod tests {
             DecoderErrorCode::Internal,
         );
         assert_eq!(
+            DecodeError::UnusedInputOptions.to_wire_code(),
+            DecoderErrorCode::OpenFailed,
+        );
+        assert_eq!(
             DecodeError::NoVideoStream.to_wire_code(),
             DecoderErrorCode::OpenFailed,
         );
@@ -612,9 +640,33 @@ mod tests {
         );
     }
 
-    // NOTE: end-to-end decode of a real h264 file is exercised in
-    // the VM test (Epic #12 task #9). Unit tests here cover the
-    // pure-Rust adapter layer (error mapping, format math); the
-    // rsmpeg / libavcodec calls themselves need a real video
-    // stream which we generate fresh in the VM test environment.
+    #[test]
+    fn linked_ffmpeg_majors_match_bindings() {
+        for (library, bindings, linked) in ffmpeg_versions() {
+            assert_eq!(bindings.major, linked.major, "{library} ABI mismatch");
+        }
+    }
+
+    #[test]
+    fn wallpaper_input_uses_no_protocols_and_only_supported_decoders() {
+        let options = input_options();
+        let protocols = options
+            .get(c"protocol_whitelist", None, 0)
+            .expect("protocol policy");
+        assert_eq!(protocols.value(), c"");
+        let formats = options
+            .get(c"format_whitelist", None, 0)
+            .expect("demuxer policy");
+        assert_eq!(formats.value(), c"mov,mp4,m4a,3gp,3g2,mj2,matroska,webm");
+        let codecs = options
+            .get(c"codec_whitelist", None, 0)
+            .expect("codec policy");
+        let mut names = codecs.value().to_bytes().split(|&b| b == b',');
+        for id in [ffi::AV_CODEC_ID_H264, ffi::AV_CODEC_ID_AV1] {
+            if let Some(codec) = AVCodec::find_decoder(id) {
+                assert_eq!(names.next(), Some(codec.name().to_bytes()));
+            }
+        }
+        assert!(names.next().is_none());
+    }
 }

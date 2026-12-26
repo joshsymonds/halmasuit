@@ -410,7 +410,7 @@ halmasuit (or a plug-in `wl_client`) adopts to absorb it.
 | Wrap point | Existing wire contract | Where halmasuit fits | Plug-in form |
 |---|---|---|---|
 | **Greeter** | greetd JSON-over-Unix-socket ([spec](https://man.sr.ht/~kennylevinsen/greetd/protocol.md)) | `halmasuit-greetd` crate (in-process server) | Any greetd-compatible greeter binary: DankGreeter, regreet, tuigreet, gtkgreet, agreety |
-| **LUKS / dm-verity / password prompts during boot** | systemd password-agent protocol ([spec](https://systemd.io/PASSWORD_AGENTS/)) — `/run/systemd/ask-password/ask.*` inotify + response sockets | `halmasuit-luks` is a `wl_client` running during `INITRAMFS_SPLASH`; registers as a password agent | Replaceable by any other `wl_client` that implements the agent protocol |
+| **LUKS / dm-verity / password prompts during boot** | systemd password-agent protocol ([spec](https://systemd.io/PASSWORD_AGENTS/)) — `/run/systemd/ask-password/ask.*` periodic scan and connected datagram replies | `halmasuit-luks` is a `wl_client` running during `INITRAMFS_SPLASH`; acts as a password agent | Replaceable by any other `wl_client` that implements the agent protocol |
 | **fsck progress + repair prompts** | systemd-fsckd progress protocol over `/run/systemd/fsck.progress` | `halmasuit-fsck` is a `wl_client` that renders progress overlays + Y/N prompts | Replaceable by any other `wl_client` speaking the same socket |
 | **Lock screen** | `ext-session-lock-v1` on niri's Wayland display | niri owns the lock and DMS authenticates the user | DMS in the handover VM |
 | **Emergency / rescue UI** | `emergency.target` invokes a unit; today that unit is `sulogin` on a console | `halmasuit-emergency` is a `wl_client` that does PAM-as-root and execs a graphical terminal | Replaceable by any other `wl_client` registered for emergency.target |
@@ -699,8 +699,8 @@ No intervening syscalls touch user-controlled state between the first
 OpenSSH/login/GDM identity-derived shape (Amendment A9; see
 [`PLAN.md`](PLAN.md#privilege-separation-decision-record)) —
 **never** the privileged broker's own `getgroups()`. Under R1
-`pam_setcred` runs in the broker, which carries its own groups (e.g.
-`shadow` for pam_unix's in-process getspnam); sourcing the leader's
+`pam_setcred` runs in the broker worker. The one-handle VM fixture
+gives the broker the `shadow` group to check this boundary. Sourcing the leader's
 set from that process is the CVE-2021-41617 / sddm#1159
 privilege-escalation class. `pam_group`/`group.conf` conditional
 grants are out of scope under the one-handle-in-parent model. The
@@ -737,11 +737,10 @@ holds no `pam_handle_t`.
 The architecture is the OpenSSH/GDM privilege-separation topology,
 specialized to a process-continuous system compositor. Three tiers:
 
-- **(C) Compositor — unprivileged relay.** Holds no handle, no
-  credential material, no host-ns privilege; `dlopen`s no PAM module.
-  Between the greeter and the broker it passes only serialized,
-  length-bounded conversation frames (the greetd state machine in
-  `halmasuit-greetd` is the wire/lifecycle layer; it links no libpam).
+- **(C) Compositor — unprivileged relay after startup.** It processes
+  bounded conversation frames containing secret answers transiently.
+  The greetd state machine links no libpam. The compositor retains
+  display and input descriptors and the main thread retains `CAP_KILL`.
 - **(B) `halmasuit-session` — privileged host-ns broker.** Owns one
   `pam_handle_t` for the **entire** lifecycle: `pam_start` →
   `pam_authenticate` → `pam_acct_mgmt` → `pam_setcred(ESTABLISH)` →
@@ -757,17 +756,13 @@ specialized to a process-continuous system compositor. Three tiers:
   worker, and signals — so a reconnect can **evict** the in-flight
   attempt — and **idle-exits** so no standing root process exists
   when no connection is open (PID 1's retained socket re-activates it
-  losslessly). The compositor connects when a greeter connects to it
-  and sends `BeginAuth` only when the user submits; that connection
-  keeps the broker up while it waits and is read only when readable,
-  never blocking the loop (at most 8 such connections, oldest evicted,
-  and only from root or the relay peer). The greeter the broker forks
-  for `SpawnGreeter` is its child but never keeps it up: if the
-  greeter exits first, the broker SIGKILLs the greeter's process group
-  and reaps it, and the unit's `KillMode=process` leaves the greeter
-  running when the broker idle-exits. A single global slot
-  (system-wide one-seat) with evict-old gated to the `SO_PEERCRED`
-  greeter peer plus a churn throttle.
+  losslessly). The compositor connects on the first greeter request.
+  The broker limits pending connections and authorizes the relay by
+  `SO_PEERCRED`. A new login may evict an authentication attempt. From
+  `StartSession` until worker exit the slot is reserved, even on relay
+  disconnect. The worker stays with the session to run PAM teardown.
+  The broker tracks a greeter while alive and uses `KillMode=process`
+  so an idle exit leaves the greeter running.
 - **(A) Session leader — fork-then-drop in a non-setuid child.** After
   `pam_open_session` the root broker `fork`s once; the child becomes
   the leader and drops privileges in-process (the sequence in "Process
@@ -775,17 +770,17 @@ specialized to a process-continuous system compositor. Three tiers:
   handle, `waitpid`s the child, then `pam_close_session` →
   `pam_setcred(DELETE_CRED)` → `pam_end`.
 
-**Session-spec sequencing (greetd model).** After
-`pam_setcred(ESTABLISH)` and the auth-success report, and **before**
-`pam_open_session`, the handle owner does one blocking IPC read for
-the `start_session` spec (`cmd` + `env`), `pam_putenv`s that env into
-the handle, *then* opens the session — so `pam_systemd`/logind and
-`pam_mount` register the session against the correct environment. The
-leader's `execve` environment is `pam_getenvlist()` MERGED with the
-fixed allowlist (its supplementary groups, by contrast, are
-`getgrouplist(PAM-resolved user)`-only — Amendment A9). This
-intervening non-PAM I/O between `setcred`
-and `open_session` is PAM-legal and is greetd's exact ordering.
+**Session setup.** The broker selects the service from its unit and
+requires a matching wire hint. Its worker sets the live greeter and VT
+PAM items, authenticates, resolves the local account and checks the UID
+and GID floors before reporting success. The same worker waits for
+`StartSession`, checks the command and account, establishes credentials,
+imports validated Wayland and logind registration values and opens the
+session. It merges the allowed PAM environment with the fixed leader
+environment. Supplementary groups come from the resolved account.
+The non-setuid child restores the CPU limit, repeats identity checks
+and closes all descriptors above stderr with Linux `close_range` before
+exec. The greeter has the same descriptor boundary.
 
 State machine (the wire/relay layer, in `halmasuit-greetd`):
 
@@ -796,9 +791,9 @@ SESSION_CREATED(id)
   ↓ broker: pam_authenticate() in the killable fork — challenges relayed to greeter
   ↓ post_auth_message_response → … → PAM result
 AUTH_SUCCESS(id, uid, gid)    AUTH_FAILED(id) → IDLE
-  ↓ start_session { cmd }     (broker: putenv → open_session → fork-then-drop child)
+  ↓ start_session { cmd }     (worker: setcred → putenv → open_session → fork-then-drop child)
 SESSION_RUNNING
-  ↓ session exits             (broker parent: close_session → setcred(DELETE) → pam_end)
+  ↓ session exits             (worker: close_session → setcred(DELETE) → pam_end)
 IDLE
 ```
 
@@ -1014,18 +1009,13 @@ so the option defaults to off.
 
 ### Liveness watchdog (systemd-owned)
 
-The unit sets `WatchdogSec` (`services.halmasuit.watchdogSec`, default
-30s) and halmasuit pumps `WATCHDOG=1` to `$NOTIFY_SOCKET` from its
-calloop loop at half that interval (hand-rolled `sd_notify`, no
-libsystemd). The ping is loop-driven on purpose: a wedged event loop —
-e.g. a hung cooperative-switch handler — stops pinging, systemd SIGKILLs
-the unit, the kernel's `reset_vc` reverts the home VT to `VT_AUTO` (VT
-switching recovers), and `Restart=on-failure` brings halmasuit back. The
-broker is not involved (no broker-side kill handle — that would violate
-the one-way lifecycle and reintroduce a pid-reuse DoS). This is the
-recovery complement that makes compositor-owned `VT_PROCESS` safe: a
-crashed controller is handled by the kernel for free, and the watchdog
-converts the only remaining case — hung-but-alive — into a crash.
+In the rootfs-only deployment the compositor sends `WATCHDOG=1` from
+calloop at half the configured interval (30 seconds by default).
+Systemd restarts a failed compositor. In the initramfs deployment the
+rootfs adopts the surviving process with `Restart=no`. That path has no
+equivalent watchdog recovery. The VT controller restores its saved
+keyboard mode on release and orderly exit. A forced kill bypasses that
+cleanup and may require an external VT switch or restart.
 
 ---
 
@@ -1049,87 +1039,58 @@ Attackers, in order of likelihood:
 
 | # | Vector | Mitigation |
 |---|---|---|
-| 1 | Another process connects to `/run/halmasuit/greetd.sock` and impersonates the greeter | Socket mode 0600 owned by `greeter`. SO_PEERCRED check on accept — connecting PID must be in the spawned greeter process tree. |
-| 2 | Greeter client sends `start_session` without completing PAM | Explicit state machine in `halmasuit-greetd`. `start_session` requires a session_id only obtainable via successful PAM. Property-tested + fuzzed. |
-| 3 | Compromised greeter exfiltrates passwords | Same risk class as greetd today; structural property of GUI password entry. Defense in depth: greeter runs as `greeter` user with no FS access beyond cache dir, no setuid, no PAM ability of its own. A keylogger-as-greeter has no escalation path. |
-| 4 | Second Wayland client connects during greeter phase to screenshot/inject input | Halmasuit enforces single-foreground-client. Wayland socket SO_PEERCRED check; reject any connection outside the spawned greeter/session process tree. |
+| 1 | Another process connects to `/run/halmasuit/greetd.sock` and impersonates the greeter | The socket is mode 0660. The server checks the configured greeter UID via SO_PEERCRED and limits simultaneous connections. The separate filesystem broker socket is mode 0600 for the relay. Both broker transports verify peer credentials in both directions. |
+| 2 | Greeter client sends `start_session` without completing PAM | The greetd state machine gates start on authentication. The worker independently requires successful PAM authentication on the same handle. |
+| 3 | Compromised greeter exfiltrates passwords | The greeter sees typed credentials and must be trusted. It runs as its own account. The broker chooses the PAM service and resolves the account independently. |
+| 4 | Second Wayland client connects during greeter phase to screenshot/inject input | Admission uses the peer UID. Focus also checks boot phase, foreground role and the current session connection. Pending layers wait for the transition. Processes sharing an admitted UID can still create fresh connections. |
 | 5 | TOCTOU during the broker's privilege drop | Identity is PAM-derived (`pam_get_user` → pwent), re-verified by the broker. The drop runs in the broker's already-single-threaded ephemeral worker child, straight-line with no intervening user-controlled-state syscalls between the first `setres*` and `execve`, and `getresuid`/`getresgid` re-verify the drop before exec. Standard sudo/OpenSSH hardening. |
-| 6 | Bug in the privileged broker → privilege escalation | The privilege-drop+exec is a single fuzzable function (cargo-fuzz targets the function); `unsafe` is confined to the quarantined `pam_ffi`/`worker` modules, everything else is `#![forbid(unsafe_code)]`. The broker is a single socket-activated unit with no standing root when idle, audited on every change (a CLAUDE.md security-review event). |
-| 7 | Credential material lingers in halmasuit memory after auth | `zeroize` crate clears PAM challenge/response buffers immediately after auth completes. Only authenticated UID is retained. |
+| 6 | Bug in the privileged broker → privilege escalation | The broker owns PAM and privileged child setup. Changes to either require review. Review the hand-written PAM ABI, conversation trampoline, child process code and descriptor transfer together. |
+| 7 | Credential material lingers in halmasuit memory after auth | Owned response and transport buffers are wiped on release. PAM owns successful C replies. This does not guarantee erasure of copies internal to parsers, input libraries or PAM modules. |
 | 8 | DRM master takeover by another process | The kernel enforces single-master-per-DRM-node: once halmasuit calls `DRM_IOCTL_SET_MASTER`, any other process's `SET_MASTER` returns `EACCES` until halmasuit closes the fd or calls `DROP_MASTER`. logind, if it tries to broker the device for another caller post-boot, will be denied the same way. Halmasuit takes master directly (no logind brokerage) — confirmed by [`RESEARCH.md`](RESEARCH.md). |
-| 9 | D-Bus method abuse — random user calls `RestartInnerWM` | polkit rules shipped with the NixOS module. Privileged methods require `wheel` group or interactive authentication. |
+| 9 | Unauthorized D-Bus diagnostics | Compositor1 is read-only. Public ListWindows retains attested PIDs and returns empty metadata strings. Only root may call the separate debug destination. |
 | 10 | Lock-screen bypass | The deployed lock relies on niri and its trusted locker. A future outer lock would need to cover every output before signalling `locked`, isolate input and stay locked on locker disconnect. The protocol provides no proof of PAM success to Halmasuit. |
 | 11 | Compromised halmasuit asks the broker to start a session as uid 0 / a system uid / `(uid_t)-1` | **UID floor**: the broker independently re-derives identity from PAM (`pam_get_user` → pwent) and refuses any `uid`/`gid < UID_MIN` (typically 1000), rejecting `(uid_t)-1`/negative/overflow (CVE-2019-14287 class) and a pwent (uid,gid,user) mismatch — *before* the group/uid drop. It never trusts a compositor-asserted "PAM succeeded for uid N" (`SO_PEERCRED` authenticates the peer, never authorizes the action). Worst case bounded to a session as a legitimate non-system user. **This is the load-bearing security property of the privilege split** — without it, the split is theater. |
-| 12 | Compromised halmasuit uses retained `CAP_KILL` to denial-of-service system services | halmasuit retains `CAP_KILL` in its effective set so it can SIGKILL the greeter on session start (the greeter runs under a different uid, and `kill(2)` requires either EUID match or `CAP_KILL`). `CAP_KILL` bypasses the EUID match check and lets the holder signal any process system-wide. A compromised compositor could SIGKILL `init`, `sshd`, or another user's session — a DoS primitive, not full RCE. Mitigations: `CAP_KILL` is the *only* capability halmasuit retains post-drop (`CapPrm=CapEff={CAP_KILL}`, everything else cleared); the compositor cannot ptrace, write `/proc/*/mem`, load kernel modules, or open `/dev/mem`. The compositor's **bounding set is empty on every thread** (`CapBnd=0`): it execs no setuid helper, so nothing it or any child execs can ever gain a capability (Epic R15 least-authority). Capabilities and the bounding set are per-thread, so `main` empties the bounding set before the first thread exists (EGL driver and zbus runtime threads inherit the empty set), and `drop_privileges` audits every `/proc/self/task/*/status` — uid, `CapBnd`, `CapPrm`/`CapEff` ⊆ {`CAP_KILL`} — failing the drop on any violation. `CAP_KILL` is retained via the post-drop `capset` (effective+permitted), not via bounding. The privilege split's primary defense is that halmasuit-the-process is unprivileged enough to bound a compromise to "DoS the system" rather than "own the system." |
+| 12 | Compromised halmasuit uses retained `CAP_KILL` to denial-of-service system services | The main thread retains CAP_KILL to stop the greeter. This capability also authorizes unrelated signals. Every thread must have an empty capability bounding set. A future broker-owned greeter lifetime would let the compositor relinquish this capability. |
 
-### Initramfs phase: temporary root
+### Root during early boot
 
-In `INITRAMFS_SPLASH`, halmasuit necessarily runs as root — the user
-database (`/etc/passwd`, NSS) does not exist yet in initramfs, so there
-is no `compositor` user to drop to. This is the same posture Plymouth
-has today during the same boot phase, and the same code is exposed to
-the same attack surface (an attacker capable of compromising halmasuit
-during the seconds-long initramfs window could escalate from root).
+The same process holds the display across the pivot. It clears its
+capability bounding set before starting threads. In initramfs mode it
+still has root credentials while rendering and receiving input. The
+privileged interval can last as long as the user takes to unlock the
+disk. A root-only password agent displays the prompt through Wayland.
+It checks the request and socket ownership, expiry, process liveness
+and endpoint identity before replying. It runs with no capabilities,
+no new privileges and core dumps disabled.
 
-What v2 does to keep this short:
+The compositor requests the root directory from a verified root broker
+while still root. It completes the pivot, drops credentials, audits its
+threads, then asynchronously requests the greeter. A failed credential
+drop ends the process. Recoverable errors such as greeter launch failure
+after the drop leave a degraded display and a journal entry.
+The decoder starts only after the drop. Shader rendering
+continues across the boundary. The separate decoder has mandatory
+seccomp and resource limits. Namespace isolation depends on the host.
 
-- The privilege drop to `compositor` happens **immediately** at the
-  re-exec across `switch_root`, not in some later "post-graphical-ready"
-  step. The non-privileged image of halmasuit is the long-lived one;
-  the privileged one lives only as long as the initramfs phase does
-  (typically 1–3 seconds on modern hardware).
-- The initramfs binary is the same crate as the rootfs binary, just
-  built with a `--features initramfs` flag that gates the small amount
-  of phase-specific code (direct DRM open, password-agent registration,
-  etc.). The vast majority of halmasuit's code is reachable in both
-  configurations; reducing the initramfs feature set does not
-  meaningfully shrink the attack surface there.
-- The systemd password-agent protocol (`halmasuit-luks`) is the highest-
-  risk surface during initramfs because it sees passphrases. It runs as
-  a separate `wl_client` process (not in halmasuit's address space) but
-  also as root in initramfs. After re-exec to rootfs the equivalent
-  prompts (lock-screen re-auth, polkit) are no longer privileged.
+For unattended unlock the agent reads a root-owned private file only
+for requests with a cryptsetup identifier. This applies to all volumes
+requesting unlock. The default interactive agent uses no key file.
 
-### Posture vs current greetd
+The broker is the only production PAM consumer. The compositor remains
+trusted for credentials, input, display content and inherited device
+descriptors. Review its unsafe code around device and VT ioctls, capability
+changes, descriptor ownership, signals and process launch as well as the
+broker's FFI and child setup.
 
-Halmasuit's posture is **strictly better** than greetd's. greetd-the-daemon
-runs as **root** — full compromise of greetd is full compromise of the
-system, with no privilege boundary to fall back on. halmasuit factors
-that privilege into the minimal `halmasuit-session` broker — a single
-socket-activated unit with **no standing root process when idle**, a
-single fuzzable privilege-drop function, libpam confined to its own
-address space behind a length-bounded frame relay — and runs the
-compositor itself unprivileged with exactly one retained capability:
-`CAP_KILL` in the effective set (for the greeter-kill on session
-start; see threat model row 12 for the bounded blast radius). No
-DAC bypass, no `ptrace` of arbitrary processes, no `/dev/mem`, no
-`init_module`. Concretely:
+### Next separation steps
 
-- **Bug-class delta.** Most exploitable bugs (info leaks, OOB reads,
-  partial heap overwrites, Wayland state-machine errors, smithay surface
-  bugs) become non-fatal when the process has no privileges to escalate.
-  In a root greetd or root halmasuit, the same bug class is a
-  kernel-attack primitive — root can `ptrace` arbitrary processes, write
-  `/proc/*/mem`, open `/dev/mem`, `init_module`, etc.
-- **Full-RCE bound.** Even on full code-execution in halmasuit, the
-  broker's independently re-derived UID floor (row 11 above) caps the
-  blast radius at a legitimate non-system user. greetd has no
-  equivalent cap because it *is* root.
-- **Audit ratio.** The privileged surface goes from "all of greetd
-  plus its deps, as root, forever" to one socket-activated broker that
-  is not even running when idle, whose privilege-drop is a single
-  fuzzable function and whose `unsafe` is confined to the quarantined
-  `pam_ffi`/`worker` modules.
-
-The pattern is standard split-privilege design, the same one OpenSSH
-uses (privileged `sshd` + unprivileged per-connection child) and the
-same one Windows uses (privileged `winlogon`/`lsass` + DWM running as a
-virtual service account, not SYSTEM). The privilege isn't hidden — it's
-**factored**.
-
-The broker's privilege-drop function, the Wayland/broker socket
-peer-credential checks, and the greetd state machine are the things
-that must have fuzz tests and property tests.
+Keep the display owner and shader timeline alive. Move root device and
+pivot setup into a short-lived bootstrap process. Hand the renderer only
+the descriptors it needs. Verify continuity with the existing pivot and
+login gates before replacing the current boot path. Use broker-owned
+greeter lifetime and per-login Wayland endpoints to narrow the remaining
+signal and shared-UID authority. Keep the protocol asynchronous and
+represent the authenticated, starting and running states explicitly.
 
 ---
 
@@ -1565,7 +1526,7 @@ These are explicit "we know this needs deciding, just not yet":
    the same license-posture problem we just paid to avoid. greetd
    itself uses `pam-sys` directly, validating the path. The libpam FFI
    lives in **exactly one** crate, `halmasuit-session` (the broker);
-   its `unsafe` is quarantined to the `pam_ffi`/`worker` modules. The
+   its FFI and process primitives require security review. The
    implementation is the OpenSSH/GDM shape, NOT a per-PAM-session
    thread inside the compositor: the broker holds one `pam_handle_t`
    for the whole lifecycle and runs the blocking `pam_authenticate` in
@@ -1575,7 +1536,7 @@ These are explicit "we know this needs deciding, just not yet":
    Pitfalls (carried into the broker FFI, with origin attribution to
    the earlier in-process implementation): `catch_unwind` inside the
    `extern "C"` conv (panic-across-FFI is UB), `zeroize` response
-   buffers immediately after `strdup`, set the PAM items before
+   buffers after handing the reply to PAM, set the PAM items before
    `authenticate`, handle `PAM_NEW_AUTHTOK_REQD` distinctly.
 2. ~~**smithay revision** (v2).~~ **RESOLVED: pinned to niri's current
    git revision** (`ff5fa7df392cecfba049ffed55cdaa4e98a8e7ef`) in

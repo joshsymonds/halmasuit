@@ -3,8 +3,8 @@
 //!
 //! Called once at startup, BEFORE the decoder sends its `Ready`
 //! handshake. All subsequent code — including the `recv()` loop and
-//! (in later subtasks) `rsmpeg` decode operations — runs under the
-//! restriction set established here.
+//! rsmpeg decode operations — runs under the restriction set
+//! established here.
 //!
 //! ## What this module does
 //!
@@ -22,16 +22,13 @@
 //!      Within it we hold full caps; without it the subsequent NET /
 //!      NS unshares would EPERM since we're at uid 998
 //!      (`compositor`), not root.
-//!    - Write trivial `uid_map` / `gid_map` so we appear as
-//!      `nobody`-equivalent inside the namespace.
+//!    - Write identity mappings for the outer uid and gid.
 //!    - `unshare(CLONE_NEWNET | CLONE_NEWNS)` — no network, private
 //!      mount namespace.
 //!
 //!    If `CLONE_NEWUSER` fails (kernel sysctl
 //!    `kernel.unprivileged_userns_clone=0`), we log a warning and
-//!    skip the NET/NS isolation. The seccomp filter installed by a
-//!    later subtask is our primary syscall-level defense; namespaces
-//!    are defense-in-depth.
+//!    skip the NET/NS isolation. Seccomp remains mandatory.
 //! 4. **Rlimits**:
 //!    - `RLIMIT_NPROC = 0/0` — cannot fork. Combined with seccomp
 //!      this is the primary "no more processes" guarantee.
@@ -45,15 +42,8 @@
 //!    - `RLIMIT_CORE = 0/0` — no core dumps (decoder state could
 //!      leak post-mortem).
 //!
-//! ## What this module deliberately does NOT do
-//!
-//! - **seccomp-bpf filter installation** — task #5 (lands with
-//!   rsmpeg integration; we need the rsmpeg syscall list before we
-//!   can write a tight allowlist).
-//! - **chroot / pivot_root** — the mount namespace + RLIMIT_AS +
-//!   later seccomp obviate it for this use case.
-//! - **setuid / setresuid** — `halmasuit-decoder` is forked from
-//!   halmasuit at uid 998 (`compositor`); no further drop needed.
+//! 5. **Seccomp**: install the syscall filter last, after setup has
+//!    finished using procfs. No path opens during decoding.
 
 #![expect(
     unsafe_code,
@@ -62,11 +52,13 @@
               FFI boundary, justified per-block"
 )]
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::os::fd::RawFd;
 
 use nix::sys::resource::{Resource, setrlimit};
+use seccompiler::{SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompRule};
 use thiserror::Error;
 use tracing::{info, warn};
 
@@ -78,9 +70,8 @@ const RLIMIT_AS_BYTES: u64 = 512 * 1024 * 1024;
 /// few internal fds fit comfortably.
 const RLIMIT_NOFILE_COUNT: u64 = 32;
 
-/// Errors from sandbox setup. Any non-`UserNsUnavailable` failure
-/// terminates the decoder before `Ready` is sent — the parent's
-/// restart-or-fallback policy applies.
+/// Errors from sandbox setup terminate the decoder before `Ready`.
+/// The parent applies its restart-or-fallback policy.
 #[derive(Debug, Error)]
 pub enum SandboxError {
     #[error("prctl(PR_SET_NO_NEW_PRIVS) failed: {0}")]
@@ -94,13 +85,15 @@ pub enum SandboxError {
         file: &'static str,
         err: std::io::Error,
     },
+    #[error("clear decoder capabilities: {0}")]
+    Capabilities(#[from] caps::errors::CapsError),
     #[error("setrlimit({resource}) failed: {err}")]
     Rlimit {
         resource: &'static str,
         err: nix::Error,
     },
     #[error("seccompiler: {0}")]
-    SeccompCompile(seccompiler::Error),
+    SeccompCompile(#[from] seccompiler::BackendError),
     #[error("seccompiler load: {0}")]
     SeccompLoad(seccompiler::Error),
 }
@@ -110,14 +103,21 @@ pub enum SandboxError {
 /// other fd open at call time is closed.
 ///
 /// Order matters — each step depends on the preceding one not
-/// locking us out of the next. seccomp is LAST because the
-/// filter blocks syscalls that the preceding steps need
-/// (`unshare`, `setrlimit`, `openat`, `close`, `write` to
-/// /proc/self/{setgroups,uid_map,gid_map}).
+/// locking us out of the next. Seccomp blocks the path opens,
+/// namespace changes and rlimit setup used above.
 pub fn enter_sandbox(keep_fds: &[RawFd]) -> Result<(), SandboxError> {
     set_no_new_privs()?;
     close_fds_except(keep_fds)?;
     unshare_namespaces()?;
+    // CLONE_NEWUSER grants capabilities inside the new namespace.
+    // Once the maps and NET/NS are installed, decoding needs none.
+    for set in [
+        caps::CapSet::Effective,
+        caps::CapSet::Permitted,
+        caps::CapSet::Inheritable,
+    ] {
+        caps::clear(None, set)?;
+    }
     set_rlimits()?;
     install_seccomp_filter()?;
     info!("sandbox: process-level restrictions in place");
@@ -205,7 +205,7 @@ fn close_fds_except(keep_fds: &[RawFd]) -> Result<(), SandboxError> {
 /// Best-effort namespace isolation. The user-namespace step is the
 /// load-bearing one; if it fails (sysctl-disabled kernel), we log
 /// and continue without NET/NS isolation. The seccomp filter
-/// (separate task) is the primary syscall-level defense.
+/// is the primary syscall-level defense.
 fn unshare_namespaces() -> Result<(), SandboxError> {
     use nix::sched::{CloneFlags, unshare};
 
@@ -308,35 +308,9 @@ fn set_rlimits() -> Result<(), SandboxError> {
     Ok(())
 }
 
-/// Compile + install the seccomp-bpf allowlist filter.
-///
-/// Default action is `KillProcess` — any syscall NOT on the
-/// allowlist immediately terminates the decoder with SIGSYS. The
-/// relay reaps via pidfd and applies the restart-or-fallback
-/// policy; the wire surface includes a `DecoderErrorCode::SeccompTrap`
-/// the operator can correlate (the dying decoder doesn't get to
-/// send it, but the relay can infer it from the exit signal).
-///
-/// Allow-list rationale: minimal set required to (a) decode video
-/// frames via libavcodec + sws_scale, (b) deliver them via
-/// SOCK_SEQPACKET sendmsg, (c) receive control messages via
-/// recvmsg + poll, (d) sleep between frames for PTS pacing, plus
-/// (e) the usual Rust/libc startup + futex + memory-management
-/// syscalls. Anything we didn't enumerate (network, filesystem
-/// path opens, fork/clone, ptrace, kernel modules, etc.) → SIGSYS.
-///
-/// The list is conservative: a few entries (e.g. `mprotect`,
-/// `rt_sigaction`) are NOT in epic Req #3's documented allowlist
-/// but ARE required for the decoder to function (allocator memory
-/// protection updates and Rust's panic handler respectively).
-/// Documented inline; a future audit pass can tighten further.
-fn install_seccomp_filter() -> Result<(), SandboxError> {
-    use seccompiler::{
-        BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
-        SeccompRule, TargetArch,
-    };
-    use std::collections::BTreeMap;
-
+/// Build the rules separately so tests can check the policy without
+/// irreversibly sandboxing the test runner.
+fn seccomp_rules() -> Result<BTreeMap<i64, Vec<SeccompRule>>, seccompiler::BackendError> {
     // x86_64 syscall numbers + a `TargetArch::x86_64` filter head.
     // Hard-fail the build on any other arch so a future
     // `aarch64-linux` flake build doesn't silently produce a
@@ -352,7 +326,6 @@ fn install_seccomp_filter() -> Result<(), SandboxError> {
         // Spec allowlist (epic Req #3).
         (libc::SYS_read, "read"),
         (libc::SYS_write, "write"),
-        (libc::SYS_mmap, "mmap"),
         (libc::SYS_munmap, "munmap"),
         (libc::SYS_mremap, "mremap"),
         (libc::SYS_futex, "futex"),
@@ -377,9 +350,6 @@ fn install_seccomp_filter() -> Result<(), SandboxError> {
         (libc::SYS_poll, "poll"),
         (libc::SYS_nanosleep, "nanosleep"),
         (libc::SYS_clock_nanosleep, "clock_nanosleep"),
-        // Memory allocator (glibc malloc family). brk + mmap are
-        // already on the list; mprotect updates page protections.
-        (libc::SYS_mprotect, "mprotect"),
         // Rust panic infrastructure + libc signal setup. The
         // decoder doesn't install custom handlers, but Rust's
         // backtrace machinery may call these on a panic.
@@ -388,8 +358,7 @@ fn install_seccomp_filter() -> Result<(), SandboxError> {
         (libc::SYS_sigaltstack, "sigaltstack"),
         // libc startup + identity calls (logging includes pid).
         (libc::SYS_getpid, "getpid"),
-        // For the OwnedFd Drop on the original SCM_RIGHTS fd after
-        // open_video_input dups + mmaps.
+        // Close the received wallpaper fd after mmap.
         (libc::SYS_close, "close"),
         // libc may call this on startup (random pool init).
         (libc::SYS_getrandom, "getrandom"),
@@ -398,27 +367,10 @@ fn install_seccomp_filter() -> Result<(), SandboxError> {
         // pthread_self / TLS init).
         (libc::SYS_writev, "writev"),
         (libc::SYS_readv, "readv"),
-        // set_nonblocking on the IPC fd + decoder fd dup
-        // (decode::open_video_input uses libc::dup which is a thin
-        // wrapper over fcntl on some libc impls).
-        (libc::SYS_fcntl, "fcntl"),
-        (libc::SYS_dup, "dup"),
-        // /proc/self/fd open during enter_sandbox happens BEFORE
-        // the filter installs, but rsmpeg / libavutil / libav* may
-        // touch the filesystem for codec config (e.g. read CPU
-        // capability files). openat is given an argument-filter
-        // below — entry kept here only to seat the syscall in the
-        // rules map; the empty Vec is REPLACED before SeccompFilter
-        // build with rdonly_only_rules. Bare allowlist would also
-        // permit O_WRONLY/O_RDWR/O_CREAT/O_TMPFILE on this
-        // mount-ns-inherited host filesystem view.
-        (libc::SYS_openat, "openat"),
+        // File::metadata on the received wallpaper fd.
         (libc::SYS_newfstatat, "newfstatat"),
         (libc::SYS_fstat, "fstat"),
         (libc::SYS_statx, "statx"),
-        // ioctl on the IPC fd for socket options + maybe TIOCGWINSZ
-        // from tracing-subscriber's terminal detection.
-        (libc::SYS_ioctl, "ioctl"),
         // pread for mmap'd region read-ahead by libavformat
         // (custom AVIO uses our read callback, but libavutil may
         // also pread the underlying file when discovering codec
@@ -438,53 +390,50 @@ fn install_seccomp_filter() -> Result<(), SandboxError> {
         rules.insert(nr, vec![]);
     }
 
-    // openat: restrict to read-only. AND of two MaskedEq
-    // conditions on arg 2 (flags):
-    //   (flags & O_ACCMODE) == O_RDONLY     (== 0; rejects O_WRONLY/O_RDWR)
-    //   (flags & (O_CREAT|O_TMPFILE)) == 0  (rejects file creation)
-    // Conditions within a single SeccompRule are AND'd; if BOTH
-    // hold the rule matches (Allow), else the default action
-    // (KillProcess) fires. libavformat's config probes use openat
-    // for read-only path lookups (codec capability files, etc.) —
-    // this allow-list keeps them working while denying any write
-    // path into the mount-ns-inherited host filesystem view.
-    let o_accmode: u64 = u64::from(libc::O_ACCMODE as u32);
-    let o_rdonly: u64 = u64::from(libc::O_RDONLY as u32);
-    let create_flags: u64 = u64::from((libc::O_CREAT | libc::O_TMPFILE) as u32);
-    let openat_readonly = SeccompRule::new(vec![
-        SeccompCondition::new(
-            2,
-            SeccompCmpArgLen::Dword,
-            SeccompCmpOp::MaskedEq(o_accmode),
-            o_rdonly,
-        )
-        .map_err(|e| SandboxError::SeccompCompile(seccompiler::Error::from(e)))?,
-        SeccompCondition::new(
-            2,
-            SeccompCmpArgLen::Dword,
-            SeccompCmpOp::MaskedEq(create_flags),
-            0,
-        )
-        .map_err(|e| SandboxError::SeccompCompile(seccompiler::Error::from(e)))?,
-    ])
-    .map_err(|e| SandboxError::SeccompCompile(seccompiler::Error::from(e)))?;
-    rules.insert(libc::SYS_openat, vec![openat_readonly]);
+    // OwnedFd can check descriptor validity on drop. IPC uses
+    // MSG_DONTWAIT and mapping consumes the fd, so no setters or dups.
+    let eq = |index, value| {
+        SeccompCondition::new(index, SeccompCmpArgLen::Dword, SeccompCmpOp::Eq, value)
+    };
+    let get_fd = eq(1, u64::from(libc::F_GETFD.cast_unsigned()))?;
+    rules.insert(libc::SYS_fcntl, vec![SeccompRule::new(vec![get_fd])?]);
+    // Terminal detection by stderr logging (isatty).
+    rules.insert(
+        libc::SYS_ioctl,
+        vec![SeccompRule::new(vec![
+            eq(0, u64::from(libc::STDERR_FILENO.cast_unsigned()))?,
+            eq(1, libc::TCGETS)?,
+        ])?],
+    );
+    // Allocator and wallpaper mappings need no executable pages.
+    let no_exec = SeccompRule::new(vec![SeccompCondition::new(
+        2,
+        SeccompCmpArgLen::Dword,
+        SeccompCmpOp::MaskedEq(u64::from(libc::PROT_EXEC.cast_unsigned())),
+        0,
+    )?])?;
+    rules.insert(libc::SYS_mmap, vec![no_exec.clone()]);
+    rules.insert(libc::SYS_mprotect, vec![no_exec]);
+    Ok(rules)
+}
 
+/// A syscall outside the policy terminates the decoder with SIGSYS.
+/// The relay applies its restart-or-fallback policy.
+fn install_seccomp_filter() -> Result<(), SandboxError> {
+    use seccompiler::{BpfProgram, SeccompAction, SeccompFilter, TargetArch};
+
+    let rules = seccomp_rules()?;
+    let allowed = rules.len();
     let filter = SeccompFilter::new(
         rules,
-        // Default: kill the whole process on any syscall not above.
         SeccompAction::KillProcess,
-        // Allow listed syscalls.
         SeccompAction::Allow,
         TargetArch::x86_64,
-    )
-    .map_err(|e| SandboxError::SeccompCompile(seccompiler::Error::from(e)))?;
-    let program: BpfProgram = filter
-        .try_into()
-        .map_err(|e| SandboxError::SeccompCompile(seccompiler::Error::from(e)))?;
+    )?;
+    let program: BpfProgram = filter.try_into()?;
     seccompiler::apply_filter(&program).map_err(SandboxError::SeccompLoad)?;
     info!(
-        allowed = ALLOWED_SYSCALLS.len(),
+        allowed,
         "sandbox: seccomp-bpf filter installed (default: KILL_PROCESS)"
     );
     Ok(())
@@ -513,17 +462,55 @@ mod tests {
         assert_eq!(got, 1, "PR_GET_NO_NEW_PRIVS should return 1");
     }
 
-    // NOTE: `close_fds_except`, `unshare_namespaces`, and
-    // `set_rlimits` are one-way operations whose semantics affect
-    // the entire test PROCESS (cargo nextest runs unit tests
-    // serially within one binary; closing fds or unsharing
-    // namespaces would break subsequent tests). They're verified
-    // end-to-end in the VM test (Epic #12 task #9): a real
-    // halmasuit-decoder is forked under halmasuit, attempts to
-    // open a network socket and an out-of-allowlist fd, and the
-    // assertion is that those attempts fail. The sub-functions
-    // themselves are small wrappers over well-documented syscalls
-    // (libc::prctl, nix::sched::unshare, nix::sys::resource::setrlimit,
-    // fs::read_dir + libc::close); inline unit testing here would
-    // amount to testing the syscalls.
+    #[test]
+    fn decoder_policy_excludes_path_opens_duplication_and_process_control() {
+        let rules = seccomp_rules().expect("decoder policy");
+        for nr in [
+            libc::SYS_socket,
+            libc::SYS_clone,
+            libc::SYS_kill,
+            libc::SYS_open,
+            libc::SYS_openat,
+            libc::SYS_openat2,
+            libc::SYS_creat,
+            libc::SYS_dup,
+            libc::SYS_dup2,
+            libc::SYS_dup3,
+        ] {
+            assert!(!rules.contains_key(&nr), "unexpected syscall {nr}");
+        }
+    }
+
+    #[test]
+    fn descriptor_commands_are_read_only() -> Result<(), seccompiler::BackendError> {
+        let rules = seccomp_rules()?;
+        let eq = |index, value| {
+            SeccompCondition::new(index, SeccompCmpArgLen::Dword, SeccompCmpOp::Eq, value)
+        };
+        let get_fd = eq(1, u64::from(libc::F_GETFD.cast_unsigned()))?;
+        assert_eq!(rules[&libc::SYS_fcntl], [SeccompRule::new(vec![get_fd])?]);
+        let stderr = eq(0, u64::from(libc::STDERR_FILENO.cast_unsigned()))?;
+        let tcgets = eq(1, libc::TCGETS)?;
+        assert_eq!(
+            rules[&libc::SYS_ioctl],
+            [SeccompRule::new(vec![stderr, tcgets])?]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn memory_protection_rules_exclude_execution() -> Result<(), seccompiler::BackendError> {
+        let rules = seccomp_rules()?;
+        let no_exec = SeccompCondition::new(
+            2,
+            SeccompCmpArgLen::Dword,
+            SeccompCmpOp::MaskedEq(u64::from(libc::PROT_EXEC.cast_unsigned())),
+            0,
+        )?;
+        let expected = [SeccompRule::new(vec![no_exec])?];
+        for nr in [libc::SYS_mmap, libc::SYS_mprotect] {
+            assert_eq!(rules[&nr], expected);
+        }
+        Ok(())
+    }
 }

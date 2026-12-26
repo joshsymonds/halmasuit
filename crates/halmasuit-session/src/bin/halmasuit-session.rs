@@ -6,7 +6,8 @@
 //! Amendment-A2 single calloop event loop multiplexing the listener,
 //! the in-flight worker, the greeter channel and signals over one
 //! global `AuthSlot` (Epic R5 single slot; a new `CreateSession`
-//! evicts the in-flight one). An idle-exit timer ends the process
+//! evicts only an auth attempt). The broker pins the PAM service
+//! from `HALMASUIT_PAM_SERVICE`. An idle-exit timer ends the process
 //! when nothing is in flight; the unit deactivates and PID 1's
 //! retained socket re-activates it on the next connection — there is
 //! NO standing root process when idle (Epic R6).

@@ -7,46 +7,19 @@
 //! validated (`bytes_len <= MAX_FRAME_BYTES` AND `width * height *
 //! 4 == bytes_len`) before becoming a GLES texture.
 //!
-//! ## Lazy decoder spawn (Epic anti-pattern: "NO running the
-//! decoder as root or with elevated capabilities")
+//! ## Lazy decoder spawn
 //!
-//! VideoBackend is constructed during `setup_drm_backend`, which
-//! runs BEFORE halmasuit's in-process privilege drop
-//! (`phase_entered:deprivileged`). Spawning the decoder eagerly
-//! from `new()` would inherit the compositor's pre-drop uid (0 in
-//! production deploys), making the sandbox's uid_map a 0→0
-//! identity instead of `compositor_uid → compositor_uid`. The
-//! sandbox primitives confine root-in-sandbox, but the explicit
-//! epic anti-pattern requires the decoder NOT to run as root.
-//!
-//! Fix: `new()` only stages the source path + the placeholder
-//! texture. The first call to [`Self::poll_pending`] performs the
-//! spawn. The compositor's wallpaper-tick calloop timer (in
-//! `main.rs`) is registered just before the privilege-drop block,
-//! so its first dispatch — and therefore the lazy spawn — fires
-//! from the post-`setresuid` main loop, at uid 998
-//! (`halmasuit-compositor`). The decoder inherits that uid and
-//! its user-namespace uid_map writes `998 998 1`, satisfying
-//! the anti-pattern.
+//! Both renders and wallpaper ticks can run as root before switch-root.
+//! The relay checks the current identity on every launch, including
+//! respawns. Until the compositor drops privileges, keep the placeholder
+//! and leave the initial attempt available for the next render or tick.
 //!
 //! ## Frame-0 readiness
 //!
-//! Wallpaper rendering is invariant: every frame must paint
-//! SOMETHING (no black flash, ever — that's the project's purpose).
-//! From [`Self::new`] through the first decoded frame, this backend
-//! paints a 1×1 black placeholder texture stretched to the output.
-//! The first valid frame replaces it; subsequent frames replace
-//! whatever's current.
-//!
-//! ## Restart + fallback
-//!
-//! If the decoder process crashes or returns DecoderError too many
-//! times in too short a window, the relay marks itself dead
-//! ([`DecoderRelay::is_dead`]). At that point this backend keeps
-//! rendering the last good frame (or the black placeholder if no
-//! frame ever arrived). A higher-level wallpaper-engine fallback
-//! (image / shader) requires the operator to configure one; not
-//! Phase A.
+//! The existing opaque 1×1 black placeholder covers the output during
+//! initrd and until the first decoded frame. A failed respawn or an
+//! exhausted restart budget leaves the last good frame available
+//! until the engine switches to any configured fallback image.
 
 use std::cell::RefCell;
 use std::io;
@@ -60,7 +33,7 @@ use smithay::utils::{Logical, Point, Rectangle, Size, Transform};
 use tracing::{debug, error, info, warn};
 
 use super::backend::{FallbackKind, WallpaperBackend};
-use super::decoder_relay::DecoderRelay;
+use super::decoder_relay::{DecoderRelay, RelayError};
 use crate::drm::SceneElement;
 
 /// Video wallpaper backend. Owns the relay (lazily spawned post-
@@ -76,12 +49,8 @@ pub struct VideoBackend {
     /// slot starts empty. Once spawned (or once spawn fails fatally
     /// — see `spawn_attempted` below), the slot stays as-is.
     relay: RefCell<Option<DecoderRelay>>,
-    /// True once [`Self::poll_pending`] has attempted to spawn. On
-    /// spawn failure, we DO NOT retry — the wallpaper degrades to
-    /// the placeholder/last-good-frame, but we don't burn CPU
-    /// re-spawning every 100 ms (the relay's own restart-budget
-    /// handles transient decoder crashes; failure to even fork-exec
-    /// is treated as terminal).
+    /// Stays false while waiting for the privilege drop. After a
+    /// successful launch, the relay owns the restart budget.
     spawn_attempted: std::cell::Cell<bool>,
     /// Optional fallback image path to swap to when the decoder
     /// relay exhausts its restart budget (Epic #12 Req #4/#10).
@@ -104,17 +73,14 @@ pub struct VideoBackend {
 }
 
 impl VideoBackend {
-    /// Stage the backend: store the source path + allocate the
-    /// placeholder texture. Does NOT spawn the decoder — that
-    /// happens lazily on the first [`Self::poll_pending`], which
-    /// fires from a calloop timer registered AFTER the compositor's
-    /// `setresuid` (see module doc).
+    /// Stage the source and placeholder. The decoder starts on the
+    /// first render or keepalive tick after the privilege drop.
     ///
     /// # Errors
     ///
     /// Texture-import failures (placeholder allocation) are
     /// propagated. Decoder spawn failures are deferred and surface
-    /// as a warning during the first `poll_pending`.
+    /// as a warning on the first eligible poll.
     pub fn new(
         renderer: &mut GlesRenderer,
         source: &Path,
@@ -153,19 +119,18 @@ impl VideoBackend {
         })
     }
 
-    /// Lazy decoder spawn. Called on the first [`Self::poll_pending`]
-    /// (timer-driven, post-`setresuid`). On failure we log and mark
-    /// `spawn_attempted` so we don't retry forever.
+    /// Waiting for the drop costs no spawn attempt. A real launch
+    /// failure remains terminal to avoid retrying on every vblank.
     fn ensure_relay_spawned(&self) {
         if self.spawn_attempted.get() {
             return;
         }
-        self.spawn_attempted.set(true);
         match DecoderRelay::spawn(&self.source) {
+            Err(RelayError::AwaitingDrop) => return,
             Ok(relay) => {
                 info!(
                     source = %self.source.display(),
-                    "video wallpaper: decoder spawn deferred until post-deprivilege"
+                    "video wallpaper: decoder started after privilege drop"
                 );
                 *self.relay.borrow_mut() = Some(relay);
             }
@@ -177,6 +142,7 @@ impl VideoBackend {
                 );
             }
         }
+        self.spawn_attempted.set(true);
     }
 }
 
@@ -195,11 +161,7 @@ impl WallpaperBackend for VideoBackend {
     }
 
     fn requested_fallback(&self) -> Option<FallbackKind> {
-        // Only request a fallback when (a) the relay has been spawned
-        // (otherwise there's nothing to fail), (b) the relay is dead
-        // (budget exhausted), AND (c) the operator configured one.
-        // Without (c) the engine keeps the last-good-frame /
-        // placeholder behavior as documented in the module header.
+        // Waiting for the privilege drop must never swap out video.
         let relay = self.relay.borrow();
         let relay_dead = relay.as_ref().is_some_and(DecoderRelay::is_dead);
         if relay_dead {
@@ -210,12 +172,6 @@ impl WallpaperBackend for VideoBackend {
     }
 
     fn poll_pending(&self) {
-        // Lazy-spawn on the first call. The wallpaper-tick calloop
-        // timer in main.rs is registered before the privilege-drop
-        // block but only DISPATCHES from the main loop, which runs
-        // AFTER setresuid — so this call site executes at the
-        // configured compositor uid, not at the inherited root uid
-        // of WallpaperBackend::new's call site.
         self.ensure_relay_spawned();
         if let Some(r) = self.relay.borrow().as_ref()
             && !r.is_dead()
@@ -229,18 +185,9 @@ impl WallpaperBackend for VideoBackend {
         renderer: &mut GlesRenderer,
         output_size: Size<i32, Logical>,
     ) -> io::Result<SceneElement> {
-        // Drain any frames produced since the last render. The 100 ms
-        // wallpaper-tick calloop timer in main.rs ALSO polls (and is
-        // the source of polling when the render path has idled); the
-        // double-call here is intentional — under active rendering it
-        // cuts the frame-arrival latency from up to 100 ms (timer
-        // cadence) down to one render tick. `poll_frames()` is a
-        // cheap no-op when nothing is pending.
-        if let Some(r) = self.relay.borrow().as_ref()
-            && !r.is_dead()
-        {
-            r.poll_frames();
-        }
+        // Poll on vblank as well as the 100 ms keepalive so startup
+        // after the drop and frame delivery needn't wait for the timer.
+        self.poll_pending();
 
         // If a new frame is available, re-upload as the current
         // texture. The upload happens INSIDE the relay's

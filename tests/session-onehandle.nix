@@ -28,7 +28,7 @@
 #    `pam_getenvlist`-merge (a blind env replace would drop it).
 #  - Amendment A9 (HANDOFF §0.13) leak regression: the broker process
 #    carries the supplementary group `shadow` (the unit's
-#    `SupplementaryGroups=`, for pam_unix's in-process getspnam). The
+#    `SupplementaryGroups=`, added only by this test). The
 #    privilege-dropped leader's supplementary set is
 #    `getgrouplist(test, 1000)` ONLY — derived from the PAM-resolved
 #    identity, NEVER the broker's own `getgroups()`. So `shadow` MUST
@@ -36,6 +36,8 @@
 #    MUST be present. `shadow` reaching the leader would be the
 #    CVE-2021-41617 / sddm#1159 privilege-escalation the broker exists
 #    to prevent — a RED gate.
+#  - The leader inherits only stdio and the broker's original CPU
+#    limits, independent of the auth worker's 30-second soft bound.
 #  - R8 (identity is PAM-resolved test/1000/1000) and R6 (clean
 #    teardown → idle-exit, no standing root).
 #
@@ -58,9 +60,21 @@ let
   # The session program the broker fork-drops to as the PAM-resolved
   # uid (Epic R7). Absolute coreutils — the leader's env is the
   # pam_getenvlist+allowlist set and need not contain PATH.
-  leader = pkgs.writeShellScript "oh-leader.sh" ''
+  # Run with bash -c so there is no open script fd at inspection time.
+  leader = pkgs.writeText "oh-leader.sh" ''
     set -u
+    # Bash closes its temporary directory fd after expanding the glob.
+    # Keep only live entries and collect them before any redirection.
+    fds=()
+    for fd in /proc/$$/fd/*; do
+      if [[ -L "$fd" ]]; then
+        fds+=("''${fd##*/}")
+      fi
+    done
     ${co}/mkdir -p /tmp/oh
+    echo "''${fds[*]}" > /tmp/oh/leader-fds
+    ulimit -St > /tmp/oh/leader-cpu-soft
+    ulimit -Ht > /tmp/oh/leader-cpu-hard
     ${co}/id > /tmp/oh/leader-id 2>&1
     ${co}/env > /tmp/oh/leader-env 2>&1
     # The one-handle proof: this file exists with the secret ONLY if
@@ -104,7 +118,8 @@ let
   client = pkgs.writeText "oh-client.py" ''
     import socket, struct, sys, json
     PATH = "/run/halmasuit-session.sock"
-    LEADER = sys.argv[1]
+    with open(sys.argv[1]) as script:
+        LEADER = ["${pkgs.bash}/bin/bash", "-c", script.read()]
     def frame(obj):
         b = json.dumps(obj, separators=(",", ":")).encode()
         return struct.pack("=I", len(b)) + b
@@ -130,7 +145,7 @@ let
             print("SUCCESS user=%s uid=%s gid=%s"
                   % (m["username"], m["uid"], m["gid"]), flush=True)
             s.send(frame({"type": "start_session",
-                          "cmd": [LEADER], "env": []}))
+                          "cmd": LEADER, "env": []}))
         elif t == "failure":
             print("FAILURE " + m.get("reason", "?"), flush=True); break
         else:
@@ -172,10 +187,15 @@ pkgs.testers.runNixOSTest {
         session  optional ${pkgs.pam_mount}/lib/security/pam_mount.so
       '';
 
+      # Deliberately give the broker a group the leader must never inherit.
+      systemd.services.halmasuit-session.serviceConfig.SupplementaryGroups = [ "shadow" ];
       services.halmasuit.session = {
         enable  = true;
         package = halmasuit-session;
       };
+      # Distinct finite limits catch both a retained worker clamp and
+      # replacing the original soft limit with the hard limit or infinity.
+      systemd.services.halmasuit-session.serviceConfig.LimitCPU = "120:180";
       services.halmasuit.greeterUid = 1000;
       # Broker-only deployment: point HALMASUIT_GREETER_GID at a group
       # that exists (the test user's, gid 1000) instead of the default
@@ -248,13 +268,17 @@ pkgs.testers.runNixOSTest {
     )[1])
     print("=== /tmp/oh ===")
     print(machine.execute(
-        "ls -la /tmp/oh; for f in leader-id leader-env leader-secret; do "
+        "ls -la /tmp/oh; for f in leader-id leader-env leader-secret "
+        "leader-fds leader-cpu-soft leader-cpu-hard; do "
         "echo \"--- $f ---\"; cat /tmp/oh/$f 2>&1; done"
     )[1])
 
     # The session leader ran (fork-then-drop, R7).
     machine.wait_until_succeeds("test -f /tmp/oh/leader-done", timeout=30)
     machine.succeed("grep -q 'uid=1000' /tmp/oh/leader-id")
+    machine.succeed("grep -Fxq '0 1 2' /tmp/oh/leader-fds")
+    machine.succeed("grep -Fxq 120 /tmp/oh/leader-cpu-soft")
+    machine.succeed("grep -Fxq 180 /tmp/oh/leader-cpu-hard")
 
     # ── THE one-handle proof: real pam_mount decrypted+mounted the
     #    LUKS volume at session using the auth-phase password from the
@@ -270,7 +294,7 @@ pkgs.testers.runNixOSTest {
     #    supplementary groups are `getgrouplist(test,1000)` ONLY,
     #    derived from the PAM-resolved identity — NEVER the broker's
     #    own `getgroups()`. The broker carries `shadow` (its unit
-    #    SupplementaryGroups=, for pam_unix); it MUST NOT reach the
+    #    SupplementaryGroups=, in this fixture); it MUST NOT reach the
     #    dropped session (CVE-2021-41617 / sddm#1159). `test`'s static
     #    NSS group `wheel` MUST be present (proves user-derived groups
     #    flow through).

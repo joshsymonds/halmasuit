@@ -146,9 +146,8 @@ pub fn current_phase_name() -> &'static str {
 /// The single source of truth for compositor observability state,
 /// written by the calloop thread and read by BOTH the Compositor1
 /// DBus server thread AND (R3.x) the in-process diagnostic overlay
-/// renderer. `Arc`-wrapped fields so readers clone-share live values
-/// without a per-read copy — the overlay and `halmasuit status` can
-/// never disagree because they read the same atomics.
+/// renderer. Both readers share the live counters and window snapshot.
+/// Only the in-process overlay displays window metadata.
 #[derive(Clone)]
 pub struct CompositorObservability {
     /// Process start time (anchored once at compositor startup).
@@ -163,10 +162,8 @@ pub struct CompositorObservability {
     /// Snapshot of nested-compositor windows as `(pid, app_id,
     /// title)` (R-honest.4). The surface handles are `!Send`, so the
     /// calloop thread snapshots them to this plain `Vec` on every
-    /// window-set change; `ListWindows` (and R3.x the overlay) clone
-    /// it out under the lock. pid is the SO_PEERCRED pid captured at
-    /// client-accept — never client-asserted. The only `Mutex` field
-    /// (a `Vec` isn't atomic); the rest are lock-free atomics.
+    /// window-set change. `ListWindows` reads only the PIDs captured
+    /// via SO_PEERCRED at client accept.
     pub windows: Arc<Mutex<Vec<(u32, String, String)>>>,
 }
 
@@ -233,18 +230,18 @@ impl Compositor1 {
     }
 
     /// List nested-compositor windows (xdg toplevels + layer-shell
-    /// surfaces) as `(pid, app_id, title)` tuples (R-honest.4). Clones
-    /// the snapshot the calloop thread maintains in the shared
-    /// `windows` store — the surface handles themselves are `!Send`
-    /// and never cross to this DBus thread. pid is SO_PEERCRED. An
-    /// empty list means no nested windows (the internal wallpaper
-    /// plane is not a wl_client and never appears here).
+    /// surfaces) as `(pid, app_id, title)` tuples. Any local client can
+    /// read the system bus interface, so keep the SO_PEERCRED PID and
+    /// leave both strings empty to preserve the `a(uss)` wire signature
+    /// without publishing app IDs, layer namespaces or window titles.
     fn list_windows(&self) -> Vec<(u32, String, String)> {
-        self.state
-            .windows
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default()
+        let Ok(windows) = self.state.windows.lock() else {
+            return Vec::new();
+        };
+        windows
+            .iter()
+            .map(|(pid, _, _)| (*pid, String::new(), String::new()))
+            .collect()
     }
 
     /// Broker reachability state as a stable snake_case name: one of
@@ -329,6 +326,10 @@ mod tests {
             ],
             "Compositor1 must expose exactly the five read-only methods; got {methods:?}",
         );
+        assert!(
+            xml.contains(r#"type="a(uss)""#),
+            "ListWindows must retain its a(uss) reply signature",
+        );
 
         // Defense-in-depth: no state-injection verb survives even if the
         // exact-set assertion above is ever relaxed.
@@ -362,21 +363,15 @@ mod tests {
         assert_ne!(comp.get_broker_status(), "Unknown");
     }
 
-    /// R-honest.4: `ListWindows` clones whatever the calloop thread
-    /// has snapshotted into the shared `windows` store. Verify the
-    /// DBus read reflects a write through the SAME Arc (the snapshot
-    /// path the compositor uses), and that an empty store yields an
-    /// empty list (not a stub).
+    /// `ListWindows` reports each live PID and keeps the full metadata
+    /// in the shared snapshot for the physical diagnostic overlay.
     #[test]
     fn list_windows_reflects_shared_store() {
         let state = CompositorObservability::new();
         let comp = Compositor1::new(state.clone());
         // Empty store → empty list.
         assert_eq!(comp.list_windows(), [] as [(u32, String, String); 0]);
-        // A snapshot written through the shared Arc (as the calloop
-        // thread does via refresh_window_snapshot) is visible to the
-        // DBus reader.
-        *state.windows.lock().unwrap() = vec![
+        let snapshot = [
             (
                 1234,
                 "halmasuit.test.toplevel".to_owned(),
@@ -384,17 +379,15 @@ mod tests {
             ),
             (5678, "wlr-layer".to_owned(), String::new()),
         ];
-        let listed = comp.list_windows();
-        assert_eq!(listed.len(), 2);
+        *state.windows.lock().unwrap() = snapshot.to_vec();
         assert_eq!(
-            listed[0],
-            (
-                1234,
-                "halmasuit.test.toplevel".to_owned(),
-                "Test Window".to_owned()
-            )
+            comp.list_windows(),
+            [
+                (1234, String::new(), String::new()),
+                (5678, String::new(), String::new()),
+            ]
         );
-        assert_eq!(listed[1].0, 5678);
+        assert_eq!(*state.windows.lock().unwrap(), snapshot);
     }
 
     /// R-honest.2: `record_phase` updates the global store and

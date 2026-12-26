@@ -18,6 +18,7 @@ name = "halmasuit-decoder"
 path = "src/main.rs"
 
 [dependencies]
+caps.workspace = true
 # The frozen wire contract with the compositor (Epic #12 task #1).
 halmasuit-decoder-ipc = { path = "../halmasuit-decoder-ipc", version = "0.1" }
 # Tracing for structured stderr logging. JSON formatter so halmasuit

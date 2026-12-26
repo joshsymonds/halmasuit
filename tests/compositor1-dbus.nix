@@ -277,25 +277,14 @@ pkgs.testers.runNixOSTest {
     )
 
     # ── Assertion 1d: ListWindows reports the REAL toplevel ──
-    # The R3.3 stub returned []. The test-toplevel client is mapped +
-    # painted, so the calloop-thread snapshot must contain it with its
-    # app_id, title, and a real SO_PEERCRED pid. gdbus prints an
-    # a(uss) array, e.g.
-    #   ([(uint32 1234, 'halmasuit.test.toplevel', 'halmasuit-toplevel-test-client')],)
+    # Query as a regular user, distinct from the greeter that owns
+    # the mapped toplevel. Only the PID should be public.
     windows_raw = machine.succeed(
-        "gdbus call --system --dest org.halmasuit.Compositor1 "
+        "runuser -u test -- gdbus call --system --dest org.halmasuit.Compositor1 "
         "--object-path /org/halmasuit/Compositor1 "
         "--method org.halmasuit.Compositor1.ListWindows"
     ).strip()
     print(f"ListWindows: {windows_raw}")
-    assert "halmasuit.test.toplevel" in windows_raw, (
-        f"ListWindows must report the test client's app_id "
-        f"'halmasuit.test.toplevel'; got: {windows_raw}"
-    )
-    assert "halmasuit-toplevel-test-client" in windows_raw, (
-        f"ListWindows must report the test client's title "
-        f"'halmasuit-toplevel-test-client'; got: {windows_raw}"
-    )
     # A real SO_PEERCRED pid (> 0), and it must match the actual
     # test-toplevel service PID (kernel-attested, not client-asserted).
     win_pids = [int(p) for p in re.findall(r"uint32 (\d+)", windows_raw)]
@@ -310,6 +299,11 @@ pkgs.testers.runNixOSTest {
     assert svc_pid in win_pids, (
         f"ListWindows must report the test-toplevel service's real PID "
         f"{svc_pid} (SO_PEERCRED, kernel-attested); got pids {win_pids}."
+    )
+    # The sole window keeps both string slots in the a(uss) reply.
+    redacted = ""
+    assert windows_raw == f"([(uint32 {svc_pid}, {redacted!r}, {redacted!r})],)", (
+        f"ListWindows must return empty app_id and title fields; got {windows_raw}"
     )
 
     # ── Assertion 2: GetUptime returns LIVE values (not a frozen

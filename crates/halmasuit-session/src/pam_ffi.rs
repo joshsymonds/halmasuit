@@ -71,7 +71,7 @@ use crate::pam_sys::{
 };
 use halmasuit_session_ipc::{DisplayStyle, PromptStyle, Secret};
 use thiserror::Error;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::conv;
 
@@ -179,23 +179,48 @@ pub struct ConvCtx<'r> {
     pub responder: &'r mut dyn ConvResponder,
 }
 
-/// Free the first `count` `.resp` entries of a libc-calloc'd
-/// `pam_response` array, then the array itself. Used on partial-failure
-/// paths in [`conv_trampoline`]. Ported from `halmasuit-pam`.
-fn rollback_resp_array(resp_array: *mut pam_response, count: usize) {
-    #[expect(
-        unsafe_code,
-        reason = "rolling back libc allocations on partial-failure paths; \
-                  each freed ptr came from libc::calloc/strdup below."
-    )]
-    unsafe {
-        for j in 0..count {
-            let prev = (*resp_array.add(j)).resp;
-            if !prev.is_null() {
-                libc::free(prev.cast::<c_void>());
-            }
+/// Own the entire array until publication to PAM. Roll back on every
+/// early return and on a responder panic caught by the trampoline.
+struct PendingResponses {
+    array: *mut pam_response,
+    filled: usize,
+}
+
+impl PendingResponses {
+    fn new(count: usize) -> Option<Self> {
+        // SAFETY: calloc returns zeroed slots or NULL on allocation failure.
+        #[expect(
+            unsafe_code,
+            reason = "C allocator paired with free in Drop or libpam after transfer."
+        )]
+        let array =
+            unsafe { libc::calloc(count, size_of::<pam_response>()) }.cast::<pam_response>();
+        if array.is_null() {
+            return None;
         }
-        libc::free(resp_array.cast::<c_void>());
+        Some(Self { array, filled: 0 })
+    }
+}
+
+impl Drop for PendingResponses {
+    fn drop(&mut self) {
+        // SAFETY: calloc initialized every slot to NULL. Each populated
+        // slot owns a distinct, writable, NUL-terminated strdup allocation.
+        #[expect(
+            unsafe_code,
+            reason = "wipe and free exclusively owned strdup strings and their calloc array."
+        )]
+        unsafe {
+            for i in 0..self.filled {
+                let response = (*self.array.add(i)).resp;
+                if !response.is_null() {
+                    let len = libc::strlen(response);
+                    std::slice::from_raw_parts_mut(response.cast::<u8>(), len).zeroize();
+                    libc::free(response.cast::<c_void>());
+                }
+            }
+            libc::free(self.array.cast::<c_void>());
+        }
     }
 }
 
@@ -235,18 +260,9 @@ unsafe extern "C" fn conv_trampoline(
         )]
         let ctx: &mut ConvCtx = unsafe { &mut *(appdata_ptr.cast::<ConvCtx>()) };
 
-        let resp_size = std::mem::size_of::<pam_response>();
-        // SAFETY: calloc → n zeroed pam_response, or null on OOM. Paired
-        // with libpam's free() (it frees .resp and the array).
-        #[expect(
-            unsafe_code,
-            reason = "C allocator paired with libpam's free() on .resp \
-                      and the array itself."
-        )]
-        let resp_array = unsafe { libc::calloc(n, resp_size) }.cast::<pam_response>();
-        if resp_array.is_null() {
+        let Some(mut pending) = PendingResponses::new(n) else {
             return PAM_BUF_ERR as c_int;
-        }
+        };
 
         for i in 0..n {
             // SAFETY: msg is a libpam C array of num_msg pam_message
@@ -258,7 +274,6 @@ unsafe extern "C" fn conv_trampoline(
             )]
             let m_ptr = unsafe { *msg.add(i) };
             if m_ptr.is_null() {
-                rollback_resp_array(resp_array, i);
                 return PAM_CONV_ERR as c_int;
             }
             // SAFETY: non-null libpam pam_message valid for this call.
@@ -268,17 +283,16 @@ unsafe extern "C" fn conv_trampoline(
                           returns."
             )]
             let m = unsafe { &*m_ptr };
-            let text = if m.msg.is_null() {
+            let text = Zeroizing::new(if m.msg.is_null() {
                 String::new()
             } else {
                 // SAFETY: NUL-terminated C string owned by libpam.
                 #[expect(unsafe_code, reason = "libpam-provided NUL-terminated C string.")]
                 let cstr = unsafe { CStr::from_ptr(m.msg) };
                 cstr.to_string_lossy().into_owned()
-            };
+            });
 
             let Ok(kind) = conv::message_from_pam(m.msg_style, &text) else {
-                rollback_resp_array(resp_array, i);
                 return PAM_CONV_ERR as c_int;
             };
             // Exhaustive over MessageKind: any future variant addition
@@ -286,8 +300,7 @@ unsafe extern "C" fn conv_trampoline(
             // from Epic #24.
             let secret = match kind {
                 conv::MessageKind::Prompt { style, message } => {
-                    let Ok(secret) = ctx.responder.respond(style, &message) else {
-                        rollback_resp_array(resp_array, i);
+                    let Ok(secret) = ctx.responder.respond(style, message) else {
                         return PAM_CONV_ERR as c_int;
                     };
                     secret
@@ -299,49 +312,52 @@ unsafe extern "C" fn conv_trampoline(
                     // contract for PAM_TEXT_INFO/PAM_ERROR_MSG is
                     // `resp = NULL`, and the conv still returns
                     // PAM_SUCCESS.
-                    if ctx.responder.display(style, &message).is_err() {
-                        rollback_resp_array(resp_array, i);
+                    if ctx.responder.display(style, message).is_err() {
                         return PAM_CONV_ERR as c_int;
                     }
                     continue;
                 }
             };
-            // Wipe every intermediate copy: a Zeroizing buffer, not
-            // CString (whose Drop frees without zeroing).
-            let mut bytes: Zeroizing<Vec<u8>> = Zeroizing::new(secret.expose().as_bytes().to_vec());
-            drop(secret);
-            if bytes.contains(&0) {
+            drop(text);
+            if secret.expose().as_bytes().contains(&0) {
                 // Interior NUL would silently truncate the response and
                 // could change the auth outcome — hard error.
-                rollback_resp_array(resp_array, i);
                 return PAM_CONV_ERR as c_int;
             }
+            // Reserve the terminator up front so push cannot reallocate
+            // and leave the original response in a freed allocation.
+            let mut bytes = Zeroizing::new(Vec::with_capacity(secret.expose().len() + 1));
+            bytes.extend_from_slice(secret.expose().as_bytes());
+            drop(secret);
             bytes.push(0);
             // SAFETY: bytes is a single-trailing-NUL C string; strdup
-            // copies into libpam-owned memory; bytes wiped on drop.
+            // copies into pending storage; bytes wiped on drop.
             #[expect(
                 unsafe_code,
                 reason = "strdup of a NUL-terminated Zeroizing buffer; \
-                          source wiped on drop at iteration end."
+                          source wiped immediately after the copy."
             )]
             let dup = unsafe { libc::strdup(bytes.as_ptr().cast::<libc::c_char>()) };
+            drop(bytes);
             if dup.is_null() {
-                rollback_resp_array(resp_array, i);
                 return PAM_BUF_ERR as c_int;
             }
-            // SAFETY: resp_array[i] in-bounds, zeroed pam_response.
+            // SAFETY: i < n and the slot is a zeroed pam_response.
             #[expect(unsafe_code, reason = "writing in-bounds pam_response slot.")]
             unsafe {
-                (*resp_array.add(i)).resp = dup;
-                (*resp_array.add(i)).resp_retcode = 0;
+                (*pending.array.add(i)).resp = dup;
+                (*pending.array.add(i)).resp_retcode = 0;
             }
+            pending.filled = i + 1;
         }
 
         // SAFETY: resp is the libpam out-pointer, valid for this call.
         #[expect(unsafe_code, reason = "writing libpam-provided out-pointer.")]
         unsafe {
-            *resp = resp_array;
+            *resp = pending.array;
         }
+        // PAM now owns both the array and every response string.
+        std::mem::forget(pending);
         PAM_SUCCESS as c_int
     });
     result.unwrap_or(PAM_CONV_ERR as c_int)
@@ -1029,6 +1045,27 @@ mod tests {
         assert_eq!(rc, pam_sys::PAM_CONV_ERR);
         assert!(resp.is_null(), "no array published on the error path");
         assert_eq!(r.seen, [] as [halmasuit_session_ipc::BrokerToCompositor; 0]);
+    }
+
+    #[test]
+    fn interior_nul_rolls_back_earlier_responses() {
+        let mut r = ScriptedResponder {
+            replies: vec!["first", "second\0part"],
+            next: 0,
+            seen: vec![],
+            fail: false,
+        };
+        let (rc, resp) = run(
+            &[
+                (pam_sys::PAM_PROMPT_ECHO_OFF, "First"),
+                (pam_sys::PAM_TEXT_INFO, "Info"),
+                (pam_sys::PAM_PROMPT_ECHO_ON, "Second"),
+            ],
+            &mut r,
+        );
+        assert_eq!(r.next, 2);
+        assert_eq!(rc, pam_sys::PAM_CONV_ERR);
+        assert!(resp.is_null());
     }
 
     #[test]

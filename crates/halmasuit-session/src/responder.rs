@@ -26,10 +26,25 @@
 use halmasuit_session_ipc::{
     BrokerToCompositor, CompositorToBroker, DisplayStyle, PromptStyle, Secret,
 };
+use zeroize::Zeroize;
 
 use crate::pam_ffi::{ConvResponder, ResponderError};
 use crate::transport::SeqpacketChannel;
 use crate::wire_trace;
+
+/// Limit the wire frame's copy of the PAM text to the send itself,
+/// including failed sends and unwinding.
+struct ConversationFrame(BrokerToCompositor);
+
+impl Drop for ConversationFrame {
+    fn drop(&mut self) {
+        if let BrokerToCompositor::ConvPrompt { message, .. }
+        | BrokerToCompositor::ConvDisplay { message, .. } = &mut self.0
+        {
+            message.zeroize();
+        }
+    }
+}
 
 /// A [`ConvResponder`] backed by the broker's SEQPACKET channel.
 ///
@@ -43,17 +58,21 @@ impl<'c> ChannelResponder<'c> {
     pub const fn new(ch: &'c SeqpacketChannel) -> Self {
         Self { ch }
     }
+
+    fn send(&self, frame: BrokerToCompositor) -> Result<(), ResponderError> {
+        let frame = ConversationFrame(frame);
+        self.ch.send(&frame.0).map_err(|_| ResponderError)
+    }
 }
 
 impl ConvResponder for ChannelResponder<'_> {
     fn respond(&mut self, style: PromptStyle, message: &str) -> Result<Secret, ResponderError> {
         // Relay the prompt; a transport failure aborts the conv.
-        let frame = BrokerToCompositor::ConvPrompt {
+        wire_trace::emit(wire_trace::Direction::Send, &("ConvPrompt", style));
+        self.send(BrokerToCompositor::ConvPrompt {
             style,
             message: message.to_owned(),
-        };
-        wire_trace::emit(wire_trace::Direction::Send, &frame);
-        self.ch.send(&frame).map_err(|_| ResponderError)?;
+        })?;
         // Block for exactly one well-formed ConvResponse. Greeter
         // Cancel, any other variant, or a closed/garbled socket all
         // fail closed → conv_trampoline returns PAM_CONV_ERR.
@@ -74,13 +93,11 @@ impl ConvResponder for ChannelResponder<'_> {
         // broker wire never carries a reply for display-class
         // messages, so we MUST NOT read here — doing so would deadlock
         // with the broker's phase machine staying in AwaitWorker.
-        let frame = BrokerToCompositor::ConvDisplay {
+        wire_trace::emit(wire_trace::Direction::Send, &("ConvDisplay", style));
+        self.send(BrokerToCompositor::ConvDisplay {
             style,
             message: message.to_owned(),
-        };
-        wire_trace::emit(wire_trace::Direction::Send, &frame);
-        self.ch.send(&frame).map_err(|_| ResponderError)?;
-        Ok(())
+        })
     }
 }
 

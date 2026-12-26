@@ -31,6 +31,7 @@
 
 use std::collections::VecDeque;
 use std::io;
+use std::os::fd::{AsFd, AsRawFd};
 use std::time::{Duration, Instant};
 
 use nix::sys::wait::WaitStatus;
@@ -81,6 +82,14 @@ impl InFlight {
     pub const fn channel(&self) -> &SeqpacketChannel {
         &self.chan
     }
+
+    /// Relay lost after StartSession. Unblock any outstanding PAM
+    /// prompt without closing the worker's path to report teardown.
+    pub(crate) fn finish_input(&self) {
+        use nix::sys::socket::{Shutdown, shutdown};
+
+        let _ = shutdown(self.chan.as_fd().as_raw_fd(), Shutdown::Write);
+    }
 }
 
 /// Epic #1 R5: the GLOBAL single auth slot.
@@ -115,10 +124,7 @@ impl AuthSlot {
     }
 
     /// The uid the slot authorizes as the trusted relay peer
-    /// (Epic R5/R8). Exposed for sibling code paths in the broker
-    /// (e.g., the `RequestRootFd` cross-pivot fd handoff) that must
-    /// apply the same SO_PEERCRED gate without going through
-    /// `create` — every privileged op authorized identically.
+    /// (Epic R5/R8). Boot root-fd requests separately require uid 0.
     #[must_use]
     pub const fn relay_peer_uid(&self) -> u32 {
         self.relay_peer_uid
@@ -130,7 +136,8 @@ impl AuthSlot {
         self.inflight.as_ref()
     }
 
-    /// Create a new auth worker, evicting any in-flight one.
+    /// Create a new auth worker, evicting any in-flight auth attempt.
+    /// The broker stops admitting creates once it forwards StartSession.
     ///
     /// `peer_uid` is the SO_PEERCRED-attested uid of the requesting
     /// relay-peer connection (obtain via [`crate::peer_uid`]). Returns

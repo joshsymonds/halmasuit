@@ -16,6 +16,9 @@
 void mainImage(out vec4 fragColor, in vec2 fragCoord) {
     vec2 uv = fragCoord.xy / iResolution.xy;
     float hue = 0.5 + 0.25 * sin(iTime * 6.2831 / 60.0);
-    vec3 col = vec3(hue, uv.x, 1.0 - uv.x);
+    // The firmware's black surround fades over this gradient. Keep
+    // green >= blue / 8 so a covered pixel with blue 20 cannot round
+    // to green 0 and impersonate the uncovered clear color #0a0014.
+    vec3 col = vec3(hue, mix(0.125, 1.0, uv.x), 1.0 - uv.x);
     fragColor = vec4(col, 1.0);
 }

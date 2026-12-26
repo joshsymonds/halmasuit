@@ -134,6 +134,7 @@ serde_json.workspace = true
 # the SIGTERM kill spree never reaches us). The `frame_audit`
 # feature also uses zbus to serve the diagnostic `Snapshot()`
 # method; that path is still gated, but zbus itself is unconditional.
+zeroize.workspace = true
 zbus = { workspace = true }
 png  = { workspace = true, optional = true }
 caps.workspace = true

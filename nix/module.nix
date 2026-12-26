@@ -15,10 +15,15 @@
 # owns the one pam_handle_t and forks-then-drops the session leader in
 # a non-setuid child. There is no setuid binary on the closure.
 
-{ config, lib, options, pkgs, ... }:
+{ config, lib, options, pkgs, utils, ... }:
 
 let
   cfg = config.services.halmasuit;
+
+  unlockFile =
+    if cfg.luks.insecureTestPassphraseFile != null
+    then "/run/halmasuit-luks-test-key"
+    else cfg.luks.passphraseRuntimePath;
 
   # The uid the broker's SO_PEERCRED gate authorizes as its trusted
   # relay peer (Epic R5/R8 — authenticates the peer; identity is still
@@ -342,6 +347,10 @@ let
 in
 {
   imports = [
+    (lib.mkRemovedOptionModule [ "services" "halmasuit" "luks" "passphraseFile" ] ''
+      For real keys use passphraseRuntimePath and provision the file during boot.
+      For public VM fixtures use insecureTestPassphraseFile.
+    '')
     # Hard-cut, no alias: the prior `witnessImage` option is removed
     # by the wallpaper-engine epic. Configs setting it now fail with
     # this message rather than silently mapping to the new option
@@ -496,12 +505,10 @@ in
             type        = lib.types.enum [ "image" "shader" "video" ];
             default     = "image";
             description = ''
-              Which wallpaper backend to use. Phase-A wires only
-              `image' (PNG/JPG/WebP); `shader' (GLSL fragment) and
-              `video' (h264/AV1) are typed config entries the
-              wallpaper-engine epic's follow-up tasks fill in. Picking
-              an unwired backend fails the compositor closed at
-              startup with a clear error.
+              Choose a PNG or BMP image, a GLSL fragment shader, or an
+              H.264/AV1 video in MP4, Matroska or WebM. Video decoding
+              starts after the compositor drops privileges. Use a shader
+              or image for a visible wallpaper during disk unlock.
             '';
           };
           source = lib.mkOption {
@@ -552,7 +559,7 @@ in
             type        = lib.types.nullOr lib.types.path;
             default     = null;
             description = ''
-              Absolute path to a static image (PNG/JPEG/WebP) the
+              Absolute path to a static image (PNG or BMP) the
               wallpaper engine swaps in when the video decoder's
               restart budget (3 crashes / 10s) exhausts. Only
               meaningful for `type = "video"'; ignored otherwise.
@@ -874,8 +881,9 @@ in
         description = ''
           DIAGNOSTIC ONLY. When true, the Phase B (`fromInitrd`)
           halmasuit ExecStart is wrapped in `strace -f -y` tracing
-          file + ioctl syscalls, with output written to
-          `/run/halmasuit/egl-strace.log`. systemd preserves
+          file and ioctl calls. The log can contain sensitive paths and
+          device metadata. It is written with root-only permissions to
+          `/run/halmasuit-debug/egl-strace.log`. systemd preserves
           `/run` across switch_root, so the trace is readable on
           the booted rootfs even though halmasuit ran (and, when
           debugging, died) in the initramfs. Exists to diagnose the
@@ -995,40 +1003,22 @@ in
         '';
       };
 
-      passphraseFile = lib.mkOption {
-        type        = lib.types.nullOr lib.types.path;
-        default     = null;
+      insecureTestPassphraseFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.path;
+        default = null;
         description = ''
-          Optional unattended-unlock passphrase source. When non-null,
-          halmasuit-luks runs in non-interactive mode — no Wayland UI,
-          no keyboard input — and responds to every ask-password
-          request in initramfs with the contents of this file. The
-          file is baked into the initramfs closure via
-          `boot.initrd.systemd.contents` and read once at startup
-          into a zeroizing buffer.
+          Public, disposable VM fixture only. This embeds the contents in the
+          world-readable Nix store and initramfs. Never supply a real key.
+        '';
+      };
 
-          ⚠️ SECURITY: `lib.types.path` imports the file into
-          `/nix/store/<hash>-<name>` at evaluation time. The Nix
-          store is world-readable on the running system, so passing
-          a literal Nix path here publishes the LUKS passphrase to
-          every local user. The materialised initramfs copy at
-          `/etc/halmasuit-luks-passphrase` inherits the source
-          file's mode and is similarly readable.
-
-          Safe usage patterns:
-
-          * The LUKS VM gate (`tests/luks-unlock.nix`) — the
-            passphrase isn't a secret because the volume is created
-            at test time.
-          * Out-of-band passphrase materialised by an earlier
-            initramfs step (e.g. TPM-derived, USB-key-loaded). In
-            that flow pass a runtime path string (`lib.types.str`,
-            not via this option), or write the file from a
-            preceding `boot.initrd.systemd.services` unit with
-            `chmod 0400`.
-
-          For interactive workstation use, leave this `null` and
-          let the Wayland UI prompt.
+      passphraseRuntimePath = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = ''
+          Absolute path to a root-only file provisioned inside the initramfs
+          before halmasuit-luks.service starts. The module never imports the
+          file. Leave both passphrase options unset for the interactive UI.
         '';
       };
     };
@@ -1144,6 +1134,8 @@ in
 
       serviceConfig = {
         Type           = "simple";
+        NoNewPrivileges = true;
+        LimitCORE = 0;
         ExecStart      = withKernelLog + lib.getExe cfg.package;
         # `on-failure` rather than `always`: a clean Shutdown event
         # followed by exit 0 is a deliberate poweroff path, not a crash
@@ -1415,6 +1407,15 @@ in
    # greetd.sock files are bound with — without it, halmasuit can't
    # accept() on the sockets it bound while still root.
    (lib.mkIf (cfg.enable || cfg.fromInitrd.enable) {
+     assertions = [
+       {
+         assertion = cfg.compositorUid != cfg.greeterUid
+           && lib.all (uid: uid > 0 && uid < 4294967295) [ cfg.compositorUid cfg.greeterUid ]
+           && config.users.users.${cfg.compositorUser}.uid == cfg.compositorUid
+           && config.users.users.${cfg.greeterUser}.uid == cfg.greeterUid;
+         message = "halmasuit requires distinct non-root compositor and greeter UIDs matching their configured accounts.";
+       }
+     ];
      # Both startup paths register on the rootfs bus after dropping
      # privileges. The debug build also serves org.halmasuit.
      services.dbus.enable = true;
@@ -1429,8 +1430,11 @@ in
              <!-- Epic #71 R3.3: production observability surface. -->
              <allow own="org.halmasuit.Compositor1"/>
            </policy>
-           <policy context="default">
+           <policy user="root">
              <allow send_destination="org.halmasuit"/>
+           </policy>
+           <policy context="default">
+             <deny send_destination="org.halmasuit"/>
              <allow receive_sender="org.halmasuit"/>
              <!-- Compositor1 read methods are unauthenticated per
                   Epic #71 (no Set*/Force*/Inject*/Override*; the
@@ -1582,34 +1586,10 @@ in
          # (Epic R5 / Amendment A2.1) — NOT one instance per
          # connection.
          Accept = false;
-         # SO_PEERCRED in the broker is the load-bearing authorization
-         # (only the HALMASUIT_BROKER_PEER_UID relay peer may drive
-         # auth — AuthSlot::create gate, plus the `RequestRootFd`
-         # gate in serve_root_fd_request). The socket mode is
-         # defence-in-depth ONLY; the compositor will broker greeter
-         # connections through a tighter SocketUser/SocketGroup once
-         # the G-layer lands. Until then a permissive mode lets the
-         # gated VM client connect; the SO_PEERCRED check still
-         # refuses any non-greeter peer.
-         #
-         # For the abstract-socket fromInitrd shape the socket-mode
-         # gate doesn't apply at all (abstract sockets have no
-         # filesystem inode to chmod), making SO_PEERCRED the SOLE
-         # authorization. Network-namespace isolation
-         # (`PrivateNetwork=true` on this unit) would hide the
-         # abstract name from the host net-ns, but it would also
-         # hide it from halmasuit, which lives in initramfs PID1's
-         # (host) net-ns — cross-systemd JoinsNamespaceOf isn't
-         # practical between rootfs systemd's broker and the
-         # initramfs-systemd-spawned halmasuit. Further isolation
-         # is a deployment-shape change (shared net-ns via
-         # boot.specialFileSystems or a privileged broker spawned
-         # by initramfs systemd), tracked as a follow-up. For now
-         # the SO_PEERCRED gate is sufficient against
-         # non-root-non-relay-peer attackers; a root attacker in
-         # the broker's net-ns already holds equivalent authority
-         # by other paths.
-         SocketMode = "0666";
+         # The filesystem socket is private to the relay. The abstract
+         # initrd socket has no inode. Both enforce SO_PEERCRED in Rust.
+         SocketUser = lib.mkIf (!cfg.fromInitrd.enable) (toString brokerPeerUid);
+         SocketMode = "0600";
        };
      };
 
@@ -1632,20 +1612,7 @@ in
          StandardError   = "journal";
          # Runs as root in the HOST mount namespace (User= unset on
          # purpose): pam_systemd/logind + pam_mount need host-ns root.
-         # `shadow` group lets pam_unix's getspnam fast-path read
-         # /etc/shadow in-process rather than forking the setuid
-         # unix_chkpwd helper — the fork path is fragile under any
-         # sandboxed parent (memory project-pam-unix-shadow-group).
-         #
-         # Capabilities the broker uses (all implicit via root —
-         # there is NO `CapabilityBoundingSet=` / `AmbientCapabilities=`
-         # restriction, this is documentation of the surface):
-         #   CAP_SYS_ADMIN     pam_namespace, pam_loginuid, fork+exec
-         #   CAP_DAC_READ_SEARCH  /etc/shadow read via shadow group
-         #   CAP_SYS_PTRACE    pam_keyinit edge cases
-         # (The broker has NO VT role: halmasuit owns its home VT
-         # directly — Epic #71 R-honest.7 home-VT model.)
-         SupplementaryGroups = [ "shadow" ];
+         # The root worker can read shadow without supplementary groups.
          # Generous backstop ONLY (a wedged module is bounded by the
          # broker's per-worker RLIMIT_CPU + SIGKILL-anytime + idle
          # exit; this just caps a pathologically stuck instance).
@@ -1657,19 +1624,9 @@ in
          # crash fail closed on their closed channel and exit; session
          # leaders and their workers live in logind session scopes.
          KillMode = "process";
-         # DELIBERATELY NO NoNewPrivileges-implying directives
-         # (MemoryDenyWriteExecute, RestrictNamespaces, RestrictRealtime,
-         # SystemCallFilter, LockPersonality, ProtectKernelTunables,
-         # ProtectKernelModules, RestrictSUIDSGID, ProtectClock,
-         # ProtectHostname, ProtectKernelLogs when unprivileged — see
-         # systemd.exec(5) context_has_no_new_privileges). The broker
-         # forks-then-drops the session leader in a NON-setuid child
-         # whose own setres*/getres*-verify privilege drop and the
-         # pam_unix unix_chkpwd fallback both break under NNP=yes
-         # (memory project-nnp-implying-directives). The privilege
-         # split itself (host-ns root broker, fuzzed in-child drop,
-         # UID floor, no setuid inode) is the defense — NOT seccomp on
-         # this unit.
+         # NoNewPrivileges and syscall filters would propagate through
+         # the PAM worker to every user session. Apply these restrictions
+         # to the compositor and helpers independently.
        };
 
        environment = {
@@ -1682,6 +1639,8 @@ in
          HALMASUIT_BROKER_PEER_UID = toString brokerPeerUid;
          # PAM service file lookup key — /etc/pam.d/<value>.
          HALMASUIT_PAM_SERVICE = cfg.pamService;
+         HALMASUIT_PAM_TTY = lib.mkIf (cfg.enable || cfg.fromInitrd.enable)
+           "tty${toString (if cfg.homeVt == null then 1 else cfg.homeVt)}";
          # Epic #47 R1: broker is the policy authority for greeter
          # spawn. The compositor is unprivileged + can't setuid
          # itself; it sends `SpawnGreeter` and the broker reads
@@ -1748,6 +1707,15 @@ in
    (lib.mkIf cfg.fromInitrd.enable {
      assertions = [
        {
+         assertion = cfg.luks.passphraseRuntimePath == null || (
+           cfg.luks.insecureTestPassphraseFile == null
+           && lib.hasPrefix "/" cfg.luks.passphraseRuntimePath
+           && !(builtins.hasContext cfg.luks.passphraseRuntimePath)
+           && !(lib.hasPrefix "/nix/store/" cfg.luks.passphraseRuntimePath)
+         );
+         message = "Select one halmasuit LUKS source. passphraseRuntimePath must be an absolute runtime path outside the store.";
+       }
+       {
          assertion = !cfg.enable;
          message   = ''
            services.halmasuit.fromInitrd.enable and
@@ -1799,7 +1767,7 @@ in
      #
      # Input modules so a keyboard appears as /dev/input/event* in the
      # initramfs — REQUIRED for the interactive LUKS prompt
-     # (services.halmasuit.luks.passphraseFile = null), which reads
+     # (no passphrase file configured), which reads
      # keystrokes as a wl_keyboard client of halmasuit's seat. Without
      # them the prompt renders but cannot be typed into. evdev creates
      # the event* nodes; virtio_input is the QEMU `-device
@@ -1987,6 +1955,8 @@ in
        };
        serviceConfig = {
          Type           = "simple";
+         NoNewPrivileges = true;
+         LimitCORE = 0;
          # No `Group=`: the rootfs `enable` unit pins the egid via
          # `Group = cfg.greeterGroup` (line ~601) because rootfs NSS
          # resolves the name to a gid. The initramfs systemd has no
@@ -2024,6 +1994,9 @@ in
          in [
            "${pkgs.coreutils}/bin/ln -sfn ${glDriverTarget} /run/opengl-driver"
            "${pkgs.coreutils}/bin/mkdir -p /run/halmasuit"
+         ] ++ lib.optionals cfg.rendering.debugStrace [
+           "${pkgs.coreutils}/bin/install -d -m 0700 /run/halmasuit-debug"
+           "${pkgs.coreutils}/bin/install -m 0600 /dev/null /run/halmasuit-debug/egl-strace.log"
          ] ++ lib.optionals (cfg.rendering.backend == "nvidia") [
            # Pre-create /dev/nvidia* nodes that nvidia's proprietary
            # modules don't auto-create via devtmpfs. The script is
@@ -2038,7 +2011,7 @@ in
          ];
          # ExecStart: normally just the binary. When
          # `rendering.debugStrace` is set, wrap in strace -f -y
-         # tracing file+ioctl syscalls to /run/halmasuit/egl-strace.log
+         # tracing file+ioctl syscalls to /run/halmasuit-debug/egl-strace.log
          # (preserved across switch_root). DIAGNOSTIC ONLY — see the
          # option docs. -e trace selects the syscalls that reveal
          # which file/ioctl libEGL_nvidia trips on while registering
@@ -2047,8 +2020,8 @@ in
          ExecStart = withKernelLog + (
            if cfg.rendering.debugStrace
            then "${pkgs.strace}/bin/strace -f -y -tt "
-                + "-e trace=openat,open,ioctl,read,access,stat,statx,newfstatat "
-                + "-o /run/halmasuit/egl-strace.log "
+                + "-e trace=openat,open,ioctl,stat,statx,newfstatat "
+                + "-o /run/halmasuit-debug/egl-strace.log "
                 + "${lib.getExe cfg.package}"
            else lib.getExe cfg.package);
          Restart        = "no";
@@ -2216,6 +2189,7 @@ in
          __EGL_EXTERNAL_PLATFORM_CONFIG_DIRS =
            lib.makeSearchPath "share/egl/egl_external_platform.d"
              cfg.rendering.extraInitrdStorePaths;
+       } // lib.optionalAttrs (cfg.rendering.backend == "nvidia" && cfg.rendering.debugStrace) {
          # NVIDIA EGL platform-loader debug. Logs to stderr (which
          # systemd routes to journal). Enables diagnostics for the
          # "EGL_KHR_platform_gbm not registered even though the
@@ -2232,6 +2206,8 @@ in
          # Mirrors the rootfs unit (see comment there). The Rust
          # resolver runs in initramfs too, so the env must travel.
          HALMASUIT_PRIMARY_OUTPUT = cfg.rendering.primaryOutput;
+       } // lib.optionalAttrs (cfg.homeVt != null) {
+         HALMASUIT_HOME_VT = toString cfg.homeVt;
        } // wallpaperEnv // drmDeviceEnv // renderNodeEnv // recordFramesEnv;
      };
 
@@ -2244,7 +2220,7 @@ in
      # rootfs LUKS volumes). Conceptually replaceable by any other
      # systemd password-agent implementation; the user can override
      # `services.halmasuit.luks.package`.
-     # When passphraseFile is set, halmasuit-luks runs in
+     # When unlockFile is set, halmasuit-luks runs in
      # non-interactive responder mode (--passphrase-from PATH).
      # halmasuit's Wayland socket is not used, so the Wayland-readiness
      # ordering relaxes to a no-op (the agent ignores WAYLAND_DISPLAY
@@ -2266,15 +2242,15 @@ in
        restartIfChanged = false;
      };
 
-     boot.initrd.systemd.contents = lib.mkIf (cfg.luks.passphraseFile != null) {
-       "/etc/halmasuit-luks-passphrase".source = cfg.luks.passphraseFile;
+     boot.initrd.systemd.contents = lib.mkIf (cfg.luks.insecureTestPassphraseFile != null) {
+       "/etc/halmasuit-luks-passphrase".source = cfg.luks.insecureTestPassphraseFile;
      };
 
      boot.initrd.systemd.services.halmasuit-luks = {
        description = "halmasuit-luks (Phase B: LUKS prompt Wayland client)";
        wantedBy    = [ "initrd.target" ];
-       after       = if cfg.luks.passphraseFile != null then [] else [ "halmasuit.service" ];
-       requires    = if cfg.luks.passphraseFile != null then [] else [ "halmasuit.service" ];
+       after       = if unlockFile != null then [] else [ "halmasuit.service" ];
+       requires    = if unlockFile != null then [] else [ "halmasuit.service" ];
        before      = [ "initrd-switch-root.service" ];
        # NOT before=cryptsetup.target: halmasuit-luks is a
        # long-running agent that loops until /etc/initrd-release
@@ -2291,9 +2267,17 @@ in
        };
        serviceConfig = {
          Type           = "simple";
+         NoNewPrivileges = true;
+         LimitCORE = 0;
+         CapabilityBoundingSet = "";
+         RestrictAddressFamilies = [ "AF_UNIX" ];
+         # Exercise the same root-only file mode as real provisioners.
+         # The test input itself remains public in the Nix store.
+         ExecStartPre = lib.mkIf (cfg.luks.insecureTestPassphraseFile != null)
+           "${pkgs.coreutils}/bin/install -m 0400 /etc/halmasuit-luks-passphrase /run/halmasuit-luks-test-key";
          ExecStart =
-           if cfg.luks.passphraseFile != null
-           then "${lib.getExe cfg.luks.package} --passphrase-from /etc/halmasuit-luks-passphrase"
+           if unlockFile != null
+           then "${lib.getExe cfg.luks.package} --passphrase-from ${utils.escapeSystemdExecArg unlockFile}"
            else lib.getExe cfg.luks.package;
          # The agent is allowed to die and respawn — Restart=on-failure
          # lets a wedged xkbcommon load or transient Wayland connect

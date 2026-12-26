@@ -360,6 +360,18 @@ pkgs.testers.runNixOSTest {
     # (which is what `prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER)`
     # produces). 2 means our allowlist is active. Anything else is
     # a regression of task #27.
+    limits = machine.succeed(
+        f"grep -E '^(NoNewPrivs|CapEff|CapPrm|CapInh|CapAmb):' /proc/{initial_decoder_pid}/status"
+    )
+    restrictions = dict(line.split() for line in limits.splitlines())
+    assert restrictions["NoNewPrivs:"] == "1", limits
+    for field in ("CapEff:", "CapPrm:", "CapInh:", "CapAmb:"):
+        assert int(restrictions[field], 16) == 0, limits
+    for ns in ("user", "mnt", "net"):
+        decoder_ns, parent_ns = machine.succeed(
+            f"stat -Lc %i /proc/{initial_decoder_pid}/ns/{ns} /proc/{halmasuit_pid_before}/ns/{ns}"
+        ).split()
+        assert decoder_ns != parent_ns, f"decoder shares the compositor's {ns} namespace"
     decoder_seccomp_mode = machine.succeed(
         f"grep '^Seccomp:' /proc/{initial_decoder_pid}/status"
     ).strip()

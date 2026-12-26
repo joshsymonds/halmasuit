@@ -179,6 +179,8 @@ test-vm jobs="" *only:
         initrd-survival
         halmasuit-initrd-input
         halmasuit-tty-graphics
+        vt-cooperative-switch
+        compositor1-dbus
         halmasuit-shutdown-probe-phase0
         halmasuit-shutdown-probe-phase1
         halmasuit-shutdown-probe-phase2

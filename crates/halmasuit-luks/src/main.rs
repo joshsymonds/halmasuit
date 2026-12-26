@@ -27,7 +27,7 @@
 #![allow(clippy::cast_possible_wrap)]
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use calloop::EventLoop;
@@ -40,7 +40,7 @@ use smithay_client_toolkit::reexports::client::protocol::wl_keyboard::WlKeyboard
 use smithay_client_toolkit::reexports::client::protocol::wl_seat::WlSeat;
 use smithay_client_toolkit::reexports::client::protocol::wl_shm::Format;
 use smithay_client_toolkit::reexports::client::protocol::{wl_output, wl_surface};
-use smithay_client_toolkit::reexports::client::{Connection, QueueHandle};
+use smithay_client_toolkit::reexports::client::{ConnectError, Connection, QueueHandle};
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
 use smithay_client_toolkit::registry_handlers;
 use smithay_client_toolkit::seat::keyboard::{
@@ -59,11 +59,11 @@ use smithay_client_toolkit::{
     delegate_shm, delegate_xdg_shell, delegate_xdg_window,
 };
 use tracing_subscriber::EnvFilter;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 mod agent;
 
-use agent::{AskFile, outstanding_requests};
+use agent::{Request, live_requests};
 
 /// Solid background color for the prompt surface — a deep teal that's
 /// distinct from halmasuit's brand clear (`#0a0014`) and from any
@@ -104,13 +104,8 @@ const INITRD_RELEASE: &str = "/etc/initrd-release";
 /// Anything else is rejected loudly.
 struct Args {
     /// If `Some`, run in non-interactive mode: skip Wayland connect
-    /// entirely, read the passphrase from this file once at startup,
-    /// and respond to every ask-password request with that passphrase
-    /// until `/etc/initrd-release` disappears. Real production use is
-    /// unattended-boot setups where the passphrase is materialised by
-    /// an earlier initramfs step (TPM-derived, USB key, etc.); the
-    /// LUKS VM gate uses it as well. The file is read once and the
-    /// in-memory copy is zeroized after each submit.
+    /// entirely and open the key file once at startup. Each response
+    /// reads from that descriptor into a fresh zeroizing wire buffer.
     passphrase_from: Option<PathBuf>,
 }
 
@@ -129,6 +124,23 @@ fn parse_args() -> anyhow::Result<Args> {
         }
     }
     Ok(Args { passphrase_from })
+}
+
+/// The initrd compositor may still be bringing up DRM when its
+/// systemd unit starts. Allow for the ten-second device wait, then
+/// hand persistent failures back to the service manager.
+fn connect_wayland() -> anyhow::Result<Connection> {
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        match Connection::connect_to_env() {
+            Err(ConnectError::NoCompositor)
+                if Instant::now() < deadline && Path::new(INITRD_RELEASE).exists() =>
+            {
+                std::thread::sleep(POLL_INTERVAL);
+            }
+            result => return result.context("connect to wayland (is WAYLAND_DISPLAY set?)"),
+        }
+    }
 }
 
 fn main() -> anyhow::Result<()> {
@@ -155,8 +167,7 @@ fn main() -> anyhow::Result<()> {
         );
     }
 
-    let conn =
-        Connection::connect_to_env().context("connect to wayland (is WAYLAND_DISPLAY set?)")?;
+    let conn = connect_wayland()?;
     let (globals, event_queue) = registry_queue_init(&conn)?;
     let qh = event_queue.handle();
 
@@ -232,78 +243,44 @@ fn main() -> anyhow::Result<()> {
 
 /// Non-interactive mode: no Wayland UI. Poll `ask_dir` for outstanding
 /// ask-password requests, respond to each with the contents of
-/// `passphrase_path`, exit when `initrd_release` disappears. The
-/// passphrase file is read once at startup into a `Zeroizing` buffer
-/// that's reused for every request; the buffer is zeroed on drop. The
-/// file on disk is not touched (the caller's job is to wipe it if
-/// needed — typically a tmpfs-backed file consumed once).
+/// `passphrase_path`, exit when `initrd_release` disappears. Keep the
+/// file open so a path replacement cannot change the key source.
 fn run_noninteractive(
     passphrase_path: &Path,
     ask_dir: &Path,
     initrd_release: &Path,
 ) -> anyhow::Result<()> {
-    // Warn loudly when the on-disk passphrase file is readable by
-    // anyone other than the running user. The typical misuse pattern
-    // is passing a Nix-path-typed `services.halmasuit.luks.passphraseFile`
-    // — that imports the file into /nix/store world-readable, which
-    // the option doc now warns against but operators have a long
-    // history of trusting Nix's defaults. A runtime warning at the
-    // first ask-password response surfaces the misconfiguration in
-    // the boot journal before it becomes a quiet credential leak.
-    if let Ok(meta) = std::fs::metadata(passphrase_path) {
-        use std::os::unix::fs::MetadataExt;
-        let mode = meta.mode();
-        if mode & 0o077 != 0 {
-            tracing::warn!(
-                passphrase_path = %passphrase_path.display(),
-                mode = format!("{:#o}", mode & 0o777),
-                "passphrase file is group/world-readable; \
-                 anyone with shell access on this host can read the LUKS \
-                 passphrase. Recommended mode is 0400."
-            );
-        }
-    }
-    let passphrase: Zeroizing<Vec<u8>> = Zeroizing::new(
-        std::fs::read(passphrase_path)
-            .with_context(|| format!("read passphrase file {}", passphrase_path.display()))?,
+    use nix::sys::stat::Mode;
+    use std::os::unix::fs::MetadataExt;
+
+    let key = std::fs::File::open(passphrase_path)
+        .with_context(|| format!("open passphrase file {}", passphrase_path.display()))?;
+    let meta = key.metadata()?;
+    anyhow::ensure!(meta.is_file(), "expected a regular passphrase file");
+    anyhow::ensure!(
+        meta.uid() == 0
+            && !Mode::from_bits_truncate(meta.mode()).intersects(Mode::S_IRWXG | Mode::S_IRWXO),
+        "passphrase file must be private to root"
     );
-    tracing::info!(
-        passphrase_bytes = passphrase.len(),
-        ask_dir = %ask_dir.display(),
-        "non-interactive responder ready"
-    );
+    tracing::info!(ask_dir = %ask_dir.display(), "non-interactive responder ready");
 
     loop {
         if !initrd_release.exists() {
             tracing::info!("pivot complete (/etc/initrd-release gone); exiting");
             return Ok(());
         }
-        match outstanding_requests(ask_dir) {
-            Ok(requests) => {
-                for path in requests {
-                    match AskFile::read(&path) {
-                        Ok(ask) => match ask.send_passphrase(&passphrase) {
-                            Ok(()) => tracing::info!(
-                                request = %path.display(),
-                                socket = %ask.response_socket.display(),
-                                "responded to ask-password request ({} bytes)",
-                                passphrase.len()
-                            ),
-                            Err(e) => tracing::warn!(
-                                request = %path.display(),
-                                error = %e,
-                                "send_passphrase failed"
-                            ),
-                        },
-                        Err(e) => tracing::warn!(
-                            request = %path.display(),
-                            error = %e,
-                            "parse ask-password file"
-                        ),
-                    }
-                }
+        for req in live_requests(ask_dir).filter(Request::accepts_keyfile) {
+            match req.send_keyfile(&key) {
+                Ok(()) => tracing::info!(
+                    request = %req.path.display(),
+                    "responded to ask-password request"
+                ),
+                Err(e) => tracing::warn!(
+                    request = %req.path.display(),
+                    error = %e,
+                    "send_passphrase failed"
+                ),
             }
-            Err(e) => tracing::warn!(error = %e, "scan ask-password dir"),
         }
         std::thread::sleep(POLL_INTERVAL);
     }
@@ -331,7 +308,7 @@ struct State {
     passphrase: Zeroizing<Vec<u8>>,
     /// The ask-password request currently being prompted, if any.
     /// `None` means we're idle — no outstanding request, splash-only.
-    current_request: Option<CurrentRequest>,
+    current_request: Option<Request>,
     /// `true` while at least one character has been typed since the
     /// current prompt opened. Toggles the surface tint so the user
     /// gets a minimal "input is being received" signal even without
@@ -347,82 +324,37 @@ struct State {
     should_exit: bool,
 }
 
-struct CurrentRequest {
-    path: PathBuf,
-    ask: AskFile,
-}
-
 impl State {
-    /// Scan for outstanding ask-password requests. Called from the
-    /// 200ms polling timer.
-    ///
-    /// State machine:
-    /// - Idle + new request → enter prompt state, paint active tint.
-    /// - Prompt + request file still present → unchanged.
-    /// - Prompt + request file gone → idle (someone else answered,
-    ///   or systemd cancelled the request); clear passphrase.
-    /// - Always: if `/etc/initrd-release` disappears, send cancel for
-    ///   any in-flight request, request loop exit.
+    /// Recheck the prompt each tick, including when the file still
+    /// exists. A stale request must not hide a live one behind it.
     fn poll_external_state(&mut self) {
         if !self.initrd_release.exists() {
             tracing::info!("pivot complete (/etc/initrd-release gone); exiting");
-            if let Some(ref req) = self.current_request
-                && let Err(e) = req.ask.send_cancel()
-            {
-                tracing::warn!(error = %e, "send_cancel during pivot-exit");
-            }
+            self.cancel();
             self.should_exit = true;
             return;
         }
 
-        if let Some(ref req) = self.current_request
-            && !req.path.exists()
-        {
-            tracing::info!(
-                request = %req.path.display(),
-                "ask-password file disappeared (cancelled or answered elsewhere)"
-            );
-            self.current_request = None;
-            self.active = false;
-            self.passphrase.clear();
-            if self.configured {
-                self.paint();
+        if let Some(req) = &self.current_request {
+            if req.is_current() {
+                return;
             }
-            return;
+            tracing::info!(request = %req.path.display(), "ask-password request ended");
+            self.current_request = None;
+            self.clear_input();
         }
 
-        if self.current_request.is_none() {
-            match outstanding_requests(&self.ask_dir) {
-                Ok(requests) => {
-                    if let Some(path) = requests.into_iter().next() {
-                        match AskFile::read(&path) {
-                            Ok(ask) => {
-                                tracing::info!(
-                                    request = %path.display(),
-                                    socket = %ask.response_socket.display(),
-                                    "new ask-password request"
-                                );
-                                self.current_request = Some(CurrentRequest { path, ask });
-                                self.passphrase.clear();
-                                self.active = false;
-                                if self.configured {
-                                    self.paint();
-                                }
-                            }
-                            Err(e) => {
-                                tracing::warn!(
-                                    request = %path.display(),
-                                    error = %e,
-                                    "failed to parse ask-password request"
-                                );
-                            }
-                        }
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, "scan ask-password dir");
-                }
-            }
+        if let Some(req) = live_requests(&self.ask_dir).next() {
+            tracing::info!(request = %req.path.display(), "new ask-password request");
+            self.current_request = Some(req);
+        }
+    }
+
+    fn clear_input(&mut self) {
+        self.passphrase.zeroize();
+        self.active = false;
+        if self.configured {
+            self.paint();
         }
     }
 
@@ -430,6 +362,12 @@ impl State {
     fn type_char(&mut self, b: u8) {
         if self.current_request.is_none() {
             return;
+        }
+        // Vec growth would free the old allocation without wiping it.
+        if self.passphrase.len() == self.passphrase.capacity() {
+            let mut larger = Zeroizing::new(Vec::with_capacity(self.passphrase.capacity() * 2));
+            larger.extend_from_slice(&self.passphrase);
+            self.passphrase = larger;
         }
         self.passphrase.push(b);
         if !self.active {
@@ -440,12 +378,19 @@ impl State {
         }
     }
 
-    /// Backspace.
+    /// Wipe a whole UTF-8 character before shortening the buffer.
     fn backspace(&mut self) {
         if self.current_request.is_none() {
             return;
         }
-        self.passphrase.pop();
+        while let Some(last) = self.passphrase.last_mut() {
+            let continuation = (0x80..=0xbf).contains(last);
+            last.zeroize();
+            self.passphrase.pop();
+            if !continuation {
+                break;
+            }
+        }
     }
 
     /// Submit the typed passphrase to the agent and clear.
@@ -453,22 +398,18 @@ impl State {
         let Some(req) = self.current_request.take() else {
             return;
         };
-        match req.ask.send_passphrase(&self.passphrase) {
+        let result = req.send_passphrase(&self.passphrase);
+        self.clear_input();
+        match result {
             Ok(()) => tracing::info!(
                 request = %req.path.display(),
-                "passphrase submitted ({} bytes)",
-                self.passphrase.len(),
+                "passphrase submitted"
             ),
             Err(e) => tracing::warn!(
                 request = %req.path.display(),
                 error = %e,
                 "send_passphrase failed; the request file may be rewritten by systemd"
             ),
-        }
-        self.passphrase.clear();
-        self.active = false;
-        if self.configured {
-            self.paint();
         }
     }
 
@@ -477,17 +418,13 @@ impl State {
         let Some(req) = self.current_request.take() else {
             return;
         };
-        if let Err(e) = req.ask.send_cancel() {
+        self.clear_input();
+        if let Err(e) = req.send_cancel() {
             tracing::warn!(
                 request = %req.path.display(),
                 error = %e,
                 "send_cancel failed"
             );
-        }
-        self.passphrase.clear();
-        self.active = false;
-        if self.configured {
-            self.paint();
         }
     }
 
@@ -667,6 +604,7 @@ impl KeyboardHandler for State {
         _serial: u32,
         event: KeyEvent,
     ) {
+        let utf8 = event.utf8.map(Zeroizing::new);
         let keysym = event.keysym;
         // xkbcommon constants. Avoid the dep by matching on the raw
         // values of the few keysyms we care about. The sctk
@@ -686,7 +624,7 @@ impl KeyboardHandler for State {
                 // UTF-8 is fine to admit, but the LUKS keyfile is the
                 // UTF-8 byte sequence directly, so passing bytes
                 // through is correct.
-                if let Some(utf8) = event.utf8 {
+                if let Some(utf8) = utf8 {
                     for &b in utf8.as_bytes() {
                         if accept_passphrase_byte(b) {
                             self.type_char(b);

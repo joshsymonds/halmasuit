@@ -64,17 +64,22 @@ pub enum ConvError {
 ///   [`BrokerToCompositor::ConvPrompt`] frame.
 /// - [`MessageKind::Display`] → fire-and-forget to the greeter; build
 ///   a [`BrokerToCompositor::ConvDisplay`] frame.
+///
+/// Borrow the callback's text so classification makes no extra copy.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MessageKind {
+pub enum MessageKind<'a> {
     /// libpam requires a response. Style names the input style
     /// (echoed vs. secret).
-    Prompt { style: PromptStyle, message: String },
+    Prompt {
+        style: PromptStyle,
+        message: &'a str,
+    },
     /// libpam emitted a display-only message. No response is allowed
     /// or expected; the conv MUST set `resp = NULL` and return
     /// `PAM_SUCCESS`.
     Display {
         style: DisplayStyle,
-        message: String,
+        message: &'a str,
     },
 }
 
@@ -89,23 +94,23 @@ pub enum MessageKind {
 /// [`ConvError::UnknownStyle`] for an `msg_style` code that is not one
 /// of `PAM_PROMPT_ECHO_OFF`, `PAM_PROMPT_ECHO_ON`, `PAM_ERROR_MSG`,
 /// `PAM_TEXT_INFO`.
-pub fn message_from_pam(msg_style: i32, message: &str) -> Result<MessageKind, ConvError> {
+pub const fn message_from_pam(msg_style: i32, message: &str) -> Result<MessageKind<'_>, ConvError> {
     match msg_style {
         PAM_PROMPT_ECHO_OFF => Ok(MessageKind::Prompt {
             style: PromptStyle::Secret,
-            message: message.to_owned(),
+            message,
         }),
         PAM_PROMPT_ECHO_ON => Ok(MessageKind::Prompt {
             style: PromptStyle::Visible,
-            message: message.to_owned(),
+            message,
         }),
         PAM_ERROR_MSG => Ok(MessageKind::Display {
             style: DisplayStyle::Error,
-            message: message.to_owned(),
+            message,
         }),
         PAM_TEXT_INFO => Ok(MessageKind::Display {
             style: DisplayStyle::Info,
-            message: message.to_owned(),
+            message,
         }),
         other => Err(ConvError::UnknownStyle(other)),
     }
@@ -150,14 +155,14 @@ mod tests {
             message_from_pam(PAM_PROMPT_ECHO_OFF, "Password: ").unwrap(),
             MessageKind::Prompt {
                 style: PromptStyle::Secret,
-                message: "Password: ".into(),
+                message: "Password: ",
             }
         );
         assert_eq!(
             message_from_pam(PAM_PROMPT_ECHO_ON, "Login: ").unwrap(),
             MessageKind::Prompt {
                 style: PromptStyle::Visible,
-                message: "Login: ".into(),
+                message: "Login: ",
             }
         );
         // Display class: NO response, DisplayStyle carries the
@@ -166,14 +171,14 @@ mod tests {
             message_from_pam(PAM_ERROR_MSG, "bad thing").unwrap(),
             MessageKind::Display {
                 style: DisplayStyle::Error,
-                message: "bad thing".into(),
+                message: "bad thing",
             }
         );
         assert_eq!(
             message_from_pam(PAM_TEXT_INFO, "Please touch the device").unwrap(),
             MessageKind::Display {
                 style: DisplayStyle::Info,
-                message: "Please touch the device".into(),
+                message: "Please touch the device",
             }
         );
     }

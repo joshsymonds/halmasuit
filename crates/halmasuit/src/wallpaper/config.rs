@@ -34,7 +34,7 @@ use serde::Deserialize;
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WallpaperConfig {
-    /// Static image (PNG/JPEG/WebP, via the `image` crate).
+    /// Static image (PNG or BMP, via the `image` crate).
     Image {
         /// Absolute path to the image file.
         source: PathBuf,
@@ -239,9 +239,7 @@ pub fn infer_from_path(path: PathBuf) -> WallpaperConfig {
             loop_playback: true,
             fallback: None,
         },
-        // Default: image. Covers .png/.jpg/.jpeg/.webp and anything
-        // else the `image` crate can decode — the decode itself is
-        // the source of truth for "is this an image."
+        // The image decoder accepts PNG and BMP, regardless of extension.
         _ => WallpaperConfig::Image { source: path },
     }
 }

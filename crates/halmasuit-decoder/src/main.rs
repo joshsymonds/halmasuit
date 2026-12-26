@@ -5,30 +5,15 @@
 //! binary sends a [`DecoderToCompositor::Ready`] on startup and
 //! waits for control-plane messages.
 //!
-//! ## Module status (Epic #12 task #3)
-//!
-//! This file is the SKELETON. It handles only the IPC handshake
-//! and clean shutdown. Behavior added by later subtasks:
-//!
-//! - Sandbox setup (seccomp + namespaces + rlimits + fd-close) —
-//!   task #4. Will execute BEFORE the first `recv()` so that any
-//!   subsequent code runs under the full restriction set.
-//! - `LoadFile` handling via `rsmpeg` (h264 + AV1 decode) — task #5.
-//! - `Pause` / `Resume` / `Seek` — task #5.
-//! - `FrameHeader` emission with RGBA bytes appended — task #5.
-//!
-//! Module map / unsafe boundary:
-//! - `sandbox` — unsafe surface #1: process-level sandbox primitives
-//!   (prctl/unshare/fd-close). Every unsafe block carries
-//!   `#[expect(unsafe_code, reason = "…")]`.
-//! - The IPC loop in `main.rs` uses only nix's safe `send`/`recv`
-//!   wrappers and has no `unsafe` blocks of its own.
+//! The sandbox is installed before `Ready`. All IPC uses per-call
+//! nonblocking I/O, with poll for blocking waits. The only video
+//! input is a wallpaper fd received via SCM_RIGHTS on `LoadFile`.
 
 mod decode;
 mod sandbox;
 
 use std::io::IoSliceMut;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
@@ -87,7 +72,11 @@ fn main() -> ExitCode {
         "halmasuit-decoder starting"
     );
 
-    // Sandbox before any other I/O — including the Ready handshake.
+    if decode::init_ffmpeg().is_err() {
+        return ExitCode::FAILURE;
+    }
+
+    // Sandbox before the Ready handshake.
     // The IPC fd and stderr are the only fds the sandbox keeps open
     // (the wallpaper fd arrives later via SCM_RIGHTS on LoadFile).
     if let Err(err) = sandbox::enter_sandbox(&[IPC_FD, libc::STDERR_FILENO]) {
@@ -135,10 +124,8 @@ enum LifecycleState {
     Idle,
     Decoding {
         /// Owns the AVFormatContext + AVIO + the wallpaper mmap
-        /// (see [`decode::DecoderState`]). The SCM_RIGHTS-received
-        /// wallpaper fd is consumed and dup'd into the mmap by
-        /// [`decode::open_video_input`]; nothing in the lifecycle
-        /// state holds the original fd any longer.
+        /// (see [`decode::DecoderState`]). [`decode::open_video_input`]
+        /// closes the received fd after mapping it.
         state: DecoderState,
         loop_playback: bool,
         next_frame_idx: u64,
@@ -183,7 +170,6 @@ struct PtsAnchor {
 /// Extracted from `main()` for testability.
 fn run(fd: RawFd) -> Result<(), DecoderError> {
     send_ready(fd)?;
-    set_nonblocking(fd)?;
 
     let mut state = LifecycleState::Idle;
     loop {
@@ -318,15 +304,10 @@ fn apply_control(
                 .into_iter()
                 .next()
                 .ok_or(DecoderError::LoadFileMissingFd)?;
-            // open_video_input dup'd its own fd and mmap'd the
-            // underlying file; the original SCM_RIGHTS fd drops
-            // here and the kernel closes it. The mmap's dup keeps
-            // the inode pinned for the decoder's lifetime.
-            let new_state = decode::open_video_input(wallpaper_fd.as_raw_fd()).map_err(|err| {
+            let new_state = decode::open_video_input(wallpaper_fd.into()).map_err(|err| {
                 let _ = send_decoder_error(ipc_fd, &err);
                 DecoderError::Decode(err)
             })?;
-            drop(wallpaper_fd);
             Ok(LifecycleState::Decoding {
                 state: new_state,
                 loop_playback,
@@ -406,26 +387,6 @@ fn apply_control(
             }
         },
     }
-}
-
-/// Mark the IPC fd non-blocking so `recv_one_nonblocking` can poll
-/// without stalling the decode loop.
-fn set_nonblocking(fd: RawFd) -> Result<(), DecoderError> {
-    use nix::fcntl::{F_GETFL, F_SETFL, OFlag, fcntl};
-    #[expect(
-        unsafe_code,
-        reason = "fd is the inherited IPC socket; BorrowedFd::borrow_raw is the safe pattern for using a raw fd we don't own"
-    )]
-    let borrowed = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
-    let flags = fcntl(borrowed, F_GETFL).map_err(DecoderError::Recv)?;
-    let flags = OFlag::from_bits_truncate(flags) | OFlag::O_NONBLOCK;
-    #[expect(
-        unsafe_code,
-        reason = "second BorrowedFd::borrow_raw of the same long-lived fd"
-    )]
-    let borrowed = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
-    fcntl(borrowed, F_SETFL(flags)).map_err(DecoderError::Recv)?;
-    Ok(())
 }
 
 /// Like `recv_one` but returns `Ok(None)` on EAGAIN/EWOULDBLOCK.
@@ -623,7 +584,7 @@ fn send_ready(fd: RawFd) -> Result<(), DecoderError> {
 /// response.
 fn send_all(fd: RawFd, bytes: &[u8]) -> Result<(), DecoderError> {
     loop {
-        match send(fd, bytes, MsgFlags::empty()) {
+        match send(fd, bytes, MsgFlags::MSG_DONTWAIT) {
             Ok(_) => return Ok(()),
             // EINTR: fall through; loop iterates naturally.
             Err(nix::errno::Errno::EINTR) => {}
@@ -675,7 +636,7 @@ fn recv_one(fd: RawFd) -> Result<(CompositorToDecoder, Vec<OwnedFd>), DecoderErr
 
     let (n, fds) = loop {
         let mut iov = [IoSliceMut::new(&mut buf)];
-        match recvmsg::<()>(fd, &mut iov, Some(&mut cmsg_space), MsgFlags::empty()) {
+        match recvmsg::<()>(fd, &mut iov, Some(&mut cmsg_space), MsgFlags::MSG_DONTWAIT) {
             Ok(msg) => {
                 // MSG_CTRUNC means the kernel had more cmsg data than
                 // our cmsg_space buffer could hold. For SCM_RIGHTS

@@ -3,21 +3,15 @@
 //! credential-passing modules (pam_mount/gnome-keyring/krb5) work.
 //!
 //! `run_session` keeps the SAME `pam_ffi::Pam` from `pam_start`
-//! through `authenticate → acct_mgmt → get_user → setcred(ESTABLISH)
-//! →` (Amendment A1.1: report `AuthOk`, then BLOCK reading the
-//! `StartSession` spec from the channel) `→` (A1.2: `pam_putenv` the
-//! session env into the handle) `→ open_session →` (A1.3: leader env
+//! through `authenticate → acct_mgmt → get_user`. Only an eligible
+//! passwd identity gets `AuthOk`. The worker then blocks reading
+//! `StartSession` and validates it before `setcred(ESTABLISH) →
+//! pam_putenv` (session registration only) `→ open_session →` (leader env
 //! is `pam_getenvlist`, allowlist-filtered — NEVER the raw greeter
 //! env) `→` (fork the non-setuid session leader, R7) `→ wait →
 //! close_session → setcred(DELETE) →` (Drop) `pam_end`. The handle
 //! owner NEVER `execve`s (R1); the only exec is in the forked
 //! `spawn_session_leader` child.
-//!
-//! The greetd sequencing (spec read AFTER `setcred(ESTABLISH)` and
-//! BEFORE `pam_open_session`) is derived from primary source: greetd
-//! `worker.rs` reads `Args{env,cmd}` between `setcred(ESTABLISH_CRED)`
-//! and `open_session` so the env reaches the handle before
-//! pam_systemd/logind register the session (Epic Amendment A1).
 //!
 //! `#![forbid(unsafe_code)]` — composes the safe `pam_ffi`/
 //! `session_leader`/`worker` APIs; the only unsafe (fork/pidfd/exec)
@@ -34,7 +28,7 @@
 use halmasuit_session_ipc::{CompositorToBroker, SessionOutcome};
 use thiserror::Error;
 
-use crate::auth::{AuthError, run_auth_phase};
+use crate::auth::{AuthError, ResolvedIdentity, run_auth_phase};
 use crate::pam_ffi::{self, PamError};
 use crate::responder::ChannelResponder;
 use crate::session_leader::{self, SpecError};
@@ -65,6 +59,34 @@ pub enum SessionError {
     UnexpectedFrame,
 }
 
+/// Recheck the passwd entry after waiting for StartSession. Reject
+/// arguments that the worker cannot convert to C strings for execve.
+fn validate_start(id: &ResolvedIdentity, cmd: &[String]) -> Result<(), SessionError> {
+    if cmd.iter().any(|arg| arg.contains('\0')) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "interior NUL in session command",
+        )
+        .into());
+    }
+    session_leader::validate_launch(&id.username, id.uid, id.gid, cmd)?;
+    Ok(())
+}
+
+/// Match the compositor's `session_env::entries` and the socket bound
+/// by the NixOS service. The leader's broader allowlist applies only
+/// to the environment read back from PAM.
+fn registration_entry(key: &str, value: &str) -> bool {
+    match key {
+        "WAYLAND_DISPLAY" => value == "/run/halmasuit/wayland-0",
+        "XDG_SESSION_TYPE" => value == "wayland",
+        "XDG_SESSION_CLASS" => value == "user",
+        "XDG_SEAT" => value == "seat0",
+        "XDG_VTNR" => !value.starts_with(['+', '0']) && matches!(value.parse::<u8>(), Ok(1..=63)),
+        _ => false,
+    }
+}
+
 /// Run the FULL one-handle lifecycle over `ch` (Epic R1 + Amendment A1).
 ///
 /// The session program + environment are NOT parameters: they
@@ -72,7 +94,7 @@ pub enum SessionError {
 /// AFTER auth success (greetd sequencing). Identity is ALWAYS the
 /// PAM-resolved one (R8), never a caller/compositor-asserted value.
 ///
-/// Emits [`WorkerOutcome::AuthOk`] once auth + `setcred(ESTABLISH)`
+/// Emits [`WorkerOutcome::AuthOk`] once auth and identity validation
 /// succeed and the spec is awaited, [`WorkerOutcome::SessionOpened`]
 /// once the session leader is running, and
 /// [`WorkerOutcome::SessionEnded`] after teardown.
@@ -94,12 +116,15 @@ pub fn run_session(
     // (the only exec is the forked session leader); it drops LAST,
     // after close_session + setcred(DELETE), running pam_end.
     let mut pam = pam_ffi::Pam::start(service, username, &mut ctx)?;
+    // Only the live broker has a local greeter and VT. Both values
+    // come from its own unit, independent of the login name and relay.
+    if let Ok(tty) = std::env::var("HALMASUIT_PAM_TTY") {
+        pam.set_tty(&tty)?;
+        if let Ok(greeter) = std::env::var("HALMASUIT_GREETER_NAME") {
+            pam.set_ruser(&greeter)?;
+        }
+    }
     let id = run_auth_phase(&mut pam)?;
-
-    // setcred(ESTABLISH) on the SAME handle, BEFORE the spec is read
-    // and BEFORE open_session (greetd worker.rs ordering: setcred at
-    // :145, recv Args at :157, open_session at :232).
-    pam.set_cred_established()?;
 
     // Amendment A1.1: report auth success, then BLOCK reading the
     // session spec from the SAME channel. The broker parent forwards
@@ -110,25 +135,26 @@ pub fn run_session(
         uid: id.uid,
         gid: id.gid,
     })?;
-    let cmd = match ch.recv::<CompositorToBroker>()? {
-        CompositorToBroker::StartSession { cmd, env } => {
-            // Amendment A1.2: push the StartSession env into the PAM
-            // handle BEFORE open_session so pam_systemd/logind (and
-            // pam_mount) register the session against the right env.
-            for (k, v) in &env {
-                pam.putenv(&format!("{k}={v}"))?;
-            }
-            cmd
-        }
+    let (cmd, env) = match ch.recv::<CompositorToBroker>()? {
+        CompositorToBroker::StartSession { cmd, env } => (cmd, env),
         CompositorToBroker::Cancel => return Err(SessionError::Aborted),
         // BeginAuth / ConvResponse here is a protocol violation.
         _ => return Err(SessionError::UnexpectedFrame),
     };
 
+    // The command first becomes available here. Establish credentials
+    // on the same handle only after the entire spec passes validation.
+    validate_start(&id, &cmd)?;
+    pam.set_cred_established()?;
+    for (key, value) in env {
+        if registration_entry(&key, &value) {
+            pam.putenv(&format!("{key}={value}"))?;
+        }
+    }
     pam.open_session()?;
 
     // Amendment A1.3: the leader's env is `pam_getenvlist` — the
-    // StartSession env this process putenv'd UNION whatever
+    // registration entries this process putenv'd UNION whatever
     // pam_env/pam_systemd/pam_mount added during setcred/open_session
     // — allowlist-filtered by `validate` (the mandatory R11 LD_*
     // defense). Passing the raw greeter env here would clobber the
@@ -188,4 +214,73 @@ pub fn run_session(
     ch.send(&WorkerOutcome::SessionEnded { outcome })?;
     Ok(())
     // `pam` drops here → pam_end. Handle closed LAST (R1).
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn start_checks_command_and_passwd_before_session_setup() {
+        let id = ResolvedIdentity {
+            username: "root".into(),
+            uid: 1000,
+            gid: 1000,
+        };
+        assert!(matches!(
+            validate_start(&id, &[]),
+            Err(SessionError::Spec(SpecError::EmptyCommand))
+        ));
+        assert!(matches!(
+            validate_start(&id, &["niri".into()]),
+            Err(SessionError::Spec(SpecError::RelativeCommand))
+        ));
+        assert!(matches!(
+            validate_start(&id, &["/bin/true".into(), "a\0b".into()]),
+            Err(SessionError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput
+        ));
+        assert!(matches!(
+            validate_start(&id, &["/bin/true".into()]),
+            Err(SessionError::Spec(SpecError::PwentMismatch(_)))
+        ));
+    }
+
+    #[test]
+    fn registration_accepts_compositor_entries() {
+        for (key, value) in [
+            ("WAYLAND_DISPLAY", "/run/halmasuit/wayland-0"),
+            ("XDG_SESSION_TYPE", "wayland"),
+            ("XDG_SESSION_CLASS", "user"),
+            ("XDG_SEAT", "seat0"),
+            ("XDG_VTNR", "1"),
+            ("XDG_VTNR", "63"),
+        ] {
+            assert!(registration_entry(key, value), "{key}={value}");
+        }
+    }
+
+    #[test]
+    fn registration_excludes_other_values_and_leader_environment() {
+        for (key, value) in [
+            ("WAYLAND_DISPLAY", "wayland-0"),
+            ("WAYLAND_DISPLAY", "/run/halmasuit/wayland-1"),
+            ("XDG_SESSION_TYPE", "x11"),
+            ("XDG_SESSION_CLASS", "greeter"),
+            ("XDG_SEAT", "seat1"),
+            ("XDG_VTNR", "0"),
+            ("XDG_VTNR", "64"),
+            ("XDG_VTNR", "+1"),
+            ("XDG_VTNR", "01"),
+            ("XDG_VTNR", "1\n"),
+            ("XDG_SESSION_ID", "2"),
+            ("XDG_RUNTIME_DIR", "/run/user/1000"),
+            ("HOME", "/home/alice"),
+            ("PATH", "/bin"),
+            ("LANG", "C"),
+            ("LC_ALL", "C"),
+            ("OTHER", "value"),
+        ] {
+            assert!(!registration_entry(key, value), "{key}={value}");
+        }
+    }
 }
