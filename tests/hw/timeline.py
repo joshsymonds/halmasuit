@@ -23,7 +23,7 @@ Events. Firmware and loader times are events on the platform clock with a null
 `mono_us`. A kernel-transport line matching the display pattern is a
 `driver-display` event when it also matches the driver pattern and a
 `kernel-display` event otherwise. Lab HS-DP kernel messages and renderer
-submit, completion, camera and dissolve markers use kind `handoff` with
+output bindings, submit, completion, cadence, camera and dissolve markers use kind `handoff` with
 structured `fields`. Monotonic DRM flip times take precedence over journal
 delivery for completion and camera edges. A lab-crc `start` is a `sampler-start` event;
 a `sample` or `error` is a `crc` event. Any other lab-crc line is the sampler's
@@ -84,6 +84,11 @@ a nonzero checksum and at least two distinct values there; an overlay
 `client_first_frame` and a greeter `foreground_changed`. It checks nothing else:
 no firmware mode, BGRT logo, frame stats, `assert_animating`, flash stream,
 greeter-window checksum, or checksum after the first frame.
+
+Profile `greeter-cadence` keeps production's DRM takeover and greeter checks,
+requires the NVIDIA CRC sampler to be absent and looks for completed flip
+intervals on each bound output while the greeter is visible. It cannot
+establish pixel changes or input latency.
 
 Profile `attended-login` checks a run in which a person logs in at the greeter
 through halmasuit. It reads only halmasuit events. The checks, one message each
@@ -187,7 +192,8 @@ OUTPUT_BOUND = "DRM output: connector bound to dedicated CRTC"
 ROUTE_PROBE = "DRM takeover: tested routing without ALLOW_MODESET"
 INHERITED_FLIP = "DRM takeover: inherited page flip completed"
 DRIVER_TRACE = re.compile(r"\bHS-DP event=(\w+)\b(.*)")
-OUTPUT_TRACES = ("handoff submit", "handoff complete", "camera sync")
+CADENCE = "flip cadence"
+OUTPUT_TRACES = ("handoff submit", "handoff complete", "camera sync", CADENCE, OUTPUT_BOUND)
 DISSOLVE_TRACES = {
     "firmware dissolve ready": "ready",
     "firmware dissolve started": "started",
@@ -386,7 +392,7 @@ def handoff_event(entry: JournalEntry, zero: KernelZero) -> dict[str, Any] | Non
         fields = dict(re.findall(r"(\w+)=(\S+)", match[2]))
     elif entry.unit == HALMASUIT_UNIT and any(key in message for key in (*OUTPUT_TRACES, "firmware dissolve")):
         source = HALMASUIT_UNIT
-        fields = tracing_fields(message, "halmasuit::drm")
+        fields = tracing_fields(message, "halmasuit" if OUTPUT_BOUND in message else "halmasuit::drm")
         if not fields:
             fields = tracing_fields(message, "halmasuit::wallpaper::dissolve")
         detail = fields.pop("message", None)
@@ -397,8 +403,14 @@ def handoff_event(entry: JournalEntry, zero: KernelZero) -> dict[str, Any] | Non
         if detail == "camera sync" and not isinstance(fields.get("visible"), bool):
             return None
         flip = fields.get("flip_us")
+        if detail == CADENCE:
+            start, count, gap = (fields.get(k) for k in ("start_us", "intervals", "max_gap_us"))
+            if not all(type(v) is int and v > 0 for v in (start, count, gap, flip)):
+                return None
+            if not (gap <= flip - start <= count * gap) or (mono is not None and flip > mono):
+                return None
         if (
-            detail in ("camera sync", "handoff complete")
+            detail in ("camera sync", "handoff complete", CADENCE)
             and type(flip) is int and flip > 0 and (mono is None or flip <= mono)
         ):
             fields["journal_us"] = mono
@@ -1017,7 +1029,7 @@ def bios_shader_greeter(timeline: Timeline) -> list[str]:
     return failures
 
 
-def production(timeline: Timeline) -> list[str]:
+def greeter_takeover(timeline: Timeline) -> tuple[list[str], int | None]:
     halmasuit = [event for event in timeline["events"] if event["kind"] == "halmasuit"]
     timed = [event for event in halmasuit if event["mono_us"] is not None]
     payloads = [event["payload"] for event in halmasuit]
@@ -1025,8 +1037,51 @@ def production(timeline: Timeline) -> list[str]:
 
     failures, m = drm_master_check(timed)
     failures += display_before_master_failures(display, m)
-    failures += active_head_failures(timeline["heads"], m)
     failures += client_and_foreground_failures(payloads)
+    return failures, m
+
+
+def production(timeline: Timeline) -> list[str]:
+    failures, m = greeter_takeover(timeline)
+    return failures + active_head_failures(timeline["heads"], m)
+
+
+def greeter_windows(timeline: Timeline) -> dict[str, list[dict[str, Any]]]:
+    """Use only complete windows after both the foreground swap and the first overlay."""
+    timed = timed_halmasuit(timeline)
+    start, end = foreground_window(timed)
+    overlay = next((e["mono_us"] for e in timed
+                    if payload_matches(e["payload"], "client_first_frame", role="overlay")), None)
+    shutdown = next((e["mono_us"] for e in timed if e["detail"] == "shutdown"), None)
+    windows: dict[str, list[dict[str, Any]]] = {
+        e["fields"]["connector"]: [] for e in timeline["events"]
+        if e["kind"] == "handoff" and e["detail"] == OUTPUT_BOUND
+    }
+    if start is None or overlay is None:
+        return windows
+    for event in timeline["events"]:
+        if event["kind"] != "handoff" or event["detail"] != CADENCE:
+            continue
+        sample = event["fields"]
+        if sample["start_us"] < max(start, overlay):
+            continue
+        if any(t is not None and sample["flip_us"] > t for t in (end, shutdown)):
+            continue
+        if sample["connector"] in windows:
+            windows[sample["connector"]].append(sample)
+    return windows
+
+
+def greeter_cadence(timeline: Timeline) -> list[str]:
+    failures, _ = greeter_takeover(timeline)
+    if timeline["sampler_starts"] or any(e["kind"] == "crc" for e in timeline["events"]):
+        failures.append("lab-crc ran during the timing experiment")
+    windows = greeter_windows(timeline)
+    if not windows:
+        failures.append("no bound DRM outputs")
+    for name, samples in windows.items():
+        if not samples:
+            failures.append(f"no completed greeter flip window on {name}")
     return failures
 
 
@@ -1154,6 +1209,8 @@ def handoff_report(timeline: Timeline, entries: list[JournalEntry]) -> list[str]
     if not any(e["source"] == "kernel" for e in markers):
         lines.append("No HS-DP driver trace recorded")
     for event in markers:
+        if event["detail"] == OUTPUT_BOUND:
+            continue  # Already printed with the firmware mode comparison.
         if event["detail"] in DISSOLVE_TRACES:
             lines.append(f"dissolve_{DISSOLVE_TRACES[event['detail']]}_us={event['mono_us']}")
             continue
@@ -1203,6 +1260,13 @@ def handoff_report(timeline: Timeline, entries: list[JournalEntry]) -> list[str]
         f"shutdown_us={us(shutdown['mono_us'])} reason={shutdown['payload'].get('reason', 'unknown')}"
         if shutdown else "shutdown_us=unknown",
     ])
+    for name, samples in greeter_windows(timeline).items():
+        if samples:
+            intervals = sum(w["intervals"] for w in samples)
+            seconds = sum(w["flip_us"] - w["start_us"] for w in samples) / 1_000_000
+            gap = max(w["max_gap_us"] for w in samples)
+            lines.append(f"greeter {name} flips/s={intervals / seconds:.2f} "
+                         f"measured_s={seconds:.3f} max_gap_ms={gap / 1000:.2f}")
     starts = [e["mono_us"] for e in markers if e["detail"] == "firmware dissolve started"]
     ends = [e["mono_us"] for e in markers if e["detail"] == "firmware dissolve finished"]
     for launch in timeline["sampler_starts"]:
@@ -1230,6 +1294,7 @@ PROFILES: dict[str, Profile] = {
     "ec2-greeter": ec2_greeter,
     "ec2-login": attended_login,
     "production": production,
+    "greeter-cadence": greeter_cadence,
 }
 
 

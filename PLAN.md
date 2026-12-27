@@ -435,8 +435,10 @@ and UKI on Gnomon without installing or rebooting. It uses local
 Halmasuit HEAD and Gnomon's `~/nix-config` HEAD in temporary directories.
 The lab patch targets nix-config `7ed6733a` and NVIDIA 615.78.08.
 Normal boots have no camera pulse or driver traces. This lab image
-keeps normal authentication, disables the keyboard probe and has a
-nine-minute fallback reboot timer.
+keeps normal authentication, disables the keyboard probe and the NVIDIA
+CRC sampler in both boot stages, and has a nine-minute fallback reboot timer.
+The timing data comes from DRM events that Halmasuit already receives.
+No phone is needed for a greeter performance measurement.
 
 **Film one lab boot.** Log out of Gnomon's graphical session. Frame both
 whole panels including any input or resolution notices. Lock focus and
@@ -458,7 +460,7 @@ with 240 captured frames per second played back at a different rate.
 Avoid clips that mix slow motion and normal speed.
 
 ```sh
-just lab-timeline-check "$run" --expect production --handoff
+just lab-timeline-check "$run" --expect greeter-cadence --handoff
 just lab-camera "$run" phone.mov --marker-roi "$square" --monitor-roi "$panel"
 ```
 
@@ -477,12 +479,19 @@ Compare each dark interval with the following evidence on the kernel clock.
 - `shutdown_stage`, `update_commit`, `link_power`, `link_reset` and
   `link_train_start/end` show driver activity. Check the head, result,
   `fake` and `skip_hw` before attributing a gap to retraining.
-- Check for one initrd sampler start, any dropped records, and changed
-  CRCs on each head during the dissolve. The sampler suppresses repeats
-  and can slow flips by holding the NVIDIA modeset lock. If the effect
-  looks timing-sensitive, compare with a later camera-only control.
+- Read the `greeter` line per connector for completed flips per second,
+  measured duration and longest gap. At 120 Hz a refresh takes 8.33 ms.
+  Each `flip cadence` line covers roughly one second of DRM timestamps.
+  The summary uses whole windows after both greeter foreground and the
+  first overlay frame, ending before session foreground or shutdown.
+  Check coverage against the hold time because a stall that never recovers
+  leaves the final window incomplete. Flips alone cannot tell whether the
+  pixels changed or how long a keystroke took to appear.
 
-`PASS production` checks the greeter path. Video measures apparent darkness.
+`greeter-cadence` checks takeover, greeter visibility events, absence of
+lab-crc and timing evidence per bound output. For older sampled captures
+use `--expect production`, which still requires changing CRCs.
+Video measures apparent darkness.
 Neither proves continuous DisplayPort sync. Inspect the film for the
 monitor's own messages if the driver and optical evidence disagree.
 

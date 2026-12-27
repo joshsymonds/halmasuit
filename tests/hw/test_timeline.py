@@ -1490,6 +1490,40 @@ class AttendedLoginTest(unittest.TestCase):
 
 
 class HandoffTest(unittest.TestCase):
+    def test_greeter_cadence_uses_complete_windows_on_each_output_without_crc(self):
+        def trace(name, detail, mono, **values):
+            fields = {"message": detail, "connector": name, **values}
+            target = "halmasuit" if detail == timeline.OUTPUT_BOUND else "halmasuit::drm"
+            return journal_line(json.dumps({"target": target, "fields": fields}), unit=HALMASUIT_UNIT, mono=mono)
+
+        def window(name, start, count, gap):
+            return trace(name, timeline.CADENCE, start + 1_300_000, start_us=start,
+                         flip_us=start + 1_200_000, intervals=count, max_gap_us=gap)
+
+        lines = [
+            halmasuit_line(PHASE_PAYLOAD, mono=100_000),
+            trace("DP-1", timeline.OUTPUT_BOUND, 200_000),
+            trace("DP-2", timeline.OUTPUT_BOUND, 210_000),
+            halmasuit_line(FOREGROUND_PAYLOAD, mono=400_000),
+            halmasuit_line(CLIENT_PAYLOAD, mono=600_000),
+            window("DP-2", 500_000, 6, 200_000),  # overlaps overlay startup
+            window("DP-1", 600_000, 144, 9_000),
+            window("DP-1", 1_800_000, 72, 35_000),
+            window("DP-2", 1_700_000, 72, 17_000),
+        ]
+        files = with_journal(complete_files(), lines)
+        with tempfile.TemporaryDirectory() as tmp:
+            run = write_run(Path(tmp), files)
+            code, out, err = run_cli([str(run), "--expect", "greeter-cadence", "--handoff"])
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertIn("greeter DP-1 flips/s=90.00 measured_s=2.400 max_gap_ms=35.00", out)
+        self.assertIn("greeter DP-2 flips/s=60.00 measured_s=1.200 max_gap_ms=17.00", out)
+        self.assertTrue(production_failures(files))
+        missing = build(with_journal(files, lines[:-1]))
+        self.assertEqual(timeline.greeter_cadence(missing), ["no completed greeter flip window on DP-2"])
+        sampled = build(with_journal(files, [*lines, crc_sample("card0", "42", 700_000, ROOTFS_UNIT)]))
+        self.assertEqual(timeline.greeter_cadence(sampled), ["lab-crc ran during the timing experiment"])
+
     def test_driver_and_camera_clocks_use_trusted_sources(self):
         driver = "nvidia-modeset: HS-DP event=mode_begin head=2 width=2560"
         pulse = json.dumps({"target": "halmasuit::drm", "fields": {

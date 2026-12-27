@@ -88,7 +88,7 @@ def record(machine, dms, niri, out):
     if os.environ.get("HALMASUIT_LAB_CAMERA_SYNC") == "1":
         markers = machine.succeed(
             f"journalctl -b _PID={pid} -o json --no-pager "
-            "--grep='camera sync|handoff submit|handoff complete|firmware dissolve' "
+            "--grep='camera sync|handoff submit|handoff complete|firmware dissolve|flip cadence' "
             "--output-fields=MESSAGE,_PID,_SYSTEMD_UNIT"
         )
         (out / "journal.json").write_text(markers)
@@ -97,6 +97,15 @@ def record(machine, dms, niri, out):
             for line in markers.splitlines() if "camera sync" in line
         ]
         assert edges == [True, False], edges
+        windows = [
+            json.loads(json.loads(line)["MESSAGE"])["fields"]
+            for line in markers.splitlines() if "flip cadence" in line
+        ]
+        assert windows, "missing completed DRM flip measurements"
+        for w in windows:
+            elapsed = w["flip_us"] - w["start_us"]
+            assert elapsed >= 1_000_000 and 0 < w["max_gap_us"] <= elapsed, w
+            assert w["intervals"] > 0 and w["connector"], w
     updates = machine.succeed(
         f"journalctl -b _PID={pid} -o cat | grep KERNEL_LOG_UPDATE"
     )

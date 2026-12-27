@@ -9,7 +9,8 @@ the UKI as a one-shot ESP entry, reboot, and verify gnomon returns to the
 pre-run default with the pre-run record intact.
 With --handoff the evaluation and build both run on gnomon using temporary
 archives of local halmasuit HEAD and gnomon's nix-config HEAD. This adds the
-NVIDIA traces and camera pulse to halmasuit-production for one greeter hold.
+NVIDIA traces, camera pulse and completed flip timing to halmasuit-production
+for one greeter hold with the CRC sampler disabled.
 Leave the greeter untouched while filming. The runner handles the return.
 Before anything is staged, the run points two GC roots on gnomon at the built
 images: /nix/var/nix/gcroots/halmasuit-lab/toplevel at the lab toplevel and
@@ -1257,7 +1258,7 @@ def main(
     parser.add_argument("experiments", nargs="+", metavar="EXPERIMENT", choices=sorted(EXPERIMENTS))
     parser.add_argument(
         "--handoff", action="store_true",
-        help="build halmasuit-production on Gnomon from its nix-config HEAD with NVIDIA tracing and camera sync",
+        help="build halmasuit-production on Gnomon with NVIDIA tracing, camera sync and flip timing without CRC sampling",
     )
     parser.add_argument(
         "--attended",

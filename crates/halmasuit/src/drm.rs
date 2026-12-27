@@ -207,10 +207,60 @@ struct OutputSurface {
     /// cancels it for this output before the first buffer reaches DRM.
     dissolve: Option<Dissolve>,
     camera_sync: Option<CameraSync>,
+    cadence: Option<FlipWindow>,
     /// frame_audit only: the seq the render-node split's deferred frame
     /// carries when its flip completes.
     #[cfg(feature = "frame_audit")]
     seqs: scanout_copy::SeqBook,
+}
+
+/// Lab only. Keep measuring both outputs after the camera marker retires.
+/// A window counts intervals, sharing its last flip with the next window.
+#[derive(Default, Debug, PartialEq, Eq)]
+struct FlipWindow {
+    start_us: u64,
+    flip_us: u64,
+    intervals: u64,
+    max_gap_us: u64,
+}
+
+impl FlipWindow {
+    fn observe(&mut self, timestamp: Option<u64>) -> Option<Self> {
+        let now = timestamp.unwrap_or_default();
+        if self.flip_us == 0 || now <= self.flip_us {
+            *self = Self {
+                start_us: now,
+                flip_us: now,
+                ..Self::default()
+            };
+            return None;
+        }
+        self.max_gap_us = self.max_gap_us.max(now - self.flip_us);
+        self.flip_us = now;
+        self.intervals += 1;
+        if now - self.start_us < 1_000_000 {
+            return None;
+        }
+        Some(std::mem::replace(
+            self,
+            Self {
+                start_us: now,
+                flip_us: now,
+                ..Self::default()
+            },
+        ))
+    }
+}
+
+// Event dispatch can lag the flip, particularly during boot. Only
+// monotonic DRM times share a clock with the kernel trace.
+fn flip_timestamp(meta: Option<smithay::backend::drm::DrmEventMetadata>) -> Option<u64> {
+    match meta?.time {
+        smithay::backend::drm::DrmEventTime::Monotonic(t) if !t.is_zero() => {
+            u64::try_from(t.as_micros()).ok()
+        }
+        _ => None,
+    }
 }
 
 /// Both presenters allow one flip in flight and replace the waiting scene
@@ -248,23 +298,10 @@ impl CameraSync {
     }
 
     /// Retire the probe after the OFF flip, or the first secondary flip.
-    fn completed(
-        &mut self,
-        output: &Output,
-        primary: bool,
-        meta: Option<smithay::backend::drm::DrmEventMetadata>,
-    ) -> bool {
+    fn completed(&mut self, output: &Output, primary: bool, flip_us: Option<u64>) -> bool {
         let Some(visible) = std::mem::replace(&mut self.in_flight, self.deferred.take()) else {
             return false;
         };
-        // Event dispatch can lag the flip, particularly during boot. Only
-        // monotonic DRM times share a clock with the kernel trace.
-        let flip_us = meta.and_then(|m| match m.time {
-            smithay::backend::drm::DrmEventTime::Monotonic(t) if !t.is_zero() => {
-                u64::try_from(t.as_micros()).ok()
-            }
-            _ => None,
-        });
         match (&self.phase, visible) {
             (CameraPhase::Submitted, _) => {
                 self.phase = CameraPhase::Delay(Instant::now());
@@ -993,6 +1030,7 @@ where
             inherited_flip,
             dissolve: None,
             camera_sync: camera_sync.then(CameraSync::default),
+            cadence: camera_sync.then(FlipWindow::default),
             #[cfg(feature = "frame_audit")]
             seqs: scanout_copy::SeqBook::default(),
         });
@@ -2078,15 +2116,28 @@ impl DrmBackend {
                 .map_err(|e| io::Error::other(format!("frame_submitted: {e}"))),
             Scanout::CpuCopy(copy) => copy.frame_submitted(&mut self.renderer),
         };
-        if let Some(sync) = &mut surface.camera_sync {
+        if let Some(window) = &mut surface.cadence {
             // The vblank still acknowledges the old frame if submitting
             // the deferred one failed. Never credit that failed successor.
             let acknowledged = match &completed {
                 Ok(flipped) => *flipped,
-                Err(_) => sync.deferred.take().is_some(),
+                Err(_) => surface
+                    .camera_sync
+                    .as_mut()
+                    .is_some_and(|sync| sync.deferred.take().is_some()),
             };
-            if acknowledged && sync.completed(&surface.output, i == 0, meta) {
-                surface.camera_sync = None;
+            if acknowledged {
+                let timestamp = flip_timestamp(meta);
+                if let Some(sample) = window.observe(timestamp) {
+                    tracing::info!(connector = %surface.output.name(), start_us = sample.start_us,
+                        flip_us = sample.flip_us, intervals = sample.intervals,
+                        max_gap_us = sample.max_gap_us, "flip cadence");
+                }
+                if let Some(sync) = &mut surface.camera_sync
+                    && sync.completed(&surface.output, i == 0, timestamp)
+                {
+                    surface.camera_sync = None;
+                }
             }
         }
         if !completed? {
@@ -2224,6 +2275,32 @@ fn render_one_output(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flip_windows_count_intervals_and_reset_on_missing_or_reversed_time() {
+        let mut window = FlipWindow::default();
+        for t in [Some(5), None, Some(1_000_005), Some(100), Some(400_100)] {
+            assert_eq!(window.observe(t), None);
+        }
+        assert_eq!(
+            window.observe(Some(1_100_100)),
+            Some(FlipWindow {
+                start_us: 100,
+                flip_us: 1_100_100,
+                intervals: 2,
+                max_gap_us: 700_000,
+            })
+        );
+        assert_eq!(
+            window.observe(Some(2_100_100)),
+            Some(FlipWindow {
+                start_us: 1_100_100,
+                flip_us: 2_100_100,
+                intervals: 1,
+                max_gap_us: 1_000_000,
+            })
+        );
+    }
 
     /// `dev_t` for a DRM node with the given minor on major 226 (the DRM
     /// char major on Linux). Minors 0-63 are primary, 64-127 control,
