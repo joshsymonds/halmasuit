@@ -94,7 +94,8 @@ firmware logo into an animated shader with `just preview` (PNGs) or
 `just preview-video` (MP4). It needs no VM or display takeover.
 With a wallpaper configured, set
 `services.halmasuit.rendering.firmwareDissolve = "fit";` to enable
-the [live dissolve](PLAN.md#live-firmware-dissolve) on the primary output.
+the [live dissolve](PLAN.md#live-firmware-dissolve) when the primary output
+keeps its existing mode. A modeset starts directly on the wallpaper.
 
 For interactive debugging of a VM test with an attached QEMU
 window: `just test-vm-drive <name>`. See `Justfile` for the rest.

@@ -80,10 +80,7 @@ pkgs.testers.runNixOSTest {
         lukshape="side-volume",
         no_flash_mode="strict",
     )
-    boot = machine.succeed(f"journalctl -b _PID={pid} -o cat --no-pager | grep -F 'firmware dissolve'")
-    assert boot.count("firmware dissolve started") == 1, boot
-    assert boot.count("firmware dissolve finished") == 1, boot
-    print(f"PASS: pid {pid} dissolved firmware into the shader once across boot")
+    phase_b_testscript.check_firmware_takeover(machine, pid)
     machine.wait_until_succeeds(
         "busctl --system call org.freedesktop.login1 /org/freedesktop/login1 "
         "org.freedesktop.login1.Manager ListInhibitors "

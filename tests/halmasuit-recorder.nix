@@ -20,8 +20,8 @@
 #
 # VM test (`halmasuit-recorder`), halmasuit-debug on three nodes:
 # - `split`: render-node split, GL on vgem renderD128, scan-out on vkms,
-#   no VGA device. Also asserts the last recorded PNG equals the vkms
-#   scan-out byte for byte (RGB).
+#   no VGA device. A required modeset must start on the wallpaper even
+#   with valid firmware artwork. Compare both ends with vkms scan-out.
 # - `direct`: single-device DrmCompositor path on virtio-gpu-pci. Also
 #   asserts the last recorded PNG equals `Snapshot()` byte for byte (RGB).
 # - `initrd`: `fromInitrd.enable` on virtio-gpu-pci, recording into
@@ -450,6 +450,7 @@ let
     };
   };
 
+  firmware = import ./lib/firmware-fixture.nix { inherit pkgs; };
   vmTest = pkgs.testers.runNixOSTest {
     name = "halmasuit-recorder";
 
@@ -465,7 +466,10 @@ let
           enable = true;
           diagnostic.recordFrames = recordDir;
           rendering.renderNode = "/dev/dri/renderD128";
+          rendering.firmwareDissolve = "fit";
         };
+        systemd.services.halmasuit.environment.HALMASUIT_FIRMWARE_CAPTURE = "${firmware}";
+        boot.kernelParams = [ "video=Virtual-1:800x600@60" ];
         boot.kernelModules = [ "vkms" "vgem" ];
         # The virtio keyboard drives the diagnostic-overlay chord.
         virtualisation.qemu.options = [ "-vga none" "-device virtio-keyboard-pci" ];
@@ -744,6 +748,19 @@ let
               fb = (int(scan["fb_w"]), int(scan["fb_h"]))
               mode = (int(scan["mode_w"]), int(scan["mode_h"]))
               assert fb == mode, f"scan-out fb {fb} != CRTC mode {mode}"
+              probe = node.succeed(
+                  "journalctl -b -u halmasuit -o cat --no-pager "
+                  "| grep -F 'DRM takeover: tested routing without ALLOW_MODESET'"
+              )
+              route = json.loads(probe)["fields"]
+              prior = (route["prior_w"], route["prior_h"])
+              assert prior == (800, 600) and mode == (1024, 768), f"unexpected modes: {prior} -> {mode}"
+              assert route["route_ok"] is False and route["page_flip"] is False, probe
+              first_png = f"{RECORD_DIR}/{index[0]['output']}/00000000.png"
+              node.succeed(f"{RGB_COMPARE} png:{first_png} png:{last_png}")
+              boot = node.succeed("journalctl -b -u halmasuit -o cat --no-pager")
+              assert "firmware dissolve skipped" in boot and "firmware dissolve started" not in boot
+              print("PASS: modeset went straight to wallpaper on frame zero")
               node.succeed(
                   f"{RGB_COMPARE} png:{last_png} "
                   f"xrgb:{SNAP_DIR}/recorder-vkms-scanout.raw:{fb[0]}x{fb[1]}"

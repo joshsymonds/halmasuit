@@ -116,8 +116,16 @@ pub struct Dissolve {
 }
 
 impl Dissolve {
-    pub fn from_env(renderer: &mut GlesRenderer, size: (u32, u32)) -> Option<Self> {
+    pub fn from_env(
+        renderer: &mut GlesRenderer,
+        size: (u32, u32),
+        inherited_flip: bool,
+    ) -> Option<Self> {
         let geometry = std::env::var("HALMASUIT_FIRMWARE_DISSOLVE").ok()?;
+        if !inherited_flip {
+            tracing::info!("firmware dissolve skipped: modeset required");
+            return None;
+        }
         let result = boot_picture()
             .and_then(|pixels| project(pixels, size, &geometry))
             .and_then(|pixels| Self::new(renderer, &pixels));

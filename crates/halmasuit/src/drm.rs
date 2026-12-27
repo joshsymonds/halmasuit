@@ -203,6 +203,9 @@ struct OutputSurface {
     scanout: Scanout,
     /// True until the first flip on an unchanged atomic display completes.
     inherited_flip: bool,
+    /// Only the primary can inherit the firmware picture. A modeset
+    /// cancels it for this output before the first buffer reaches DRM.
+    dissolve: Option<Dissolve>,
     camera_sync: Option<CameraSync>,
     /// frame_audit only: the seq the render-node split's deferred frame
     /// carries when its flip completes.
@@ -367,9 +370,6 @@ pub struct DrmBackend {
     /// non-visual integration tests; production/visual deployments
     /// always configure one.
     wallpaper: WallpaperEngine,
-    /// Boot artwork belongs only to the primary output. The secondary
-    /// outputs show their wallpapers directly.
-    dissolve: Option<Dissolve>,
     /// R8b-render cursor state. `theming` is the loaded xcursor theme
     /// (or procedural fallback); `status` is the latest client-
     /// requested CursorImageStatus; `pointer_loc` is the current
@@ -991,6 +991,7 @@ where
             crtc: crtc_handle,
             scanout,
             inherited_flip,
+            dissolve: None,
             camera_sync: camera_sync.then(CameraSync::default),
             #[cfg(feature = "frame_audit")]
             seqs: scanout_copy::SeqBook::default(),
@@ -1041,7 +1042,8 @@ where
         None => WallpaperEngine::empty(),
     };
 
-    let dissolve = outputs
+    let primary = &mut output_surfaces[0];
+    primary.dissolve = outputs
         .first()
         .filter(|_| wallpaper.has_backend())
         .and_then(Output::current_mode)
@@ -1051,7 +1053,7 @@ where
                 u32::try_from(mode.size.h).ok()?,
             ))
         })
-        .and_then(|size| Dissolve::from_env(&mut renderer, size));
+        .and_then(|size| Dissolve::from_env(&mut renderer, size, primary.inherited_flip));
 
     // Register the DRM event notifier with calloop. The notifier
     // emits `DrmEvent::VBlank(crtc)` on every page-flip ack and
@@ -1067,7 +1069,6 @@ where
             renderer,
             dmabuf_main_device,
             wallpaper,
-            dissolve,
             cursor: CursorRenderState {
                 theming: crate::cursor::CursorTheming::load(),
                 status: smithay::input::pointer::CursorImageStatus::default_named(),
@@ -1497,18 +1498,18 @@ impl DrmBackend {
                 // Keep clients (including the LUKS prompt) above the dissolve.
                 // The wallpaper itself remains the final, full-screen layer.
                 if output == &self.outputs[0].output
-                    && let Some(dissolve) = &self.dissolve
+                    && let Some(dissolve) = &self.outputs[0].dissolve
                 {
                     if let Some(frame) = dissolve.live_frame() {
                         elements.push(frame);
                     } else {
-                        self.dissolve = None;
+                        self.outputs[0].dissolve = None;
                         tracing::info!(connector = %output.name(), "firmware dissolve finished");
                     }
                 }
                 if output == &self.outputs[0].output
                     && self.shutdown_flips.is_none()
-                    && self.dissolve.is_none()
+                    && self.outputs[0].dissolve.is_none()
                     && self.outputs[0]
                         .camera_sync
                         .as_ref()
@@ -1524,7 +1525,7 @@ impl DrmBackend {
     }
 
     pub fn begin_shutdown(&mut self) {
-        self.dissolve = None;
+        self.outputs[0].dissolve = None;
         self.shutdown_flips = Some(0);
     }
 
@@ -1668,11 +1669,11 @@ impl DrmBackend {
 
         for i in 0..self.outputs.len() {
             let output = self.outputs[i].output.clone();
-            let (elements, marked) = self.scene_elements(&output, foreground)?;
+            let (mut elements, marked) = self.scene_elements(&output, foreground)?;
             let queued = render_one_output(
                 &mut self.outputs[i],
                 &mut self.renderer,
-                &elements,
+                &mut elements,
                 clear_color,
                 marked,
             )?;
@@ -1735,11 +1736,11 @@ impl DrmBackend {
             return Ok(false);
         };
         let output = self.outputs[i].output.clone();
-        let (elements, marked) = self.scene_elements(&output, foreground)?;
+        let (mut elements, marked) = self.scene_elements(&output, foreground)?;
         let queued = render_one_output(
             &mut self.outputs[i],
             &mut self.renderer,
-            &elements,
+            &mut elements,
             clear_color,
             marked,
         )?;
@@ -1765,7 +1766,7 @@ impl DrmBackend {
     #[must_use]
     pub fn wallpaper_wants_continuous(&self, output: &Output) -> bool {
         self.wallpaper.wants_continuous_render()
-            || (self.dissolve.is_some() && output == &self.outputs[0].output)
+            || (self.outputs[0].dissolve.is_some() && output == &self.outputs[0].output)
     }
 
     /// Epic #53: record that a vblank was just observed. Called from the
@@ -2091,9 +2092,7 @@ impl DrmBackend {
         if !completed? {
             return Ok(None);
         }
-        if i == 0
-            && let Some(dissolve) = &mut self.dissolve
-        {
+        if let Some(dissolve) = &mut surface.dissolve {
             dissolve.presented();
         }
         if std::mem::take(&mut surface.inherited_flip) {
@@ -2131,6 +2130,16 @@ fn submit_presented(
     }
 }
 
+/// A failed page flip has not shown the picture. Discard both the
+/// animation and its already-built layer so the retry, recorder and
+/// frame audit all see the same wallpaper without advancing it twice.
+fn cancel_dissolve(dissolve: &mut Option<Dissolve>, elements: &mut Vec<SceneElement>) {
+    if dissolve.take().is_some() {
+        elements.retain(|element| !matches!(element, SceneElement::Firmware(_)));
+        tracing::info!("firmware dissolve skipped: modeset required");
+    }
+}
+
 /// Composite `elements` over `clear_color` and queue the resulting frame
 /// for scanout on one output. Free function (not a method) so the caller
 /// can pass disjoint `&mut` borrows of `self.outputs[i]` and
@@ -2139,7 +2148,7 @@ fn submit_presented(
 fn render_one_output(
     surface: &mut OutputSurface,
     renderer: &mut GlesRenderer,
-    elements: &[SceneElement],
+    elements: &mut Vec<SceneElement>,
     clear_color: [u8; 4],
     marked: bool,
 ) -> io::Result<bool> {
@@ -2183,17 +2192,23 @@ fn render_one_output(
                     tracing::warn!(%error, crtc = ?surface.crtc,
                         "DRM takeover: first flip rejected, retrying with modeset");
                     surface.inherited_flip = false;
+                    cancel_dissolve(&mut surface.dissolve, elements);
                     compositor.reset_buffers();
                     synchronous_retry = true;
                 }
                 Err(error) => return Err(io::Error::other(format!("queue_frame: {error}"))),
             }
         },
-        Scanout::CpuCopy(copy) => {
-            if !copy.render(renderer, elements, color, &mut surface.inherited_flip)? {
-                return Ok(false);
+        Scanout::CpuCopy(copy) => loop {
+            match copy.render(renderer, elements, color, surface.inherited_flip)? {
+                scanout_copy::RenderResult::Unchanged => return Ok(false),
+                scanout_copy::RenderResult::Queued => break,
+                scanout_copy::RenderResult::RetryModeset => {
+                    surface.inherited_flip = false;
+                    cancel_dissolve(&mut surface.dissolve, elements);
+                }
             }
-        }
+        },
     }
     if let Some(sync) = &mut surface.camera_sync {
         if sync.in_flight.is_some() {

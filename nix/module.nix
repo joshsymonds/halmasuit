@@ -890,8 +890,10 @@ in
         default = null;
         example = "fit";
         description = ''
-          Dissolve the ACPI boot logo into the primary wallpaper over two
-          seconds from the first completed flip. Fit preserves the firmware
+          When the primary display can keep its current mode, dissolve the
+          ACPI boot logo into its wallpaper over two seconds from the first
+          completed flip. If takeover requires a modeset, show the wallpaper
+          immediately to avoid replaying the logo. Fit preserves the firmware
           screen's aspect ratio, stretch fills the output and center keeps
           the original pixel size. Missing or unusable boot data falls back
           to the normal wallpaper. Null disables the effect.

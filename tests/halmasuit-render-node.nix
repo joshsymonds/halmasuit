@@ -14,7 +14,7 @@
 #     through the CPU-copy presenter (`copy_scanout` true).
 #   * The vkms CRTC is active, and the framebuffer it scans out is XRGB8888
 #     at the CRTC's mode size.
-#   * Presented frames start with the fitted 800x600 BGRT screen, reveal
+#   * With the existing mode intact, frames start with the fitted 800x600 BGRT screen, reveal
 #     wallpaper under the logo, then match the unobscured wallpaper.
 #   * The pixels actually scanned out on vkms match halmasuit's own
 #     `Snapshot()` of the same scene: ssimulacra2 >= EXACT_IMAGE_THRESHOLD.
@@ -265,9 +265,8 @@ pkgs.testers.runNixOSTest {
       # vgem provides the render-only node renderD128; vkms provides the
       # scan-out card with the connected Virtual-1 connector.
       boot.kernelModules = [ "vkms" "vgem" ];
-      # Start fbcon below the preferred mode. Exercise a genuine change
-      # of scanout size before comparing the actual framebuffer pixels.
-      boot.kernelParams = [ "video=Virtual-1:800x600@60" ];
+      # Inherit fbcon's preferred mode. halmasuit-recorder covers the
+      # complementary 800x600 -> 1024x768 modeset with this same fixture.
 
       systemd.services.halmasuit.environment.HALMASUIT_FIRMWARE_CAPTURE = "${firmwareCapture}";
 
@@ -392,8 +391,12 @@ pkgs.testers.runNixOSTest {
     )
     route = json.loads(probe)["fields"]
     prior = (route["prior_w"], route["prior_h"])
-    assert prior == (800, 600) and mode == (1024, 768), f"unexpected modes: {prior} -> {mode}"
-    assert route["route_ok"] is False and route["page_flip"] is False, probe
+    assert prior == mode == (1024, 768), f"unexpected modes: {prior} -> {mode}"
+    assert route["route_ok"] is True and route["page_flip"] is True, probe
+    machine.succeed(
+        "journalctl -b -u halmasuit -o cat --no-pager "
+        "| grep -F 'DRM takeover: inherited page flip completed'"
+    )
     assert fb == mode, (
         f"scan-out framebuffer {fb} does not match the CRTC mode {mode}:\n{status}"
     )

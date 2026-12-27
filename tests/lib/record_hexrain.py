@@ -84,9 +84,7 @@ def record(machine, dms, niri, out):
             f"org.freedesktop.DBus GetConnectionUnixUser s {name}"
         )
         assert owner.strip() == f"u {uid}", (name, owner)
-    boot = machine.succeed(f"journalctl -b _PID={pid} -o cat | grep -F 'firmware dissolve'")
-    assert boot.count("firmware dissolve started") == 1, boot
-    assert boot.count("firmware dissolve finished") == 1, boot
+    phase_b_testscript.check_firmware_takeover(machine, pid)
     if os.environ.get("HALMASUIT_LAB_CAMERA_SYNC") == "1":
         markers = machine.succeed(
             f"journalctl -b _PID={pid} -o json --no-pager "

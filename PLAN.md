@@ -267,20 +267,24 @@ services.halmasuit.rendering.firmwareDissolve = "fit";
 ```
 
 The option defaults to `null`. Both initrd and rootfs units pass it through.
-At startup the compositor reads the displayed, unrotated ACPI BGRT logo
+If the primary needs a modeset, the compositor goes straight to wallpaper.
+If it can try an inherited page flip, it reads the displayed, unrotated ACPI BGRT logo
 and x86 firmware screen size from sysfs. If either is unavailable or the
 overlay cannot be prepared, startup continues with the normal wallpaper.
 Only a frame-audit build can substitute a saved fixture directory using
 `HALMASUIT_FIRMWARE_CAPTURE`.
 
-The primary screen starts with the reconstructed picture. The two-second
-dissolve begins on its first completed flip. Other displays show wallpaper
-immediately. Unlock and greeter surfaces always sit above the animation.
-Switching root keeps the compositor alive, so the effect runs once per
-compositor startup. Restarting the service can replay it. This does not
-change the signal during firmware or driver initialization.
+The first inherited flip carries the reconstructed picture. If the driver
+rejects that buffer and requires a modeset, both scanout paths discard the
+logo and repaint before committing. Otherwise the two-second dissolve starts
+on the first completed flip. Other displays show wallpaper immediately.
+Unlock and greeter surfaces always sit above the animation. Switching root
+keeps the compositor alive, so the effect runs at most once per startup.
+An inherited KMS mode cannot establish whether the monitor stayed lit
+through earlier firmware and driver initialization.
 
-In `--handoff`, `dissolve_started_us` is logged on the first primary
+In `--handoff`, `dissolve_skipped_modeset_us` marks the decision to go
+straight to wallpaper. `dissolve_started_us` is logged on the first primary
 flip completion. `dissolve_finished_us` marks removal of the overlay
 when building the next frame. Use the scanout recording to confirm that
 the unobscured frame reached the output.
@@ -414,8 +418,17 @@ The 20261226T230747Z-halmasuit-production capture had a 1024×768
 firmware framebuffer. Both DP-3 and DP-2 had unset KMS routes when
 Halmasuit bound them at 2560×1440 and 120 Hz. Neither head logged a
 changed CRC during the 2.004 s dissolve. The old sampler started in
-the initrd and restarted after the dissolve. These observations leave
-the firmware output timings and what the monitors displayed unresolved.
+the initrd and restarted after the dissolve.
+
+The filmed run `20261227T000823Z-halmasuit-production` on `215e24a`
+showed why the modeset path now skips the logo. NVIDIA's cached primary
+timing was 2560×1440 at 59.95 Hz. The first modeset requested 120 Hz,
+shut down the old head and retrained the link. Both screens were dark for
+about 2.16 seconds. The left screen returned after 2.61 seconds with a
+faint, narrower logo over Hexrain. The compositor logged just one dissolve,
+almost entirely during the gap. The camera also showed about six wallpaper
+updates per second with CRC sampling active. Compare with sampling off
+before judging normal performance.
 
 **Prepare on Vermissian.** `just lab-build-handoff` builds the system
 and UKI on Gnomon without installing or rebooting. It uses local
@@ -430,7 +443,7 @@ whole panels including any input or resolution notices. Lock focus and
 exposure and use a steady camera at 120 or 240 fps if available. Start
 filming before the reboot. From Vermissian run
 `just lab-run halmasuit-production --handoff`. Leave the greeter alone.
-Capture the firmware logo, dissolve, and the brief white square near
+Capture the firmware logo, transition to Hexrain, and the brief white square near
 the primary's upper left. Stop filming a few seconds after it vanishes.
 The runner holds the greeter for 30 seconds and reboots into the previous
 default. This uses the existing greeter-only path. The separate

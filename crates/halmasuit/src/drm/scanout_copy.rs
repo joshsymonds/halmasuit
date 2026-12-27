@@ -320,6 +320,14 @@ impl Drop for DumbFramebuffer {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum RenderResult {
+    Unchanged,
+    Queued,
+    /// The first page flip failed. Repaint without boot art before committing.
+    RetryModeset,
+}
+
 /// One output's render-node split presenter. GL renders the scene into
 /// `texture` on the render node. A flip presents that texture by reading
 /// it back into one of two dumb buffers on the scan-out device, and the
@@ -423,21 +431,19 @@ impl CopyScanout {
         self.surface.device_fd()
     }
 
-    /// Render `elements` over `clear_color` into the texture. Returns
-    /// `Ok(true)` when the scene had damage, whether it was presented now
-    /// or deferred behind the flip in flight. `Ok(false)` means nothing was
-    /// queued.
+    /// Render into the texture. A queued frame may be deferred behind
+    /// the flip in flight. Only the first submission can require a retry.
     ///
     /// # Errors
     ///
     /// Returns an error if the bind, the render, or the flip fails.
-    pub fn render<E: RenderElement<GlesRenderer>>(
+    pub(super) fn render<E: RenderElement<GlesRenderer>>(
         &mut self,
         renderer: &mut GlesRenderer,
         elements: &[E],
         clear_color: Color32F,
-        inherited_flip: &mut bool,
-    ) -> io::Result<bool> {
+        inherited_flip: bool,
+    ) -> io::Result<RenderResult> {
         let age = usize::from(self.rendered);
         let mut target = Bind::bind(renderer, &mut self.texture)
             .map_err(|e| io::Error::other(format!("scan-out copy bind: {e}")))?;
@@ -451,12 +457,9 @@ impl CopyScanout {
         drop(target);
         self.rendered = true;
         match self.scheduler.frame_rendered(damaged) {
-            FrameAction::Nothing => Ok(false),
-            FrameAction::Defer => Ok(true),
-            FrameAction::Present => {
-                *inherited_flip &= self.submit(renderer)?;
-                Ok(true)
-            }
+            FrameAction::Nothing => Ok(RenderResult::Unchanged),
+            FrameAction::Defer => Ok(RenderResult::Queued),
+            FrameAction::Present => self.submit(renderer, inherited_flip),
         }
     }
 
@@ -469,7 +472,7 @@ impl CopyScanout {
     pub fn frame_submitted(&mut self, renderer: &mut GlesRenderer) -> io::Result<bool> {
         let completed = self.scheduler.in_flight;
         if self.scheduler.flip_completed() == FlipCompletion::PresentPending {
-            self.submit(renderer)?;
+            self.submit(renderer, false)?;
         }
         Ok(completed)
     }
@@ -491,16 +494,25 @@ impl CopyScanout {
 
     /// Present the texture on the scan-out device. A failed submission
     /// clears the scheduler so the next damaged frame presents again.
-    /// Returns true for a page flip, false for a full commit.
-    fn submit(&mut self, renderer: &mut GlesRenderer) -> io::Result<bool> {
-        let result = self.flip_back(renderer);
-        if result.is_err() {
+    fn submit(
+        &mut self,
+        renderer: &mut GlesRenderer,
+        inherited_flip: bool,
+    ) -> io::Result<RenderResult> {
+        let result = self.flip_back(renderer, inherited_flip);
+        if !matches!(result, Ok(RenderResult::Queued)) {
             self.scheduler.flip_failed();
+            // A retry must repaint even a static, otherwise undamaged scene.
+            self.rendered = false;
         }
         result
     }
 
-    fn flip_back(&mut self, renderer: &mut GlesRenderer) -> io::Result<bool> {
+    fn flip_back(
+        &mut self,
+        renderer: &mut GlesRenderer,
+        inherited_flip: bool,
+    ) -> io::Result<RenderResult> {
         let index = self.back;
         let buffer = &mut self.buffers[index];
         readback(renderer, &mut self.texture, buffer)?;
@@ -520,29 +532,29 @@ impl CopyScanout {
                 fence: None,
             }),
         };
-        let mut page_flip = !self.surface.commit_pending();
         let flip = if let Some(planes) = &mut self.first_planes {
-            planes.push(plane);
-            if page_flip {
-                match self.surface.page_flip(planes.iter().cloned(), true) {
+            // Keep the planes to retire intact if the primary buffer must
+            // be replaced. Never commit the rejected buffer with a logo.
+            let first = planes.iter().cloned().chain([plane]);
+            if inherited_flip {
+                match self.surface.page_flip(first, true) {
                     Err(error) if super::takeover::requires_modeset(&error) => {
                         tracing::warn!(%error, crtc = ?self.surface.crtc(),
                             "DRM takeover: first copy flip rejected, retrying with modeset");
-                        page_flip = false;
-                        self.surface.commit(planes.iter().cloned(), true)
+                        return Ok(RenderResult::RetryModeset);
                     }
                     result => result,
                 }
             } else {
-                self.surface.commit(planes.iter().cloned(), true)
+                self.surface.commit(first, true)
             }
-        } else if page_flip {
+        } else if !self.surface.commit_pending() {
             self.surface.page_flip([plane], true)
         } else {
             self.surface.commit([plane], true)
         };
-        self.first_planes = None;
         flip.map_err(|e| io::Error::other(format!("scan-out copy flip: {e}")))?;
+        self.first_planes = None;
         #[cfg(feature = "frame_audit")]
         {
             self.flipped = Some(Flipped {
@@ -551,7 +563,7 @@ impl CopyScanout {
             });
         }
         self.back = 1 - index;
-        Ok(page_flip)
+        Ok(RenderResult::Queued)
     }
 }
 

@@ -32,6 +32,24 @@ already happened in the cell shim.
 import phash_progression
 
 
+def check_firmware_takeover(machine, pid):
+    """The single-output initrd guests can start before fbcon sets a mode."""
+    boot = machine.succeed(
+        f"journalctl -b _PID={pid} -o cat --no-pager "
+        "| grep -E 'DRM takeover:|firmware dissolve'"
+    )
+    assert boot.count("tested routing without ALLOW_MODESET") == 1, boot
+    inherited = "inherited page flip completed" in boot
+    if inherited:
+        assert boot.count("firmware dissolve ready") == 1, boot
+    else:
+        assert '"page_flip":false' in boot or "first flip rejected" in boot, boot
+    assert boot.count("firmware dissolve skipped: modeset required") == int(not inherited), boot
+    assert boot.count("firmware dissolve started") == int(inherited), boot
+    assert boot.count("firmware dissolve finished") == int(inherited), boot
+    print(f"PASS: pid {pid} firmware dissolve followed the primary takeover (inherited={inherited})")
+
+
 def assert_renderer_credentials(machine, pid, context, *, snapshot=None):
     """Check every thread, including real, effective, saved and filesystem IDs."""
     uid, gid, input_gid = machine.succeed(

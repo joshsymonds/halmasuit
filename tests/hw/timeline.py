@@ -192,6 +192,7 @@ DISSOLVE_TRACES = {
     "firmware dissolve ready": "ready",
     "firmware dissolve started": "started",
     "firmware dissolve finished": "finished",
+    "firmware dissolve skipped: modeset required": "skipped_modeset",
     "firmware dissolve unavailable, showing wallpaper directly": "unavailable",
 }
 SHUTDOWN_TRACES = {
