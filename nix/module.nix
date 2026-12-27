@@ -629,7 +629,11 @@ in
         type        = lib.types.package;
         default     = pkgs.niri;
         defaultText = lib.literalExpression "pkgs.niri";
-        description = "The niri package the session runs.";
+        description = ''
+          The niri package the session runs. The Halmasuit flake's
+          `niri-hosted` exposes a separate output per monitor and
+          leaves the host wallpaper visible.
+        '';
       };
 
       sessionPackage = lib.mkOption {
@@ -2203,7 +2207,7 @@ in
        wants       = [ "graphical-session-pre.target" "xdg-desktop-autostart.target" ];
        after       = [ "graphical-session-pre.target" ];
        environment = {
-         # Only the hosted build consumes this, on its winit output.
+         # Only the hosted build consumes this, on its winit backend.
          HALMASUIT_HOSTED = "1";
          XDG_CURRENT_DESKTOP = "niri";
          XDG_SESSION_TYPE    = "wayland";

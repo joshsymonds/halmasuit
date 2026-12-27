@@ -129,10 +129,14 @@ first queued frame. It cannot show earlier firmware output or monitor sync.
 For a nested desktop, select `packages.${system}.niri-hosted` as
 `services.halmasuit.niriSession.package` and use
 `packages.${system}.dms-hosted` for both the greeter and the user's shell.
-Only the hosted winit output omits niri's backdrop. During lock it excludes
-the workspace and saved transition textures. While DMS prepares its lock
-surface, only Halmasuit's wallpaper shows. If the locker dies while locked,
-niri retains its opaque failure colour. Halmasuit owns the shader and clock.
+Hosted niri maps one transparent parent for input and one synchronized
+subsurface per monitor. Once all monitors have buffers, the parent maps
+them together. Each subsurface then requests frames on its own output.
+Halmasuit supplies the boot-time layout and modes at scale one. It owns
+the shader and clock. During lock, niri excludes the workspace and saved
+transition textures. While DMS prepares each lock surface, only Halmasuit's
+wallpaper shows on that monitor. If the locker dies while locked, niri
+retains its opaque failure colour.
 
 ### Live kernel output
 
@@ -195,9 +199,10 @@ the objects that change on each display.
 | Service stop | The outer server asks the nested client to close. Wait for the connection to end, since the last toplevel can disappear first. |
 | Poweroff | The shader VM checks the original PID through the shutdown pivot and completed DRM flips late in poweroff. No new greeter or foreground transition may follow wallpaper takeover. |
 
-The handover VM filters client traces to surface and focus messages. It
-also saves compositor snapshots before lock, while locked and after
-unlock. These observations cover a single virtual output. An inner
+The handover VM traces surface, output and focus messages. It checks
+the two subsurfaces against the host connector names and coordinates,
+then follows keyboard focus across both lock surfaces. It also saves
+compositor snapshots before lock, while locked and after unlock. An inner
 `locked` event does not tell us whether the outer KMS page flip has
 completed. To check that stronger guarantee, correlate the locked frame
 with completed scanout on each output. An outer lock would also need
@@ -460,11 +465,13 @@ generation 930. The white square was the camera sync pulse.
 The `halmasuit-live-signin` VM now checks that PAM starts on username
 selection, DMS survives one rejection and the retry reaches hosted
 niri's first frame. Its empty U2F enrollment exercises password fallback.
-The two-output VM checks both halves of one surface and pointer motion
-on the second output. A separate Hexrain recording passed login, lock,
-unlock and shutdown with one compositor PID. These cover different
-parts of the trial. The remaining hardware checks include a registered
-key and whether the opaque wallpaper fix eliminates visible flicker.
+The two-output VM checks both halves of a spanning client and pointer
+motion on the second output. The session handover VM checks hosted niri
+on those outputs, including separate workspaces, window movement,
+fullscreen, lock focus and a second login. A separate single-output
+Hexrain recording covers login, lock, unlock and shutdown with one
+compositor PID. The remaining hardware checks include a registered
+security key and whether the opaque wallpaper fix eliminates visible flicker.
 
 For the next attended desktop trial, log out first and run
 `just lab-run halmasuit-production --desktop` from Vermissian. This
@@ -477,9 +484,11 @@ Runner success covers boot and cleanup only.
 Check security-key login and password fallback, the single greeter
 panel, Hexrain across the seam and any flicker on either head. Check
 that the pointer crosses both ways, the home directory is available,
-and DMS starts once. Niri sees one wide output, so tiling and
-maximization operate across the full desktop. Check lock, unlock and
-shutdown with the same wallpaper still running.
+and DMS starts once. Compare `niri msg outputs` with the selected DP-3
+and DP-2 timings in the journal. Move a game between monitors and
+fullscreen it on each. Check the other monitor remains usable. Measure
+actual frame pacing separately from the advertised refresh rates.
+Check lock, unlock and shutdown with the same wallpaper still running.
 
 **Analyze offline.** Set `run` to the saved run directory. With ffmpeg
 and ffprobe available, use coordinates in the upright video in pixels,

@@ -1,7 +1,29 @@
-//! The outputs are laid out left to right at scale one. The nested
-//! compositor sees one canvas. A CRTC sees a translated slice of it.
+//! Outputs are laid out left to right at scale one. The session root
+//! spans the desktop. Hosted Niri attaches one subsurface per output.
+use std::cell::Cell;
+
+use smithay::backend::renderer::utils::with_renderer_surface_state;
 use smithay::output::Output;
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Logical, Point, Rectangle, Size};
+use smithay::wayland::compositor::{SurfaceData, get_children, with_states};
+
+#[derive(Default)]
+struct SessionHead(Cell<Option<usize>>);
+
+/// Smithay holds the surface tree locked during feedback traversal.
+/// Read the route recorded at commit without walking back to the parent.
+pub fn frame_output<'a>(
+    states: &SurfaceData,
+    outputs: &'a [Output],
+    flipped: &'a Output,
+) -> &'a Output {
+    states
+        .data_map
+        .get::<SessionHead>()
+        .and_then(|head| head.0.get())
+        .map_or(flipped, |index| &outputs[index])
+}
 
 pub fn viewport(output: &Output) -> Rectangle<i32, Logical> {
     let size = output
@@ -31,6 +53,38 @@ impl Desktop {
         Self { areas, size }
     }
 
+    fn head_index(&self, bounds: Rectangle<i32, Logical>) -> Option<usize> {
+        self.areas.iter().position(|area| *area == bounds)
+    }
+
+    /// Only direct children have offsets relative to the desktop. Reserve
+    /// output-local pacing for exact viewport matches so spanning clients
+    /// and ordinary subsurfaces still advance on the first flip.
+    pub fn update_session_heads(&self, root: &WlSurface, outputs: &[Output]) {
+        let mapped = with_renderer_surface_state(root, |s| s.view().is_some()).unwrap_or(false);
+        for child in get_children(root) {
+            let next = with_renderer_surface_state(&child, |s| s.view())
+                .flatten()
+                .filter(|_| mapped)
+                .and_then(|view| self.head_index(Rectangle::new(view.offset, view.dst)));
+            let previous = with_states(&child, |states| {
+                states
+                    .data_map
+                    .get_or_insert(SessionHead::default)
+                    .0
+                    .replace(next)
+            });
+            if previous != next {
+                if let Some(index) = previous {
+                    outputs[index].leave(&child);
+                }
+                if let Some(index) = next {
+                    outputs[index].enter(&child);
+                }
+            }
+        }
+    }
+
     /// Keep the pointer inside the panel under its x coordinate, including
     /// when crossing from a tall display onto a shorter neighbour.
     pub fn clamp(&self, pos: Point<f64, Logical>) -> Point<f64, Logical> {
@@ -46,6 +100,24 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_mode_sized_children_at_output_origins_match_a_head() {
+        let left = Rectangle::new((0, 0).into(), (1920, 1080).into());
+        let right = Rectangle::new((1920, 0).into(), left.size);
+        let desktop = Desktop::from_areas(vec![left, right]);
+        assert_eq!(desktop.head_index(left), Some(0));
+        assert_eq!(desktop.head_index(right), Some(1));
+        assert_eq!(desktop.head_index(left.merge(right)), None);
+        assert_eq!(
+            desktop.head_index(Rectangle::new((1, 0).into(), left.size)),
+            None
+        );
+        assert_eq!(
+            desktop.head_index(Rectangle::new(right.loc, (800, 600).into())),
+            None
+        );
+    }
 
     #[test]
     fn desktop_extends_across_the_seam_and_keeps_input_visible() {

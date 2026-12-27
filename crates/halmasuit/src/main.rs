@@ -205,12 +205,6 @@ struct HalmasuitState {
     frame_pending: bool,
     /// Cached logical output rectangles for pointer and touch events.
     desktop: desktop::Desktop,
-    /// Cached VBlank refresh period derived once from the output's
-    /// `current_mode()`. Recomputing `1_000_000_000_000 / refresh_mhz`
-    /// every VBlank closure runs is wasteful and pointless — the mode
-    /// is stable across the compositor's lifetime in v1. Used by the
-    /// presentation-feedback `Refresh::fixed(...)` payload.
-    refresh_period: std::time::Duration,
     /// `wp_viewporter` state (Phase B). Smithay handles all the
     /// crop+scale logic via the protocol's own state; this field
     /// just owns the global. Both Qt 6 and GTK 4 bind viewporter
@@ -1279,6 +1273,7 @@ impl HalmasuitState {
                     for output in &self.outputs {
                         output.enter(s);
                     }
+                    self.desktop.update_session_heads(s, &self.outputs);
                 }
                 self.set_keyboard_focus(focus);
             }
@@ -1289,7 +1284,7 @@ impl HalmasuitState {
                 self.set_keyboard_focus(None);
                 if let Some(t) = self.foreground_toplevel.take() {
                     for output in &self.outputs {
-                        output.leave(t.wl_surface());
+                        smithay::desktop::utils::output_update(output, None, t.wl_surface());
                     }
                 }
                 // Epic #35 R1: fresh wallpaper→greeter gate for the
@@ -1408,6 +1403,16 @@ impl CompositorHandler for HalmasuitState {
         }
         self.send_deferred_xdg_initial_configure(surface);
         self.handle_layer_shell_commit(surface);
+        // Promotion handles the first mapped tree, even if SessionOpened
+        // arrives after the commit. Refresh it here on subsequent commits.
+        if self.session.foreground() == Foreground::Session
+            && self
+                .foreground_toplevel
+                .as_ref()
+                .is_some_and(|t| t.wl_surface() == surface)
+        {
+            self.desktop.update_session_heads(surface, &self.outputs);
+        }
         self.maybe_emit_session_first_frame(surface);
         self.maybe_focus_foreground_toplevel(surface);
         // P1: coalesce per-commit repaints. The main loop drains
@@ -1939,12 +1944,8 @@ impl XdgShellHandler for HalmasuitState {
         }
         // R6 (convergence epic): emit `wl_surface.enter` for the
         // toplevel so the client picks the correct buffer scale,
-        // transform, and frame timing. The foreground toplevel is
-        // spans the desktop across all outputs (see
-        // `scene_elements`), so it enters all of them. Sub-tree walks
-        // (subsurfaces) are out of scope until a client needs them (the
-        // root surface is sufficient for HiDPI / scale negotiation in
-        // Qt 6 / GTK 4).
+        // transform, and frame timing. The foreground toplevel spans
+        // the desktop across all outputs, so it enters all of them.
         for output in &self.outputs {
             output.enter(surface.wl_surface());
         }
@@ -1965,7 +1966,7 @@ impl XdgShellHandler for HalmasuitState {
         // `Output::leave` is idempotent (no-op if not in the set), so
         // this is safe even when the toplevel never reached mapping.
         for output in &self.outputs {
-            output.leave(surface.wl_surface());
+            smithay::desktop::utils::output_update(output, None, surface.wl_surface());
         }
 
         if self.foreground_toplevel.as_ref() == Some(&surface) {
@@ -3560,7 +3561,7 @@ fn graceful_shutdown(state: &mut HalmasuitState, reason: ShutdownReason) {
     if let Some(toplevel) = state.foreground_toplevel.take() {
         state.finish_shutdown_callbacks(toplevel.wl_surface());
         for output in &state.outputs {
-            output.leave(toplevel.wl_surface());
+            smithay::desktop::utils::output_update(output, None, toplevel.wl_surface());
         }
     }
 
@@ -4153,13 +4154,18 @@ fn notify_presented_clients(state: &mut HalmasuitState, output: &Output) {
     for layer in &layers {
         layer.send_frame(output, time, None, |_, _| Some(output.clone()));
     }
+    // Use the same CRTC for a child's frame callback and presentation.
+    // The spanning parent remains eligible on whichever output flips first.
+    let frame_output = |_: &WlSurface, states: &smithay::wayland::compositor::SurfaceData| {
+        Some(desktop::frame_output(states, &state.outputs, output).clone())
+    };
     if let Some(toplevel) = state.foreground_toplevel.as_ref() {
         smithay::desktop::utils::send_frames_surface_tree(
             toplevel.wl_surface(),
             output,
             time,
             None,
-            |_, _| Some(output.clone()),
+            frame_output,
         );
     }
 
@@ -4167,17 +4173,14 @@ fn notify_presented_clients(state: &mut HalmasuitState, output: &Output) {
     // for any surface that requested it on its last commit.
     // smithay's `take_presentation_feedback_surface_tree` walks
     // the cached feedback per surface; we drive it for the
-    // foreground tree + each layer. The primary-scanout-output
-    // closure returns the output that just flipped — the layers
-    // walked here are that output's, and the foreground toplevel
-    // is composited on every output.
+    // foreground tree + each layer on the flipped output.
     let kind = smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::Kind::Vsync;
     let mut feedback = smithay::desktop::utils::OutputPresentationFeedback::new(output);
     if let Some(toplevel) = state.foreground_toplevel.as_ref() {
         smithay::desktop::utils::take_presentation_feedback_surface_tree(
             toplevel.wl_surface(),
             &mut feedback,
-            |_, _| Some(output.clone()),
+            frame_output,
             |_, _| kind,
         );
     }
@@ -4189,7 +4192,15 @@ fn notify_presented_clients(state: &mut HalmasuitState, output: &Output) {
             |_, _| kind,
         );
     }
-    let refresh = smithay::wayland::presentation::Refresh::fixed(state.refresh_period);
+    // Modes are fixed at startup. Cache the period on the presenting
+    // output so a slower head never advertises the primary's cadence.
+    let refresh = *output.user_data().get_or_insert(|| {
+        let millihz = output.current_mode().map_or(60_000, |mode| mode.refresh);
+        let period = Duration::from_nanos(
+            1_000_000_000_000 / u64::try_from(millihz.max(1)).expect("positive refresh"),
+        );
+        smithay::wayland::presentation::Refresh::fixed(period)
+    });
     state.presentation_seq = state.presentation_seq.wrapping_add(1);
     feedback.presented::<_, smithay::utils::Monotonic>(
                 time,
@@ -4925,20 +4936,8 @@ fn main() -> io::Result<()> {
         (Some(token), uid, svc)
     };
 
-    // Input and xdg configuration cover the same desktop. Use the
-    // primary display as the refresh reference for the spanning surface.
+    // Input and xdg configuration cover the same desktop.
     let desktop = desktop::Desktop::new(&outputs);
-    let primary_output = &outputs[0];
-    let refresh_period = std::time::Duration::from_nanos(
-        1_000_000_000_000_u64
-            / u64::try_from(
-                primary_output
-                    .current_mode()
-                    .map_or(60_000, |m| m.refresh)
-                    .max(1),
-            )
-            .expect("refresh clamped to >=1"),
-    );
 
     let mut state = HalmasuitState {
         display_handle,
@@ -4957,7 +4956,6 @@ fn main() -> io::Result<()> {
         cursor_status: CursorImageStatus::default_named(),
         frame_pending: false,
         desktop,
-        refresh_period,
         _viewporter_state: viewporter_state,
         _fractional_scale_state: fractional_scale_state,
         _single_pixel_buffer_state: single_pixel_buffer_state,

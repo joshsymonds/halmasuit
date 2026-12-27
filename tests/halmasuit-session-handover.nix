@@ -21,6 +21,8 @@
 #     active;
 #   - the user manager's WAYLAND_DISPLAY is niri's socket and
 #     graphical-session.target is active;
+#   - hosted niri exposes both DRM heads with independent workspaces
+#     and can move a window and fullscreen it on just the second head;
 #   - the user's shell (DMS, a user unit wanted by
 #     graphical-session.target, as home-manager installs it) starts
 #     and maps its layer surfaces in the nested niri;
@@ -38,10 +40,12 @@
   system,
   nixpkgs,
   niri-flake,
-  dms,
+  niri-hosted,
+  dms-hosted,
   halmasuit,
   halmasuit-session,
   halmasuit-layer-shell-test-client,
+  halmasuit-toplevel-test-client,
   halmasuit-vm-client,
 }:
 
@@ -50,9 +54,6 @@ let
     inherit system;
     config.allowUnfree = true;
   };
-  niri = niri-flake.packages.${system}.niri-unstable;
-  dmsShell = dms.packages.${system}.dms-shell;
-
   traceClient = import ./lib/trace-client.nix pkgs;
 
   # Capture only the display inherited by the systemd user service,
@@ -60,7 +61,7 @@ let
   recordDisplay = pkgs.writeShellScript "record-niri-display" ''
     set -eu
     printf '%s' "$WAYLAND_DISPLAY" > "$XDG_RUNTIME_DIR/niri.upstream"
-    exec ${niri}/bin/niri "$@"
+    exec ${niri-hosted}/bin/niri "$@"
   '';
 
   # The niri unit's PATH has no sh for spawn-sh. Use an absolute
@@ -106,7 +107,7 @@ pkgs.testers.runNixOSTest {
       ];
 
       programs.niri.enable  = true;
-      programs.niri.package = niri;
+      programs.niri.package = niri-hosted;
       services.halmasuit.niriSession = {
         enable  = true;
         package = traceClient "niri" recordDisplay;
@@ -136,7 +137,7 @@ pkgs.testers.runNixOSTest {
         # DMS execs `qs` from PATH. On gnomon it is in the per-user
         # profile, reached through the login PATH the session imports
         # into the user manager; the same here.
-        packages     = [ pkgs.quickshell ];
+        packages     = [ pkgs.quickshell dms-hosted ];
       };
       users.groups.alice.gid = 1001;
 
@@ -173,7 +174,7 @@ pkgs.testers.runNixOSTest {
           [Service]
           Environment=QS_DISABLE_CRASH_HANDLER=1
           Environment=QT_QUICK_BACKEND=software
-          ExecStart=${traceClient "dms" "${dmsShell}/bin/dms"}/bin/dms run --session
+          ExecStart=${traceClient "dms" "${dms-hosted}/bin/dms"}/bin/dms run --session
         '';
       };
 
@@ -188,6 +189,9 @@ pkgs.testers.runNixOSTest {
         LIBGL_DRI3_DISABLE          = "1";
       };
 
+      # Headless QEMU leaves the second connector disconnected by default.
+      boot.kernelParams = [ "video=Virtual-2:1024x768@60e" ];
+      boot.kernelModules = [ "uinput" ];
       virtualisation = {
         # Model a fresh @home. A late mount hides the directory that
         # NixOS creates for alice during user activation.
@@ -202,7 +206,7 @@ pkgs.testers.runNixOSTest {
         diskSize   = 4096;
         qemu.options = [
           "-vga none"
-          "-device virtio-gpu-pci"
+          "-device virtio-gpu-pci,max_outputs=2"
         ];
       };
     };
@@ -212,6 +216,7 @@ pkgs.testers.runNixOSTest {
     import re
     import shlex
     import sys
+    import time
 
     sys.path.insert(0, "${./lib}")
     import visual
@@ -244,6 +249,13 @@ pkgs.testers.runNixOSTest {
     )
     wait_for_event("foreground_changed", 1)
     check_foreground(["greeter"])
+    bindings = machine.succeed(
+        "journalctl -b -u halmasuit -o cat | grep -F 'connector bound to dedicated CRTC'"
+    )
+    heads = [json.loads(line)["fields"] for line in bindings.splitlines()]
+    assert [h["connector"] for h in heads] == ["Virtual-1", "Virtual-2"], heads
+    left, right = heads
+    assert left["crtc"] != right["crtc"] and (left["x"], right["x"]) == (0, left["mode_w"]), heads
     machine.succeed(
         'test "$(stat -c %u:%g:%a /run/halmasuit)" = 998:999:2755',
         'test "$(stat -c %u:%g:%a /run/halmasuit/wayland-0)" = 998:999:660',
@@ -255,6 +267,70 @@ pkgs.testers.runNixOSTest {
     machine.succeed("printf 'testpassword' > /tmp/alice.pw")
     machine.succeed("chown halmasuit-greeter:halmasuit-greeter /tmp/alice.pw")
     machine.succeed("chmod 600 /tmp/alice.pw")
+
+    def niri_msg(socket):
+        return f"runuser -u alice -- env NIRI_SOCKET={shlex.quote(socket)} ${niri-hosted}/bin/niri msg"
+
+    def active_workspaces(msg):
+        workspaces = json.loads(machine.succeed(f"{msg} -j workspaces"))
+        active = [w for w in workspaces if w["is_active"]]
+        assert len(active) == 2 and len({w["id"] for w in active}) == 2, workspaces
+        by_output = {w["output"]: w for w in active}
+        assert by_output.keys() == {"Virtual-1", "Virtual-2"}, workspaces
+        return by_output
+
+    def check_heads(msg):
+        outputs = json.loads(machine.succeed(f"{msg} -j outputs"))
+        assert outputs.keys() == {"Virtual-1", "Virtual-2"}, outputs
+        for head in heads:
+            name = head["connector"]
+            output = outputs[name]
+            assert output["name"] == name and output["current_mode"] is not None, output
+            mode = output["modes"][output["current_mode"]]
+            size = (head["mode_w"], head["mode_h"])
+            assert (mode["width"], mode["height"]) == size, (head, output)
+            assert mode["refresh_rate"] == head["mode_millihz"] > 0, (head, output)
+            logical = output["logical"]
+            assert (logical["x"], logical["y"], logical["scale"]) == (head["x"], 0, 1), output
+            assert (logical["width"], logical["height"]) == size, (head, output)
+        active_workspaces(msg)
+        print("Hosted outputs", outputs)
+
+    def check_window_move(msg):
+        # Wait for the actual client commits, not just action acknowledgements.
+        def wait_window(workspace, size=None):
+            deadline = time.monotonic() + 30
+            while True:
+                windows = json.loads(machine.succeed(f"{msg} -j windows"))
+                for window in windows:
+                    if (window["app_id"] == "halmasuit.test.toplevel"
+                            and window["workspace_id"] == workspace
+                            and (size is None or window["layout"]["window_size"] == size)):
+                        return window
+                assert time.monotonic() < deadline, (workspace, size, windows)
+                time.sleep(0.2)
+
+        machine.succeed(
+            f"{msg} action focus-monitor Virtual-1",
+            f"{msg} action spawn -- ${halmasuit-toplevel-test-client}/bin/halmasuit-toplevel-test-client",
+        )
+        active = active_workspaces(msg)
+        window_id = wait_window(active["Virtual-1"]["id"])["id"]
+        target = active["Virtual-2"]["id"]
+        machine.succeed(f"{msg} action move-window-to-monitor --id {window_id} Virtual-2")
+        moved = wait_window(target)
+        assert moved["id"] == window_id, moved
+        size = [right["mode_w"], right["mode_h"]]
+        assert moved["layout"]["window_size"] != size, moved
+        machine.succeed(f"{msg} action fullscreen-window --id {window_id}")
+        full = wait_window(target, size)
+        assert full["id"] == window_id and full["layout"]["tile_size"] == size, full
+        assert full["layout"]["window_offset_in_tile"] == [0, 0], full
+        active = active_workspaces(msg)
+        assert active["Virtual-2"]["id"] == target, active
+        assert active["Virtual-2"]["active_window_id"] == window_id, active
+        assert active["Virtual-1"]["active_window_id"] != window_id, active
+        machine.succeed(f"{msg} action close-window --id {window_id}")
 
     def login(attempt):
         machine.wait_until_succeeds(
@@ -311,11 +387,16 @@ pkgs.testers.runNixOSTest {
             l.split("=", 1)[1] for l in user_env.splitlines() if l.startswith("NIRI_SOCKET=")
         )
         # DMS draws its bar and widgets as layer surfaces of the nested niri.
-        layers = f"runuser -u alice -- env NIRI_SOCKET={shlex.quote(niri_socket)} niri msg layers"
-        machine.wait_until_succeeds(f"{layers} | grep -qi quickshell", timeout=120)
+        msg = niri_msg(niri_socket)
+        layers = f"{msg} layers"
+        # The hosted shell gives its bar a DMS namespace. Its desktop
+        # wallpaper (the generic Quickshell layer) is intentionally absent.
+        machine.succeed(layers)
+        machine.wait_until_succeeds(f"{layers} | grep -E 'dms:(bar|dankisland)'", timeout=120)
         print(machine.succeed(layers))
+        check_heads(msg)
 
-        wayland_handover.assert_session_map(wire("niri"))
+        wayland_handover.assert_session_map(wire("niri"), heads)
         # A stale file from the previous login cannot satisfy this keypress.
         machine.send_key("f8")
         machine.wait_until_succeeds(
@@ -342,14 +423,29 @@ pkgs.testers.runNixOSTest {
     visual.capture(machine, "desktop")
     lock = (
         "systemd-run --user -M alice@ --quiet --pipe --wait --collect "
-        "${dmsShell}/bin/dms ipc call lock "
+        "${dms-hosted}/bin/dms ipc call lock "
     )
     machine.wait_until_succeeds(lock + "isLocked | grep -x false", timeout=30)
     machine.succeed(lock + "lock")
     machine.wait_until_succeeds(f"grep -qF '.locked()' {runtime}/dms.wire", timeout=30)
     machine.succeed(lock + "isLocked | grep -x true")
+    machine.wait_until_succeeds(
+        f"test $(grep -cF '.get_lock_surface(' {runtime}/dms.wire) -eq 2", timeout=30
+    )
     visual.wait_scene_settled(machine)
     visual.capture(machine, "locked")
+    # Niri gives keyboard focus to the lock surface under the pointer.
+    # Cross the seam and return before typing, regardless of surface creation order.
+    width = left["mode_w"] + right["mode_w"]
+    height = max(left["mode_h"], right["mode_h"])
+    for head in (right, left):
+        x = head["x"] + head["mode_w"] // 2
+        y = head["mode_h"] // 2
+        machine.succeed(
+            "${pkgs.python3}/bin/python3 -I ${./lib/uinput_pointer.py} "
+            f"{width} {height} {x} {y} move"
+        )
+    # assert_lock_cycle checks mapping and keyboard focus for both heads.
     check_foreground(["greeter", "session"])
     # Use a non-text binding. Niri intercepts bound letters even when
     # the action itself is disabled during lock.
@@ -384,6 +480,7 @@ pkgs.testers.runNixOSTest {
 
     visual.wait_scene_settled(machine)
     visual.capture(machine, "unlocked")
+    check_window_move(niri_msg(first_socket))
     logout(1, first_session, first_display)
     check_foreground(["greeter", "session", "greeter"])
     ended = [e for e in visual.introspect_events(machine) if e["event"] == "session_ended"]

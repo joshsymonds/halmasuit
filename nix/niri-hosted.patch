@@ -1,7 +1,52 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -92,6 +92,8 @@
+ tracing.workspace = true
+ tracy-client.workspace = true
+ wayland-backend = "0.3"
++wayland-client = "0.31.15"
++wayland-egl = "0.32.11"
+ wayland-scanner = "0.31.11"
+ wayland-server = "0.31.14"
+ xcursor = "0.3.11"
+@@ -122,7 +124,6 @@
+ proptest = "1.11.0"
+ proptest-derive = { version = "0.8.0", features = ["boxed_union"] }
+ rayon = "1.12.0"
+-wayland-client = "0.31.15"
+ xshell = "0.2.7"
+
+ [build-dependencies]
 --- a/src/backend/winit.rs
 +++ b/src/backend/winit.rs
-@@ -47,7 +47,9 @@
-     ) -> Result<Self, winit::Error> {
+@@ -1,5 +1,8 @@
++#[path = "hosted.rs"]
++mod hosted;
++use hosted::{Head, Host};
++use smithay::backend::renderer::Bind;
+ use std::cell::{Cell, RefCell};
+-use std::collections::HashMap;
+ use std::mem;
+ use std::rc::Rc;
+ use std::sync::{Arc, Mutex};
+@@ -30,9 +33,9 @@
+
+ pub struct Winit {
+     config: Rc<RefCell<Config>>,
+-    output: Output,
++    heads: Vec<Head>,
++    host: Option<Host>,
+     backend: WinitGraphicsBackend<GlesRenderer>,
+-    damage_tracker: OutputDamageTracker,
+     render_node: Option<DrmNode>,
+     dmabuf_global: Option<DmabufGlobal>,
+     #[cfg(feature = "xdp-gnome-screencast")]
+@@ -44,78 +47,105 @@
+     pub fn new(
+         config: Rc<RefCell<Config>>,
+         event_loop: LoopHandle<State>,
+-    ) -> Result<Self, winit::Error> {
++    ) -> Result<Self, Box<dyn std::error::Error>> {
          let _span = tracy_client::span!("Winit::new");
 
 +        let hosted = std::env::var_os("HALMASUIT_HOSTED").is_some();
@@ -10,29 +55,410 @@
              .with_surface_size(LogicalSize::new(1280.0, 800.0))
              // .with_resizable(false)
              .with_title("niri")
-@@ -67,6 +69,9 @@
-             },
-         );
+             .with_platform_attributes(Box::new(
+                 WindowAttributesWayland::default().with_name("niri", ""),
+             ));
+-        let (backend, winit) = winit::init_from_attributes(builder)?;
+-
+-        let output = Output::new(
+-            "winit".to_string(),
+-            PhysicalProperties {
+-                size: (0, 0).into(),
+-                subpixel: Subpixel::Unknown,
+-                make: "Smithay".into(),
+-                model: "Winit".into(),
+-                serial_number: "Unknown".into(),
+-            },
+-        );
+-
+-        let mode = Mode {
+-            size: backend.window_size(),
+-            refresh: 60_000,
+-        };
+-        output.change_current_state(Some(mode), None, None, None);
+-        output.set_preferred(mode);
++        let (mut backend, winit) = winit::init_from_attributes(builder)?;
++        let (host, heads) = if hosted {
++            let (host, heads) = Host::connect(&mut backend)?;
++            (Some(host), heads)
++        } else {
++            let output = Output::new(
++                "winit".to_string(),
++                PhysicalProperties {
++                    size: (0, 0).into(),
++                    subpixel: Subpixel::Unknown,
++                    make: "Smithay".into(),
++                    model: "Winit".into(),
++                    serial_number: "Unknown".into(),
++                },
++            );
 
-+        if hosted {
-+            output.user_data().insert_if_missing(|| crate::niri::Hosted);
+-        output.user_data().insert_if_missing(|| OutputName {
+-            connector: "winit".to_string(),
+-            make: Some("Smithay".to_string()),
+-            model: Some("Winit".to_string()),
+-            serial: None,
+-        });
+-
+-        output
+-            .user_data()
+-            .insert_if_missing(|| WinitScale(Cell::new(backend.scale_factor())));
+-
+-        let physical_properties = output.physical_properties();
+-        let ipc_outputs = Arc::new(Mutex::new(HashMap::from([(
+-            OutputId::next(),
+-            niri_ipc::Output {
+-                name: output.name(),
+-                make: physical_properties.make,
+-                model: physical_properties.model,
++            let mode = Mode {
++                size: backend.window_size(),
++                refresh: 60_000,
++            };
++            output.change_current_state(Some(mode), None, None, None);
++            output.set_preferred(mode);
++
++            output.user_data().insert_if_missing(|| OutputName {
++                connector: "winit".to_string(),
++                make: Some("Smithay".to_string()),
++                model: Some("Winit".to_string()),
+                 serial: None,
+-                physical_size: None,
+-                modes: vec![niri_ipc::Mode {
+-                    width: backend.window_size().w.clamp(0, u16::MAX as i32) as u16,
+-                    height: backend.window_size().h.clamp(0, u16::MAX as i32) as u16,
+-                    refresh_rate: 60_000,
+-                    is_preferred: true,
++            });
++
++            output
++                .user_data()
++                .insert_if_missing(|| WinitScale(Cell::new(backend.scale_factor())));
++
++            let damage = OutputDamageTracker::from_output(&output);
++            (
++                None,
++                vec![Head {
++                    output,
++                    damage,
++                    target: None,
+                 }],
+-                current_mode: Some(0),
+-                is_custom_mode: true,
+-                vrr_supported: false,
+-                vrr_enabled: false,
+-                logical: Some(logical_output(&output)),
+-                max_bpc: None,
+-            },
+-        )])));
++            )
++        };
+
+-        let damage_tracker = OutputDamageTracker::from_output(&output);
++        let ipc_outputs = Arc::new(Mutex::new(
++            heads
++                .iter()
++                .map(|head| {
++                    let output = &head.output;
++                    let mode = output.current_mode().unwrap();
++                    let physical_properties = output.physical_properties();
++                    (
++                        OutputId::next(),
++                        niri_ipc::Output {
++                            name: output.name(),
++                            make: physical_properties.make,
++                            model: physical_properties.model,
++                            serial: None,
++                            physical_size: None,
++                            modes: vec![niri_ipc::Mode {
++                                width: mode.size.w.clamp(0, u16::MAX as i32) as u16,
++                                height: mode.size.h.clamp(0, u16::MAX as i32) as u16,
++                                refresh_rate: mode.refresh as u32,
++                                is_preferred: true,
++                            }],
++                            current_mode: Some(0),
++                            is_custom_mode: !hosted,
++                            vrr_supported: false,
++                            vrr_enabled: false,
++                            logical: Some(logical_output(&output)),
++                            max_bpc: None,
++                        },
++                    )
++                })
++                .collect::<IpcOutputMap>(),
++        ));
+
+         event_loop
+             .insert_source(winit, move |event, _, state| match event {
+                 WinitEvent::Resized { size, scale_factor } => {
+                     let winit = state.backend.winit();
+-                    let output = winit.output.clone();
++                    if winit.host.is_some() {
++                        // A parent configure never changes a monitor mode.
++                        return;
++                    }
++                    let output = winit.heads[0].output.clone();
+                     output.change_current_state(
+                         Some(Mode {
+                             size,
+@@ -148,16 +178,16 @@
+                 }
+                 WinitEvent::Input(event) => state.process_input_event(event),
+                 WinitEvent::Focus(_) => (),
+-                WinitEvent::Redraw => state.niri.queue_redraw(&state.backend.winit().output),
++                WinitEvent::Redraw => state.niri.queue_redraw_all(),
+                 WinitEvent::CloseRequested => state.niri.stop_signal.stop(),
+             })
+             .unwrap();
+
+         Ok(Self {
+             config,
+-            output,
++            heads,
++            host,
+             backend,
+-            damage_tracker,
+             render_node: None,
+             dmabuf_global: None,
+             #[cfg(feature = "xdp-gnome-screencast")]
+@@ -216,7 +246,15 @@
+             debug!("couldn't create GBM device for screencasting: {err:?}");
+         };
+
+-        niri.add_output(self.output.clone(), None, false);
++        for head in &self.heads {
++            niri.add_output(head.output.clone(), head.interval(), false);
 +        }
-         let mode = Mode {
-             size: backend.window_size(),
-             refresh: 60_000,
++    }
++
++    pub fn dispatch_frames(&mut self, niri: &mut Niri) {
++        if let Some(host) = &mut self.host {
++            host.dispatch(niri);
++        }
+     }
+
+     fn fetch_render_node(&mut self) -> anyhow::Result<DrmNode> {
+@@ -321,15 +359,18 @@
+             draw_damage(&mut output_state.debug_damage_tracker, &mut elements);
+         }
+
+-        // Hand them over to winit.
++        let index = self.heads.iter().position(|h| h.output == *output).unwrap();
++        let head = &mut self.heads[index];
+         let res = {
+-            let (renderer, mut framebuffer) = self.backend.bind().unwrap();
+-            // FIXME: currently impossible to call due to a mutable borrow.
+-            //
+-            // let age = self.backend.buffer_age().unwrap();
+-            let age = 0;
+-            self.damage_tracker
+-                .render_output(renderer, &mut framebuffer, age, &elements, [0.; 4])
++            let (renderer, mut framebuffer) = if let Some(target) = &mut head.target {
++                let renderer = self.backend.renderer();
++                let fb = renderer.bind(&mut target.egl).unwrap();
++                (renderer, fb)
++            } else {
++                self.backend.bind().unwrap()
++            };
++            head.damage
++                .render_output(renderer, &mut framebuffer, 0, &elements, [0.; 4])
+                 .unwrap()
+         };
+
+@@ -349,9 +390,14 @@
+                 }
+             }
+
+-            self.backend.submit(Some(damage)).unwrap();
+-
+             let mut presentation_feedbacks = niri.take_presentation_feedbacks(output, &res.states);
++            if let Some(host) = &mut self.host {
++                host.submit(&mut self.backend, &mut self.heads, index)
++                    .unwrap();
++            } else {
++                self.backend.submit(Some(damage)).unwrap();
++            }
++
+             presentation_feedbacks.presented::<_, smithay::utils::Monotonic>(
+                 get_monotonic_time(),
+                 Refresh::Unknown,
+@@ -375,9 +421,11 @@
+
+         output_state.frame_callback_sequence = output_state.frame_callback_sequence.wrapping_add(1);
+
+-        // FIXME: this should wait until a frame callback from the host compositor, but it redraws
+-        // right away instead.
+-        if output_state.unfinished_animations_remain {
++        if self.host.is_some() && rv == RenderResult::Submitted {
++            output_state.redraw_state = RedrawState::WaitingForVBlank {
++                redraw_needed: false,
++            };
++        } else if output_state.unfinished_animations_remain {
+             self.backend.window().request_redraw();
+         }
+
+--- a/src/input/mod.rs
++++ b/src/input/mod.rs
+@@ -52,7 +52,7 @@
+ use crate::dbus::freedesktop_a11y::KbMonBlock;
+ use crate::layout::scrolling::ScrollDirection;
+ use crate::layout::{ActivateWindow, LayoutElement as _};
+-use crate::niri::{CastTarget, PointerVisibility, State};
++use crate::niri::{CastTarget, Hosted, PointerVisibility, State};
+ use crate::ui::mru::{WindowMru, WindowMruUi};
+ use crate::ui::screenshot_ui::ScreenshotUi;
+ use crate::utils::spawning::{spawn, spawn_sh};
+@@ -2767,11 +2767,7 @@
+         // Any of the early returns here mean that the pointer is not inside the hot corner.
+         self.niri.pointer_inside_hot_corner = false;
+
+-        let Some(pos) = self.compute_absolute_location(&event, None).or_else(|| {
+-            self.global_bounding_rectangle().map(|output_geo| {
+-                event.position_transformed(output_geo.size) + output_geo.loc.to_f64()
+-            })
+-        }) else {
++        let Some(pos) = self.compute_absolute_location(&event, None) else {
+             return;
+         };
+
+@@ -4355,7 +4351,13 @@
+     ) -> Option<Point<f64, Logical>> {
+         let output = evt.device().output(self);
+         let output = output.filter(|output| self.niri.output_exists(output));
+-        let output = output.as_ref().or(fallback_output)?;
++        // Winit reports no device output. Its pointer and hosted touch coordinates
++        // are normalized across the entire parent surface.
++        let fallback_output = fallback_output.filter(|o| o.user_data().get::<Hosted>().is_none());
++        let Some(output) = output.as_ref().or(fallback_output) else {
++            let geo = self.global_bounding_rectangle()?;
++            return Some(evt.position_transformed(geo.size) + geo.loc.to_f64());
++        };
+         let output_geo = self.niri.global_space.output_geometry(output).unwrap();
+         let transform = output.current_transform();
+         let size = transform.invert().transform_size(output_geo.size);
 --- a/src/niri.rs
 +++ b/src/niri.rs
-@@ -200,6 +200,9 @@
+@@ -200,6 +200,11 @@
 
  const CLEAR_COLOR_LOCKED: [f32; 4] = [0.3, 0.1, 0.1, 1.];
 
-+/// Only the hosted winit output has a trusted wallpaper below it.
-+pub(crate) struct Hosted;
++/// Hosted outputs share a parent surface above the host's trusted wallpaper.
++pub(crate) struct Hosted {
++    pub origin: Point<i32, Logical>,
++}
 +
  // We'll try to send frame callbacks at least once a second. We'll make a timer that fires once a
  // second, so with the worst timing the maximum interval between two frame callbacks for a surface
  // should be ~1.995 seconds.
-@@ -4640,25 +4643,32 @@
+@@ -819,6 +824,9 @@
+     pub fn refresh_and_flush_clients(&mut self) {
+         let _span = tracy_client::span!("State::refresh_and_flush_clients");
+
++        if let Backend::Winit(winit) = &mut self.backend {
++            winit.dispatch_frames(&mut self.niri);
++        }
+         self.refresh();
+
+         // Advance animations to the current time (not target render time) before rendering outputs
+@@ -2069,14 +2077,17 @@
+                     let resolution = output.current_mode().unwrap().size;
+                     guess_monitor_scale(size_mm, resolution)
+                 });
+-            let scale = closest_representable_scale(scale.clamp(0.1, 10.));
++            let mut scale = closest_representable_scale(scale.clamp(0.1, 10.));
+
+             let mut transform = panel_orientation(output)
+                 + config
+                     .map(|c| ipc_transform_to_smithay(c.transform))
+                     .unwrap_or(Transform::Normal);
+-            // FIXME: fix winit damage on other transforms.
+-            if name.connector == "winit" {
++            if output.user_data().get::<Hosted>().is_some() {
++                scale = 1.;
++                transform = Transform::Normal;
++            } else if name.connector == "winit" {
++                // FIXME: fix winit damage on other transforms.
+                 transform = Transform::Flipped180;
+             }
+
+@@ -3062,6 +3073,7 @@
+             output: Output,
+             name: OutputName,
+             position: Option<Point<i32, Logical>>,
++            host_origin: Option<Point<i32, Logical>>,
+             config: Option<niri_config::Position>,
+         }
+
+@@ -3076,6 +3088,7 @@
+                 output: output.clone(),
+                 name: name.clone(),
+                 position,
++                host_origin: output.user_data().get::<Hosted>().map(|h| h.origin),
+                 config,
+             });
+         }
+@@ -3093,8 +3106,12 @@
+         // back to comparing the connector name, which should always be unique.
+         outputs.sort_unstable_by(|a, b| a.name.compare(&b.name));
+
+-        // Place all outputs with explicitly configured position first, then the unconfigured ones.
+-        outputs.sort_by_key(|d| d.config.is_none());
++        // Reserve host geometry first, then place configured and automatic outputs as usual.
++        outputs.sort_by_key(|d| match d.host_origin {
++            Some(p) => (0, p.x, p.y),
++            None if d.config.is_some() => (1, 0, 0),
++            None => (2, 0, 0),
++        });
+
+         trace!(
+             "placing outputs in order: {:?}",
+@@ -3111,12 +3128,14 @@
+                 output,
+                 name,
+                 position,
++                host_origin,
+                 config,
+             } = data;
+
+             let size = output_size(&output).to_i32_round();
+
+             let new_position = config
++                .filter(|_| host_origin.is_none())
+                 .map(|pos| Point::from((pos.x, pos.y)))
+                 .filter(|pos| {
+                     // Ensure that the requested position does not overlap any existing output.
+@@ -3149,6 +3168,7 @@
+                         true
+                     }
+                 })
++                .or(host_origin)
+                 .unwrap_or_else(|| {
+                     let x = self
+                         .global_space
+@@ -3193,7 +3213,7 @@
+                 let resolution = output.current_mode().unwrap().size;
+                 guess_monitor_scale(size_mm, resolution)
+             });
+-        let scale = closest_representable_scale(scale.clamp(0.1, 10.));
++        let mut scale = closest_representable_scale(scale.clamp(0.1, 10.));
+
+         let mut transform = panel_orientation(&output)
+             + c.map(|c| ipc_transform_to_smithay(c.transform))
+@@ -3205,8 +3225,11 @@
+             .to_array_unpremul();
+         backdrop_color[3] = 1.;
+
+-        // FIXME: fix winit damage on other transforms.
+-        if name.connector == "winit" {
++        if output.user_data().get::<Hosted>().is_some() {
++            scale = 1.;
++            transform = Transform::Normal;
++        } else if name.connector == "winit" {
++            // FIXME: fix winit damage on other transforms.
+             transform = Transform::Flipped180;
+         }
+
+@@ -4640,25 +4663,32 @@
              push
          };
 
@@ -40,24 +466,13 @@
 -        if include_pointer && self.pointer_visibility.is_visible() {
 -            self.render_pointer(ctx.renderer, output, &mut |elem| push(elem.into()));
 -        }
--
++        let hosted = ctx.target == RenderTarget::Output
++            && output.user_data().get::<Hosted>().is_some();
+
 -        // Next, the screen transition texture.
 -        {
 -            if let Some(transition) = &state.screen_transition {
 -                push(transition.render(ctx.target).into());
--            }
--        }
--
--        // Next, the exit confirm dialog.
--        self.exit_confirm_dialog
--            .render(ctx.renderer, output, &mut |elem| push(elem.into()));
--
--        // Next, the config error notification too.
--        if let Some(element) = self.config_error_notification.render(ctx.renderer, output) {
--            push(element.into());
-+        let hosted = ctx.target == RenderTarget::Output
-+            && output.user_data().get::<Hosted>().is_some();
-+
 +        // No saved transition textures, drag icons or desktop UI on
 +        // the hosted lock screen. Only the host wallpaper is below it.
 +        if !hosted || !self.is_locked() {
@@ -71,12 +486,19 @@
 +                if let Some(transition) = &state.screen_transition {
 +                    push(transition.render(ctx.target).into());
 +                }
-+            }
-+
+             }
+-        }
+
+-        // Next, the exit confirm dialog.
+-        self.exit_confirm_dialog
+-            .render(ctx.renderer, output, &mut |elem| push(elem.into()));
 +            // Next, the exit confirm dialog.
 +            self.exit_confirm_dialog
 +                .render(ctx.renderer, output, &mut |elem| push(elem.into()));
-+
+
+-        // Next, the config error notification too.
+-        if let Some(element) = self.config_error_notification.render(ctx.renderer, output) {
+-            push(element.into());
 +            // Next, the config error notification too.
 +            if let Some(element) = self.config_error_notification.render(ctx.renderer, output) {
 +                push(element.into());
@@ -84,22 +506,22 @@
          }
 
          // If the session is locked, draw the lock surface.
-@@ -4673,6 +4683,14 @@
-                     Kind::ScanoutCandidate,
-                     &mut |elem| push(elem.into()),
+@@ -4675,6 +4705,14 @@
                  );
-+            }
-+
+             }
+
 +            // During lock acquisition the locker can miss the initial
 +            // deadline. Always exclude session content, even then. The
 +            // trusted host paints the blank frame until the locker maps.
 +            // Retain the failure colour if the locker disconnects.
 +            if hosted && !matches!(&self.lock_state, LockState::Locked(lock) if !lock.is_alive()) {
 +                return;
-             }
-
++            }
++
              // Draw the solid color background.
-@@ -4830,7 +4848,9 @@
+             push(
+                 SolidColorRenderElement::from_buffer(
+@@ -4830,7 +4868,9 @@
 
              // We don't expect more than one workspace when render_above_top_layer().
              if let Some((ws, _geo)) = mon.workspaces_with_render_geo().next() {
@@ -110,7 +532,7 @@
              }
          } else {
              push_popups_from_layer!(Layer::Top);
-@@ -4875,7 +4895,9 @@
+@@ -4875,7 +4915,9 @@
                  push_normal_from_layer!(Layer::Bottom, ns, xray_pos, process!(geo));
                  push_normal_from_layer!(Layer::Background, ns, xray_pos, process!(geo));
 
@@ -121,7 +543,7 @@
              }
          }
 
-@@ -4885,7 +4907,9 @@
+@@ -4885,7 +4927,9 @@
          push_popups_from_layer!(Layer::Background, true);
          push_normal_from_layer!(Layer::Background, true);
 

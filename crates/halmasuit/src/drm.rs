@@ -948,11 +948,9 @@ where
         let inherited_flip = takeover::probe(&surface, info);
 
         let (w, h) = mode.size();
-        let output_mode = OutputMode {
-            size: (i32::from(w), i32::from(h)).into(),
-            // smithay's `Mode::refresh` is in mHz; DRM `vrefresh` is Hz.
-            refresh: i32::try_from(desired.vrefresh()).unwrap_or(60) * 1000,
-        };
+        // Preserve fractional rates and the actual selected timing. Smithay
+        // derives millihertz from the pixel clock and horizontal/vertical totals.
+        let output_mode = OutputMode::from(mode);
         let physical = PhysicalProperties {
             // (0, 0) signals "unknown" per the wl_output spec.
             size: (0, 0).into(),
@@ -1021,7 +1019,8 @@ where
             x = x_offset,
             mode_w = w,
             mode_h = h,
-            mode_hz = desired.vrefresh(),
+            mode_hz = mode.vrefresh(),
+            mode_millihz = output_mode.refresh,
             copy_scanout,
             "DRM output: connector bound to dedicated CRTC"
         );

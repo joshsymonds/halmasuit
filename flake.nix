@@ -246,9 +246,26 @@
 
           # Opt in only for the nested session. Standalone niri retains
           # its own backdrop and lock fallback.
-          niri-hosted = niriFlake.packages.${system}.niri-unstable.overrideAttrs (old: {
-            patches = (old.patches or [ ]) ++ [ ./nix/niri-hosted.patch ];
-          });
+          niri-hosted = niriFlake.packages.${system}.niri-unstable.overrideAttrs (old:
+            let
+              # wayland-egl is already pinned through Smithay. Add the direct
+              # edge to both Cargo and Nix's vendor manifest.
+              edges = names: builtins.concatStringsSep "\n " (map (name: "${builtins.toJSON name},") names);
+              before = [ "tracy-client" "wayland-backend" "wayland-client" ];
+              lockFileContents = builtins.replaceStrings
+                [ (edges before) ] [ (edges (before ++ [ "wayland-egl" ])) ]
+                (builtins.readFile "${old.src}/Cargo.lock");
+            in {
+              patches = (old.patches or [ ]) ++ [ ./nix/niri-hosted.patch ];
+              cargoDeps = pkgs.rustPlatform.importCargoLock {
+                inherit lockFileContents;
+                allowBuiltinFetchGit = true;
+              };
+              postPatch = (old.postPatch or "") + ''
+                cp ${pkgs.writeText "Cargo.lock" lockFileContents} Cargo.lock
+                cp ${./nix/niri-outputs.rs} src/backend/hosted.rs
+              '';
+            });
 
           dms-hosted = import ./nix/dms-hosted.nix {
             inherit pkgs;
@@ -1646,12 +1663,13 @@
           halmasuit-layer-shell-test-client = self.packages.x86_64-linux.halmasuit-layer-shell-test-client;
         };
         # The production session path: the system's niri-session,
-        # launched with no env of its own, reaches halmasuit and
-        # registers with logind.
+        # launched with no env of its own, registers with logind and
+        # exposes both halmasuit heads to the hosted desktop.
         halmasuit-session-handover = import ./tests/halmasuit-session-handover.nix {
           system = "x86_64-linux";
           niri-flake = niriFlake;
-          inherit nixpkgs dms;
+          inherit nixpkgs;
+          inherit (self.packages.x86_64-linux) niri-hosted dms-hosted halmasuit-toplevel-test-client;
           halmasuit                         = self.packages.x86_64-linux.halmasuit-debug;
           halmasuit-session                 = self.packages.x86_64-linux.halmasuit-session;
           halmasuit-layer-shell-test-client = self.packages.x86_64-linux.halmasuit-layer-shell-test-client;

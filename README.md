@@ -12,10 +12,18 @@ niri session on Gnomon's NVIDIA GPU. A later desktop trial stopped at
 the greeter. Security-key login, multi-monitor use and shutdown still
 need verification together on that hardware.
 
-Halmasuit places the outputs side by side. Hosted niri sees one wide
-desktop, so a maximized window can span both monitors. The hosted DMS
-greeter displays one login panel on its first screen. Halmasuit draws
-the wallpaper across both.
+Halmasuit places the outputs side by side and draws one continuous
+wallpaper. The hosted DMS greeter displays one login panel. Hosted niri
+provides separate workspaces and fullscreen windows on each monitor.
+Select the flake's `niri-hosted` package for
+`services.halmasuit.niriSession.package` to use this backend.
+
+The nested session uses one transparent parent window for input and
+one Wayland subsurface per monitor for rendering. The first commit
+shows all monitors together. Each monitor then uses its own frame
+callbacks. The layout currently follows Halmasuit's boot-time connector
+order at scale one. Hotplug and changes to physical display modes from
+inside niri remain future work.
 
 The system can start in the initramfs, host a graphical LUKS prompt and
 survive `switch_root`. Systemd supervises the greeter. The session broker
