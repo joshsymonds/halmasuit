@@ -1,4 +1,4 @@
-//! `BrokerEpisode` — the compositor's per-greeter-connection episode
+//! `BrokerEpisode` — the compositor's per-login-attempt episode
 //! object (Epic R3 / Amendments A4/A5/A6/A7).
 //!
 //! This is `halmasuit-pam`'s successor on the live path: instead of
@@ -32,8 +32,8 @@ use std::fmt;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::path::Path;
 
+use halmasuit_greetd::PamStep;
 use halmasuit_greetd::server::{Connection, Demand, SpawnRequest};
-use halmasuit_greetd::{PamStep, Response, try_decode as greetd_try_decode};
 use halmasuit_session_ipc::{
     BrokerToCompositor, CodecError, CompositorToBroker, MAX_MESSAGE_SIZE, SessionOutcome, encode,
     try_decode,
@@ -340,9 +340,8 @@ impl AsFd for SeqpacketChannel {
 
 /// Connect a client `SOCK_SEQPACKET` socket to the broker.
 ///
-/// The compositor's per-greeter-connection [`BrokerEpisode`] calls
-/// this ONCE on greeter-accept and OWNS the returned channel for the
-/// whole episode (Amendment A6 single-owner).
+/// Each attempt on a greeter stream gets its own [`BrokerEpisode`]
+/// and channel (Amendment A6 single-owner).
 ///
 /// # Errors
 /// [`WireError::Io`] if setup fails or the connected peer is not root.
@@ -432,7 +431,7 @@ pub struct EpisodeOutcome {
     pub terminate: bool,
 }
 
-/// Per-greeter-connection episode. Owns the broker
+/// One attempt on a greeter connection. Owns the broker
 /// [`SeqpacketChannel`], the lazily-built [`BrokerRelay`] phase
 /// machine, and the sans-IO greetd [`Connection`] for the whole
 /// episode (Amendments A6/A7).
@@ -493,13 +492,18 @@ impl BrokerEpisode {
     /// `session_env` — `KEY=VALUE` entries the compositor sets on the
     /// session it relays (display and seat), overriding the greeter's.
     #[must_use]
-    pub fn new(chan: SeqpacketChannel, service: String, session_env: Vec<String>) -> Self {
+    pub const fn new(
+        chan: SeqpacketChannel,
+        service: String,
+        session_env: Vec<String>,
+        conn: Connection,
+    ) -> Self {
         Self {
             chan,
             service,
             session_env,
             relay: None,
-            conn: Connection::new(),
+            conn,
             leader_pidfd: None,
             pending_challenges: VecDeque::new(),
             greetd_ready_for_challenge: false,
@@ -522,20 +526,27 @@ impl BrokerEpisode {
         self.chan.as_fd()
     }
 
-    // greetd reports CancelSession as a normal reply. After auth, it is
-    // the only successful non-spawn request. Check complete replies so
-    // fragmentation and earlier protocol errors cannot hide a cancel.
-    fn acknowledged_cancel(&self, mut replies: &[u8]) -> bool {
-        if !self.relay.as_ref().is_some_and(BrokerRelay::awaiting_start) {
-            return false;
-        }
-        while let Ok(Some((reply, consumed))) = greetd_try_decode::<Response>(replies) {
-            if reply == Response::Success {
-                return true;
-            }
-            replies = &replies[consumed..];
-        }
-        false
+    /// Stop watching the broker immediately on Failure, even if greetd
+    /// still owes a display acknowledgement before it can see the error.
+    pub fn auth_failed(&self) -> bool {
+        self.relay.as_ref().is_some_and(BrokerRelay::auth_failed)
+    }
+
+    pub const fn ready_for_retry(&self) -> bool {
+        self.relay.is_some() && self.conn.is_idle()
+    }
+
+    /// Only the protocol stream and partial frame survive an attempt.
+    pub fn into_connection(self) -> Connection {
+        self.conn
+    }
+
+    /// The idle stream already decoded CreateSession before connecting
+    /// the broker. No greeter answer exists on this initial round.
+    pub fn begin_auth(&mut self, reply: Vec<u8>) -> EpisodeOutcome {
+        let mut out = EpisodeOutcome::default();
+        self.act_on_demand(reply, Demand::Pam { response: None }, &mut out);
+        out
     }
 
     /// Greeter bytes arrived: drive the sans-IO greetd machine, then
@@ -543,14 +554,18 @@ impl BrokerEpisode {
     pub fn on_greeter_bytes(&mut self, bytes: &[u8]) -> EpisodeOutcome {
         let mut out = EpisodeOutcome::default();
         match self.conn.feed_greeter(bytes) {
-            Ok(o) if matches!(o.demand, Demand::Continue) && self.acknowledged_cancel(&o.reply) => {
-                // Best effort. Teardown closes the channel even on EAGAIN.
-                let _ = self.chan.send(&CompositorToBroker::Cancel);
-                // Latch the connection closed so broker EOF cannot append
-                // an AuthError while the acknowledgement is being drained.
-                let _ = self.conn.broker_closed();
+            // The only greeter request that returns a live attempt to
+            // Idle is CancelSession. A partial frame cannot do this.
+            Ok(o) if self.ready_for_retry() => {
+                if !self.auth_failed() {
+                    let _ = self.chan.send(&CompositorToBroker::Cancel);
+                }
+                if self.relay.as_ref().is_some_and(BrokerRelay::awaiting_start) {
+                    // Keep the post-auth cancellation terminal.
+                    let _ = self.conn.broker_closed();
+                    out.terminate = true;
+                }
                 out.greeter_reply = o.reply;
-                out.terminate = true;
             }
             Ok(o) => self.act_on_demand(o.reply, o.demand, &mut out),
             Err(_codec) => {
@@ -569,6 +584,9 @@ impl BrokerEpisode {
     /// relay, resume the suspended greetd machine. NO blocking I/O.
     pub fn on_broker_readable(&mut self) -> EpisodeOutcome {
         let mut out = EpisodeOutcome::default();
+        if self.auth_failed() || self.ready_for_retry() {
+            return out;
+        }
         let (frame, leader_pidfd) = match self.chan.recv_with_fd() {
             Ok(Some(pair)) => pair,
             // Spurious calloop wakeup (no datagram): do nothing.
@@ -743,7 +761,10 @@ impl BrokerEpisode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use halmasuit_greetd::{AuthMessageType, Request, encode as greetd_encode};
+    use halmasuit_greetd::{
+        AuthMessageType, Request, Response, encode as greetd_encode,
+        try_decode as greetd_try_decode,
+    };
     use halmasuit_session_ipc::{PromptStyle, SessionOutcome};
     use nix::fcntl::{FcntlArg, FdFlag, OFlag, fcntl};
     use nix::sys::socket::{AddressFamily, SockFlag, SockType, UnixAddr, recv, socketpair};
@@ -961,7 +982,7 @@ mod tests {
     fn episode() -> (BrokerEpisode, SeqpacketChannel) {
         let (comp, broker) = pair();
         (
-            BrokerEpisode::new(comp, "halmasuit".into(), Vec::new()),
+            BrokerEpisode::new(comp, "halmasuit".into(), Vec::new(), Connection::new()),
             broker,
         )
     }
@@ -1019,6 +1040,7 @@ mod tests {
             comp,
             "halmasuit".into(),
             vec!["WAYLAND_DISPLAY=/run/halmasuit/wayland-0".into()],
+            Connection::new(),
         );
         ep.on_greeter_bytes(&create("alice"));
         assert!(matches!(
@@ -1180,10 +1202,78 @@ mod tests {
                 description: "authentication failed".into(),
             }]
         );
-        // greetd keeps the connection open after an auth failure — the
-        // greeter may retry with a fresh CreateSession on a NEW broker
-        // episode; the episode itself does not force-terminate here.
         assert!(!o.terminate);
+        drop(broker);
+        assert_eq!(ep.on_broker_readable(), EpisodeOutcome::default());
+
+        let event_loop = calloop::EventLoop::try_new().unwrap();
+        let mut cs = crate::ConnState {
+            episode: Some(ep),
+            ..crate::ConnState::default()
+        };
+        cs.finish_attempt(&event_loop.handle());
+        assert!(cs.episode.is_none());
+
+        // DMS calls cancelSession after AuthError. Acknowledge it once,
+        // then prove the next CreateSession reaches a fresh broker.
+        let mut conn = cs.idle.take().unwrap();
+        let cancel = greetd_encode(&Request::CancelSession).unwrap();
+        let out = conn.feed_greeter(&cancel).unwrap();
+        assert_eq!(greeter_responses(&out.reply), [Response::Success]);
+        assert_eq!(out.demand, Demand::Continue);
+        let out = conn.feed_greeter(&create("bob")).unwrap();
+        assert_eq!(out.demand, Demand::Pam { response: None });
+        let (comp, broker) = pair();
+        let mut retry = BrokerEpisode::new(comp, "halmasuit".into(), Vec::new(), conn);
+        assert_eq!(retry.begin_auth(out.reply), EpisodeOutcome::default());
+        assert!(matches!(
+            broker_recv(&broker),
+            CompositorToBroker::BeginAuth { username, .. } if username == "bob"
+        ));
+    }
+
+    #[test]
+    fn failure_before_display_ack_waits_for_ack_then_allows_retry() {
+        let (mut ep, broker) = episode();
+        ep.on_greeter_bytes(&create("alice"));
+        broker_recv(&broker);
+        broker_send(
+            &broker,
+            &BrokerToCompositor::ConvDisplay {
+                style: halmasuit_session_ipc::DisplayStyle::Error,
+                message: "Denied".into(),
+            },
+        );
+        assert!(matches!(
+            greeter_responses(&ep.on_broker_readable().greeter_reply).as_slice(),
+            [Response::AuthMessage {
+                auth_message_type: AuthMessageType::Error,
+                ..
+            }]
+        ));
+        broker_send(
+            &broker,
+            &BrokerToCompositor::Failure {
+                reason: "no".into(),
+            },
+        );
+        drop(broker);
+        assert_eq!(ep.on_broker_readable(), EpisodeOutcome::default());
+        assert!(ep.auth_failed() && !ep.ready_for_retry());
+        assert_eq!(ep.on_broker_readable(), EpisodeOutcome::default());
+        let ack = greetd_encode(&Request::PostAuthMessageResponse {
+            response: Some(String::new()),
+        })
+        .unwrap();
+        let out = ep.on_greeter_bytes(&ack);
+        assert_eq!(
+            greeter_responses(&out.greeter_reply),
+            [Response::Error {
+                error_type: halmasuit_greetd::ErrorType::AuthError,
+                description: "no".into(),
+            }]
+        );
+        assert!(ep.ready_for_retry() && !out.terminate);
     }
 
     #[test]

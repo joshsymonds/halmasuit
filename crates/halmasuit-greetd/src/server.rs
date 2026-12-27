@@ -350,6 +350,9 @@ pub struct Connection {
     /// `true` between emitting [`Demand::Pam`] and the matching
     /// [`Self::resume_pam`]. While set, no greeter bytes are processed.
     awaiting_pam: bool,
+    /// DMS cleans up after AuthError with CancelSession. Only the next
+    /// complete request may acknowledge the already-ended attempt.
+    after_failure: bool,
     /// Terminal latch. Once set every entry point returns
     /// [`Demand::Close`] with no further state changes.
     closed: bool,
@@ -372,8 +375,14 @@ impl Connection {
             read_buf: Zeroizing::new(vec![0; MAX_READ_BUF].into_boxed_slice()),
             filled: 0,
             awaiting_pam: false,
+            after_failure: false,
             closed: false,
         }
+    }
+
+    /// An idle stream can outlive the broker attempt that just ended.
+    pub const fn is_idle(&self) -> bool {
+        !self.closed && matches!(self.state, SessionState::Idle)
     }
 
     /// The client-supplied `CreateSession` username while authentication
@@ -481,10 +490,8 @@ impl Connection {
             });
         }
         self.awaiting_pam = false;
+        self.after_failure = matches!(step, PamStep::Failure { .. });
         let resp = self.state.on_pam_result(step);
-        // Failure resets this protocol machine to Idle. The compositor's
-        // broker relay is terminal after Failure, so a live greeter must
-        // reconnect for a new broker episode.
         encode(&resp)
             .and_then(|reply| self.drive(reply))
             .inspect_err(|_| self.close())
@@ -539,6 +546,7 @@ impl Connection {
                 break Demand::Continue;
             };
             consumed += size;
+            let after_failure = std::mem::take(&mut self.after_failure);
             match self.state.apply(&mut req) {
                 Ok(Action::Reply(r)) => append_encoded(&r, &mut reply)?,
                 Ok(Action::Pam { response }) => {
@@ -553,6 +561,9 @@ impl Connection {
                         reply,
                         demand: Demand::Spawn(spawn),
                     });
+                }
+                Err(crate::StateMachineError::CancelWithoutSession) if after_failure => {
+                    append_encoded(&Response::Success, &mut reply)?;
                 }
                 Err(sm_err) => {
                     // Protocol violation: surface as a wire error but

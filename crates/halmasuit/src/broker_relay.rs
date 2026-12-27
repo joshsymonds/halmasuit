@@ -52,7 +52,10 @@ enum Phase {
     /// `SessionOpened` seen; the session leader runs. Awaiting
     /// `SessionEnded`.
     Running,
-    /// Terminal: `Failure`, `SessionEnded`, or `Cancel`.
+    /// The broker sent Failure and closed. Earlier display messages
+    /// may still need local acknowledgements from the greeter.
+    Failed,
+    /// Terminal: `SessionEnded`, `Cancel`, or transport failure.
     Done,
 }
 
@@ -185,8 +188,8 @@ impl BrokerRelay {
     ///     responded without a prior Challenge) — fails closed.
     ///
     /// # Errors
-    /// [`RelayError::OutOfPhase`] if called after auth completed OR
-    /// if the greeter response arrived without a matching Challenge.
+    /// [`RelayError::OutOfPhase`] for an unmatched response. After an
+    /// auth result only outstanding display acknowledgements are valid.
     pub fn on_pam_step(
         &mut self,
         response: Option<String>,
@@ -215,7 +218,15 @@ impl BrokerRelay {
                 }
                 None => Err(RelayError::OutOfPhase),
             },
-            Phase::Authed | Phase::Starting | Phase::Running | Phase::Done => {
+            // Display never blocks the broker. Its result can arrive
+            // first, while greetd still owes the local acknowledgement.
+            Phase::Failed | Phase::Authed
+                if self.pending_responses.front() == Some(&PendingResponse::Swallow) =>
+            {
+                self.pending_responses.pop_front();
+                Ok(None)
+            }
+            Phase::Failed | Phase::Authed | Phase::Starting | Phase::Running | Phase::Done => {
                 Err(RelayError::OutOfPhase)
             }
         }
@@ -262,7 +273,7 @@ impl BrokerRelay {
                 Ok(RelayEvent::Pam(PamStep::Success { username, uid, gid }))
             }
             (Phase::Authing, BrokerToCompositor::Failure { reason }) => {
-                self.phase = Phase::Done;
+                self.phase = Phase::Failed;
                 Ok(RelayEvent::Pam(PamStep::Failure { reason }))
             }
             // Lifecycle (Amendment A5): consumed only, never emitted.
@@ -277,6 +288,10 @@ impl BrokerRelay {
             // Anything else is out of sequence — fail closed.
             _ => Err(RelayError::OutOfPhase),
         }
+    }
+
+    pub const fn auth_failed(&self) -> bool {
+        matches!(self.phase, Phase::Failed)
     }
 
     /// The broker still owns the authenticated handle until StartSession

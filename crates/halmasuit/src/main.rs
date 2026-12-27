@@ -77,7 +77,7 @@ use calloop::{
 use std::os::fd::{AsRawFd, OwnedFd};
 
 use halmasuit::vt_switch::{self, home_vt_from_env};
-use halmasuit_greetd::server::{SpawnRequest, bind_socket, peer_credentials};
+use halmasuit_greetd::server::{Connection, Demand, SpawnRequest, bind_socket, peer_credentials};
 
 use crate::broker_session::{BrokerEpisode, EpisodeOutcome, connect_broker};
 use crate::session_endpoint::{SessionEndpoint, WaylandListener};
@@ -2299,11 +2299,14 @@ const GREETD_IO_CHUNK: usize = 4096;
 type GreeterSource = calloop::Dispatcher<'static, Generic<UnixStream>, HalmasuitState>;
 
 /// Per-connection state. A silent greeter owns only its stream. From
-/// the first read through broker teardown, the episode is the sole
+/// CreateSession through broker teardown, the episode is the sole
 /// owner of the broker fd. Both borrowed sources must be removed
 /// before dropping their owners (A6/A8.2).
+#[derive(Default)]
 struct ConnState {
     episode: Option<BrokerEpisode>,
+    /// The same greetd stream can start another attempt after rejection.
+    idle: Option<Connection>,
     /// Reserved before BrokerEpisode can send StartSession. Transferred
     /// to the login on launch, released on cancellation or broker EOF.
     endpoint: Option<SessionEndpoint>,
@@ -2429,16 +2432,35 @@ impl ConnState {
         self.terminate |= !self.spawned;
     }
 
-    fn unregister_broker(&mut self, handle: &LoopHandle<'static, HalmasuitState>) {
+    fn stop_watching_broker(&mut self, handle: &LoopHandle<'static, HalmasuitState>) {
         if let Some(t) = self.broker_token.take() {
             handle.remove(t);
         }
+        self.endpoint = None;
+    }
+
+    fn unregister_broker(&mut self, handle: &LoopHandle<'static, HalmasuitState>) {
+        self.stop_watching_broker(handle);
         if let Some(t) = self.leader_pidfd_token.take() {
             handle.remove(t);
         }
-        self.endpoint = None;
         self.episode = None;
         self.leader_pidfd = None;
+    }
+
+    fn finish_attempt(&mut self, handle: &LoopHandle<'static, HalmasuitState>) {
+        let Some(episode) = &self.episode else {
+            return;
+        };
+        let idle = episode.ready_for_retry();
+        if idle || episode.auth_failed() {
+            // Failure is final on the broker socket. Its EOF must not
+            // append a second error while the greeter drains its reply.
+            self.stop_watching_broker(handle);
+            if idle {
+                self.idle = self.episode.take().map(BrokerEpisode::into_connection);
+            }
+        }
     }
 
     fn write_once(&mut self, mut stream: &UnixStream) {
@@ -2588,15 +2610,8 @@ fn handle_listener_ready(
         state.connections.insert(
             id,
             ConnState {
-                episode: None,
-                endpoint: None,
-                write_buf: VecDeque::new(),
-                broker_token: None,
                 greeter: Some((token, source)),
-                terminate: false,
-                spawned: false,
-                leader_pidfd: None,
-                leader_pidfd_token: None,
+                ..ConnState::default()
             },
         );
         tracing::debug!(id, peer_uid = creds.uid, "accepted greeter connection");
@@ -2606,7 +2621,7 @@ fn handle_listener_ready(
 
 /// Connect lazily and check again before forwarding any bytes. A
 /// Wayland revert can precede actual broker cleanup.
-fn begin_episode(id: usize, state: &mut HalmasuitState) -> io::Result<()> {
+fn begin_episode(id: usize, state: &mut HalmasuitState) -> io::Result<&mut BrokerEpisode> {
     if state.shutting_down
         || state.should_exit
         || state.session.is_some()
@@ -2619,10 +2634,15 @@ fn begin_episode(id: usize, state: &mut HalmasuitState) -> io::Result<()> {
     }
     let chan = connect_broker(&state.broker_socket).map_err(io::Error::other)?;
     let endpoint = SessionEndpoint::bind(&state.loop_handle, id)?;
-    let episode = BrokerEpisode::new(chan, state.pam_service.clone(), endpoint.session_env());
     let Some(cs) = state.connections.get_mut(&id) else {
         return Err(io::ErrorKind::NotConnected.into());
     };
+    let episode = BrokerEpisode::new(
+        chan,
+        state.pam_service.clone(),
+        endpoint.session_env(),
+        cs.idle.take().ok_or(io::ErrorKind::NotConnected)?,
+    );
     let broker_fd = BorrowedBrokerFd(episode.broker_fd().as_raw_fd());
     cs.broker_token = Some(
         state
@@ -2637,8 +2657,32 @@ fn begin_episode(id: usize, state: &mut HalmasuitState) -> io::Result<()> {
             .map_err(io::Error::other)?,
     );
     cs.endpoint = Some(endpoint);
-    cs.episode = Some(episode);
-    Ok(())
+    Ok(cs.episode.insert(episode))
+}
+
+/// Fragmented requests and cleanup after AuthError need no new broker
+/// connection. Only CreateSession can suspend an idle greetd stream.
+fn feed_greeter(id: usize, state: &mut HalmasuitState, bytes: &[u8]) -> io::Result<EpisodeOutcome> {
+    let cs = state
+        .connections
+        .get_mut(&id)
+        .ok_or(io::ErrorKind::NotConnected)?;
+    if let Some(ep) = &mut cs.episode {
+        return Ok(ep.on_greeter_bytes(bytes));
+    }
+    let out = cs
+        .idle
+        .get_or_insert_default()
+        .feed_greeter(bytes)
+        .map_err(|_| io::ErrorKind::InvalidData)?;
+    match out.demand {
+        Demand::Continue => Ok(EpisodeOutcome {
+            greeter_reply: out.reply,
+            ..EpisodeOutcome::default()
+        }),
+        Demand::Pam { response: None } => Ok(begin_episode(id, state)?.begin_auth(out.reply)),
+        _ => Err(io::ErrorKind::InvalidData.into()),
+    }
 }
 
 /// At most one nonblocking read or write per turn. Level readiness
@@ -2662,23 +2706,15 @@ fn handle_connection_ready(
         let mut buf = zeroize::Zeroizing::new([0u8; GREETD_IO_CHUNK]);
         match stream.read(&mut buf[..]) {
             Ok(0) => cs.disconnect_greeter(),
-            Ok(n) => {
-                if cs.episode.is_none()
-                    && let Err(e) = begin_episode(id, state)
-                {
-                    tracing::warn!(id, error = %e, "cannot start greetd episode");
+            Ok(n) => match feed_greeter(id, state, &buf[..n]) {
+                Ok(out) => apply_episode_outcome(id, out, state),
+                Err(e) => {
+                    tracing::warn!(id, error = %e, "cannot process greetd request");
                     if let Some(cs) = state.connections.get_mut(&id) {
                         cs.disconnect_greeter();
                     }
-                } else if let Some(episode) = state
-                    .connections
-                    .get_mut(&id)
-                    .and_then(|cs| cs.episode.as_mut())
-                {
-                    let out = episode.on_greeter_bytes(&buf[..n]);
-                    apply_episode_outcome(id, out, state);
                 }
-            }
+            },
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => return,
             Err(e) => {
                 tracing::warn!(error = %e, id, "read failed on greeter connection");
@@ -2730,6 +2766,8 @@ fn sync_connection(id: usize, state: &mut HalmasuitState) {
             // frame. Keep the greeter and revoke the failed login.
             state.revoke_stale_clients(swap_gate::SwapAction::None);
         }
+    } else if !cs.spawned {
+        cs.finish_attempt(&state.loop_handle);
     }
 }
 

@@ -23,22 +23,19 @@
 #      logged three `libEGL warning: failed to get driver name for
 #      fd -1` lines. This gate fails if ANY libEGL warning is present.
 #
-#   4. End-to-end signin completion via the same keystroke arc as
-#      visual-dankgreeter-auth — proves the full chain works under the
-#      U2F-augmented PAM stack, not just under bare pam_unix.
+#   4. DMS starts PAM before password input. The same greeter accepts
+#      another attempt after rejection and hosted niri reaches the foreground.
 #
-# pam_u2f with no registered key + interactive=false should fall-through
-# to pam_unix; the test does NOT emulate hardware (would need
-# u2f-host/u2fd plumbing inside the VM which isn't worth the complexity
-# until the simpler stack works). The Q→Q broker-level conv sequence
-# (pam_u2f cue prompt then pam_unix password prompt) is what this
-# exercises.
+# No key is enrolled here. This exercises pam_u2f fallback to pam_unix.
+# Testing an actual touch still requires a registered key.
 
 {
   system,
   nixpkgs,
   niri-flake,
+  niri-hosted,
   dms,
+  dmsShell,
   dank-greeter,
   halmasuit,
   halmasuit-session,
@@ -51,16 +48,16 @@ let
     config.allowUnfree = true;
   };
   niri = niri-flake.packages.${system}.niri-unstable;
-  dmsShell = dms.packages.${system}.dms-shell;
   dmsQuickshell = dms.packages.${system}.quickshell;
   testInputs = { inherit niri-flake dms; };
 
   # Same DMS Quickshell launch wrapper as visual-dankgreeter-auth.
-  greeterCmd = pkgs.writeShellScript "halmasuit-live-signin-greeter" ''
+  greeterCmd = sessions: pkgs.writeShellScript "halmasuit-live-signin-greeter" ''
     export XDG_RUNTIME_DIR=/run/halmasuit-greeter
     export WAYLAND_DISPLAY=/run/halmasuit/wayland-0
     export GREETD_SOCK=/run/halmasuit/greetd.sock
-    export XDG_DATA_DIRS=/run/current-system/sw/share:/usr/share
+    # Expose only the nested session. Standalone Niri tries to take the seat.
+    export XDG_DATA_DIRS=${sessions}/share:/run/current-system/sw/share:/usr/share
     export LIBGL_ALWAYS_SOFTWARE=1
     export GALLIUM_DRIVER=llvmpipe
     export MESA_LOADER_DRIVER_OVERRIDE=llvmpipe
@@ -71,6 +68,9 @@ let
     export HOME=/run/halmasuit-greeter
     export XDG_CACHE_HOME=$HOME/.cache
     export DMS_RUN_GREETER=1
+    export DMS_GREET_REMEMBER_LAST_USER=0
+    export DMS_GREET_CFG_DIR=$HOME
+    echo '{"greeterEnableU2f": true}' > "$DMS_GREET_CFG_DIR/settings.json"
     mkdir -p "$XDG_CACHE_HOME/dms-greeter"
     exec ${dmsQuickshell}/bin/quickshell \
       -p ${dmsShell}/share/quickshell/dms
@@ -78,11 +78,6 @@ let
 
   pamModule = m: "${pkgs.pam}/lib/security/${m}.so";
 
-  # Empty u2f authfile — pam_u2f finds no registered key for the test
-  # user, so the `sufficient` clause fails-through to pam_unix. This
-  # exercises the Q→Q conv shape (pam_u2f cue PROMPT_ECHO_OFF, then
-  # pam_unix password PROMPT_ECHO_OFF) which the Pass A Q-G1 fix
-  # SHOULD now handle correctly via the broker_relay queue.
   emptyU2fAuthfile = pkgs.writeText "halmasuit-live-signin-u2f-empty" "";
 in
 pkgs.testers.runNixOSTest {
@@ -128,24 +123,25 @@ pkgs.testers.runNixOSTest {
         greeterGroup     = "halmasuit-greeter";
         compositorUid    = 998;
         wallpaper        = { type = "image"; source = ./fixtures/wallpaper.png; };
-        greeterCommand   = "${greeterCmd}";
+        niriSession      = { enable = true; package = niri-hosted; };
+        greeterCommand   = "${greeterCmd config.services.halmasuit.niriSession.sessionPackage}";
         # We declare a custom PAM service; suppress the module's
         # default install.
         installPamConfig = false;
+        diagnostic.brokerTraceFrames = true;
       };
 
-      # Epic #35 R2: PAM stack mirrors the user's gnomon config —
-      # pam_u2f sufficient + pam_unix try_first_pass. No registered
-      # U2F key (empty authfile) means pam_u2f falls-through to
-      # pam_unix, exercising the Q→Q conv shape end-to-end.
+      # Mirror Gnomon's U2F-first authentication and logind session.
       security.pam.services.halmasuit.text = ''
         auth     sufficient ${pkgs.pam_u2f}/lib/security/pam_u2f.so cue interactive=false authfile=${emptyU2fAuthfile}
         auth     required   ${pamModule "pam_unix"} try_first_pass
         account  required   ${pamModule "pam_unix"}
+        session  required   ${pamModule "pam_env"} conffile=/etc/pam/environment readenv=0
         session  required   ${pamModule "pam_unix"}
+        session  required   ${config.systemd.package}/lib/security/pam_systemd.so
       '';
 
-      environment.pathsToLink = [ "/share/wayland-sessions" ];
+      environment.sessionVariables.LIBGL_ALWAYS_SOFTWARE = "1";
 
       users.users.alice = {
         isNormalUser = true;
@@ -187,7 +183,6 @@ pkgs.testers.runNixOSTest {
   testScript = ''
     import os
     import sys
-    import time
 
     sys.path.insert(0, "${./lib}")
     os.environ["PATH"] = "${ssimulacra2-cli}/bin:" + os.environ.get("PATH", "")
@@ -290,31 +285,46 @@ pkgs.testers.runNixOSTest {
         f"(idx {wallpaper_cff_idx}..{overlay_cff_idx}) has no degenerate frames"
     )
 
-    # ── Epic #35 R5: Q→Q signin via real pam_u2f + pam_unix ────────────
+    # ── Epic #35 R5: Retry via real pam_u2f + pam_unix ────────────
     halmasuit_pid = machine.succeed(
         "systemctl show -p MainPID --value halmasuit.service"
     ).strip()
 
-    # Same keystroke arc as visual-dankgreeter-auth.
-    # The user types: username "alice", then Enter (DMS switches to
-    # password mode), then the password "testpassword", then Enter.
-    # pam_u2f sees the cue prompt round-trip with no key registered →
-    # falls through; pam_unix verifies the password.
+    # One hosted DMS process must survive a rejected attempt and accept
+    # Enter again, with a new broker episode on the same greeter stream.
+    find_greeter = "pgrep -u halmasuit-greeter --oldest --full '[q]uickshell'"
+    greeter_pid = machine.succeed(find_greeter).strip()
     visual.wait_greeter_settled(machine)
     machine.send_chars("alice")
     machine.send_key("ret")
-    time.sleep(1)
+    # The hosted greeter should start PAM immediately after the username,
+    # giving the key a chance before any password input. The VM has no key.
+    machine.wait_until_succeeds(
+        "journalctl -b -u halmasuit-session.service -o cat | grep -F 'wire_trace dir=recv frame=BeginAuth'",
+        timeout=15,
+    )
+    machine.send_chars("rejected")
+    machine.send_key("ret")
+    machine.wait_until_succeeds(
+        "journalctl -b -u halmasuit-session.service -o cat | grep -F 'wire_trace dir=send frame=Failure'",
+        timeout=30,
+    )
+    machine.fail("journalctl -b -u halmasuit | grep -F session_opened")
+    assert machine.succeed(find_greeter).strip() == greeter_pid
     machine.send_chars("testpassword")
     machine.send_key("ret")
 
-    # Epic #35 R2: signin completes end-to-end via real PAM under the
-    # pam_u2f+pam_unix stack — proves the Q-G1 broker_relay queue
-    # actually handles Q→Q (the gen-400-deployed shape), not just D→P
-    # (the Pass A/B e2e shape that originally tested the queue).
+    # Real pam_u2f with no enrolled key falls through to pam_unix.
     machine.wait_until_succeeds(
         "journalctl -u halmasuit | grep -qF session_opened",
         timeout=120,
     )
+
+    machine.wait_until_succeeds(
+        "journalctl -b -u halmasuit -o cat | grep -F session_client_first_frame",
+        timeout=60,
+    )
+    assert fg_events()[-1] == "session", fg_events()
 
     # Keystrokes reach the foreground VT's tty too; no console getty
     # may have taken them as a login.
@@ -348,7 +358,7 @@ pkgs.testers.runNixOSTest {
     print(
         "halmasuit-live-signin: ALL ASSERTIONS PASSED — gen-400 "
         "regressions (libEGL warnings, wallpaper→greeter flash window, "
-        "Q→Q signin) are gated end-to-end."
+        "signin retry through hosted niri) are gated end-to-end."
     )
   '';
 }

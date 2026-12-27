@@ -21,6 +21,7 @@ pkgs.runCommand "dms-hosted" {
 
   # The setting on its own leaves both the base colour and DBackdrop.
   substituteInPlace Modules/Greetd/GreeterContent.qml \
+    --replace-fail 'path: "/etc/pam.d/greetd"' 'path: "/etc/pam.d/halmasuit"' \
     --replace-fail 'color: SettingsData.effectiveWallpaperBackgroundColor' 'color: "transparent"' \
     --replace-fail 'visible: root.wallpaperSource === "" || wallpaperBackground.status === Image.Error' 'visible: false' \
     --replace-fail 'source: root.wallpaperSource' 'source: ""' \

@@ -1543,9 +1543,11 @@
         # Reproduces the user's gnomon PAM stack (pam_u2f sufficient +
         # pam_unix try_first_pass), drives the actual UI through DMS
         # Quickshell, asserts no flash window between wallpaper and
-        # greeter, no libEGL warnings, and end-to-end signin via Q→Q
-        # conv. The test the gen-400 deploy needed.
+        # greeter, no libEGL warnings, and a retry through hosted niri
+        # after real PAM rejection with U2F enabled.
         halmasuit-live-signin = import ./tests/halmasuit-live-signin.nix {
+          inherit (self.packages.x86_64-linux) niri-hosted;
+          dmsShell = self.packages.x86_64-linux.dms-hosted;
           system = "x86_64-linux";
           niri-flake = niriFlake;
           inherit nixpkgs dms dank-greeter;
