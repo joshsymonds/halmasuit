@@ -52,6 +52,10 @@ def assert_session_map(trace, heads):
     for device in ("keyboard", "pointer"):
         enter = _event(messages, rf"^wl_{device}#\d+\.enter\(\d+, {surface},")
         assert mapped <= enter.start(), f"{device} focus before first mapped frame"
+    # Hosted Niri composites its own cursor. Its parent window must
+    # suppress the host cursor using the serial of this pointer enter.
+    pointer = _event(messages, rf"^(wl_pointer#\d+)\.enter\((\d+), {surface},")
+    _event(messages[pointer.end():], rf"^{pointer[1]}\.set_cursor\({pointer[2]}, (?:nil|null|\(nil\)),")
     print(f"PASS: {toplevel[1]} configured, mapped, received keyboard and stationary pointer")
 
 

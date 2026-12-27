@@ -7,10 +7,11 @@ not require handing the display from one server to another.
 
 ## Status
 
-Start with the [recovery plan](PLAN.md). Halmasuit has reached a nested
-niri session on Gnomon's NVIDIA GPU. A later desktop trial stopped at
-the greeter. Security-key login, multi-monitor use and shutdown still
-need verification together on that hardware.
+Start with the [recovery plan](PLAN.md). Gnomon's NVIDIA desktop trial
+reached a dual-monitor niri session and accepted typing in a Wayland
+terminal. The trial used a different niri revision from the installed
+desktop. The resulting fallback bindings and missing application paths
+made it unsuitable for daily use.
 
 Halmasuit places the outputs side by side and draws one continuous
 wallpaper. The hosted DMS greeter displays one login panel. Hosted niri
@@ -29,6 +30,43 @@ The system can start in the initramfs, host a graphical LUKS prompt and
 survive `switch_root`. Systemd supervises the greeter. The session broker
 handles PAM and launches the authenticated desktop. Halmasuit switches to the session once
 the broker reports it open and the client commits a nonempty buffer.
+
+## Switching desktops and users
+
+These are independent opt-ins for an existing Halmasuit deployment.
+
+```nix
+services.halmasuit = {
+  niriSession.enable = true;
+  multipleDesktops = true;
+  fastUserSwitching = true;
+};
+```
+
+**Another desktop under this login.** From the primary niri session, run
+`halmasuit-desktop run niri` or `halmasuit-desktop run sway` with Sway
+installed. Wait for the new compositor to map its first frame, then run
+`halmasuit-desktop next`. Bind the command in each desktop so you can
+switch back. For example, inside the niri `binds` block use
+`Super+F11 { spawn "halmasuit-desktop" "next"; }` and in Sway use
+`bindsym Mod4+F11 exec halmasuit-desktop next`. Use regular bindings
+that are unavailable on the lock screen.
+
+Windows remain with the compositor that created them. Closing an extra
+desktop closes its windows. Logging out of the primary ends that login
+and its extra desktops. A nested lock covers its own compositor. Programs
+running as the same user share authority over desktop selection.
+
+**Another user.** Press Ctrl+Alt+F12 to return to the greeter with your
+login still running. This takes the place of the VT12 shortcut when
+enabled. Sign in as another account for a separate desktop or sign back
+in as yourself to return to the same windows. If you locked the nested
+desktop first, its lock remains in place. Parked applications can keep
+running and playing audio. Save work before logging out or powering off.
+
+Fast switching currently registers each login with logind without a
+seat or VT. Halmasuit owns the physical seat. Device permissions and
+desktop services that depend on an active seat may behave differently.
 
 ## Architecture
 

@@ -254,26 +254,10 @@
 
           # Opt in only for the nested session. Standalone niri retains
           # its own backdrop and lock fallback.
-          niri-hosted = niriFlake.packages.${system}.niri-unstable.overrideAttrs (old:
-            let
-              # Both crates are already pinned through Smithay. Add the direct
-              # edges to both Cargo and Nix's vendor manifest.
-              edges = names: builtins.concatStringsSep "\n " (map (name: "${builtins.toJSON name},") names);
-              before = [ "tracy-client" "wayland-backend" "wayland-client" ];
-              lockFileContents = builtins.replaceStrings
-                [ (edges before) ] [ (edges (before ++ [ "wayland-egl" "wayland-protocols" ])) ]
-                (builtins.readFile "${old.src}/Cargo.lock");
-            in {
-              patches = (old.patches or [ ]) ++ [ ./nix/niri-hosted.patch ];
-              cargoDeps = pkgs.rustPlatform.importCargoLock {
-                inherit lockFileContents;
-                allowBuiltinFetchGit = true;
-              };
-              postPatch = (old.postPatch or "") + ''
-                cp ${pkgs.writeText "Cargo.lock" lockFileContents} Cargo.lock
-                cp ${./nix/niri-outputs.rs} src/backend/hosted.rs
-              '';
-            });
+          niri-hosted = self.lib.mkHostedNiri {
+            inherit pkgs;
+            niri = niriFlake.packages.${system}.niri-unstable;
+          };
 
           dms-hosted = import ./nix/dms-hosted.nix {
             inherit pkgs;
@@ -765,6 +749,9 @@
       # NixOS modules halmasuit exports. Consumers (a user's nix-config, the
       # gnomon host config, VM tests) import these.
       nixosModules.halmasuit = ./nix/module.nix;
+
+      # Adapt the caller's Niri package, including its source and build options.
+      lib.mkHostedNiri = import ./nix/niri-hosted.nix;
 
       # Opt-in local recording. The shader comes from the same Nix
       # module used by the desktop, without another flake input.
@@ -1669,6 +1656,12 @@
           halmasuit                         = self.packages.x86_64-linux.halmasuit;
           halmasuit-session                   = self.packages.x86_64-linux.halmasuit-session;
           halmasuit-layer-shell-test-client = self.packages.x86_64-linux.halmasuit-layer-shell-test-client;
+        };
+        halmasuit-fast-switch = import ./tests/halmasuit-fast-switch.nix {
+          system = "x86_64-linux";
+          inherit nixpkgs;
+          inherit (self.packages.x86_64-linux) halmasuit-session halmasuit-layer-shell-test-client halmasuit-vm-client;
+          halmasuit = self.packages.x86_64-linux.halmasuit-debug;
         };
         # The production session path: the system's niri-session,
         # launched with no env of its own, registers with logind and

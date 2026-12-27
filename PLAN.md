@@ -12,6 +12,26 @@ Gnomon is a daily development and gaming machine. Develop on Vermissian and
 disposable machines. Reserve a scheduled Gnomon boot for a specific candidate
 and a physical question that remains after the other checks.
 
+## Desktop and login continuity
+
+Gnomon trial `20261227T181610Z-halmasuit-production` reached the desktop
+on `46b5e17`. DP-3 and DP-2 matched standalone positions at 120 Hz, but
+hosted niri reported synthetic identities. Check the actual panel order
+and preserve identity before relying on serial-specific rules. Investigate
+a blue square on both panels during boot. Camera sync was disabled.
+Hosted Niri built locally from the host's fork at `9655ace` and accepted
+the generated KDL. The desktop trial also checks the live configuration
+on Gnomon before reboot. Confirm cursor appearance on both panels and
+shortcut launches from the installed user profile at the next trial.
+
+The handover VM passed the Niri → Niri → Sway → Niri round trip. It
+checks pixels, keyboard delivery, the original window ID and PID, focus
+after the second Niri quits, and Sway teardown on primary logout.
+The two-user VM checks fresh PAM authentication, a failed return, retained
+windows and independent logouts. Both features are opt-in. Before enabling
+fast switching on a daily driver, check seat-dependent device permissions,
+audio and session policy with the seatless logind registrations.
+
 ## Daily desktop and gaming performance
 
 Use signed commit `62ae282` as the starting point and fallback for the
@@ -119,6 +139,7 @@ not compete for a timing measurement.
 | Is the no-flash assertion itself behaving correctly? | `just vis-selftest` |
 | Do the host tools and Rust workspace pass? | `just check` |
 | Can we log in twice, lock, reject a password, unlock and log out under niri? | `just test-vm-only login-flash halmasuit-session-handover` |
+| Can we switch between Niri and Sway, park a login, and resume it after another user signs in? | `just test-vm-only halmasuit-session-handover halmasuit-fast-switch` |
 | Does a client get the initial xdg configure at the right time, and does niri disconnect on service stop? | `just test-vm-only visual-deferred-configure visual-shutdown-tear-down` |
 | Can the shader inherit an active controller without boot artwork? Do the recorded vkms frames show the projected logo, partial dissolve and final wallpaper? | `just test-vm-only visual-wallpaper-event halmasuit-render-node` |
 | Does the shader path survive boot, real greeter input and shutdown? | `just test-vm-only visual-phase-b-side-shader visual-shutdown-pivot-survival` |
@@ -896,7 +917,7 @@ assertion drift (above) is the only known in-repo loose end.
 | Animated / shader-driven splash | Logo is sufficient for "didn't brick" signal. The Vulkan/wgpu sizzle version is a polish pass once the static path works. |
 | Direct-scanout optimization (v3) | A nested-compositing performance optimization that doesn't change correctness. Adds `ext-halmasuit-host-v1` protocol + niri-side patch. After v2 ships. |
 | Crash recovery overlay | Graceful crash recovery (per ARCHITECTURE.md v4+) — paint a recovery scene when niri dies. Adds after v2 ships. |
-| Fast user switching | Multi-session hosting, foreground swap. Post-v2. |
+| Fast user switching UI | Account picker and logind activation integration. The opt-in greeter flow is described in README.md. |
 | HDR / VRR pass-through | Color management + presentation-timing plumbing through nesting. Post-v2 + depends on v3. |
 | Multi-seat | One halmasuit per seat or one serving multiple. Post-v2. |
 | Screen casting / remote display infrastructure | Post-v2. |

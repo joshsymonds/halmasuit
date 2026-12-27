@@ -29,6 +29,13 @@ let
   brokerPeerUid =
     if cfg.enable || cfg.fromInitrd.enable then cfg.compositorUid else cfg.greeterUid;
 
+  fastUserSwitchingEnv = lib.optionalAttrs cfg.fastUserSwitching {
+    HALMASUIT_FAST_USER_SWITCHING = "1";
+  };
+  rendererSwitchingEnv = fastUserSwitchingEnv // lib.optionalAttrs cfg.multipleDesktops {
+    HALMASUIT_MULTIPLE_DESKTOPS = "1";
+  };
+
   # niri nested in halmasuit as the user's session (see
   # `niriSession`). `niri --session` strips WAYLAND_DISPLAY and starts
   # on the TTY, so this session runs plain `niri`, which stays a
@@ -38,6 +45,7 @@ let
   # starting, so graphical-session.target (and the user's shell) start
   # against niri rather than halmasuit.
   niriSessionVars = "WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE NIRI_SOCKET";
+  niriExecutable = lib.getExe' cfg.niriSession.package "niri";
 
   # Spawned by niri at startup (`niri -- <cmd>`), so it carries niri's
   # WAYLAND_DISPLAY and NIRI_SOCKET. niri runs it in a scope of its
@@ -82,9 +90,14 @@ let
     # inherits it from the user manager, which is how niri finds
     # halmasuit.
     dbus-update-activation-environment --systemd --all
+    ${lib.optionalString cfg.multipleDesktops ''
+      # Save the upstream in the manager before niri replaces WAYLAND_DISPLAY.
+      # Keep it out of the separate D-Bus activation env, which has no unset.
+      systemctl --user set-environment "HALMASUIT_DISPLAY=$WAYLAND_DISPLAY" || exit 1
+    ''}
     systemctl --user --wait start halmasuit-niri.service
     systemctl --user start --job-mode=replace-irreversibly niri-shutdown.target
-    systemctl --user unset-environment ${niriSessionVars}
+    systemctl --user unset-environment ${niriSessionVars}${lib.optionalString cfg.multipleDesktops " HALMASUIT_DISPLAY"}
   '';
 
   niriSessionPackage = pkgs.runCommand "halmasuit-niri-session" {
@@ -101,6 +114,64 @@ let
     DesktopNames=niri
     EOF
   '';
+
+  desktopLauncher = pkgs.writeShellApplication {
+    name = "halmasuit-desktop";
+    text = ''
+      usage() {
+        echo 'Usage: halmasuit-desktop run COMMAND [ARGS...] | next' >&2
+        exit 2
+      }
+
+      case "''${1-}" in
+        next) [[ $# == 1 ]] || usage ;;
+        run)  [[ $# -ge 2 ]] || usage ;;
+        *)    usage ;;
+      esac
+      if [[ ! ''${HALMASUIT_DISPLAY-} =~ ^/run/halmasuit/session-[0-9a-f]{32}$ ]]; then
+        echo 'halmasuit-desktop requires a halmasuit login' >&2
+        exit 1
+      fi
+      if [[ $1 == next ]]; then
+        exec ${cfg.package}/bin/halmasuit-next
+      fi
+      shift
+
+      # Use the login's hosted niri, but resolve Sway and other commands
+      # on the caller's PATH before handing them to the user manager.
+      if [[ $1 == niri ]]; then
+        executable=${niriExecutable}
+      elif ! executable=$(type -P -- "$1"); then
+        echo "halmasuit-desktop: command not found: $1" >&2
+        exit 127
+      fi
+      shift
+
+      # BindsTo would otherwise start the primary unit outside a login.
+      ${pkgs.systemd}/bin/systemctl --user is-active --quiet halmasuit-niri.service
+
+      # NixOS's Sway fragment imports its own display into the user manager.
+      # Hide only that fragment inside this service, preserving the user's config.
+      extra=()
+      if [[ -n ''${WLR_RENDERER-} ]]; then
+        extra+=(--setenv=WLR_RENDERER)
+      fi
+      if [[ ''${executable##*/} == sway && -f /etc/sway/config.d/nixos.conf ]]; then
+        extra+=(--property=BindReadOnlyPaths=${pkgs.writeText "halmasuit-empty-sway.conf" ""}:/etc/sway/config.d/nixos.conf)
+      fi
+
+      exec ${pkgs.systemd}/bin/systemd-run --user --collect --no-block \
+        --expand-environment=no \
+        --property=PartOf=halmasuit-niri.service \
+        --property=BindsTo=halmasuit-niri.service \
+        --property=After=halmasuit-niri.service \
+        --property="UnsetEnvironment=WAYLAND_SOCKET NIRI_SOCKET SWAYSOCK I3SOCK DISPLAY XAUTHORITY" \
+        --setenv="WAYLAND_DISPLAY=$HALMASUIT_DISPLAY" \
+        --setenv="HALMASUIT_DISPLAY=$HALMASUIT_DISPLAY" \
+        --setenv=HALMASUIT_HOSTED=1 --setenv=WLR_BACKENDS=wayland \
+        --setenv="PATH=$PATH" "''${extra[@]}" -- "$executable" "$@"
+    '';
+  };
 
   # Wallpaper config JSON — the file halmasuit's wallpaper engine
   # reads via HALMASUIT_WALLPAPER_CONFIG. Computed once here so both
@@ -376,6 +447,13 @@ in
 
   options.services.halmasuit = {
     enable = lib.mkEnableOption "halmasuit — Linux system compositor";
+
+    fastUserSwitching = lib.mkEnableOption "switching between concurrent user sessions";
+
+    multipleDesktops = lib.mkEnableOption ''
+      multiple nested desktops in one login. Use `halmasuit-desktop run COMMAND [ARGS...]`
+      to start a desktop in the background and `halmasuit-desktop next` to switch.
+      The launcher uses the upstream display saved by `niriSession`'';
 
     fromInitrd.enable = lib.mkEnableOption ''
       halmasuit started from initramfs (Phase B).
@@ -1283,7 +1361,7 @@ in
         # Epic #71 R-honest.7: the VT halmasuit owns as VT_PROCESS
         # controller for cooperative switching. See `homeVt`.
         HALMASUIT_HOME_VT = toString cfg.homeVt;
-      } // wallpaperEnv // drmDeviceEnv // renderNodeEnv // recordFramesEnv;
+      } // wallpaperEnv // drmDeviceEnv // renderNodeEnv // recordFramesEnv // rendererSwitchingEnv;
 
     };
    })
@@ -1647,10 +1725,10 @@ in
          # Runs as root in the HOST mount namespace (User= unset on
          # purpose): pam_systemd/logind + pam_mount need host-ns root.
          # The root worker can read shadow without supplementary groups.
-         # Generous backstop ONLY (a wedged module is bounded by the
-         # broker's per-worker RLIMIT_CPU + SIGKILL-anytime + idle
-         # exit; this just caps a pathologically stuck instance).
-         RuntimeMaxSec = "12h";
+         # Concurrent logins share the broker. A wall-clock deadline
+         # would end even a new login when a parked one reaches 12h.
+         # Worker limits and idle exit still apply in both modes.
+         RuntimeMaxSec = if cfg.fastUserSwitching then "infinity" else "12h";
          # NoNewPrivileges and syscall filters would propagate through
          # the PAM worker to every user session. Apply these restrictions
          # to the compositor and helpers independently.
@@ -1667,10 +1745,12 @@ in
          # PAM service file lookup key — /etc/pam.d/<value>.
          HALMASUIT_PAM_SERVICE = cfg.pamService;
          HALMASUIT_PAM_TTY = lib.mkIf (cfg.enable || cfg.fromInitrd.enable)
-           "tty${toString (if cfg.homeVt == null then 1 else cfg.homeVt)}";
+           # pam_systemd infers seat0 even without XDG_SEAT from a physical tty.
+           (if cfg.fastUserSwitching then "halmasuit"
+            else "tty${toString (if cfg.homeVt == null then 1 else cfg.homeVt)}");
          # The broker sets PAM_RUSER alongside PAM_TTY for local logins.
          HALMASUIT_GREETER_NAME = lib.mkIf (cfg.enable || cfg.fromInitrd.enable) cfg.greeterUser;
-       } // lib.optionalAttrs cfg.diagnostic.brokerTraceFrames {
+       } // fastUserSwitchingEnv // lib.optionalAttrs cfg.diagnostic.brokerTraceFrames {
          # Epic #42 R4: env-gated broker wire-frame trace. Off by
          # default (`services.halmasuit.diagnostic.brokerTraceFrames =
          # false`). The user enables it for one diagnostic boot to
@@ -2102,7 +2182,7 @@ in
          HALMASUIT_PRIMARY_OUTPUT = cfg.rendering.primaryOutput;
        } // lib.optionalAttrs (cfg.homeVt != null) {
          HALMASUIT_HOME_VT = toString cfg.homeVt;
-       } // wallpaperEnv // drmDeviceEnv // renderNodeEnv // recordFramesEnv;
+       } // wallpaperEnv // drmDeviceEnv // renderNodeEnv // recordFramesEnv // rendererSwitchingEnv;
      };
 
      # halmasuit-luks: the systemd password-agent Wayland client.
@@ -2192,6 +2272,10 @@ in
        };
      };
    })
+   (lib.mkIf cfg.multipleDesktops {
+     environment.systemPackages = [ desktopLauncher ];
+   })
+
    (lib.mkIf cfg.niriSession.enable {
      services.displayManager.sessionPackages = [ niriSessionPackage ];
      environment.systemPackages = [ niriSessionPackage ];
@@ -2202,6 +2286,8 @@ in
      # the import.
      systemd.user.services.halmasuit-niri = {
        description = "niri, nested in halmasuit";
+       # Inherit the login shell's PATH imported into the user manager.
+       enableDefaultPath = false;
        bindsTo     = [ "graphical-session.target" ];
        before      = [ "graphical-session.target" "xdg-desktop-autostart.target" ];
        wants       = [ "graphical-session-pre.target" "xdg-desktop-autostart.target" ];
@@ -2216,7 +2302,7 @@ in
          Slice         = "session.slice";
          # %t is the user runtime dir, the scripts' $XDG_RUNTIME_DIR.
          ExecStartPre  = "${pkgs.coreutils}/bin/rm -f %t/halmasuit-niri.ready";
-         ExecStart     = "${lib.getExe' cfg.niriSession.package "niri"} -- ${niriSessionReady}";
+         ExecStart     = "${niriExecutable} -- ${niriSessionReady}";
          ExecStartPost = "${niriSessionAwaitReady}";
        };
      };

@@ -1,6 +1,39 @@
 --- a/hosts/gnomon/lab-halmasuit.nix
 +++ b/hosts/gnomon/lab-halmasuit.nix
-@@ -52,16 +52,14 @@
+@@ -49,19 +49,45 @@
+   halmasuit-production = {
+-    imports = [common];
++    imports = [
++      common
++      ({config, pkgs, ...}: let
++        # Keep the host's Niri fork and its config language for the trial.
++        hosted = inputs.halmasuit.lib.mkHostedNiri {
++          inherit pkgs;
++          niri = config.programs.niri.package or pkgs.niri-unstable;
++        };
++        homes = builtins.attrValues (config.home-manager.users or {});
++        configs = map (home: home.programs.niri.finalConfig or null) homes;
++        files = map (pkgs.writeText "config.kdl") (builtins.filter (c: c != null) configs);
++        systemConfig = config.environment.etc."niri/config.kdl".source or null;
++      in {
++        services.halmasuit.niriSession.package = lib.mkForce hosted;
++        services.halmasuit.multipleDesktops = true;
++        services.halmasuit.fastUserSwitching = true;
++        environment.systemPackages = [ pkgs.sway ];
++        # Provide a way back from an empty Sway desktop on this Niri host.
++        environment.etc."sway/config".text = ''
++          bindsym Mod4+F11 exec halmasuit-desktop next
++          bindsym Mod4+Return exec kitty
++          bindsym Mod4+Shift+q kill
++          bindsym Mod4+Shift+e exit
++        '';
++        system.checks = map (file: pkgs.runCommand "validate-hosted-niri" {} ''
++          ${hosted}/bin/niri validate -c ${file}
++          touch "$out"
++        '') (files ++ lib.optional (systemConfig != null) systemConfig);
++      })
++    ];
+     services.halmasuit.package = inputs.halmasuit.packages.x86_64-linux.halmasuit;
      halmasuit.lab.probe.enable = lib.mkForce false;
      halmasuit.lab.crcSampler.enable = lib.mkForce false;
      services.halmasuit.rendering.firmwareDissolve = "fit";
@@ -17,7 +50,6 @@
 -      script = "systemctl reboot";
 +    halmasuit.lab.displayManagerUnit = lib.mkForce "halmasuit.service";
 +    fileSystems."/home".neededForBoot = true;
-+    services.halmasuit.niriSession.package = lib.mkForce inputs.halmasuit.packages.x86_64-linux.niri-hosted;
 +    systemd.user.services.dms = {
 +      overrideStrategy = "asDropin";
 +      serviceConfig.ExecStart = lib.mkForce [ "" "${inputs.halmasuit.packages.x86_64-linux.dms-hosted}/bin/dms run --session" ];

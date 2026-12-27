@@ -266,8 +266,8 @@ Transitions:
   DMS handles PAM reauthentication and requests `unlock_and_destroy`.
   A Halmasuit-owned lock is a future design. An inner `locked` event
   alone cannot certify the physical scanout of the outer compositor.
-- **`SESSION → GREETER`** — The first session-end, leader-exit or session
-  toplevel destruction event reverts the swap. The wallpaper stays visible
+- **`SESSION → GREETER`** — The first session-end, leader-exit or primary desktop
+  destruction event reverts the swap. The wallpaper stays visible
   while systemd starts the next greeter. A late notification from the
   old session cannot revert a newer login.
 - **`SESSION → SHUTDOWN_SPLASH`** — On logind's `PrepareForShutdown`,
@@ -276,6 +276,39 @@ Transitions:
   cannot trigger another greeter. A plain service stop is separate. It
   sends `xdg_toplevel.close` and waits for the client connection to end
   or the two-second grace period to expire. The client may ignore close.
+
+**Optional desktop and user switching**
+
+The physical seat, login and desktop have different lifetimes. Halmasuit
+owns the seat. Each successful login has a broker episode, PAM handle,
+leader and Wayland socket. One desktop is the session leader's primary
+compositor. Other compositors can run alongside it under the same UID.
+Each owns its own client sockets and windows. Changing the visible
+desktop moves input focus and the output scene together. Applications
+keep their existing Wayland connections.
+
+- With `multipleDesktops`, a second compositor connects to the same
+  upstream socket. A mapped root from another connection joins the
+  rotation. Each login has a companion `.next` socket. The host checks
+  the login generation and peer UID before switching. Closing an extra
+  desktop returns focus to the primary if needed. Logging out of the
+  primary ends the whole login.
+- Desktop selection belongs in an unlocked compositor binding. The
+  nested lock protocol is local to that desktop. Processes sharing a
+  UID are in the same trust domain. To protect all of a user's desktops
+  together, switch to the system greeter.
+- With `fastUserSwitching`, Ctrl+Alt+F12 parks the visible login. Its
+  session stays open while the seat shows the greeter. The broker can
+  authenticate a different user without evicting the original PAM owner.
+  Returning requires a new successful PAM conversation for the parked
+  UID. The renderer matches that result to the original live login,
+  cancels the fresh attempt before session creation and restores the
+  existing desktop. The original login already passed both swap gates.
+  A late exit can only retire its own login.
+  Concurrent PAM sessions register without a seat or VT in logind.
+  Halmasuit selects the visible login itself. This does not provide
+  logind seat activation or per-seat device access for the selected user.
+  With fast switching disabled the ordinary seat0 registration remains.
 
 Two invariants hold across every transition:
 
@@ -362,7 +395,7 @@ halmasuit (or a plug-in `wl_client`) adopts to absorb it.
 | **fsck progress + repair prompts** | systemd-fsckd progress protocol over `/run/systemd/fsck.progress` | `halmasuit-fsck` is a `wl_client` that renders progress overlays + Y/N prompts | Replaceable by any other `wl_client` speaking the same socket |
 | **Lock screen** | `ext-session-lock-v1` on niri's Wayland display | niri owns the lock and DMS authenticates the user | DMS in the handover VM |
 | **Emergency / rescue UI** | `emergency.target` invokes a unit; today that unit is `sulogin` on a console | `halmasuit-emergency` is a `wl_client` that does PAM-as-root and execs a graphical terminal | Replaceable by any other `wl_client` registered for emergency.target |
-| **Fast user switching** | `org.freedesktop.login1.Manager.ActivateSession` D-Bus + multi-session logind support | halmasuit hosts multiple per-user `wl_client` session subtrees concurrently and swaps which is foreground | Switching UI itself is a session-level concern (lives in niri / DMS, not in halmasuit) |
+| **Fast user switching** | Ctrl+Alt+F12 and the PAM greeter | Halmasuit retains each login and switches its foreground after reauthentication | Integration with logind ActivateSession and a graphical account picker remains open |
 | **First-boot setup** | `systemd-firstboot` and related | Optional `halmasuit-firstboot` `wl_client`; low priority | Plug-in |
 | **Polkit authentication prompts mid-session** | `org.freedesktop.PolicyKit1.AuthenticationAgent` D-Bus | **Not a wrap point.** Polkit auth agents already work as ordinary `wl_client`s of niri during `SESSION` phase. Halmasuit needs no special integration. | — |
 
@@ -1335,10 +1368,8 @@ matches running niri natively.
   (same as today), but the user experience is a clean recovery UI
   rather than a black screen with leaked kernel text. Costs almost
   nothing beyond what v2 builds.
-- **Fast user switching.** Two user sessions live concurrently;
-  halmasuit hosts each user's niri as a separate `wl_client` subtree,
-  swaps which is foreground. The switching UI itself lives in niri/DMS,
-  not in halmasuit.
+- **Fast user switching UI.** Expose parked logins in DMS and integrate
+  with logind activation while preserving the greeter's reauthentication gate.
 - **HDR + VRR pass-through across nesting.** Requires plumbing color
   management and presentation timing through the direct-scanout path
   (v3 prerequisite).

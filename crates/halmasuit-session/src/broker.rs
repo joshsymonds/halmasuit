@@ -44,22 +44,25 @@
 //!
 //! Composes the already-built pieces — `AuthSlot` (R5 global single
 //! slot, evict-old, SO_PEERCRED relay-peer gate, churn throttle),
-//! `spawn_session_worker` (the Amendment-A1 one-handle `run_session`
+//! `spawn_worker` (the Amendment-A1 one-handle `run_session`
 //! fork), and the `ParentMessage` relay — into ONE lifecycle per
 //! accepted compositor↔broker connection. Pure composition:
 //! `#![forbid(unsafe_code)]`; the only unsafe in the crate stays in
 //! `pam_ffi`/`worker`.
 //!
-//! R9 reaping: the broker's `AuthSlot` owns `WorkerHandle{pid,pidfd}`
+//! R9 reaping: the broker owns each `WorkerHandle{pid,pidfd}`
 //! and is the SOLE reaper. An auth attempt can be cancelled or
 //! superseded until the broker forwards `StartSession`. From then
 //! on the worker owns PAM through teardown, even if the relay
-//! disconnects. The slot waits for that worker without killing it. The
-//! compositor neither spawns nor reaps the worker (Epic-R9's
+//! disconnects. With HALMASUIT_FAST_USER_SWITCHING=1, SessionOpened
+//! transfers that worker and its registrations out of the auth slot.
+//! Fresh authentication for the same UID is permitted for resume, but
+//! a second StartSession for it is refused. The compositor neither
+//! spawns nor reaps the worker (Epic-R9's
 //! superseded "extend the compositor SIGCHLD reaper" clause is N/A —
 //! `halmasuit-pam` is deleted; Amendments A4/A5). No second
 //! SIGCHLD/`waitid(P_PIDFD)` reaper exists (R9 anti-pattern); reaping
-//! stays slot-owned and synchronous.
+//! stays synchronous and scoped to the worker that finished.
 //!
 //! The broker admits only the configured relay UID. Each connection
 //! starts with `BeginAuth` for the broker's pinned PAM service.
@@ -86,12 +89,12 @@ use calloop::{EventLoop, Interest, LoopSignal, Mode, PostAction, RegistrationTok
 use halmasuit_session_ipc::{BrokerToCompositor, CompositorToBroker, SessionOutcome};
 use thiserror::Error;
 
-use crate::slot::{AuthSlot, SlotError};
+use crate::slot::{AuthSlot, InFlight, SlotError};
 use crate::transport::{SeqpacketChannel, TransportError, peer_uid};
 use crate::wire_trace;
 use crate::worker::{
     BorrowedSourceFd, ParentMessage, WorkerOutcome, accept_seqpacket, own_raw_fd,
-    recv_frame_with_fd, send_frame_with_fd, spawn_session_worker,
+    recv_frame_with_fd, send_frame_with_fd, spawn_worker,
 };
 
 /// Idle window (Amendment A2.2): with no connection in flight (active
@@ -174,6 +177,7 @@ pub(crate) enum RelayStep {
 #[derive(Debug)]
 pub(crate) struct Relay {
     phase: RelayPhase,
+    authenticated_uid: Option<u32>,
     session_started: bool,
 }
 
@@ -181,6 +185,7 @@ impl Relay {
     pub(crate) const fn new() -> Self {
         Self {
             phase: RelayPhase::AwaitWorker,
+            authenticated_uid: None,
             session_started: false,
         }
     }
@@ -201,11 +206,10 @@ impl Relay {
     /// protocol violation (fail closed).
     ///
     /// # Errors
-    /// [`BrokerError`] on transport failure / out-of-phase frame /
-    /// vanished worker.
+    /// [`BrokerError`] on transport failure or an out-of-phase frame.
     pub(crate) fn on_worker_readable(
         &mut self,
-        slot: &AuthSlot,
+        worker: &InFlight,
         compositor: &SeqpacketChannel,
     ) -> Result<RelayStep, BrokerError> {
         if !matches!(
@@ -223,7 +227,7 @@ impl Relay {
         // the SessionOpened arm forwards it (the broker keeps no copy —
         // the WORKER owns the reaping pidfd; R9).
         let (pm, leader_pidfd): (ParentMessage, Option<OwnedFd>) =
-            recv_frame_with_fd(slot.current().ok_or(BrokerError::WorkerGone)?.channel())?;
+            recv_frame_with_fd(worker.channel())?;
         match pm {
             // Epic #24 R4: a Prompt frame requires a response — advance
             // to the greeter-await phase. A Display frame is one-way,
@@ -247,7 +251,11 @@ impl Relay {
                 Ok(RelayStep::Continue)
             }
             ParentMessage::Outcome(WorkerOutcome::AuthOk { username, uid, gid }) => {
+                if self.authenticated_uid.is_some() {
+                    return Err(BrokerError::UnexpectedFrame);
+                }
                 // R8: identity is the worker's PAM-resolved one.
+                self.authenticated_uid = Some(uid);
                 let frame = BrokerToCompositor::Success { username, uid, gid };
                 wire_trace::emit(wire_trace::Direction::Send, &frame);
                 compositor.send(&frame)?;
@@ -270,7 +278,8 @@ impl Relay {
             // (older path / error) SessionOpened still goes — the
             // backstop is an accelerator, not the authoritative
             // signal (that is `SessionEnded`).
-            ParentMessage::Outcome(WorkerOutcome::SessionOpened { .. }) => {
+            ParentMessage::Outcome(WorkerOutcome::SessionOpened { uid, .. }) => {
+                self.record_opened(uid)?;
                 wire_trace::emit(
                     wire_trace::Direction::Send,
                     &BrokerToCompositor::SessionOpened,
@@ -280,7 +289,6 @@ impl Relay {
                     &BrokerToCompositor::SessionOpened,
                     leader_pidfd.as_ref().map(AsFd::as_fd),
                 )?;
-                self.phase = RelayPhase::SessionRunning;
                 Ok(RelayStep::Continue)
             }
             ParentMessage::Outcome(WorkerOutcome::SessionEnded { outcome }) => {
@@ -305,7 +313,7 @@ impl Relay {
             // ConvPrompt or ConvDisplay inside a Conv; broker→greeter
             // lifecycle variants are not valid here.
             // WorkerOutcome::Success is the auth-only variant
-            // `spawn_session_worker` never emits — but if the wire
+            // the session worker never emits — but if the wire
             // produced it, it's out of phase too.
             ParentMessage::Conv(
                 BrokerToCompositor::Success { .. }
@@ -319,17 +327,26 @@ impl Relay {
         }
     }
 
+    // The worker owns the session even if forwarding SessionOpened fails.
+    fn record_opened(&mut self, uid: u32) -> Result<(), BrokerError> {
+        if !self.session_started || self.authenticated_uid != Some(uid) {
+            return Err(BrokerError::UnexpectedFrame);
+        }
+        self.phase = RelayPhase::SessionRunning;
+        Ok(())
+    }
+
     /// Drive one step when the compositor channel is readable.
     /// Valid only while waiting for a reply from the greeter;
     /// a readiness otherwise is out-of-phase (fail closed).
     ///
     /// # Errors
-    /// [`BrokerError`] on transport failure / out-of-phase frame /
-    /// vanished worker.
+    /// [`BrokerError`] on transport failure or an out-of-phase frame.
     pub(crate) fn on_compositor_readable(
         &mut self,
-        slot: &AuthSlot,
+        worker: &InFlight,
         compositor: &SeqpacketChannel,
+        uid_busy: bool,
     ) -> Result<RelayStep, BrokerError> {
         let expect_start = match self.phase {
             RelayPhase::AwaitGreeterConvResponse => false,
@@ -343,10 +360,13 @@ impl Relay {
         match (&frame, expect_start) {
             (CompositorToBroker::ConvResponse { .. }, false)
             | (CompositorToBroker::StartSession { .. }, true) => {
-                slot.current()
-                    .ok_or(BrokerError::WorkerGone)?
-                    .channel()
-                    .send(&frame)?;
+                if expect_start && uid_busy {
+                    compositor.send(&BrokerToCompositor::Failure {
+                        reason: "session already active".into(),
+                    })?;
+                    return Ok(RelayStep::Finished(Disposition::Cancelled));
+                }
+                worker.channel().send(&frame)?;
                 // The worker can enter pam_open_session immediately.
                 // Waiting for SessionOpened would leave a race here.
                 self.session_started |= expect_start;
@@ -359,23 +379,31 @@ impl Relay {
     }
 }
 
-/// Reap the in-flight worker for a terminal disposition (R9: reaped
-/// exactly once at every connection-terminal point, no transient
-/// zombie). The relay no longer reaps in-step — the caller reaps here,
-/// AFTER tearing down the calloop sources, so the source token is gone
-/// before the worker fd closes (Amendment A8.2; this is what lets the
-/// loop watch the worker fd via a NON-owning borrowed-fd source with
-/// no `dup`). `Completed`/`AuthFailed`: the worker `_exit`s after
-/// reporting → `reap_current` (waitpid). `Cancelled`: the worker is
-/// still blocked (greeter cancelled mid-conversation) → `cancel_current`
-/// (SIGKILL + reap). Both idempotent (a no-op if the slot is empty).
-fn reap_for_disposition(slot: &mut AuthSlot, disp: &Disposition) {
-    match disp {
-        Disposition::Completed { .. } | Disposition::AuthFailed { .. } => {
-            let _ = slot.reap_current();
+/// Only pre-StartSession auth can be cancelled. A detached session
+/// reaches Wait on worker EOF without a relay disposition.
+enum Reap {
+    Wait,
+    Cancel,
+}
+
+impl From<&Disposition> for Reap {
+    fn from(disp: &Disposition) -> Self {
+        match disp {
+            Disposition::Completed { .. } | Disposition::AuthFailed { .. } => Self::Wait,
+            Disposition::Cancelled => Self::Cancel,
         }
-        Disposition::Cancelled => {
-            let _ = slot.cancel_current();
+    }
+}
+
+impl Reap {
+    /// Called only after unregistering both borrowed sources.
+    fn finish(self, slot: &mut AuthSlot) {
+        let status = match self {
+            Self::Wait => slot.reap_current(),
+            Self::Cancel => slot.cancel_current(),
+        };
+        if let Some(Err(e)) = status {
+            tracing_log(&format!("reaping worker: {e}"));
         }
     }
 }
@@ -385,14 +413,23 @@ fn reap_for_disposition(slot: &mut AuthSlot, disp: &Disposition) {
 /// it); the two calloop sources are level-triggered readability
 /// wakeups over NON-owning [`BorrowedSourceFd`]s (A8.3 — no dup of a
 /// privilege-crossing fd) — the real I/O is on the owned channels.
-/// A8.2: `drop_active` removes both source tokens (epoll del) BEFORE
+/// A8.2: `Active::unregister` removes both source tokens BEFORE
 /// the slot reap closes the owning fd, so the borrow never dangles.
 struct Active {
     /// Detached on relay loss after StartSession. The worker remains
-    /// registered and keeps the slot occupied through PAM teardown.
+    /// registered through PAM teardown, even after leaving the auth slot.
     compositor: Option<(SeqpacketChannel, RegistrationToken)>,
     relay: Relay,
     worker_token: RegistrationToken,
+    id: u64,
+}
+
+/// No create/evict operation has access to these workers. Retain their
+/// UID through relay loss and PAM teardown, including close-time prompts.
+struct Opened {
+    uid: u32,
+    active: Active,
+    worker: InFlight,
 }
 
 /// A connection past the SO_PEERCRED gate that has not sent its first
@@ -423,10 +460,12 @@ struct BrokerLoop {
     pam_service: String,
     listener_fd: RawFd,
     active: Option<Active>,
+    fast_user_switching: bool,
+    opened: Vec<Opened>,
     /// Admitted connections whose first frame has not arrived yet,
     /// oldest first. See [`Pending`].
     pending: VecDeque<Pending>,
-    next_pending_id: u64,
+    next_id: u64,
     /// `Some(t)` since the broker last had nothing in flight (no
     /// active or pending connection); `None` while a connection is in
     /// flight. Drives the A2.2 idle-exit.
@@ -505,8 +544,10 @@ impl BrokerLoop {
             pam_service,
             listener_fd,
             active: None,
+            fast_user_switching: false,
+            opened: Vec::new(),
             pending: VecDeque::new(),
-            next_pending_id: 0,
+            next_id: 0,
             idle_since: Some(Instant::now()),
             loop_handle,
             loop_signal,
@@ -515,25 +556,50 @@ impl BrokerLoop {
         }
     }
 
-    /// Active sources are removed outside their callbacks (A8.2).
-    fn detach_compositor(&mut self) {
-        if let Some((chan, token)) = self.active.as_mut().and_then(|a| a.compositor.take()) {
-            self.loop_handle.remove(token);
-            drop(chan);
-        }
-    }
-
     fn drop_active(&mut self) {
-        self.detach_compositor();
         if let Some(a) = self.active.take() {
-            self.loop_handle.remove(a.worker_token);
+            a.unregister(&self.loop_handle);
         }
         self.arm_idle_if_quiet();
     }
 
+    /// The loop is stopping (signal or dispatch error). Stop auth and
+    /// give every started worker EOF before waiting for any one of them.
+    /// Their PAM handles must survive until the leaders have exited.
+    fn shutdown(&mut self) {
+        let started = self
+            .active
+            .as_ref()
+            .is_some_and(|a| a.relay.session_started);
+        self.drop_active();
+        let mut workers = Vec::new();
+        if started {
+            workers.extend(self.slot.take_started());
+        } else {
+            Reap::Cancel.finish(&mut self.slot);
+        }
+        for session in self.opened.drain(..) {
+            session.active.unregister(&self.loop_handle);
+            workers.push(session.worker);
+        }
+        for worker in &workers {
+            worker.finish_input();
+        }
+        for worker in workers {
+            // Consume outstanding messages (and attached pidfds) so a
+            // worker cannot block on its final send while we wait.
+            while let Ok(_) | Err(TransportError::Io(nix::errno::Errno::EINTR)) =
+                recv_frame_with_fd::<ParentMessage>(worker.channel())
+            {}
+            if let Err(e) = worker.reap() {
+                tracing_log(&format!("reaping session worker: {e}"));
+            }
+        }
+    }
+
     /// Whether any connection is in flight (active or pending).
     fn has_connection(&self) -> bool {
-        self.active.is_some() || !self.pending.is_empty()
+        self.active.is_some() || !self.opened.is_empty() || !self.pending.is_empty()
     }
 
     /// Start the idle window if nothing is in flight.
@@ -583,75 +649,136 @@ impl BrokerLoop {
         self.arm_idle_if_quiet();
     }
 
-    /// A step can drop either borrowed fd. Run it after the source
-    /// callback returns so calloop unregisters before close. Discard
-    /// stale readiness if an earlier callback replaced the auth attempt.
-    fn queue_step(&self, worker_side: bool) {
-        let Some(token) = self.active.as_ref().map(|a| a.worker_token) else {
-            return;
-        };
+    /// Run outside the source callback. The id follows a worker into
+    /// the opened collection and never aliases a replacement auth.
+    fn queue_step(&self, id: u64, worker_side: bool) {
         self.loop_handle.insert_idle(move |bl| {
-            if bl.active.as_ref().is_some_and(|a| a.worker_token == token) {
+            if bl.active.as_ref().is_some_and(|a| a.id == id) {
                 bl.step(worker_side);
+            } else if let Some(pos) = bl.opened.iter().position(|s| s.active.id == id) {
+                bl.step_opened(pos, worker_side);
             }
         });
     }
 
-    /// Drive one relay step for whichever side fired.
+    fn step_opened(&mut self, pos: usize, worker_side: bool) {
+        let session = &mut self.opened[pos];
+        if session
+            .active
+            .step(&self.loop_handle, &session.worker, worker_side, false)
+            .is_some()
+        {
+            let session = self.opened.swap_remove(pos);
+            session.active.unregister(&self.loop_handle);
+            if let Err(e) = session.worker.reap() {
+                tracing_log(&format!("reaping session worker: {e}"));
+            }
+            self.arm_idle_if_quiet();
+        }
+    }
+
+    /// Only an actual SessionOpened releases the auth slot. During
+    /// pam_open_session the existing StartSession guard still applies.
     fn step(&mut self, worker_side: bool) {
-        let Some(a) = self.active.as_mut() else {
+        let Some(worker) = self.slot.current() else {
             return;
         };
-        let Some((compositor, _)) = &a.compositor else {
-            if worker_side {
-                self.drain_session();
-            }
+        let Some(mut active) = self.active.take() else {
             return;
+        };
+        let uid_busy = self
+            .opened
+            .iter()
+            .any(|s| Some(s.uid) == active.relay.authenticated_uid);
+        if let Some(reap) = active.step(&self.loop_handle, worker, worker_side, uid_busy) {
+            active.unregister(&self.loop_handle);
+            reap.finish(&mut self.slot);
+            self.arm_idle_if_quiet();
+        } else if self.fast_user_switching
+            && active.relay.phase == RelayPhase::SessionRunning
+            && let Some(uid) = active.relay.authenticated_uid
+            && let Some(worker) = self.slot.take_started()
+        {
+            self.opened.push(Opened {
+                uid,
+                active,
+                worker,
+            });
+        } else {
+            self.active = Some(active);
+        }
+    }
+}
+
+impl Active {
+    fn detach_compositor(&mut self, handle: &calloop::LoopHandle<'_, BrokerLoop>) {
+        if let Some((chan, token)) = self.compositor.take() {
+            handle.remove(token);
+            drop(chan);
+        }
+    }
+
+    fn unregister(mut self, handle: &calloop::LoopHandle<'_, BrokerLoop>) {
+        self.detach_compositor(handle);
+        handle.remove(self.worker_token);
+    }
+
+    /// Return a terminal disposition only when it is safe to reap.
+    fn step(
+        &mut self,
+        handle: &calloop::LoopHandle<'_, BrokerLoop>,
+        worker: &InFlight,
+        worker_side: bool,
+        uid_busy: bool,
+    ) -> Option<Reap> {
+        let Some((compositor, _)) = &self.compositor else {
+            return if worker_side {
+                self.drain_session(worker)
+            } else {
+                None
+            };
         };
         let res = if worker_side {
-            a.relay.on_worker_readable(&self.slot, compositor)
+            self.relay.on_worker_readable(worker, compositor)
         } else {
-            a.relay.on_compositor_readable(&self.slot, compositor)
+            self.relay
+                .on_compositor_readable(worker, compositor, uid_busy)
         };
         match res {
-            Ok(RelayStep::Continue) => {}
-            Err(_) | Ok(RelayStep::Finished(Disposition::Cancelled)) if a.relay.session_started => {
+            Ok(RelayStep::Continue) => None,
+            Err(_) | Ok(RelayStep::Finished(Disposition::Cancelled))
+                if self.relay.session_started =>
+            {
                 tracing_log("session relay lost; waiting for PAM teardown");
-                self.detach_compositor();
-                // A prompt may already be waiting for a response. Give
-                // the worker EOF on reads but keep draining its output.
-                if let Some(worker) = self.slot.current() {
-                    worker.finish_input();
-                }
+                self.detach_compositor(handle);
+                worker.finish_input();
+                None
             }
             Ok(RelayStep::Finished(disp)) => {
                 tracing_log(&format!("connection ended: {disp:?}"));
-                self.drop_active();
-                reap_for_disposition(&mut self.slot, &disp);
+                Some(Reap::from(&disp))
             }
             Err(e) => {
                 tracing_log(&format!("connection error: {e}"));
-                self.drop_active();
-                let _ = self.slot.cancel_current();
+                Some(Reap::Cancel)
             }
         }
     }
 
-    /// Consume one detached worker message per readiness, dropping any
-    /// attached leader pidfd. Only reap at EOF, after the handle owner
-    /// has finished. Never wait synchronously for the leader here.
-    fn drain_session(&mut self) {
-        let Some(worker) = self.slot.current() else {
-            return;
-        };
+    /// Discard any attached leader pidfd and wait for EOF, even if the
+    /// compositor disappeared before SessionOpened could be delivered.
+    fn drain_session(&mut self, worker: &InFlight) -> Option<Reap> {
         match recv_frame_with_fd::<ParentMessage>(worker.channel()) {
-            Ok(_) => {}
-            Err(TransportError::Closed) => {
-                self.drop_active();
-                let _ = self.slot.reap_current();
+            Ok((ParentMessage::Outcome(WorkerOutcome::SessionOpened { uid, .. }), _)) => {
+                if let Err(e) = self.relay.record_opened(uid) {
+                    tracing_log(&format!("draining session worker: {e}"));
+                }
             }
+            Ok(_) => {}
+            Err(TransportError::Closed) => return Some(Reap::Wait),
             Err(e) => tracing_log(&format!("draining session worker: {e}")),
         }
+        None
     }
 }
 
@@ -660,6 +787,9 @@ impl Drop for BrokerLoop {
     /// their fds drop.
     fn drop(&mut self) {
         self.drop_active();
+        for session in self.opened.drain(..) {
+            session.active.unregister(&self.loop_handle);
+        }
         for p in self.pending.drain(..) {
             self.loop_handle.remove(p.token);
         }
@@ -704,8 +834,8 @@ fn admit_one(bl: &mut BrokerLoop) -> io::Result<bool> {
         bl.loop_handle.remove(old.token);
         tracing_log("pending connection cap reached; dropped the oldest");
     }
-    let id = bl.next_pending_id;
-    bl.next_pending_id += 1;
+    let id = bl.next_id;
+    bl.next_id += 1;
     // A8.3: a NON-owning borrowed-fd source; `Pending` owns the fd and
     // its token is removed before the fd closes (A8.2).
     let token = bl
@@ -745,45 +875,84 @@ fn activate(
     puid: u32,
     username: &str,
 ) -> io::Result<()> {
+    activate_with(bl, compositor, puid, |chan, service| {
+        if let Err(e) = crate::session::run_session(&chan, service, username) {
+            let _ = chan.send(&WorkerOutcome::Failure {
+                reason: e.to_string(),
+            });
+        }
+    })
+}
+
+fn activate_with(
+    bl: &mut BrokerLoop,
+    compositor: SeqpacketChannel,
+    puid: u32,
+    child_main: impl FnOnce(SeqpacketChannel, &str),
+) -> io::Result<()> {
     if bl.active.as_ref().is_some_and(|a| a.relay.session_started) {
         let _ = compositor.send(&BrokerToCompositor::Failure {
             reason: "session already active".into(),
         });
         return Ok(());
     }
-    // A new auth attempt can supersede another. Drop the old
-    // loop sources BEFORE create() so a stale readiness can't fire
-    // against the worker create() is about to SIGKILL.
-    bl.drop_active();
-    if let Err(e) = bl
-        .slot
-        .create(puid, || spawn_session_worker(&bl.pam_service, username))
-    {
+    let mut compositor = Some(compositor);
+    if let Err(e) = bl.slot.create_registered(
+        Instant::now(),
+        puid,
+        || {
+            if let Some(old) = bl.active.take() {
+                old.unregister(&bl.loop_handle);
+            }
+        },
+        || {
+            spawn_worker(|chan| {
+                // Fork copies the broker fd table. This child never runs
+                // calloop or execs before PAM, so CLOEXEC cannot release
+                // the other workers' pidfds and relay sockets. Drop only
+                // our inherited owners. Removing registrations here would
+                // mutate the parent's shared epoll instance.
+                bl.opened.clear();
+                bl.pending.clear();
+                drop(compositor.take());
+                child_main(chan, &bl.pam_service);
+            })
+        },
+    ) {
         tracing_log(&format!("auth slot refused: {e:?}"));
         return Ok(());
     }
-    arm_relay(bl, compositor)
+    arm_relay(bl, compositor.expect("only the fork child drops the relay"))
 }
 
 fn arm_relay(bl: &mut BrokerLoop, compositor: SeqpacketChannel) -> io::Result<()> {
+    if let Err(e) = register_relay(bl, compositor) {
+        let _ = bl.slot.cancel_current();
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn register_relay(bl: &mut BrokerLoop, compositor: SeqpacketChannel) -> io::Result<()> {
+    let id = bl.next_id;
+    bl.next_id += 1;
     // A8.3: hand calloop NON-owning borrowed-fd sources — the broker
     // never dups a privilege-crossing fd. The slot's worker channel
     // and the broker-owned compositor channel remain the sole owners;
-    // `drop_active` removes these source tokens before either fd is
+    // `Active::unregister` removes these source tokens before either fd is
     // closed (A8.2), so the raw fds the sources alias never dangle.
-    let Some(worker_raw) = bl.slot.current().map(|i| i.channel().as_fd().as_raw_fd()) else {
-        tracing_log("worker vanished immediately after create");
-        let _ = bl.slot.cancel_current();
-        return Ok(());
-    };
-    let worker_src = BorrowedSourceFd::new(worker_raw);
+    let worker = bl
+        .slot
+        .current()
+        .ok_or_else(|| io::Error::other(BrokerError::WorkerGone))?;
+    let worker_src = BorrowedSourceFd::new(worker.channel().as_fd().as_raw_fd());
     let compositor_src = BorrowedSourceFd::new(compositor.as_fd().as_raw_fd());
     let worker_token = bl
         .loop_handle
         .insert_source(
             Generic::new(worker_src, Interest::READ, Mode::Level),
-            |_, _, bl: &mut BrokerLoop| {
-                bl.queue_step(true);
+            move |_, _, bl: &mut BrokerLoop| {
+                bl.queue_step(id, true);
                 Ok(PostAction::Continue)
             },
         )
@@ -792,8 +961,8 @@ fn arm_relay(bl: &mut BrokerLoop, compositor: SeqpacketChannel) -> io::Result<()
         .loop_handle
         .insert_source(
             Generic::new(compositor_src, Interest::READ, Mode::Level),
-            |_, _, bl: &mut BrokerLoop| {
-                bl.queue_step(false);
+            move |_, _, bl: &mut BrokerLoop| {
+                bl.queue_step(id, false);
                 Ok(PostAction::Continue)
             },
         )
@@ -803,6 +972,7 @@ fn arm_relay(bl: &mut BrokerLoop, compositor: SeqpacketChannel) -> io::Result<()
         })?;
     bl.idle_since = None;
     bl.active = Some(Active {
+        id,
         compositor: Some((compositor, compositor_token)),
         relay: Relay::new(),
         worker_token,
@@ -832,7 +1002,8 @@ pub fn run_broker(listener_fd: RawFd, relay_peer_uid: u32) -> io::Result<()> {
                 "missing or invalid HALMASUIT_PAM_SERVICE",
             )
         })?;
-    run_broker_loop(listener_fd, relay_peer_uid, service, IDLE_EXIT)
+    let switching = std::env::var("HALMASUIT_FAST_USER_SWITCHING").as_deref() == Ok("1");
+    run_broker_loop(listener_fd, relay_peer_uid, service, IDLE_EXIT, switching)
 }
 
 /// Inject the broker service and idle window so tests leave the
@@ -842,6 +1013,7 @@ fn run_broker_loop(
     relay_peer_uid: u32,
     pam_service: String,
     idle_exit: Duration,
+    fast_user_switching: bool,
 ) -> io::Result<()> {
     let mut event_loop: EventLoop<'static, BrokerLoop> =
         EventLoop::try_new().map_err(io::Error::other)?;
@@ -901,10 +1073,14 @@ fn run_broker_loop(
         loop_signal,
     );
 
-    while bl.running {
-        event_loop
-            .dispatch(Some(Duration::from_secs(1)), &mut bl)
-            .map_err(io::Error::other)?;
+    bl.fast_user_switching = fast_user_switching;
+    let result = loop {
+        if let Err(e) = event_loop.dispatch(Some(Duration::from_secs(1)), &mut bl) {
+            break Err(io::Error::other(e));
+        }
+        if !bl.running {
+            break Ok(());
+        }
         let elapsed = bl.idle_since.is_some_and(|t| t.elapsed() >= idle_exit);
         if should_idle_exit(bl.has_connection(), elapsed) {
             // Race-drain (Amendment A2.2): one last non-blocking
@@ -913,13 +1089,14 @@ fn run_broker_loop(
                 Ok(true) => {}
                 Ok(false) => {
                     tracing_log("idle window elapsed; exiting (unit deactivates)");
-                    break;
+                    break Ok(());
                 }
-                Err(e) => return Err(e),
+                Err(e) => break Err(e),
             }
         }
-    }
-    Ok(())
+    };
+    bl.shutdown();
+    result
 }
 
 #[cfg(test)]
@@ -953,7 +1130,7 @@ mod tests {
     /// [`Disposition`] turn-by-turn, EXACTLY as the production calloop
     /// loop's [`BrokerLoop::step`] does (phase-dispatch the step
     /// methods; on a terminal step reap via the same
-    /// `reap_for_disposition`/`cancel_current` the loop uses). This is
+    /// `Reap::finish`/`cancel_current` the loop uses). This is
     /// the test-only end-to-end orchestration of the SAME step methods
     /// `run_broker` calls — there is NO production turn-based driver
     /// (the old `relay`/`handle_connection` are deleted; the loop is
@@ -966,10 +1143,10 @@ mod tests {
         loop {
             let step = match r.phase() {
                 RelayPhase::AwaitWorker | RelayPhase::SessionRunning => {
-                    r.on_worker_readable(slot, compositor)
+                    r.on_worker_readable(slot.current().unwrap(), compositor)
                 }
                 RelayPhase::AwaitGreeterConvResponse | RelayPhase::AwaitGreeterStartSession => {
-                    r.on_compositor_readable(slot, compositor)
+                    r.on_compositor_readable(slot.current().unwrap(), compositor, false)
                 }
             };
             match step {
@@ -978,7 +1155,7 @@ mod tests {
                     // Same as the loop's `step()`: caller reaps once at
                     // the terminal point (A8.6 — the relay step never
                     // reaps in-step).
-                    reap_for_disposition(slot, &d);
+                    Reap::from(&d).finish(slot);
                     return Ok(d);
                 }
                 Err(e) => {
@@ -1301,20 +1478,24 @@ mod tests {
         assert_eq!(r.phase(), RelayPhase::AwaitWorker);
         // worker prompt → forwarded to greeter; await its response.
         assert_eq!(
-            r.on_worker_readable(&slot, &broker_end).unwrap(),
+            r.on_worker_readable(slot.current().unwrap(), &broker_end)
+                .unwrap(),
             RelayStep::Continue
         );
         assert_eq!(r.phase(), RelayPhase::AwaitGreeterConvResponse);
         // greeter response → forwarded to worker; back to await worker.
         assert_eq!(
-            r.on_compositor_readable(&slot, &broker_end).unwrap(),
+            r.on_compositor_readable(slot.current().unwrap(), &broker_end, false)
+                .unwrap(),
             RelayStep::Continue
         );
         assert_eq!(r.phase(), RelayPhase::AwaitWorker);
         // worker SessionEnded → terminal. A8.6 caller-reaps contract:
         // the relay step does NOT reap; the loop's `step()` reaps via
-        // `reap_for_disposition` AFTER tearing the sources down (A8.2).
-        let fin = r.on_worker_readable(&slot, &broker_end).unwrap();
+        // `Reap::finish` AFTER tearing the sources down (A8.2).
+        let fin = r
+            .on_worker_readable(slot.current().unwrap(), &broker_end)
+            .unwrap();
         assert_eq!(
             fin,
             RelayStep::Finished(Disposition::Completed {
@@ -1328,7 +1509,7 @@ mod tests {
         let RelayStep::Finished(disp) = fin else {
             unreachable!()
         };
-        reap_for_disposition(&mut slot, &disp);
+        Reap::from(&disp).finish(&mut slot);
         assert!(slot.current().is_none(), "reaped after SessionEnded");
         gt.join().unwrap();
     }
@@ -1359,22 +1540,276 @@ mod tests {
 
         let mut r = Relay::new();
         assert_eq!(
-            r.on_worker_readable(&slot, &broker_end).unwrap(),
+            r.on_worker_readable(slot.current().unwrap(), &broker_end)
+                .unwrap(),
             RelayStep::Continue
         );
         assert_eq!(r.phase(), RelayPhase::AwaitGreeterConvResponse);
-        let fin = r.on_compositor_readable(&slot, &broker_end).unwrap();
+        let fin = r
+            .on_compositor_readable(slot.current().unwrap(), &broker_end, false)
+            .unwrap();
         assert_eq!(fin, RelayStep::Finished(Disposition::Cancelled));
         // A8.6: relay step does not reap; caller reaps post-teardown.
         let RelayStep::Finished(disp) = fin else {
             unreachable!()
         };
-        reap_for_disposition(&mut slot, &disp);
+        Reap::from(&disp).finish(&mut slot);
         assert!(
             slot.current().is_none(),
             "greeter Cancel SIGKILLed + reaped the worker"
         );
         gt.join().unwrap();
+    }
+
+    fn switching_broker() -> (EventLoop<'static, BrokerLoop>, BrokerLoop) {
+        let event_loop = EventLoop::try_new().unwrap();
+        let mut bl = BrokerLoop::new(
+            -1,
+            RELAY_UID,
+            TEST_SERVICE.into(),
+            event_loop.handle(),
+            event_loop.get_signal(),
+        );
+        bl.fast_user_switching = true;
+        (event_loop, bl)
+    }
+
+    #[test]
+    fn switching_throttled_retry_keeps_auth_sources_armed() {
+        let (_events, mut bl) = switching_broker();
+        bl.slot = AuthSlot::new(RELAY_UID, 1, Duration::MAX);
+        bl.slot.create(RELAY_UID, || spawn_worker(|_| {})).unwrap();
+        let (_relay, broker) = pair();
+        arm_relay(&mut bl, broker).unwrap();
+        let token = bl.active.as_ref().unwrap().worker_token;
+        let (_other, retry) = pair();
+        activate(&mut bl, retry, RELAY_UID, "bob").unwrap();
+        let still_armed = bl.active.as_ref().map(|a| a.worker_token);
+        bl.drop_active();
+        bl.slot.reap_current().unwrap().unwrap();
+        assert_eq!(still_armed, Some(token));
+    }
+
+    fn begin_scripted(bl: &mut BrokerLoop, uid: u32) -> (SeqpacketChannel, u32) {
+        let (relay, broker) = pair();
+        let mut relay = Some(relay);
+        activate_with(bl, broker, RELAY_UID, |w, _| {
+            // In this harness the compositor is also in the
+            // forking process. Release its copy for real EOF.
+            drop(relay.take());
+            w.send(&WorkerOutcome::AuthOk {
+                username: uid.to_string(),
+                uid,
+                gid: uid,
+            })
+            .unwrap();
+            if let Ok(CompositorToBroker::StartSession { .. }) = w.recv() {
+                w.send(&WorkerOutcome::SessionOpened {
+                    username: uid.to_string(),
+                    uid,
+                    gid: uid,
+                })
+                .unwrap();
+                let _ = w.recv::<CompositorToBroker>();
+                w.send(&WorkerOutcome::SessionEnded {
+                    outcome: SessionOutcome::Exited { code: 0 },
+                })
+                .unwrap();
+            }
+        })
+        .unwrap();
+        let pid = bl.slot.current().unwrap().pid;
+        let relay = relay.unwrap();
+        bl.step(true);
+        assert!(matches!(relay.recv::<BrokerToCompositor>().unwrap(),
+                         BrokerToCompositor::Success { uid: got, .. } if got == uid));
+        (relay, pid)
+    }
+
+    fn start(relay: &SeqpacketChannel) {
+        relay
+            .send(&CompositorToBroker::StartSession {
+                cmd: vec!["/bin/sh".into()],
+                env: vec![],
+            })
+            .unwrap();
+    }
+
+    fn assert_reaped(pid: u32) {
+        use nix::sys::wait::{WaitPidFlag, waitpid};
+        let pid = nix::unistd::Pid::from_raw(i32::try_from(pid).unwrap());
+        assert_eq!(
+            waitpid(pid, Some(WaitPidFlag::WNOHANG)),
+            Err(nix::errno::Errno::ECHILD)
+        );
+    }
+
+    fn dispatch(events: &mut EventLoop<'_, BrokerLoop>, bl: &mut BrokerLoop) {
+        events.dispatch(Some(Duration::from_secs(5)), bl).unwrap();
+    }
+
+    fn open_scripted(
+        events: &mut EventLoop<'_, BrokerLoop>,
+        bl: &mut BrokerLoop,
+        uid: u32,
+    ) -> (SeqpacketChannel, u32) {
+        let (relay, pid) = begin_scripted(bl, uid);
+        start(&relay);
+        dispatch(events, bl); // StartSession
+        dispatch(events, bl); // SessionOpened
+        assert!(bl.slot.current().is_none());
+        assert_eq!(
+            relay.recv::<BrokerToCompositor>().unwrap(),
+            BrokerToCompositor::SessionOpened
+        );
+        (relay, pid)
+    }
+
+    #[test]
+    fn switching_resume_eof_and_duplicate_start_preserve_both_sessions() {
+        let (mut events, mut bl) = switching_broker();
+        let (alice, first) = open_scripted(&mut events, &mut bl, 1000);
+        let (bob, second) = open_scripted(&mut events, &mut bl, 1001);
+
+        // The compositor consumes fresh Success and closes before StartSession.
+        let (resume, fresh) = begin_scripted(&mut bl, 1000);
+        drop(resume);
+        dispatch(&mut events, &mut bl);
+        assert_reaped(fresh);
+        assert!(bl.slot.current().is_none());
+
+        let (duplicate, attempt) = begin_scripted(&mut bl, 1001);
+        start(&duplicate);
+        dispatch(&mut events, &mut bl);
+        assert_eq!(
+            duplicate.recv::<BrokerToCompositor>().unwrap(),
+            BrokerToCompositor::Failure {
+                reason: "session already active".into(),
+            }
+        );
+        assert_reaped(attempt);
+        assert_eq!(bl.opened.len(), 2);
+
+        // Each scripted worker reports teardown on input EOF. SessionEnded
+        // must follow the original registration even after swap_remove.
+        for (relay, pid) in [(alice, first), (bob, second)] {
+            assert_eq!(bl.opened[0].worker.pid, pid);
+            assert!(bl.has_connection());
+            assert!(bl.idle_since.is_none());
+            bl.opened[0].worker.finish_input();
+            dispatch(&mut events, &mut bl);
+            assert_eq!(
+                relay.recv::<BrokerToCompositor>().unwrap(),
+                BrokerToCompositor::SessionEnded {
+                    outcome: SessionOutcome::Exited { code: 0 },
+                }
+            );
+            assert_reaped(pid);
+        }
+        assert!(!bl.has_connection());
+        assert!(bl.idle_since.is_some());
+    }
+
+    #[test]
+    fn switching_eviction_and_stale_readiness_only_affect_old_auth() {
+        let (mut events, mut bl) = switching_broker();
+        let (_alice, first) = open_scripted(&mut events, &mut bl, 1000);
+        let (old, superseded) = begin_scripted(&mut bl, 1002);
+        bl.queue_step(bl.active.as_ref().unwrap().id, false);
+        let (bob, second) = open_scripted(&mut events, &mut bl, 1001);
+        assert_reaped(superseded);
+        assert!(matches!(
+            old.recv::<BrokerToCompositor>(),
+            Err(TransportError::Closed)
+        ));
+        assert_eq!(bl.opened.len(), 2);
+        assert_eq!(bl.opened[0].worker.pid, first);
+        assert_eq!(bl.opened[1].worker.pid, second);
+        assert!(bl.opened.iter().all(|s| s.active.compositor.is_some()));
+
+        // A detached session still reserves its UID through worker EOF.
+        drop(bob);
+        bl.step_opened(1, false);
+        let (duplicate, attempt) = begin_scripted(&mut bl, 1001);
+        start(&duplicate);
+        bl.step(false);
+        assert!(matches!(
+            duplicate.recv::<BrokerToCompositor>(),
+            Ok(BrokerToCompositor::Failure { .. })
+        ));
+        assert_reaped(attempt);
+        bl.shutdown();
+        assert_reaped(first);
+        assert_reaped(second);
+    }
+
+    #[test]
+    fn switching_later_worker_does_not_hold_earlier_pidfd() {
+        let (mut events, mut bl) = switching_broker();
+        let (_alice, first) = open_scripted(&mut events, &mut bl, 1000);
+        let (_bob, second) = open_scripted(&mut events, &mut bl, 1001);
+        let pid_line = format!("Pid:\t{first}");
+        let inherited = std::fs::read_dir(format!("/proc/{second}/fdinfo"))
+            .unwrap()
+            .any(|entry| {
+                std::fs::read_to_string(entry.unwrap().path())
+                    .unwrap()
+                    .lines()
+                    .any(|line| line == pid_line)
+            });
+        bl.shutdown();
+        assert!(
+            !inherited,
+            "the second worker inherited the first worker's pidfd"
+        );
+    }
+
+    #[test]
+    fn switching_shutdown_reaps_opened_and_inflight_workers() {
+        let (mut events, mut bl) = switching_broker();
+        let (_alice, alice) = open_scripted(&mut events, &mut bl, 1000);
+        let (_bob, bob) = open_scripted(&mut events, &mut bl, 1001);
+        let (_attempt, auth) = begin_scripted(&mut bl, 1002);
+        bl.shutdown();
+        drop(bl);
+        assert_reaped(auth);
+        assert_reaped(alice);
+        assert_reaped(bob);
+    }
+
+    #[test]
+    fn switching_only_opened_session_frees_auth_slot() {
+        let (_events, mut bl) = switching_broker();
+        let (alice, pid) = begin_scripted(&mut bl, 1000);
+        start(&alice);
+        bl.step(false);
+        assert_eq!(bl.slot.current().unwrap().pid, pid);
+        let (other, retry) = pair();
+        activate(&mut bl, retry, RELAY_UID, "bob").unwrap();
+        assert!(matches!(
+            other.recv::<BrokerToCompositor>(),
+            Ok(BrokerToCompositor::Failure { .. })
+        ));
+        assert_eq!(bl.slot.current().unwrap().pid, pid);
+        bl.step(true);
+        assert_eq!(
+            alice.recv::<BrokerToCompositor>().unwrap(),
+            BrokerToCompositor::SessionOpened
+        );
+        assert!(
+            bl.slot.current().is_none(),
+            "opened session must release the auth slot"
+        );
+        assert!(bl.has_connection());
+        assert!(bl.idle_since.is_none());
+        drop(alice);
+        bl.step_opened(0, false); // relay EOF
+        bl.step_opened(0, true); // SessionEnded
+        assert!(bl.has_connection());
+        bl.step_opened(0, true); // worker EOF
+        assert_reaped(pid);
+        assert!(!bl.has_connection());
+        assert!(bl.idle_since.is_some());
     }
 
     #[test]
@@ -1512,7 +1947,7 @@ mod tests {
         let (_greeter, broker_end) = pair();
         let mut r = Relay::new();
         assert!(matches!(
-            r.on_worker_readable(&slot, &broker_end),
+            r.on_worker_readable(slot.current().unwrap(), &broker_end),
             Err(BrokerError::UnexpectedFrame)
         ));
         // A8.6: relay step no longer reaps on error; the caller
@@ -1633,7 +2068,7 @@ mod tests {
         let uid = nix::unistd::geteuid().as_raw();
         let listener_fd = listener.into_raw_fd();
         let broker = thread::spawn(move || {
-            run_broker_loop(listener_fd, uid, TEST_SERVICE.into(), Duration::ZERO)
+            run_broker_loop(listener_fd, uid, TEST_SERVICE.into(), Duration::ZERO, false)
         });
 
         // Exercise a deterministic reply even when the test runs as an
@@ -1783,7 +2218,8 @@ mod tests {
         assert_eq!(r.phase(), RelayPhase::AwaitWorker);
         // Worker→broker: ConvDisplay. Forwarded; phase UNCHANGED.
         assert_eq!(
-            r.on_worker_readable(&slot, &broker_end).unwrap(),
+            r.on_worker_readable(slot.current().unwrap(), &broker_end)
+                .unwrap(),
             RelayStep::Continue
         );
         assert_eq!(
@@ -1795,10 +2231,12 @@ mod tests {
         );
         // Worker→broker: AuthOk. THIS advances phase (existing path).
         assert_eq!(
-            r.on_worker_readable(&slot, &broker_end).unwrap(),
+            r.on_worker_readable(slot.current().unwrap(), &broker_end)
+                .unwrap(),
             RelayStep::Continue
         );
         assert_eq!(r.phase(), RelayPhase::AwaitGreeterStartSession);
+        slot.cancel_current().unwrap().unwrap();
         gt.join().unwrap();
     }
 
@@ -1854,14 +2292,18 @@ mod tests {
 
         let mut r = Relay::new();
         // ConvDisplay → phase stays AwaitWorker.
-        r.on_worker_readable(&slot, &broker_end).unwrap();
+        r.on_worker_readable(slot.current().unwrap(), &broker_end)
+            .unwrap();
         assert_eq!(r.phase(), RelayPhase::AwaitWorker);
         // ConvPrompt → NOW advances.
-        r.on_worker_readable(&slot, &broker_end).unwrap();
+        r.on_worker_readable(slot.current().unwrap(), &broker_end)
+            .unwrap();
         assert_eq!(r.phase(), RelayPhase::AwaitGreeterConvResponse);
         // Greeter responds → back to AwaitWorker.
-        r.on_compositor_readable(&slot, &broker_end).unwrap();
+        r.on_compositor_readable(slot.current().unwrap(), &broker_end, false)
+            .unwrap();
         assert_eq!(r.phase(), RelayPhase::AwaitWorker);
+        slot.reap_current().unwrap().unwrap();
         gt.join().unwrap();
     }
 
@@ -1911,11 +2353,15 @@ mod tests {
         });
 
         let mut r = Relay::new();
-        r.on_worker_readable(&slot, &broker_end).unwrap();
+        r.on_worker_readable(slot.current().unwrap(), &broker_end)
+            .unwrap();
         assert_eq!(r.phase(), RelayPhase::AwaitWorker);
-        r.on_worker_readable(&slot, &broker_end).unwrap();
+        r.on_worker_readable(slot.current().unwrap(), &broker_end)
+            .unwrap();
         assert_eq!(r.phase(), RelayPhase::AwaitWorker);
-        let fin = r.on_worker_readable(&slot, &broker_end).unwrap();
+        let fin = r
+            .on_worker_readable(slot.current().unwrap(), &broker_end)
+            .unwrap();
         assert!(matches!(
             fin,
             RelayStep::Finished(Disposition::AuthFailed { .. })
@@ -1923,7 +2369,7 @@ mod tests {
         let RelayStep::Finished(disp) = fin else {
             unreachable!()
         };
-        reap_for_disposition(&mut slot, &disp);
+        Reap::from(&disp).finish(&mut slot);
         gt.join().unwrap();
     }
 }

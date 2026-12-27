@@ -66,7 +66,8 @@ pub enum SlotError {
     Worker(io::Error),
 }
 
-/// The single in-flight auth worker held by the slot.
+/// Unique ownership of one worker. An opened session can leave the
+/// evictable auth slot without losing its channel or reaping handle.
 pub struct InFlight {
     /// The worker child pid (diagnostic / test).
     pub pid: u32,
@@ -81,6 +82,20 @@ impl InFlight {
     #[must_use]
     pub const fn channel(&self) -> &SeqpacketChannel {
         &self.chan
+    }
+
+    pub(crate) fn reap(self) -> io::Result<WaitStatus> {
+        loop {
+            match self.handle.wait() {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                result => return result,
+            }
+        }
+    }
+
+    fn cancel(self) -> io::Result<WaitStatus> {
+        let _ = self.handle.kill();
+        self.reap()
     }
 
     /// Relay lost after StartSession. Unblock any outstanding PAM
@@ -135,8 +150,14 @@ impl AuthSlot {
         self.inflight.as_ref()
     }
 
+    /// Transfer a started worker out of the evictable slot.
+    /// The relay gate and churn history stay with this slot.
+    pub(crate) const fn take_started(&mut self) -> Option<InFlight> {
+        self.inflight.take()
+    }
+
     /// Create a new auth worker, evicting any in-flight auth attempt.
-    /// The broker stops admitting creates once it forwards StartSession.
+    /// The broker protects the slot once it forwards StartSession.
     ///
     /// `peer_uid` is the SO_PEERCRED-attested uid of the requesting
     /// relay-peer connection (obtain via [`crate::peer_uid`]). Returns
@@ -165,6 +186,18 @@ impl AuthSlot {
     where
         F: FnOnce() -> io::Result<(WorkerHandle, SeqpacketChannel)>,
     {
+        self.create_registered(now, peer_uid, || {}, spawn_fn)
+    }
+
+    /// Remove borrowed calloop sources only once admission succeeds,
+    /// before closing any of the fds they borrow.
+    pub(crate) fn create_registered(
+        &mut self,
+        now: Instant,
+        peer_uid: u32,
+        unregister: impl FnOnce(),
+        spawn_fn: impl FnOnce() -> io::Result<(WorkerHandle, SeqpacketChannel)>,
+    ) -> Result<Option<WaitStatus>, SlotError> {
         // 1. SO_PEERCRED relay-peer gate — FIRST, so a non-relay-peer never
         //    perturbs the in-flight worker or the throttle state.
         if peer_uid != self.relay_peer_uid {
@@ -186,13 +219,11 @@ impl AuthSlot {
         //    never two live): SIGKILL (R4 — no SIGTERM) + reap. A
         //    post-evict spawn failure leaves the slot empty; the
         //    greeter's new CreateSession already abandoned the old.
-        let evicted = match self.inflight.take() {
-            Some(prev) => {
-                let _ = prev.handle.kill();
-                Some(prev.handle.wait().map_err(SlotError::Worker)?)
-            }
-            None => None,
-        };
+        unregister();
+        let evicted = self
+            .cancel_current()
+            .transpose()
+            .map_err(SlotError::Worker)?;
         // 4. Spawn the fresh worker; record the churn event.
         let (handle, chan) = spawn_fn().map_err(SlotError::Worker)?;
         let pid = handle.pid;
@@ -212,7 +243,7 @@ impl AuthSlot {
     ///
     /// (Inside the `Some`) any errno from `waitpid(2)`.
     pub fn reap_current(&mut self) -> Option<io::Result<WaitStatus>> {
-        self.inflight.take().map(|i| i.handle.wait())
+        self.inflight.take().map(InFlight::reap)
     }
 
     /// Greeter-driven cancel of the in-flight worker (Epic R4/R5):
@@ -227,10 +258,7 @@ impl AuthSlot {
     /// (Inside the `Some`) any errno from `waitpid(2)`. The SIGKILL
     /// itself is best-effort (`ESRCH` ⇒ already gone ⇒ benign).
     pub fn cancel_current(&mut self) -> Option<io::Result<WaitStatus>> {
-        self.inflight.take().map(|i| {
-            let _ = i.handle.kill();
-            i.handle.wait()
-        })
+        self.inflight.take().map(InFlight::cancel)
     }
 
     #[cfg(test)]

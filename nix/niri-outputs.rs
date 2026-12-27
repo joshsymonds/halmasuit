@@ -60,6 +60,8 @@ pub(super) struct Host {
 impl Host {
     pub fn connect(backend: &mut Graphics) -> anyhow::Result<(Self, Vec<Head>)> {
         let window = backend.window();
+        // Niri renders the pointer into the hosted outputs.
+        window.set_cursor_visible(false);
         // Share Winit's backend so its pump thread also wakes on events
         // for our children. A second libwayland queue on the same display
         // can have pending events while Winit sees an empty socket.

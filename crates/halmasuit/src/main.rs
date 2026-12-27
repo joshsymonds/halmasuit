@@ -38,6 +38,7 @@ mod cursor;
 mod dbus;
 mod dbus_compositor1;
 mod desktop;
+mod desktops;
 mod diagnostic;
 mod drm;
 #[cfg(feature = "frame_audit")]
@@ -55,6 +56,8 @@ mod recorder;
 mod session_endpoint;
 mod session_env;
 mod swap_gate;
+mod switch_focus;
+mod switching;
 use halmasuit::task_caps;
 mod wallpaper;
 
@@ -438,6 +441,7 @@ struct HalmasuitState {
 
     /// Owns the current login and determines which clients can take focus.
     session: SessionState,
+    switching: switching::Switching,
     /// Epic #35 R1: two-key gate for the wallpaper→greeter visible
     /// swap, symmetric with the session gate (greeter→session). The renderer-
     /// visible foreground is `Wallpaper` until BOTH
@@ -558,6 +562,9 @@ impl HalmasuitState {
     /// `frame()` batching is emitted after each event group.
     fn dispatch_libinput(&mut self, event: InputEvent<LibinputInputBackend>) {
         self.validate_input_focus();
+        if !self.accept_scene_input(&event) {
+            return;
+        }
         match event {
             InputEvent::Keyboard { event } => {
                 let Some(keyboard) = self.seat.get_keyboard() else {
@@ -623,6 +630,9 @@ impl HalmasuitState {
                             return FilterResult::Forward; // no keyboard focus during teardown
                         }
                         if let Some(vt) = vt_switch::detect_vt_chord(keysym) {
+                            if vt == 12 && state.switching.fast_users && !state.in_initramfs {
+                                return FilterResult::Intercept(ChordAction::SwitchUser);
+                            }
                             return FilterResult::Intercept(ChordAction::VtSwitch(vt));
                         }
                         if diagnostic::detect_overlay_chord(keysym, mods.ctrl, mods.alt, mods.shift)
@@ -649,7 +659,7 @@ impl HalmasuitState {
             InputEvent::TouchUp { event } => self.on_touch_up(&event),
             InputEvent::TouchMotion { event } => self.on_touch_motion(&event),
             InputEvent::TouchFrame { event: _ } => self.on_touch_frame(),
-            InputEvent::TouchCancel { event: _ } => self.on_touch_cancel(),
+            InputEvent::TouchCancel { event: _ } => self.cancel_scene_touches(),
             _ => {
                 // Tablet, switch — not in v1 scope. Future epics.
             }
@@ -666,6 +676,7 @@ enum ChordAction {
     Release,
     /// R2.1 Ctrl+Alt+F<N> → switch to VT N.
     VtSwitch(u8),
+    SwitchUser,
     /// R3.1 Ctrl+Alt+Shift+Esc → toggle the diagnostic overlay.
     OverlayToggle(Overlay),
     /// R3.1 bare Esc while overlay is open → close the overlay.
@@ -689,6 +700,7 @@ impl HalmasuitState {
         }
         match action {
             ChordAction::Release => {}
+            ChordAction::SwitchUser => self.park_login(),
             ChordAction::VtSwitch(vt) => self.trigger_vt_switch(vt),
             ChordAction::OverlayToggle(kind) => {
                 self.overlay = (self.overlay != Some(kind)).then_some(kind);
@@ -1117,12 +1129,6 @@ impl HalmasuitState {
         }
     }
 
-    fn on_touch_cancel(&mut self) {
-        if let Some(touch) = self.seat.get_touch() {
-            touch.cancel(self);
-        }
-    }
-
     fn clear_focus_if(&mut self, surface: &WlSurface) {
         if self
             .seat
@@ -1146,7 +1152,7 @@ impl HalmasuitState {
             return;
         }
         let serial = SERIAL_COUNTER.next_serial();
-        self.on_touch_cancel();
+        self.cancel_scene_touches();
         keyboard.set_focus(self, surface, serial);
         self.retarget_pointer(serial);
     }
@@ -1217,11 +1223,12 @@ impl HalmasuitState {
         let mut clients = Vec::new();
         backend.with_all_clients(|id| clients.push(id));
         for id in clients {
-            if action != swap_gate::SwapAction::Revert
-                && let Ok(data) = backend.get_client_data(id.clone())
-                && data
-                    .downcast_ref::<ClientState>()
-                    .is_some_and(|c| self.active_client(c))
+            if let Ok(data) = backend.get_client_data(id.clone())
+                && let Some(c) = data.downcast_ref::<ClientState>()
+                && (c
+                    .session_connection
+                    .is_some_and(|id| self.switching.parked.contains_key(&id))
+                    || (action != swap_gate::SwapAction::Revert && self.active_client(c)))
             {
                 continue;
             }
@@ -1254,10 +1261,15 @@ impl HalmasuitState {
                 return;
             }
             swap_gate::SwapAction::Swap => {
+                self.clear_scene_input();
                 let Some(session) = self.session.promote() else {
                     return;
                 };
                 self.foreground_toplevel = session.pending.take();
+                if let Some(root) = &self.foreground_toplevel {
+                    session.desktops.register(root.clone());
+                    switching::activate(root, true);
+                }
                 self.retire_greeter();
                 emit(&Event::ForegroundChanged {
                     to: self.session.foreground(),
@@ -1275,6 +1287,7 @@ impl HalmasuitState {
                 self.set_keyboard_focus(focus);
             }
             swap_gate::SwapAction::Revert => {
+                self.clear_scene_input();
                 emit(&Event::ForegroundChanged {
                     to: self.session.foreground(),
                 });
@@ -1329,18 +1342,30 @@ impl HalmasuitState {
     /// instead of being stranded when we subsequently drop the Wayland
     /// socket. Dropping the socket from under a still-running nested
     /// compositor leaves it spinning on `EPIPE` writes — a journal/serial
-    /// flood that can starve our own exit. Track the connection even
-    /// after the client destroys its last toplevel.
-    fn begin_graceful_session_close(&mut self) -> Option<ClientId> {
-        if self.session.foreground() != Foreground::Session {
+    /// flood that can starve our own exit. Track every connection even
+    /// after its client destroys the last toplevel.
+    fn begin_graceful_session_close(&mut self) -> Option<Vec<ClientId>> {
+        let mut clients = Vec::new();
+        for login in self
+            .session
+            .as_ref()
+            .into_iter()
+            .chain(self.switching.parked.values())
+        {
+            for root in login.desktops.roots() {
+                self.finish_shutdown_callbacks(root.wl_surface());
+                root.send_close();
+                if let Some(client) = root.wl_surface().client() {
+                    clients.push(client.id());
+                }
+            }
+        }
+        if clients.is_empty() {
             return None;
         }
-        let toplevel = self.foreground_toplevel.as_ref()?;
-        let client = toplevel.wl_surface().client()?;
-        toplevel.send_close();
         let _ = self.display_handle.flush_clients();
         tracing::info!("graceful session close requested (xdg_toplevel.close)");
-        Some(client.id())
+        Some(clients)
     }
 
     // Release frame throttling without reporting a presentation for
@@ -1414,6 +1439,7 @@ impl CompositorHandler for HalmasuitState {
         {
             self.desktop.update_session_heads(surface, &self.outputs);
         }
+        self.register_desktop(surface);
         self.maybe_emit_session_first_frame(surface);
         self.maybe_focus_foreground_toplevel(surface);
         // P1: coalesce per-commit repaints. The main loop drains
@@ -1728,6 +1754,9 @@ impl HalmasuitState {
 
         for toplevel in self.xdg_shell_state.toplevel_surfaces() {
             let surface = toplevel.wl_surface();
+            if !self.active_surface(surface) {
+                continue;
+            }
             let (app_id, title) = with_states(surface, |states| {
                 states
                     .data_map
@@ -1843,13 +1872,13 @@ impl WlrLayerShellHandler for HalmasuitState {
             .and_then(Output::from_resource)
             .filter(|o| self.outputs.contains(o))
             .unwrap_or_else(|| self.primary_output().clone());
-        if !self.active_surface(surface.wl_surface()) {
-            smithay::wayland::compositor::with_states(surface.wl_surface(), |states| {
-                states.data_map.insert_if_missing(|| PendingLayer {
-                    output: target.downgrade(),
-                    namespace,
-                });
+        smithay::wayland::compositor::with_states(surface.wl_surface(), |states| {
+            states.data_map.insert_if_missing(|| PendingLayer {
+                output: target.downgrade(),
+                namespace: namespace.clone(),
             });
+        });
+        if !self.active_surface(surface.wl_surface()) {
             return;
         }
         Self::map_layer(&target, surface, namespace);
@@ -1926,7 +1955,11 @@ impl XdgShellHandler for HalmasuitState {
             let size = self.desktop.size;
             surface.with_pending_state(|state| {
                 state.size = Some(size);
-                state.states.set(xdg_toplevel::State::Activated);
+                if !self.switching.multiple_desktops
+                    || !matches!(self.session, SessionState::Visible(_))
+                {
+                    state.states.set(xdg_toplevel::State::Activated);
+                }
                 state.states.set(xdg_toplevel::State::Fullscreen);
             });
             tracing::info!(
@@ -1970,13 +2003,16 @@ impl XdgShellHandler for HalmasuitState {
             smithay::desktop::utils::output_update(output, None, surface.wl_surface());
         }
 
-        if self.foreground_toplevel.as_ref() == Some(&surface) {
-            // Only a staged session toplevel carries a login id. Greeter
-            // teardown cannot disarm the session, even for the same uid.
-            let connection =
+        if !self.shutting_down
+            && !self.should_exit
+            && let Some(id) =
                 smithay::wayland::compositor::with_states(surface.wl_surface(), |states| {
                     states.data_map.get::<SurfaceLogin>().map(|login| login.0)
-                });
+                })
+        {
+            self.desktop_destroyed(&surface, id);
+        }
+        if self.foreground_toplevel.as_ref() == Some(&surface) {
             self.foreground_toplevel = None;
             // The foreground is gone — clear keyboard focus and
             // re-composite so the layers beneath (splash) reappear
@@ -1986,12 +2022,6 @@ impl XdgShellHandler for HalmasuitState {
                 && let Err(e) = backend.render_layer_elements(None, HALMASUIT_BRAND_CLEAR)
             {
                 tracing::warn!(error = %e, "render on toplevel_destroyed failed");
-            }
-            if !self.should_exit
-                && let Some(id) = connection
-                && let Some(mut gate) = self.session.take_gate_for(id)
-            {
-                self.apply_swap_action(gate.session_client_gone());
             }
             // On a plain stop (`should_exit`) the session client closing
             // is the EXPECTED end of the graceful-exit handshake — do NOT
@@ -2329,6 +2359,7 @@ struct ConnState {
     /// StartSession was forwarded. Only the broker can end the
     /// episode now, even if the greeter never reads its final reply.
     spawned: bool,
+    resume_after_reply: Option<usize>,
     /// Amendment A5.6: the SOLE owner of the poll-only leader pidfd the
     /// broker passed via SCM_RIGHTS on `SessionOpened`. Its `close(2)`
     /// is this `OwnedFd`'s drop (at `ConnState` teardown); a SECOND
@@ -2432,6 +2463,7 @@ impl std::os::fd::AsFd for BorrowedLeaderPidfd {
 
 impl ConnState {
     fn disconnect_greeter(&mut self) {
+        self.resume_after_reply = None;
         self.write_buf.clear();
         self.terminate |= !self.spawned;
     }
@@ -2498,13 +2530,18 @@ fn remove_greeter(id: usize, state: &mut HalmasuitState) {
 /// capacity recycle the oldest silent or finished connection. A new
 /// accept cannot displace a conversation in progress.
 fn reserve_greeter_slot(state: &mut HalmasuitState) -> bool {
-    if state.connections.len() < MAX_GREETD_CONNECTIONS {
+    if state.connections.values().filter(|c| !c.spawned).count() < MAX_GREETD_CONNECTIONS {
         return true;
     }
     let Some(id) = state
         .connections
         .iter()
-        .filter_map(|(&id, cs)| (cs.episode.is_none() || cs.terminate).then_some(id))
+        .filter_map(|(&id, cs)| {
+            (!cs.spawned
+                && cs.resume_after_reply.is_none()
+                && (cs.episode.is_none() || cs.terminate))
+                .then_some(id)
+        })
         .min()
     else {
         return false;
@@ -2520,23 +2557,28 @@ fn apply_episode_outcome(id: usize, out: EpisodeOutcome, state: &mut HalmasuitSt
     // One maximum framed reply. Pause input while output is pending.
     const LIMIT: usize = halmasuit_greetd::MAX_MESSAGE_SIZE as usize + size_of::<u32>();
 
-    if let Some(spawn) = out.spawned {
+    if let Some(spawn) = &out.spawned {
         // Identity only. Visibility still needs both swap keys.
         let Some(cs) = state.connections.get_mut(&id) else {
             return;
         };
         cs.spawned = true;
-        record_session_started(id, &spawn, cs.endpoint.take(), &mut state.session);
+        record_session_started(id, spawn, cs.endpoint.take(), &mut state.session);
+    }
+    if out.spawned.is_some() || out.resumed.is_some() {
         let others: Vec<_> = state
             .connections
             .iter()
-            .filter_map(|(&other, cs)| (!cs.spawned).then_some(other))
+            .filter_map(|(&other, cs)| (other != id && !cs.spawned).then_some(other))
             .collect();
         for other in others {
             remove_greeter(other, state);
         }
     }
     if let Some(cs) = state.connections.get_mut(&id) {
+        if out.resumed.is_some() {
+            cs.resume_after_reply = out.resumed;
+        }
         cs.terminate |= out.terminate;
         if out.greeter_reply.len() > LIMIT - cs.write_buf.len() {
             tracing::warn!(id, "greetd reply queue full");
@@ -2629,23 +2671,34 @@ fn begin_episode(id: usize, state: &mut HalmasuitState) -> io::Result<&mut Broke
     if state.shutting_down
         || state.should_exit
         || state.session.is_some()
-        || state
-            .connections
-            .values()
-            .any(|cs| cs.spawned && !cs.terminate)
+        || state.connections.iter().any(|(id, cs)| {
+            cs.resume_after_reply.is_some()
+                || (cs.spawned && !cs.terminate && !state.switching.parked.contains_key(id))
+        })
     {
         return Err(io::ErrorKind::AlreadyExists.into());
     }
     let chan = connect_broker(&state.broker_socket).map_err(io::Error::other)?;
-    let endpoint = SessionEndpoint::bind(&state.loop_handle, id)?;
+    let mut endpoint = SessionEndpoint::bind(&state.loop_handle, id)?;
+    if state.switching.multiple_desktops {
+        endpoint.enable_switch(id)?;
+    }
     let Some(cs) = state.connections.get_mut(&id) else {
         return Err(io::ErrorKind::NotConnected.into());
     };
-    let episode = BrokerEpisode::new(
+    let mut episode = BrokerEpisode::new(
         chan,
         state.pam_service.clone(),
         endpoint.session_env(),
         cs.idle.take().ok_or(io::ErrorKind::NotConnected)?,
+    );
+    episode.set_parked(
+        state
+            .switching
+            .parked
+            .values()
+            .map(|s| (s.uid, s.connection))
+            .collect(),
     );
     let broker_fd = BorrowedBrokerFd(episode.broker_fd().as_raw_fd());
     cs.broker_token = Some(
@@ -2763,7 +2816,11 @@ fn sync_connection(id: usize, state: &mut HalmasuitState) {
         // Both borrowed sources go away before their owned fds (A8.2).
         cs.unregister_broker(&state.loop_handle);
         if cs.write_buf.is_empty() {
+            let resume = cs.resume_after_reply;
             state.connections.remove(&id);
+            if let Some(original) = resume {
+                state.resume_login(original);
+            }
         }
         if discarded {
             // A failed launch can already have a client and a staged
@@ -2789,6 +2846,8 @@ fn handle_broker_ready(id: usize, readiness: calloop::Readiness, state: &mut Hal
     let out = episode.on_broker_readable();
     let key1_session_opened = out.session_opened;
     let session_ended = out.session_ended;
+    let lost_login =
+        out.terminate && session_ended.is_none() && cs.spawned && state.switching.fast_users;
     apply_episode_outcome(id, out, state);
 
     // Amendment A5 two-key gate: key 1 (`SessionOpened`) and the
@@ -2811,8 +2870,16 @@ fn handle_broker_ready(id: usize, readiness: calloop::Readiness, state: &mut Hal
         emit(&Event::SessionEnded {
             outcome: session_exit_of(outcome),
         });
+        state.forget_parked(id);
         if let Some(mut gate) = state.session.take_gate_for(id) {
             state.apply_swap_action(gate.session_ended());
+        }
+    } else if lost_login {
+        // A parked desktop must not be restorable once its broker
+        // episode is gone, even if the Wayland client lingers.
+        state.forget_parked(id);
+        if let Some(mut gate) = state.session.take_gate_for(id) {
+            state.apply_swap_action(gate.session_client_gone());
         }
     }
 
@@ -2902,6 +2969,7 @@ fn handle_leader_pidfd_ready(
         cs.leader_pidfd_token = None;
     }
     emit(&Event::SessionLeaderExitedViaPidfd);
+    state.forget_parked(id);
     if let Some(mut gate) = state.session.take_gate_for(id) {
         state.apply_swap_action(gate.session_client_gone());
     }
@@ -3017,6 +3085,7 @@ struct ActiveSession {
     endpoint: Option<SessionEndpoint>,
     swap: swap_gate::SwapGate,
     pending: Option<ToplevelSurface>,
+    desktops: desktops::Desktops<ToplevelSurface>,
 }
 
 impl ActiveSession {
@@ -3055,6 +3124,7 @@ fn record_session_started(
         uid: spawn.uid,
         endpoint,
         swap: swap_gate::SwapGate::new(),
+        desktops: desktops::Desktops::new(),
         pending: None,
     });
 }
@@ -3550,6 +3620,9 @@ fn graceful_shutdown(state: &mut HalmasuitState, reason: ShutdownReason) {
     state.begin_graceful_session_close();
     if let Some(session) = state.session.as_mut() {
         session.endpoint = None;
+    }
+    for login in state.switching.parked.values_mut() {
+        login.endpoint = None;
     }
     for cs in state.connections.values_mut() {
         cs.endpoint = None;
@@ -4962,6 +5035,7 @@ fn main() -> io::Result<()> {
         _drm_token: drm_token,
         greeter: None,
         session: SessionState::Greeter,
+        switching: switching::Switching::configured(),
         greeter_swap: swap_gate::GreeterSwapGate::new(),
         start_time: std::time::Instant::now(),
     };
@@ -5195,7 +5269,7 @@ fn main() -> io::Result<()> {
     // latches `should_exit`; then we ask the session client to close and
     // pump the loop until it disconnects or `GRACEFUL_SESSION_CLOSE_GRACE`
     // elapses.
-    let mut closing: Option<(ClientId, Instant)> = None;
+    let mut closing: Option<(Vec<ClientId>, Instant)> = None;
     loop {
         run_loop_iteration(&mut consecutive_errors, || {
             event_loop
@@ -5229,12 +5303,11 @@ fn main() -> io::Result<()> {
         // an EPIPE write-loop that floods the journal/serial console and
         // can starve our own clean exit past systemd's stop timeout.
         if state.should_exit {
-            if let Some((client, deadline)) = &closing {
-                if state
-                    .display_handle
-                    .backend_handle()
-                    .get_client_data(client.clone())
-                    .is_err()
+            if let Some((clients, deadline)) = &closing {
+                let backend = state.display_handle.backend_handle();
+                if clients
+                    .iter()
+                    .all(|id| backend.get_client_data(id.clone()).is_err())
                 {
                     tracing::info!("session Wayland client disconnected after close");
                     break;
@@ -5243,8 +5316,8 @@ fn main() -> io::Result<()> {
                     tracing::warn!("session Wayland client still connected at close deadline");
                     break;
                 }
-            } else if let Some(client) = state.begin_graceful_session_close() {
-                closing = Some((client, Instant::now() + GRACEFUL_SESSION_CLOSE_GRACE));
+            } else if let Some(clients) = state.begin_graceful_session_close() {
+                closing = Some((clients, Instant::now() + GRACEFUL_SESSION_CLOSE_GRACE));
             } else {
                 break;
             }
@@ -5275,8 +5348,32 @@ mod tests {
             uid: 1001,
             endpoint: None,
             swap: swap_gate::SwapGate::new(),
+            desktops: desktops::Desktops::new(),
             pending: None,
         }
+    }
+
+    #[test]
+    fn resume_requires_the_parked_login_and_an_empty_seat() {
+        let mut switching = switching::Switching::default();
+        let mut seat = SessionState::Greeter;
+        switching.parked.insert(7, login(7));
+        assert!(!switching.restore(&mut seat, 7));
+        let first = switching.parked.get_mut(&7).unwrap();
+        first.swap.session_opened();
+        first.swap.session_first_frame();
+        let peer = ClientState::accepted(1001, 10, false, Some(first));
+        assert!(!peer.owns_foreground(&seat, false, 999));
+        assert!(!switching.restore(&mut seat, 8));
+        seat = SessionState::Starting(login(9));
+        assert!(!switching.restore(&mut seat, 7));
+        assert_eq!(seat.as_ref().unwrap().connection, 9);
+        seat = SessionState::Greeter;
+        assert!(switching.restore(&mut seat, 7));
+        assert!(seat.promote().is_some());
+        assert!(peer.owns_foreground(&seat, false, 999));
+        assert!(seat.take_gate_for(7).is_some());
+        assert!(!switching.restore(&mut seat, 7));
     }
 
     #[test]

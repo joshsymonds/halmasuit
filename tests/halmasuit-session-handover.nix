@@ -32,6 +32,8 @@
 #     mounted home as alice;
 #   - DMS locks niri through ext-session-lock, consumes the keyboard
 #     during authentication, then returns it to the same desktop;
+#   - additional niri and Sway desktops open in the background, take
+#     input in launch order and exit when the primary logs out;
 #   - a clean logout returns to the greeter and a second login passes
 #     the same checks without a restart or flash.
 #
@@ -66,10 +68,44 @@ let
     exec ${niri-hosted}/bin/niri "$@"
   '';
 
-  # The niri unit's PATH has no sh for spawn-sh. Use an absolute
-  # executable so the session itself writes the marker with its own HOME.
-  recordInput = pkgs.writeShellScript "record-input" ''
+  # Resolve this by name, just like a user's terminal or launcher binding.
+  recordInput = pkgs.writeShellScriptBin "record-input" ''
     echo "$NIRI_SOCKET" >> "$HOME/handover"
+  '';
+
+  # Read each additional desktop's own IPC socket from a child. The
+  # transient unit may be running a launcher, so get the compositor
+  # PID from the socket itself for the logout check.
+  desktopProbe = pkgs.writeScript "desktop-probe" ''
+    #!${pkgs.python3}/bin/python3
+    import os
+    import socket
+    import struct
+    import sys
+    from pathlib import Path
+
+    name, variable, color = sys.argv[1:]
+    ipc = os.environ[variable]
+    with socket.socket(socket.AF_UNIX) as client:
+        client.connect(ipc)
+        creds = client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("iII"))
+        pid, uid, _ = struct.unpack("iII", creds)
+        assert pid > 0 and uid == os.getuid(), (pid, uid)
+    path = Path(os.environ["XDG_RUNTIME_DIR"]) / name
+    path.with_suffix(".ipc").write_text(f"{pid} {ipc}")
+    os.environ["HALMASUIT_TESTCLIENT_COLOR"] = color
+    with path.with_suffix(".paint").open("w") as log:
+        os.dup2(log.fileno(), 2)
+    os.execl("${halmasuit-toplevel-test-client}/bin/halmasuit-toplevel-test-client", "probe")
+  '';
+
+  swayConfig = pkgs.writeText "handover-sway.conf" ''
+    xwayland disable
+    default_border none
+    exec ${desktopProbe} sway SWAYSOCK 22aaff
+    bindsym --no-repeat F8 exec ${pkgs.writeShellScript "record-sway-input" ''
+      echo "$SWAYSOCK" >> "$HOME/handover"
+    ''}
   '';
 
   # Minimal system niri config: no autostart, no animations.
@@ -89,7 +125,7 @@ let
     }
 
     binds {
-        F8 repeat=false { spawn "${recordInput}"; }
+        F8 repeat=false { spawn "record-input"; }
         q { quit skip-confirmation=true; }
     }
   '';
@@ -98,6 +134,7 @@ pkgs.testers.runNixOSTest {
   name = "halmasuit-session-handover";
 
   skipTypeCheck = true;
+  extraPythonPackages = ps: [ ps.pillow ];
 
   nodes.machine =
     { pkgs, ... }:
@@ -117,13 +154,14 @@ pkgs.testers.runNixOSTest {
       environment.etc."niri/config.kdl".text = niriConfig;
 
       services.halmasuit = {
-        enable          = true;
-        package         = halmasuit;
-        session.package = halmasuit-session;
-        greeterUid      = 999;
-        greeterGroup    = "halmasuit-greeter";
-        compositorUid   = 998;
-        wallpaper       = { type = "image"; source = ./fixtures/wallpaper.png; };
+        enable           = true;
+        multipleDesktops = true;
+        package          = halmasuit;
+        session.package  = halmasuit-session;
+        greeterUid       = 999;
+        greeterGroup     = "halmasuit-greeter";
+        compositorUid    = 998;
+        wallpaper        = { type = "image"; source = ./fixtures/wallpaper.png; };
         greeterCommand = "${pkgs.writeShellScript "halmasuit-handover-greeter" ''
           export HALMASUIT_TESTCLIENT_KEYBOARD=1
           export HALMASUIT_TESTCLIENT_LAYER=top
@@ -139,7 +177,7 @@ pkgs.testers.runNixOSTest {
         # DMS execs `qs` from PATH. On gnomon it is in the per-user
         # profile, reached through the login PATH the session imports
         # into the user manager; the same here.
-        packages     = [ pkgs.quickshell dms-hosted ];
+        packages     = [ pkgs.quickshell dms-hosted recordInput ];
       };
       users.groups.alice.gid = 1001;
 
@@ -219,6 +257,7 @@ pkgs.testers.runNixOSTest {
     import shlex
     import sys
     import time
+    from PIL import Image
 
     sys.path.insert(0, "${./lib}")
     import pacing
@@ -226,6 +265,16 @@ pkgs.testers.runNixOSTest {
     import wayland_handover
 
     runtime = "/run/user/1001"
+    # Contact the logged-in user's manager directly. Each -M alice@
+    # transport would start another PAM login for systemd-stdio-bridge,
+    # competing with the real login for the lastlog database.
+    alice = (
+        "${pkgs.util-linux}/bin/setpriv --reuid=alice --regid=alice --init-groups "
+        "env HOME=/home/alice USER=alice LOGNAME=alice "
+        f"XDG_RUNTIME_DIR={runtime} DBUS_SESSION_BUS_ADDRESS=unix:path={runtime}/bus"
+    )
+    manager = f"{alice} systemctl --user"
+    run = f"{alice} systemd-run --user --quiet --collect"
 
     def wire(name):
         return machine.succeed(f"cat {runtime}/{name}.wire")
@@ -272,7 +321,7 @@ pkgs.testers.runNixOSTest {
     machine.succeed("chmod 600 /tmp/alice.pw")
 
     def niri_msg(socket):
-        return f"runuser -u alice -- env NIRI_SOCKET={shlex.quote(socket)} ${niri-hosted}/bin/niri msg"
+        return f"{alice} NIRI_SOCKET={shlex.quote(socket)} ${niri-hosted}/bin/niri msg"
 
     def active_workspaces(msg):
         workspaces = json.loads(machine.succeed(f"{msg} -j workspaces"))
@@ -299,34 +348,38 @@ pkgs.testers.runNixOSTest {
         active_workspaces(msg)
         print("Hosted outputs", outputs)
 
-    def check_window_move(msg):
-        # Wait for the actual client commits, not just action acknowledgements.
-        def wait_window(workspace, size=None):
-            deadline = time.monotonic() + 30
-            while True:
-                windows = json.loads(machine.succeed(f"{msg} -j windows"))
-                for window in windows:
-                    if (window["app_id"] == "halmasuit.test.toplevel"
-                            and window["workspace_id"] == workspace
-                            and (size is None or window["layout"]["window_size"] == size)):
-                        return window
-                assert time.monotonic() < deadline, (workspace, size, windows)
-                time.sleep(0.2)
+    # Wait for the actual client commits, not just action acknowledgements.
+    def wait_window(msg, workspace, size=None):
+        deadline = time.monotonic() + 30
+        while True:
+            windows = json.loads(machine.succeed(f"{msg} -j windows"))
+            for window in windows:
+                if (window["app_id"] == "halmasuit.test.toplevel"
+                        and window["workspace_id"] == workspace
+                        and (size is None or window["layout"]["window_size"] == size)):
+                    return window
+            assert time.monotonic() < deadline, (workspace, size, windows)
+            time.sleep(0.2)
 
+    def spawn_window(msg):
         machine.succeed(
             f"{msg} action focus-monitor Virtual-1",
             f"{msg} action spawn -- ${halmasuit-toplevel-test-client}/bin/halmasuit-toplevel-test-client",
         )
         active = active_workspaces(msg)
-        window_id = wait_window(active["Virtual-1"]["id"])["id"]
+        return wait_window(msg, active["Virtual-1"]["id"])
+
+    def check_window_move(msg):
+        window_id = spawn_window(msg)["id"]
+        active = active_workspaces(msg)
         target = active["Virtual-2"]["id"]
         machine.succeed(f"{msg} action move-window-to-monitor --id {window_id} Virtual-2")
-        moved = wait_window(target)
+        moved = wait_window(msg, target)
         assert moved["id"] == window_id, moved
         size = [right["mode_w"], right["mode_h"]]
         assert moved["layout"]["window_size"] != size, moved
         machine.succeed(f"{msg} action fullscreen-window --id {window_id}")
-        full = wait_window(target, size)
+        full = wait_window(msg, target, size)
         assert full["id"] == window_id and full["layout"]["tile_size"] == size, full
         assert full["layout"]["window_offset_in_tile"] == [0, 0], full
         active = active_workspaces(msg)
@@ -371,20 +424,21 @@ pkgs.testers.runNixOSTest {
 
         # niri imports its display before the graphical target starts.
         machine.wait_until_succeeds(
-            "systemctl --user -M alice@ is-active graphical-session.target", timeout=60
+            f"{manager} is-active graphical-session.target", timeout=60
         )
         upstream = machine.succeed(f"cat {runtime}/niri.upstream")
         assert re.fullmatch(r"/run/halmasuit/session-[0-9a-f]{32}", upstream), (
             f"niri received an invalid upstream display on login {attempt}: {upstream!r}"
         )
         machine.succeed(f"test -S {upstream}")
-        user_env = machine.succeed("systemctl --user -M alice@ show-environment")
+        user_env = machine.succeed(f"{manager} show-environment")
+        assert f"HALMASUIT_DISPLAY={upstream}" in user_env.splitlines(), upstream
         displays = [l for l in user_env.splitlines() if l.startswith("WAYLAND_DISPLAY=")]
         assert len(displays) == 1 and displays[0].startswith("WAYLAND_DISPLAY=wayland-"), (
             f"alice's user manager should hold niri's display: {displays}"
         )
         machine.wait_until_succeeds(
-            "systemctl --user -M alice@ is-active dms.service", timeout=60
+            f"{manager} is-active dms.service", timeout=60
         )
         niri_socket = next(
             l.split("=", 1)[1] for l in user_env.splitlines() if l.startswith("NIRI_SOCKET=")
@@ -419,13 +473,94 @@ pkgs.testers.runNixOSTest {
         machine.succeed(f"test ! -e {upstream}", "test -S /run/halmasuit/wayland-0")
         machine.wait_until_fails(f"loginctl show-session {session}", timeout=30)
 
+    def check_desktops(primary, writes):
+        main_pid = f"{manager} show -p MainPID --value halmasuit-niri.service"
+        primary_pid = int(machine.succeed(main_pid))
+        msg = niri_msg(primary)
+        original = spawn_window(msg)
+        assert primary_pid > 0 and original["pid"] > 0, original
+
+        def launch(name, command):
+            machine.succeed(f"{run} --pipe --wait {command}")
+            machine.wait_until_succeeds(
+                f"grep -q 'toplevel-test-client: painted' {runtime}/{name}.paint", timeout=60
+            )
+            pid, ipc = machine.succeed(f"cat {runtime}/{name}.ipc").split()
+            return int(pid), ipc
+
+        def check_input(expected):
+            machine.send_key("f8")
+            writes.append(expected)
+            machine.wait_until_succeeds(
+                f"test $(wc -l < /home/alice/handover) -ge {len(writes)}", timeout=30
+            )
+            actual = machine.succeed("cat /home/alice/handover").splitlines()
+            assert actual == writes, (actual, writes)
+
+        pink, green, blue = (255, 34, 170), (34, 204, 85), (34, 170, 255)
+
+        def check_scene(name, color):
+            # Snapshot reads the host's composited Virtual-1. Sample across
+            # the window so a cursor or a focus border cannot hide it.
+            visual.wait_scene_settled(machine)
+            with Image.open(visual.capture(machine, name)) as frame:
+                grid = frame.convert("RGB").resize((16, 16), Image.Resampling.NEAREST)
+                counts = {rgb: count for count, rgb in grid.getcolors()}
+                visible = {rgb for rgb in (pink, green, blue) if counts.get(rgb, 0) >= 16}
+                assert visible == {color}, (name, color, counts)
+
+        # Use the hosted binary directly. Only the primary service writes
+        # niri.upstream and niri.wire or imports its display into systemd.
+        check_scene("primary", pink)
+        niri_pid, other = launch(
+            "other",
+            "--setenv=HALMASUIT_HOSTED=1 /run/current-system/sw/bin/env halmasuit-desktop run ${niri-hosted}/bin/niri "
+            "-- ${desktopProbe} other NIRI_SOCKET 22cc55",
+        )
+        assert other != primary and niri_pid != primary_pid, (other, niri_pid)
+        check_scene("niri-background", pink)
+        check_input(primary)
+        sway_pid, sway = launch(
+            "sway",
+            "--setenv=WLR_BACKENDS=wayland --setenv=WLR_RENDERER=pixman "
+            "/run/current-system/sw/bin/env halmasuit-desktop run ${pkgs.sway}/bin/sway --config ${swayConfig}",
+        )
+        assert sway not in (primary, other) and sway_pid not in (primary_pid, niri_pid)
+        check_scene("sway-background", pink)
+        check_input(primary)
+
+        for name, socket, color in (
+            ("other-niri", other, green),
+            ("sway", sway, blue),
+            ("returned", primary, pink),
+        ):
+            machine.succeed(f"{run} --pipe --wait /run/current-system/sw/bin/env halmasuit-desktop next")
+            check_scene(name, color)
+            check_input(socket)
+
+        assert int(machine.succeed(main_pid)) == primary_pid
+        restored = wait_window(msg, original["workspace_id"])
+        assert (restored["id"], restored["pid"]) == (original["id"], original["pid"]), restored
+        machine.succeed(f"test -d /proc/{niri_pid}", f"test -d /proc/{sway_pid}")
+
+        # Quitting the selected second Niri should restore the primary
+        # without ending either the login or the remaining Sway desktop.
+        machine.succeed(f"{run} --pipe --wait /run/current-system/sw/bin/env halmasuit-desktop next")
+        check_input(other)
+        machine.send_key("q")
+        machine.wait_until_fails(f"test -d /proc/{niri_pid}", timeout=30)
+        check_scene("secondary-exited", pink)
+        check_input(primary)
+        machine.succeed(f"test -d /proc/{sway_pid}")
+        return sway_pid
+
     first_session, first_socket, first_display = login(1)
     check_foreground(["greeter", "session"])
 
     visual.wait_scene_settled(machine)
     visual.capture(machine, "desktop")
     lock = (
-        "systemd-run --user -M alice@ --quiet --pipe --wait --collect "
+        f"{run} --pipe --wait "
         "${dms-hosted}/bin/dms ipc call lock "
     )
     machine.wait_until_succeeds(lock + "isLocked | grep -x false", timeout=30)
@@ -492,7 +627,7 @@ pkgs.testers.runNixOSTest {
         machine.succeed(f"{msg} action focus-monitor {name}")
         pacing.measure(
             machine,
-            "systemd-run --user -M alice@ --quiet --pipe --wait --collect /run/current-system/sw/bin/env",
+            f"{run} --pipe --wait /run/current-system/sw/bin/env",
             "${halmasuit-toplevel-test-client}/bin/halmasuit-toplevel-test-client",
             f"{runtime}/{name}.jsonl", name, head["mode_millihz"], frames=16,
         )
@@ -530,7 +665,10 @@ pkgs.testers.runNixOSTest {
                 assert sorted(keys) == ["session_client_first_frame", "session_opened"], keys
             keys.clear()
 
+    sway_pid = check_desktops(second_socket, writes)
     logout(2, second_session, second_display)
+    machine.wait_until_fails(f"test -d /proc/{sway_pid}", timeout=30)
+    assert machine.succeed("cat /home/alice/handover").splitlines() == writes
     check_foreground(["greeter", "session", "greeter", "session", "greeter"])
     visual.assert_no_flash_stream(machine)
     print("halmasuit-session-handover: ALL ASSERTIONS PASSED")

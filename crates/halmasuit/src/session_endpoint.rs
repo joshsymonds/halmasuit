@@ -3,7 +3,7 @@
 //! SO_PEERCRED uid can use it, even across successive logins by one user.
 
 use std::fs::{self, File, Permissions};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -43,6 +43,7 @@ pub struct SessionEndpoint {
     path: BoundPath,
     handle: LoopHandle<'static, HalmasuitState>,
     token: RegistrationToken,
+    switch: Option<(RegistrationToken, BoundPath)>,
 }
 
 impl SessionEndpoint {
@@ -87,7 +88,36 @@ impl SessionEndpoint {
             path,
             handle: handle.clone(),
             token,
+            switch: None,
         })
+    }
+
+    /// Separate from the Wayland listener. A connect asks for precisely
+    /// one switch. Never read user input, trust a PID or wait for a reply.
+    pub fn enable_switch(&mut self, connection: usize) -> io::Result<()> {
+        let path = self.path.0.with_extension("next");
+        let socket = UnixListener::bind(&path)?;
+        let path = BoundPath(path);
+        socket.set_nonblocking(true)?;
+        fs::set_permissions(&path.0, Permissions::from_mode(0o666))?;
+        let token = self
+            .handle
+            .insert_source(
+                Generic::new(socket, Interest::READ, Mode::Level),
+                move |_, listener, state| {
+                    if let Ok((mut stream, _)) = listener.accept()
+                        && stream.set_nonblocking(true).is_ok()
+                        && let Ok(peer) = peer_credentials(&stream)
+                    {
+                        let switched = state.next_desktop(connection, peer.uid);
+                        let _ = stream.write(&[u8::from(switched)]);
+                    }
+                    Ok(PostAction::Continue)
+                },
+            )
+            .map_err(io::Error::other)?;
+        self.switch = Some((token, path));
+        Ok(())
     }
 
     pub fn session_env(&self) -> Vec<String> {
@@ -98,6 +128,9 @@ impl SessionEndpoint {
 impl Drop for SessionEndpoint {
     fn drop(&mut self) {
         self.handle.remove(self.token);
+        if let Some((token, _)) = self.switch.take() {
+            self.handle.remove(token);
+        }
     }
 }
 
@@ -201,7 +234,12 @@ mod tests {
         ));
 
         let second = dir.path().join(fresh_name().unwrap());
-        let endpoint = SessionEndpoint::bind_at(&handle, 2, second.clone()).unwrap();
+        let mut endpoint = SessionEndpoint::bind_at(&handle, 2, second.clone()).unwrap();
+        let control = second.with_extension("next");
+        assert!(!control.exists());
+        endpoint.enable_switch(2).unwrap();
+        let switch_token = endpoint.switch.as_ref().unwrap().0;
+        assert!(UnixStream::connect(&control).is_ok());
         let second_token = endpoint.token;
         crate::record_session_started(2, &spawn, Some(endpoint), &mut slot);
         assert!(!slot.discard_pending(1));
@@ -212,6 +250,11 @@ mod tests {
         active.swap.session_first_frame();
         let mut ended = slot.take_gate_for(2).unwrap();
         assert!(!second.exists());
+        assert!(!control.exists());
+        assert!(matches!(
+            handle.update(&switch_token),
+            Err(calloop::Error::InvalidToken)
+        ));
         assert!(matches!(
             handle.update(&second_token),
             Err(calloop::Error::InvalidToken)

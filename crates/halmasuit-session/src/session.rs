@@ -77,7 +77,7 @@ fn validate_start(id: &ResolvedIdentity, cmd: &[String]) -> Result<(), SessionEr
 /// display pathname syntax only. The renderer authorizes the peer UID
 /// and login on accept. The leader's broader allowlist applies only to
 /// the environment read back from PAM.
-fn registration_entry(key: &str, value: &str) -> bool {
+fn registration_entry(key: &str, value: &str, shared_vt: bool) -> bool {
     match key {
         "WAYLAND_DISPLAY" => value
             .strip_prefix("/run/halmasuit/session-")
@@ -86,6 +86,9 @@ fn registration_entry(key: &str, value: &str) -> bool {
             }),
         "XDG_SESSION_TYPE" => value == "wayland",
         "XDG_SESSION_CLASS" => value == "user",
+        // The outer compositor owns the physical VT for the lifetime of
+        // every nested login. Never pass seat ownership through the relay.
+        "XDG_SEAT" | "XDG_VTNR" if shared_vt => false,
         "XDG_SEAT" => value == "seat0",
         "XDG_VTNR" => !value.starts_with(['+', '0']) && matches!(value.parse::<u8>(), Ok(1..=63)),
         _ => false,
@@ -151,8 +154,9 @@ pub fn run_session(
     // on the same handle only after the entire spec passes validation.
     validate_start(&id, &cmd)?;
     pam.set_cred_established()?;
+    let shared_vt = std::env::var("HALMASUIT_FAST_USER_SWITCHING").as_deref() == Ok("1");
     for (key, value) in env {
-        if registration_entry(&key, &value) {
+        if registration_entry(&key, &value, shared_vt) {
             pam.putenv(&format!("{key}={value}"))?;
         }
     }
@@ -251,6 +255,13 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_logins_cannot_claim_the_physical_seat_or_vt() {
+        assert!(registration_entry("XDG_SESSION_TYPE", "wayland", true));
+        assert!(!registration_entry("XDG_SEAT", "seat0", true));
+        assert!(!registration_entry("XDG_VTNR", "1", true));
+    }
+
+    #[test]
     fn registration_accepts_compositor_entries() {
         for (key, value) in [
             (
@@ -263,7 +274,7 @@ mod tests {
             ("XDG_VTNR", "1"),
             ("XDG_VTNR", "63"),
         ] {
-            assert!(registration_entry(key, value), "{key}={value}");
+            assert!(registration_entry(key, value, false), "{key}={value}");
         }
     }
 
@@ -284,7 +295,7 @@ mod tests {
             format!("{path}\0"),
         ] {
             assert!(
-                !registration_entry("WAYLAND_DISPLAY", &invalid),
+                !registration_entry("WAYLAND_DISPLAY", &invalid, false),
                 "{invalid:?}"
             );
         }
@@ -312,7 +323,7 @@ mod tests {
             ("LC_ALL", "C"),
             ("OTHER", "value"),
         ] {
-            assert!(!registration_entry(key, value), "{key}={value}");
+            assert!(!registration_entry(key, value, false), "{key}={value}");
         }
     }
 }

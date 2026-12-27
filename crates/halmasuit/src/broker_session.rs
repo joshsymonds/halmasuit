@@ -411,6 +411,9 @@ pub struct EpisodeOutcome {
     /// two-key `SwapGate` (`session_opened` + the session client's
     /// first non-empty frame), never on `spawned` alone.
     pub spawned: Option<SpawnRequest>,
+    /// Original login connection to resume after checking it is still
+    /// parked. Only the fresh authentication episode terminates.
+    pub resumed: Option<usize>,
     /// Amendment A5 key 1: the broker sent `SessionOpened` (leader
     /// forked+dropped, `pam_open_session` ok). Set once. The compositor
     /// feeds this to its two-key [`crate::swap_gate::SwapGate`] — it
@@ -424,7 +427,7 @@ pub struct EpisodeOutcome {
     /// done); the compositor reverts the foreground before tearing the
     /// `ConnState` down.
     pub session_ended: Option<SessionOutcome>,
-    /// The whole episode is over (greetd auth-fail close, broker
+    /// The whole episode is over (resume, greetd auth-fail close, broker
     /// EOF/fail-closed, `SessionEnded`, or a fatal protocol error).
     /// The calloop layer drains `greeter_reply` then removes BOTH the
     /// greeter and broker sources.
@@ -454,6 +457,7 @@ pub struct BrokerEpisode {
     /// `start_session` env (see `session_env`), replacing greeter
     /// entries with the same key.
     session_env: Vec<String>,
+    parked: Vec<(u32, usize)>,
     relay: Option<BrokerRelay>,
     conn: Connection,
     /// Amendment A5.6: the poll-only leader pidfd the broker attached
@@ -502,12 +506,19 @@ impl BrokerEpisode {
             chan,
             service,
             session_env,
+            parked: Vec::new(),
             relay: None,
             conn,
             leader_pidfd: None,
             pending_challenges: VecDeque::new(),
             greetd_ready_for_challenge: false,
         }
+    }
+
+    /// Snapshot parked logins as (UID, original connection ID) at the
+    /// start of this attempt. The caller rechecks liveness on resume.
+    pub fn set_parked(&mut self, logins: Vec<(u32, usize)>) {
+        self.parked = logins;
     }
 
     /// Take the Amendment-A5.6 leader pidfd received with
@@ -700,8 +711,21 @@ impl BrokerEpisode {
             }
             Demand::Spawn(mut spawn) => {
                 // greetd already appended Response::Success to `reply`.
-                if self.relay.is_none() {
+                let Some(relay) = self.relay.as_mut().filter(|r| r.awaiting_start()) else {
                     self.fail_closed(out);
+                    return;
+                };
+                // Success follows pam_authenticate and pam_acct_mgmt.
+                // Match its resolved UID even when PAM changed the name.
+                if let Some(&(_, id)) = self.parked.iter().find(|&&(uid, _)| uid == spawn.uid) {
+                    // Release the fresh auth worker before it establishes
+                    // credentials. The original login owns the session.
+                    if self.chan.send(&CompositorToBroker::Cancel).is_err() {
+                        self.fail_closed(out);
+                        return;
+                    }
+                    out.resumed = Some(id);
+                    out.terminate = true;
                     return;
                 }
                 // Greeters typically forward `Exec=` from a
@@ -722,11 +746,7 @@ impl BrokerEpisode {
                     return;
                 }
                 let env = merge_session_env(&spawn.env, &self.session_env);
-                let frame = self
-                    .relay
-                    .as_mut()
-                    .unwrap()
-                    .start_session(spawn.cmd.clone(), &env);
+                let frame = relay.start_session(spawn.cmd.clone(), &env);
                 match frame {
                     Ok(f) => {
                         if self.chan.send(&f).is_err() {
@@ -992,6 +1012,169 @@ mod tests {
             username: username.into(),
         })
         .unwrap()
+    }
+
+    fn start(cmd: &str) -> Vec<u8> {
+        greetd_encode(&Request::StartSession {
+            cmd: vec![cmd.into()],
+            env: vec![],
+        })
+        .unwrap()
+    }
+
+    fn parked_attempt(hint: &str, buffered: &[u8]) -> (BrokerEpisode, SeqpacketChannel) {
+        let (mut ep, broker) = episode();
+        ep.set_parked(vec![(1000, 7), (1001, 42)]);
+        let mut requests = create(hint);
+        requests.extend_from_slice(buffered);
+        assert_eq!(ep.on_greeter_bytes(&requests), EpisodeOutcome::default());
+        assert!(matches!(
+            broker_recv(&broker),
+            CompositorToBroker::BeginAuth { username, .. } if username == hint
+        ));
+        (ep, broker)
+    }
+
+    #[test]
+    fn parked_login_resumes_by_pam_uid_only_on_start_and_cancels_fresh_auth() {
+        let (mut ep, broker) = parked_attempt("alias", &[]);
+        broker_send(
+            &broker,
+            &BrokerToCompositor::Success {
+                username: "alice.canonical".into(),
+                uid: 1001,
+                gid: 1000,
+            },
+        );
+        let success = greetd_encode(&Response::Success).unwrap();
+        assert_eq!(
+            ep.on_broker_readable(),
+            EpisodeOutcome {
+                greeter_reply: success.clone(),
+                ..EpisodeOutcome::default()
+            }
+        );
+
+        // No new command should be resolved or launched for a resume.
+        assert_eq!(
+            ep.on_greeter_bytes(&start("unused/session")),
+            EpisodeOutcome {
+                greeter_reply: success,
+                resumed: Some(42),
+                terminate: true,
+                ..EpisodeOutcome::default()
+            }
+        );
+        assert!(!ep.ready_for_retry());
+        assert_eq!(broker_recv(&broker), CompositorToBroker::Cancel);
+        drop(ep);
+        assert_eq!(
+            recv(broker.fd.as_raw_fd(), &mut [0], MsgFlags::MSG_DONTWAIT),
+            Ok(0)
+        );
+    }
+
+    #[test]
+    fn parked_login_buffered_start_waits_for_success_and_never_launches() {
+        let (mut ep, broker) = parked_attempt("bob", &start("/usr/bin/niri"));
+        broker_send(
+            &broker,
+            &BrokerToCompositor::Success {
+                username: "bob".into(),
+                uid: 1000,
+                gid: 1000,
+            },
+        );
+        let out = ep.on_broker_readable();
+        assert_eq!(out.spawned, None);
+        assert_eq!(out.resumed, Some(7));
+        assert!(out.terminate);
+        assert_eq!(
+            greeter_responses(&out.greeter_reply),
+            [Response::Success, Response::Success]
+        );
+        assert_eq!(broker_recv(&broker), CompositorToBroker::Cancel);
+    }
+
+    #[test]
+    fn parked_login_fails_closed_if_broker_disappears_before_cancel() {
+        let (mut ep, broker) = parked_attempt("bob", &[]);
+        broker_send(
+            &broker,
+            &BrokerToCompositor::Success {
+                username: "bob".into(),
+                uid: 1000,
+                gid: 1000,
+            },
+        );
+        assert_eq!(
+            greeter_responses(&ep.on_broker_readable().greeter_reply),
+            [Response::Success]
+        );
+        drop(broker);
+        let out = ep.on_greeter_bytes(&start("/usr/bin/niri"));
+        assert!(out.terminate);
+        assert_eq!(out.resumed, None);
+        assert_eq!(out.spawned, None);
+    }
+
+    #[test]
+    fn parked_uid_in_hint_or_gid_cannot_select_another_users_login() {
+        let (mut ep, broker) = parked_attempt("1000", &[]);
+        broker_send(
+            &broker,
+            &BrokerToCompositor::Success {
+                username: "carol".into(),
+                uid: 1002,
+                gid: 1000,
+            },
+        );
+        assert_eq!(ep.on_broker_readable().resumed, None);
+        let out = ep.on_greeter_bytes(&start("/usr/bin/niri"));
+        assert_eq!(out.resumed, None);
+        assert!(!out.terminate);
+        assert_eq!(out.spawned.unwrap().uid, 1002);
+        assert!(matches!(
+            broker_recv(&broker),
+            CompositorToBroker::StartSession { .. }
+        ));
+    }
+
+    #[test]
+    fn parked_login_cannot_resume_while_pam_is_pending() {
+        let (mut ep, _broker) = parked_attempt("1000", &[]);
+        let out = ep.on_greeter_bytes(&start("/usr/bin/niri"));
+        assert!(out.terminate);
+        assert_eq!(out.resumed, None);
+        assert_eq!(out.spawned, None);
+        assert!(matches!(
+            greeter_responses(&out.greeter_reply).as_slice(),
+            [Response::Error { .. }]
+        ));
+    }
+
+    #[test]
+    fn parked_login_cannot_resume_on_account_failure_with_buffered_start() {
+        let (mut ep, broker) = parked_attempt("1000", &start("/usr/bin/niri"));
+        broker_send(
+            &broker,
+            &BrokerToCompositor::Failure {
+                reason: "account denied".into(),
+            },
+        );
+        let out = ep.on_broker_readable();
+        assert_eq!(out.resumed, None);
+        assert_eq!(out.spawned, None);
+        assert!(matches!(
+            greeter_responses(&out.greeter_reply).as_slice(),
+            [
+                Response::Error {
+                    error_type: halmasuit_greetd::ErrorType::AuthError,
+                    ..
+                },
+                Response::Error { .. }
+            ]
+        ));
     }
 
     #[test]
