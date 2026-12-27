@@ -25,7 +25,7 @@ use smithay::backend::renderer::gles::element::PixelShaderElement;
 use smithay::backend::renderer::gles::{
     GlesPixelProgram, GlesRenderer, Uniform, UniformName, UniformType, UniformValue,
 };
-use smithay::utils::{Logical, Point, Rectangle, Size};
+use smithay::utils::{Logical, Rectangle, Size};
 
 use super::backend::WallpaperBackend;
 use super::config::{StaticValue, UniformBinding};
@@ -38,20 +38,21 @@ use crate::drm::SceneElement;
 const SHADERTOY_PREAMBLE: &str = r"
 precision mediump float;
 uniform vec3 iResolution;
+uniform vec2 halmasuitOrigin;
 uniform float iTime;
 uniform float iTimeDelta;
 uniform int iFrame;
 uniform vec4 iMouse;
 ";
 
-/// The Shadertoy wrapper appended AFTER the user's source. Calls the
-/// user's `mainImage(out vec4 fragColor, in vec2 fragCoord)` and
-/// hands the result to `gl_FragColor`.
+/// Smithay skips the clear under our opaque wallpaper but still enables
+/// premultiplied blending for pixel shaders. Keep the shader's RGB and
+/// force opaque alpha so a reused buffer cannot contribute old pixels.
 const SHADERTOY_WRAPPER: &str = r"
 void main() {
     vec4 color;
-    mainImage(color, gl_FragCoord.xy);
-    gl_FragColor = color;
+    mainImage(color, gl_FragCoord.xy + halmasuitOrigin);
+    gl_FragColor = vec4(color.rgb, 1.0);
 }
 ";
 
@@ -118,6 +119,7 @@ const fn uniform_type_for(binding: &UniformBinding) -> UniformType {
         | UniformBinding::EventTime { .. }
         | UniformBinding::EventValue { .. } => UniformType::_1f,
         UniformBinding::AutoResolution => UniformType::_3f,
+        UniformBinding::AutoOrigin => UniformType::_2f,
         UniformBinding::AutoFrame => UniformType::_1i,
         UniformBinding::AutoMouse => UniformType::_4f,
         UniformBinding::Static { value: v } => match v {
@@ -159,10 +161,6 @@ pub struct ShaderBackend {
     frame_start: Instant,
     last_frame: Instant,
     frame_counter: u64,
-    /// The output size at last render, used to skip rebuilding the
-    /// `PixelShaderElement` area when nothing changed (a small
-    /// optimization; the element is cheap to clone anyway).
-    last_output_size: Size<i32, Logical>,
     /// Last fire time (seconds in the `frame_start` epoch, same as
     /// `AutoTime`) per canonical event name, for `EventTime` uniforms.
     /// Absent = never fired → the `-1.0` sentinel.
@@ -258,7 +256,7 @@ impl ShaderBackend {
 
         // Shadertoy shape couples its injected preamble + wrapper to
         // a fixed set of uniforms (iResolution, iTime, …). The
-        // wrapper passes `gl_FragCoord.xy` into `mainImage` and the
+        // wrapper passes desktop coordinates into `mainImage` and the
         // user shader divides by `iResolution`; if that uniform is
         // unbound it defaults to vec3(0) and every fragment computes
         // `fragCoord/0 = Inf`, clamped to a solid color. Merge the
@@ -302,7 +300,6 @@ impl ShaderBackend {
             frame_start: now,
             last_frame: now,
             frame_counter: 0,
-            last_output_size: Size::from((0, 0)),
             event_times: HashMap::new(),
             event_values: HashMap::new(),
         })
@@ -311,21 +308,24 @@ impl ShaderBackend {
     /// Build the same scene at wall-clock time or a selected preview instant.
     pub(crate) fn frame(
         &self,
-        output_size: Size<i32, Logical>,
+        viewport: Rectangle<i32, Logical>,
+        desktop_size: Size<i32, Logical>,
         time_secs: f32,
         delta_secs: f32,
         frame_id: i32,
     ) -> SceneElement {
-        // Output dimensions are i32 logical pixels; f32 mantissa is
-        // 24 bits — exact for any realistic output size (< 2^24 px).
+        // Desktop coordinates fit exactly in the 24-bit f32 mantissa.
         #[allow(
             clippy::cast_precision_loss,
-            reason = "output dimensions fit in f32 mantissa"
+            reason = "desktop coordinates fit in f32 mantissa"
         )]
-        let resolution = (output_size.w as f32, output_size.h as f32);
+        let (origin, resolution) = (
+            (viewport.loc.x as f32, viewport.loc.y as f32),
+            (desktop_size.w as f32, desktop_size.h as f32),
+        );
 
-        let uniforms = self.current_uniforms(time_secs, delta_secs, frame_id, resolution);
-        let area = Rectangle::new(Point::from((0, 0)), output_size);
+        let uniforms = self.current_uniforms(time_secs, delta_secs, frame_id, origin, resolution);
+        let area = Rectangle::from_size(viewport.size);
 
         let element = PixelShaderElement::new(
             self.program.clone(),
@@ -349,6 +349,7 @@ impl ShaderBackend {
         time_secs: f32,
         delta_secs: f32,
         frame_id: i32,
+        origin: (f32, f32),
         resolution: (f32, f32),
     ) -> Vec<Uniform<'static>> {
         self.bindings
@@ -359,6 +360,7 @@ impl ShaderBackend {
                     UniformBinding::AutoResolution => {
                         UniformValue::_3f(resolution.0, resolution.1, 1.0)
                     }
+                    UniformBinding::AutoOrigin => UniformValue::_2f(origin.0, origin.1),
                     UniformBinding::AutoFrame => UniformValue::_1i(frame_id),
                     UniformBinding::AutoDelta => UniformValue::_1f(delta_secs),
                     UniformBinding::AutoMouse => UniformValue::_4f(0.0, 0.0, 0.0, 0.0),
@@ -412,7 +414,8 @@ impl WallpaperBackend for ShaderBackend {
     fn render_element(
         &mut self,
         _renderer: &mut GlesRenderer,
-        output_size: Size<i32, Logical>,
+        viewport: Rectangle<i32, Logical>,
+        desktop_size: Size<i32, Logical>,
     ) -> io::Result<SceneElement> {
         let now = Instant::now();
         let time_secs = now.duration_since(self.frame_start).as_secs_f32();
@@ -420,8 +423,7 @@ impl WallpaperBackend for ShaderBackend {
         let frame_id = i32::try_from(self.frame_counter).unwrap_or(i32::MAX);
         self.last_frame = now;
         self.frame_counter = self.frame_counter.saturating_add(1);
-        self.last_output_size = output_size;
-        Ok(self.frame(output_size, time_secs, delta_secs, frame_id))
+        Ok(self.frame(viewport, desktop_size, time_secs, delta_secs, frame_id))
     }
 }
 
@@ -573,9 +575,12 @@ mod tests {
 
     #[test]
     fn assemble_source_injects_preamble_for_shadertoy_shape() {
-        let user = "void mainImage(out vec4 c, in vec2 f) { c = vec4(0.0); }";
+        let user = "void mainImage(out vec4 c, in vec2 f) { c = vec4(0.1, 0.2, 0.3, 0.7); }";
         let out = assemble_source(user);
         assert!(out.contains("uniform vec3 iResolution"));
+        assert!(out.contains("uniform vec2 halmasuitOrigin"));
+        assert!(out.contains("gl_FragColor = vec4(color.rgb, 1.0);"));
+        assert!(out.contains("mainImage(color, gl_FragCoord.xy + halmasuitOrigin)"));
         assert!(out.contains("uniform float iTime"));
         assert!(out.contains("mainImage(out vec4 c"));
         assert!(out.contains("void main()"));
@@ -817,6 +822,10 @@ mod tests {
         assert!(matches!(
             merged.get("iResolution"),
             Some(UniformBinding::AutoResolution)
+        ));
+        assert!(matches!(
+            merged.get("halmasuitOrigin"),
+            Some(UniformBinding::AutoOrigin)
         ));
         assert!(matches!(
             merged.get("iTime"),

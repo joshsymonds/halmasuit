@@ -15,8 +15,10 @@
 use std::io;
 use std::path::PathBuf;
 
-use smithay::backend::renderer::gles::GlesRenderer;
-use smithay::utils::{Logical, Size};
+use smithay::backend::renderer::element::Kind;
+use smithay::backend::renderer::element::texture::{TextureBuffer, TextureRenderElement};
+use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture};
+use smithay::utils::{Logical, Rectangle, Size};
 
 use crate::drm::SceneElement;
 
@@ -39,12 +41,8 @@ pub enum FallbackKind {
 /// threads (the video backend will decode on a non-render task — epic
 /// anti-pattern "NO video decoder on the compositor render thread").
 pub trait WallpaperBackend: Send {
-    /// Build the bottom-most render element for the current frame at
-    /// the given output size. Called once per composite; ImageBackend
-    /// rebuilds the cheap `TextureRenderElement` view of its
-    /// already-loaded buffer; ShaderBackend will re-run its fragment
-    /// pass with updated uniforms; VideoBackend will import the most
-    /// recently decoded frame.
+    /// Render this output's viewport of the shared desktop wallpaper.
+    /// The returned element covers the output starting at its local (0, 0).
     ///
     /// # Errors
     ///
@@ -52,7 +50,8 @@ pub trait WallpaperBackend: Send {
     fn render_element(
         &mut self,
         renderer: &mut GlesRenderer,
-        output_size: Size<i32, Logical>,
+        viewport: Rectangle<i32, Logical>,
+        desktop_size: Size<i32, Logical>,
     ) -> io::Result<SceneElement>;
 
     /// Optional background tick — called by a periodic calloop timer
@@ -117,11 +116,62 @@ pub trait WallpaperBackend: Send {
     }
 }
 
+/// Stretch the texture across the desktop once. Keep fractional texels at
+/// output boundaries, even for the video backend's 1×1 placeholder.
+fn texture_source(
+    viewport: Rectangle<i32, Logical>,
+    desktop_size: Size<i32, Logical>,
+    texture_size: Size<i32, Logical>,
+) -> Rectangle<f64, Logical> {
+    let desktop = desktop_size.to_f64();
+    let texture = texture_size.to_f64();
+    viewport
+        .to_f64()
+        .downscale((desktop.w, desktop.h))
+        .upscale((texture.w, texture.h))
+}
+
+pub(super) fn texture_element(
+    buffer: &TextureBuffer<GlesTexture>,
+    texture_size: Size<i32, Logical>,
+    viewport: Rectangle<i32, Logical>,
+    desktop_size: Size<i32, Logical>,
+) -> SceneElement {
+    let src = texture_source(viewport, desktop_size, texture_size);
+    SceneElement::Wallpaper(TextureRenderElement::from_texture_buffer(
+        (0.0, 0.0),
+        buffer,
+        None,
+        Some(src),
+        Some(viewport.size),
+        Kind::Unspecified,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use smithay::backend::renderer::gles::GlesRenderer;
-    use smithay::utils::{Logical, Size};
+    use smithay::utils::{Logical, Rectangle, Size};
+
+    #[test]
+    fn texture_spans_outputs_with_fractional_source_edges() {
+        let desktop = (3200, 1200).into();
+        let texture = (5, 4).into();
+        let source = |viewport| texture_source(viewport, desktop, texture);
+        assert_eq!(
+            source(Rectangle::from_size(desktop)),
+            Rectangle::from_size(texture.to_f64())
+        );
+        assert_eq!(
+            source(Rectangle::from_size((1200, 900).into())),
+            Rectangle::new((0.0, 0.0).into(), (1.875, 3.0).into())
+        );
+        assert_eq!(
+            source(Rectangle::new((1200, 0).into(), (2000, 1200).into())),
+            Rectangle::new((1.875, 0.0).into(), (3.125, 4.0).into())
+        );
+    }
 
     /// Minimal backend that inherits every default. Verifies the
     /// trait's default `wants_continuous_render` is `false` — the
@@ -131,7 +181,8 @@ mod tests {
         fn render_element(
             &mut self,
             _renderer: &mut GlesRenderer,
-            _output_size: Size<i32, Logical>,
+            _viewport: Rectangle<i32, Logical>,
+            _desktop_size: Size<i32, Logical>,
         ) -> io::Result<SceneElement> {
             unreachable!("DefaultBackend is for trait-method tests only")
         }
@@ -145,7 +196,8 @@ mod tests {
         fn render_element(
             &mut self,
             _renderer: &mut GlesRenderer,
-            _output_size: Size<i32, Logical>,
+            _viewport: Rectangle<i32, Logical>,
+            _desktop_size: Size<i32, Logical>,
         ) -> io::Result<SceneElement> {
             unreachable!("ContinuousBackend is for trait-method tests only")
         }

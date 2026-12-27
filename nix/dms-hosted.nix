@@ -9,6 +9,11 @@ pkgs.runCommand "dms-hosted" {
   cp -r ${dmsShell}/share/quickshell/dms "$out/share/quickshell/"
   chmod -R u+w "$out"
   cd "$out/share/quickshell/dms"
+  # DMS already gives its first screen keyboard focus. Keep one login
+  # panel there, leaving the other outputs to Halmasuit's wallpaper.
+  substituteInPlace Modules/Greetd/GreeterSurface.qml \
+    --replace-fail 'model: Quickshell.screens' 'model: Quickshell.screens.slice(0, 1)'
+
   substituteInPlace "$out/bin/dms" \
     --replace-fail "${dmsShell}/share/quickshell/dms" "$PWD"
 

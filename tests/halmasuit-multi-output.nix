@@ -1,147 +1,142 @@
-# tests/halmasuit-multi-output.nix — regression gate for the per-CRTC
-# multi-output scanout LOG LINE structure (Epic #15 subtask #19).
-#
-# Boots a NixOS VM with a single virtio-gpu-pci device. Asserts
-# halmasuit's `build_drm_pipeline` gives each connected connector its
-# own dedicated CRTC + DrmSurface + DrmCompositor (extended
-# multi-output) and emits the structured tracing events:
-#   * per output:  "DRM output: connector bound to dedicated CRTC"
-#                  with fields connector / crtc / x / mode_w / mode_h /
-#                  mode_hz
-#   * summary:     "DRM scanout: per-CRTC multi-output initialized"
-#                  with field `outputs`
-#
-# ── Scope limitation ───────────────────────────────────────────────
-# Headless QEMU's virtio-gpu emulation only exposes ONE *Connected*
-# DRM connector regardless of `max_outputs=N` — the extra connectors
-# enumerate but report `Disconnected` because `-display none` means no
-# monitors are physically attached at the QEMU layer. So this test
-# CANNOT exercise the >1-connector path on its substrate. What it CAN
-# do — and what makes it a useful regression gate — is:
-#
-#   1. Assert the per-output event fires with its structured-field
-#      shape. A regression that breaks the logging (e.g. someone
-#      refactors `build_drm_pipeline` and drops the `tracing::info!`)
-#      flunks this test instantly.
-#   2. Assert the summary reports `outputs=1` on a single-connector
-#      substrate — i.e. the per-CRTC enumeration ran and produced
-#      exactly one output (no regression to zero, no crash).
-#
-# The actual multi-connector behavior (NVIDIA driving DP-2 + DP-3 on
-# TWO dedicated CRTCs as two extended wl_outputs) is validated by user
-# reboot on real hardware — there is no documented way to make QEMU's
-# virtio-gpu expose multiple *Connected* connectors in the NixOS
-# headless test framework. The unit test
-# `interface_prefix_pins_canonical_wayland_short_names` in drm.rs pins
-# the connector short-name / primaryOutput-matching half of the logic.
-#
-# NOTE: the prior kernel-clone approach (one CRTC, multiple connectors)
-# was removed — NVIDIA's open kernel module never sets `possible_clones`
-# so the kernel rejects multi-connector commits; per-CRTC is the only
-# viable path and the idiomatic smithay one (niri / cosmic-comp).
-
+# Keep the single-connector enumeration check. On a second VM, give one
+# virtio GPU two CRTCs and check a single spanning Wayland surface against
+# both recorded output scenes. Snapshot() only captures the primary.
 {
   system,
   nixpkgs,
   halmasuit,
   halmasuit-session,
-  halmasuit-vm-client,
+  halmasuit-toplevel-test-client,
 }:
 
 let
   pkgs = import nixpkgs { inherit system; };
+  python = pkgs.python3.withPackages (ps: [ ps.pillow ]);
+
+  # The toplevel encodes global x in the low (red) and high (blue) bytes.
+  # Check a whole row, including both pixels adjacent to the seam, before
+  # moving the cursor. The recorder writes the index after closing the PNG.
+  checkSlices = pkgs.writeScript "check-desktop-slices" ''
+    #!${python}/bin/python3
+    import json
+    import sys
+    from pathlib import Path
+    from PIL import Image
+
+    root = Path("/run/hsnap")
+    latest = {}
+    for line in (root / "index.jsonl").read_text().splitlines():
+        frame = json.loads(line)
+        latest[frame["output"]] = frame["seq"]
+
+    origin = 0
+    for i, mode in enumerate(sys.argv[1:], 1):
+        output = f"Virtual-{i}"
+        w, h = map(int, mode.split("x"))
+        path = root / output / f"{latest[output]:08d}.png"
+        with Image.open(path) as image:
+            assert image.size == (w, h), (path, image.size, mode)
+            for x in range(w):
+                desktop_x = origin + x
+                expected = (desktop_x & 255, 0xAB, desktop_x >> 8)
+                actual = image.getpixel((x, h // 2))
+                assert actual == expected, (path, x, actual, expected)
+        origin += w
+  '';
+
+  node = extended: { pkgs, lib, ... }: {
+    imports = [ ../nix/module.nix ];
+
+    services.halmasuit = {
+      enable          = true;
+      package         = halmasuit;
+      session.package = halmasuit-session;
+      greeterUid      = 999;
+      greeterGroup    = "halmasuit-greeter";
+      compositorUid   = 998;
+      diagnostic.recordFrames = lib.mkIf extended "/run/hsnap";
+      greeterCommand = "${pkgs.writeShellScript "halmasuit-test-greeter" (
+        if extended then ''
+          export HALMASUIT_TESTCLIENT_DESKTOP=1
+          exec ${halmasuit-toplevel-test-client}/bin/halmasuit-toplevel-test-client
+        '' else ''
+          exec ${pkgs.coreutils}/bin/sleep infinity
+        ''
+      )}";
+    };
+
+    users.users.halmasuit-greeter = {
+      isSystemUser = true;
+      uid          = 999;
+      group        = "halmasuit-greeter";
+    };
+    users.groups.halmasuit-greeter.gid = 999;
+    users.users.halmasuit-compositor = {
+      isSystemUser = true;
+      uid          = 998;
+      group        = "halmasuit-greeter";
+    };
+
+    # Headless QEMU leaves the second connector disconnected by default.
+    # Force it on in DRM before the compositor probes the card.
+    boot.kernelParams = lib.optional extended "video=Virtual-2:1024x768@60e";
+    boot.kernelModules = lib.optional extended "uinput";
+    virtualisation = {
+      memorySize = if extended then 2048 else 512;
+      cores      = if extended then 2 else 1;
+      diskSize   = 1024;
+      qemu.options = [
+        "-vga none"
+        "-device virtio-gpu-pci,max_outputs=${if extended then "2" else "1"}"
+      ];
+    };
+  };
 in
 pkgs.testers.runNixOSTest {
   name = "halmasuit-multi-output";
-
-  nodes.machine =
-    { pkgs, ... }:
-    {
-      imports = [ ../nix/module.nix ];
-
-      services.halmasuit = {
-        enable          = true;
-        package         = halmasuit;
-        session.package = halmasuit-session;
-        greeterUid      = 999;
-        greeterGroup    = "halmasuit-greeter";
-        compositorUid   = 998;
-        greeterCommand = "${pkgs.writeShellScript "halmasuit-test-greeter" ''
-          exec ${pkgs.coreutils}/bin/sleep infinity
-        ''}";
-      };
-
-      users.users.halmasuit-greeter = {
-        isSystemUser = true;
-        uid          = 999;
-        group        = "halmasuit-greeter";
-      };
-      users.groups.halmasuit-greeter.gid = 999;
-      users.users.halmasuit-compositor = {
-        isSystemUser = true;
-        uid          = 998;
-        group        = "halmasuit-greeter";
-      };
-
-      environment.systemPackages = [ halmasuit-vm-client ];
-
-      virtualisation = {
-        memorySize = 512;
-        cores      = 1;
-        diskSize   = 1024;
-      };
-    };
+  nodes.single = node false;
+  nodes.machine = node true;
 
   testScript = ''
-    import re
+    import json
 
-    machine.start()
-    machine.wait_for_unit("multi-user.target")
-    machine.wait_for_unit("halmasuit.service")
-    machine.wait_until_succeeds(
-        "journalctl -u halmasuit | grep -qF 'per-CRTC multi-output initialized'",
-        timeout=30,
-    )
-
-    summary_line = machine.succeed(
-        "journalctl -u halmasuit | grep 'per-CRTC multi-output initialized'"
-    )
-    output_line = machine.succeed(
-        "journalctl -u halmasuit | grep 'connector bound to dedicated CRTC'"
-    )
-
-    # tracing-subscriber emits JSON-shape fields: `"field":value`. The
-    # regex tolerates both that JSON shape AND the `field=value` shape
-    # of structured-trace-text output, in case the subscriber config
-    # changes. `(\d+)` captures the numeric value.
-    def field(line, name):
-        m = re.search(rf'"{name}":\s*(\d+)|{name}[=:]\s*(\d+)', line)
-        assert m is not None, (
-            f"field {name!r} missing in log line: {line!r}"
+    def check_outputs(vm, count):
+        vm.wait_for_unit("multi-user.target")
+        vm.wait_for_unit("halmasuit.service")
+        journal = "journalctl -b -u halmasuit -o cat | grep -F "
+        summary = vm.wait_until_succeeds(
+            journal + "'per-CRTC multi-output initialized'", timeout=30
         )
-        # Either group 1 (JSON path) or group 2 (text path) wins.
-        return int(m.group(1) or m.group(2))
+        assert json.loads(summary)["fields"]["outputs"] == count, summary
+        lines = vm.succeed(journal + "'connector bound to dedicated CRTC'")
+        heads = [json.loads(line)["fields"] for line in lines.splitlines()]
+        assert len(heads) == len({head["crtc"] for head in heads}) == count, heads
+        for head in heads:
+            assert min(head["mode_w"], head["mode_h"], head["mode_hz"]) > 0, head
+        return heads
 
-    # The per-CRTC enumeration ran and produced exactly one output on a
-    # single-virtio-gpu headless substrate. The purpose of this test
-    # isn't to validate multi-connector behavior (the substrate can't
-    # expose two CONNECTED connectors); it's to ensure the per-CRTC
-    # path EXECUTES and emits the structured events. If multi-connector
-    # emulation becomes feasible later, bump the assertion.
-    outputs = field(summary_line, "outputs")
-    assert outputs == 1, f"expected outputs=1 on single-virtio-gpu, got {outputs}"
+    start_all()
+    check_outputs(single, 1)
+    left, right = check_outputs(machine, 2)
+    assert (left["connector"], left["x"]) == ("Virtual-1", 0), left
+    assert (right["connector"], right["x"]) == ("Virtual-2", left["mode_w"]), right
 
-    # Each per-output line carries a real DRM mode (positive ints).
-    mode_w = field(output_line, "mode_w")
-    mode_h = field(output_line, "mode_h")
-    mode_hz = field(output_line, "mode_hz")
-    assert mode_w > 0 and mode_h > 0 and mode_hz > 0, (
-        f"mode fields out of range: w={mode_w} h={mode_h} hz={mode_hz}"
+    width = left["mode_w"] + right["mode_w"]
+    height = max(left["mode_h"], right["mode_h"])
+    client = "journalctl -b -o cat | grep -F 'toplevel-test-client: "
+    machine.wait_until_succeeds(client + f"fullscreen {width}x{height}'", timeout=30)
+    modes = " ".join(f"{head['mode_w']}x{head['mode_h']}" for head in (left, right))
+    machine.wait_until_succeeds(f"${checkSlices} {modes}", timeout=30)
+
+    # The absolute pointer crosses the seam. The sole toplevel must see
+    # the right output's centre in desktop coordinates.
+    x = left["mode_w"] + right["mode_w"] // 2
+    y = right["mode_h"] // 2
+    machine.succeed(
+        "${pkgs.python3}/bin/python3 -I ${./lib/uinput_pointer.py} "
+        f"{width} {height} {x} {y} move"
     )
-
-    print(
-        f"halmasuit-multi-output: PASS "
-        f"(outputs={outputs} mode={mode_w}x{mode_h}@{mode_hz})"
-    )
+    machine.wait_until_succeeds(client + f"motion {x},{y}'", timeout=15)
+    print(f"halmasuit-multi-output: PASS ({modes} spanning {width}x{height})")
   '';
 }

@@ -8,9 +8,14 @@ not require handing the display from one server to another.
 ## Status
 
 Start with the [recovery plan](PLAN.md). Halmasuit has reached a nested
-niri session on Gnomon's NVIDIA GPU. The last attended experiment also
-recorded home-directory errors. The physical firmware handoff, desktop
-usability and shutdown still need verification together.
+niri session on Gnomon's NVIDIA GPU. A later desktop trial stopped at
+the greeter. Security-key login, multi-monitor use and shutdown still
+need verification together on that hardware.
+
+Halmasuit places the outputs side by side. Hosted niri sees one wide
+desktop, so a maximized window can span both monitors. The hosted DMS
+greeter displays one login panel on its first screen. Halmasuit draws
+the wallpaper across both.
 
 The system can start in the initramfs, host a graphical LUKS prompt and
 survive `switch_root`. Systemd supervises the greeter. The session broker

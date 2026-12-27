@@ -886,17 +886,13 @@
           expectedPath = "/dev/dri/card0";
           testName     = "auto";
         };
-        # Multi-output kernel-clone gate (Epic #15 subtask #19/#20). One
-        # virtio-gpu device with max_outputs=2 → two connectors on one
-        # DRM card. Asserts halmasuit's enumeration + cloned_connectors=2
-        # log line. Cannot validate the NVIDIA kernel-clone end-to-end
-        # in CI (no passthrough), but pins the halmasuit-side logic.
+        # Check one output and a spanning toplevel on two virtio CRTCs.
+        # The debug recorder captures each output's slice of the desktop.
         halmasuit-multi-output = import ./tests/halmasuit-multi-output.nix {
-          system    = "x86_64-linux";
+          system = "x86_64-linux";
           inherit nixpkgs;
-          halmasuit            = self.packages.x86_64-linux.halmasuit;
-          halmasuit-session    = self.packages.x86_64-linux.halmasuit-session;
-          halmasuit-vm-client  = self.packages.x86_64-linux.halmasuit-vm-client;
+          halmasuit = self.packages.x86_64-linux.halmasuit-debug;
+          inherit (self.packages.x86_64-linux) halmasuit-session halmasuit-toplevel-test-client;
         };
         # Gnomon lab module structural gate: pure eval of the exported
         # module against a synthetic gnomon-like system; builds no closure.

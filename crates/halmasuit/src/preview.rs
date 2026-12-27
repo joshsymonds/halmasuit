@@ -8,7 +8,7 @@ use smithay::backend::egl::native::EGLSurfacelessDisplay;
 use smithay::backend::renderer::Color32F;
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
-use smithay::utils::{Logical, Size};
+use smithay::utils::{Logical, Rectangle, Size};
 
 use crate::drm::{SceneElement, create_renderer};
 use crate::offscreen::read_frame_rgba;
@@ -108,7 +108,13 @@ pub fn run() -> io::Result<()> {
     for ms in times {
         let seconds = Duration::from_millis(u64::from(ms)).as_secs_f32();
         let frame = i32::try_from((u64::from(ms) * 60 + 500) / 1000).map_err(io::Error::other)?;
-        let wallpaper = shader.frame(size, seconds, if frame == 0 { 0. } else { 1. / 60. }, frame);
+        let wallpaper = shader.frame(
+            Rectangle::from_size(size),
+            size,
+            seconds,
+            if frame == 0 { 0. } else { 1. / 60. },
+            frame,
+        );
         let scene = [
             dissolve.frame(Duration::from_millis(u64::from(ms))),
             wallpaper,

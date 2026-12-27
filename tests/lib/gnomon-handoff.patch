@@ -1,3 +1,27 @@
+diff --git a/modules/desktop/chrome-hexrain/default.nix b/modules/desktop/chrome-hexrain/default.nix
+--- a/modules/desktop/chrome-hexrain/default.nix
++++ b/modules/desktop/chrome-hexrain/default.nix
+@@ -12,14 +12,18 @@
+ # `update`. shrike renders the same wallpaper through its own app
+ # (pkgs/hexrain-wallpaper), which runs DMS's shaders directly.
+ {lib}: rec {
+-  uniforms = import ./uniforms.nix;
++  uniforms = builtins.removeAttrs (import ./uniforms.nix) ["windowGeom"];
+
+   glslType = v:
+     if builtins.isList v
+     then "vec4"
+     else "float";
+
+-  body = builtins.readFile ./body.glsl;
++  body = ''
++    // mainImage receives desktop coordinates across all outputs.
++    #define windowGeom vec4(0.0, 0.0, iResolution.xy)
++    ${builtins.readFile ./body.glsl}
++  '';
+
+   halmasuitSource = pkgs:
+     pkgs.writeText "chrome-hexrain-halmasuit.glsl" ''
 diff --git a/hosts/gnomon/lab-halmasuit.nix b/hosts/gnomon/lab-halmasuit.nix
 index f3cd72fa..9733aa51 100644
 --- a/hosts/gnomon/lab-halmasuit.nix

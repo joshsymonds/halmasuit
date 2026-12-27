@@ -27,7 +27,7 @@ pub mod video;
 use std::io;
 
 use smithay::backend::renderer::gles::GlesRenderer;
-use smithay::utils::{Logical, Size};
+use smithay::utils::{Logical, Rectangle, Size};
 
 use crate::drm::SceneElement;
 
@@ -85,7 +85,7 @@ impl WallpaperEngine {
     }
 
     /// Build the bottom-most scene element for the current frame, or
-    /// `None` if no backend is configured. Called once per frame from
+    /// `None` if no backend is configured. Called per output from
     /// `DrmBackend::scene_elements`; the result is appended LAST to
     /// the front-to-back element list so every surface composites
     /// over the wallpaper (epic G1/R3/R6 — frame 0 must already be
@@ -107,12 +107,13 @@ impl WallpaperEngine {
     pub fn render_element(
         &mut self,
         renderer: &mut GlesRenderer,
-        output_size: Size<i32, Logical>,
+        viewport: Rectangle<i32, Logical>,
+        desktop_size: Size<i32, Logical>,
     ) -> io::Result<Option<SceneElement>> {
         let _ = self.maybe_swap_fallback(renderer);
         self.backend.as_mut().map_or_else(
             || Ok(None),
-            |b| b.render_element(renderer, output_size).map(Some),
+            |b| b.render_element(renderer, viewport, desktop_size).map(Some),
         )
     }
 

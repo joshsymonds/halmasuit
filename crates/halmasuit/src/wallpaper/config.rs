@@ -121,9 +121,12 @@ pub enum UniformBinding {
     /// Seconds since the wallpaper started, as `float`. Shadertoy's
     /// `iTime`.
     AutoTime,
-    /// `(width, height, pixel_aspect)` as `vec3`. Shadertoy's
+    /// Desktop `(width, height, pixel_aspect)` as `vec3`. Shadertoy's
     /// `iResolution`.
     AutoResolution,
+    /// Top-left of this output in desktop pixels. The Shadertoy wrapper
+    /// adds this offset to the output-local fragment coordinates.
+    AutoOrigin,
     /// Frame counter, as `int`. Shadertoy's `iFrame`.
     AutoFrame,
     /// Seconds since the previous frame, as `float`. Shadertoy's
@@ -254,7 +257,7 @@ pub fn infer_from_path(path: PathBuf) -> WallpaperConfig {
 /// they MUST be bound regardless of whether the JSON config path
 /// (which defaults `uniforms` to `{}`) supplied them.
 ///
-/// Returns a `&'static` reference; the 5-entry map is built once
+/// Returns a `&'static` reference; the map is built once
 /// via `LazyLock` and shared across the (rare) callers. The owned
 /// `HashMap` ownership the env-var path needs is recovered with
 /// `.clone()` at that single site.
@@ -263,6 +266,7 @@ pub fn default_shadertoy_bindings() -> &'static HashMap<String, UniformBinding> 
         std::sync::LazyLock::new(|| {
             let mut m = HashMap::new();
             m.insert("iResolution".to_owned(), UniformBinding::AutoResolution);
+            m.insert("halmasuitOrigin".to_owned(), UniformBinding::AutoOrigin);
             m.insert("iTime".to_owned(), UniformBinding::AutoTime);
             m.insert("iTimeDelta".to_owned(), UniformBinding::AutoDelta);
             m.insert("iFrame".to_owned(), UniformBinding::AutoFrame);

@@ -37,6 +37,7 @@ mod cursor;
 #[cfg(feature = "frame_audit")]
 mod dbus;
 mod dbus_compositor1;
+mod desktop;
 mod diagnostic;
 mod drm;
 #[cfg(feature = "frame_audit")]
@@ -202,14 +203,8 @@ struct HalmasuitState {
     /// rare visible-state transitions that benefit from immediate
     /// feedback.
     frame_pending: bool,
-    /// Cached output mode (width, height in logical pixels).
-    /// `Output::current_mode()` is an Arc-locked lookup; pointer +
-    /// touch input handlers call it at libinput event rate (up to
-    /// 1000/s for gaming mice) for clamping / absolute-coord
-    /// transform. v1's output mode is fixed at startup (no hot-plug),
-    /// so caching here removes the lock from every input event. The
-    /// `(1280, 800)` default mirrors the SKIP/no-DRM bypass mode.
-    output_size: (i32, i32),
+    /// Cached logical output rectangles for pointer and touch events.
+    desktop: desktop::Desktop,
     /// Cached VBlank refresh period derived once from the output's
     /// `current_mode()`. Recomputing `1_000_000_000_000 / refresh_mhz`
     /// every VBlank closure runs is wasteful and pointless — the mode
@@ -880,11 +875,8 @@ impl HalmasuitState {
         }
     }
 
-    /// Output-local pointer focus + surface origin for a pointer at
-    /// `location`. Returns `None` if no input-accepting surface exists.
-    /// The keyboard-focused surface sits at the output origin (0, 0);
-    /// a popup of it under the pointer (a greeter dropdown's list),
-    /// topmost first, takes the pointer at its own origin.
+    /// Resolve pointer input in desktop coordinates. The nested session
+    /// spans the desktop, while a greeter layer belongs to one output.
     fn pointer_focus(
         &self,
         location: smithay::utils::Point<f64, smithay::utils::Logical>,
@@ -897,12 +889,26 @@ impl HalmasuitState {
             .get_keyboard()?
             .current_focus()
             .filter(|s| self.active_surface(s))?;
+        let layer = if self.session.foreground() == Foreground::Greeter {
+            self.outputs.iter().find_map(|output| {
+                let map = layer_map_for_output(output);
+                let layer =
+                    map.layer_for_surface(&focus, smithay::desktop::WindowSurfaceType::TOPLEVEL)?;
+                let mut bounds = map.layer_geometry(layer)?;
+                drop(map);
+                bounds.loc += output.current_location();
+                Some(bounds)
+            })
+        } else {
+            None
+        };
+        let base = layer.map(|rect| rect.loc).unwrap_or_default();
         let popups: Vec<_> = PopupManager::popups_for_surface(&focus).collect();
         for (popup, offset) in popups.into_iter().rev() {
             // Hit-test the popup's surface tree (its buffers and input
             // regions), not its window geometry, which a client need
             // not set.
-            let origin = offset - popup.geometry().loc;
+            let origin = base + offset - popup.geometry().loc;
             if let Some((surface, at)) = smithay::desktop::utils::under_from_surface_tree(
                 popup.wl_surface(),
                 location,
@@ -913,17 +919,10 @@ impl HalmasuitState {
                 return Some((surface, at.to_f64()));
             }
         }
-        Some((focus, smithay::utils::Point::from((0.0_f64, 0.0_f64))))
-    }
-
-    /// Clamp absolute pointer coords to the output extents.
-    fn clamp_pointer(
-        &self,
-        pos: smithay::utils::Point<f64, smithay::utils::Logical>,
-    ) -> smithay::utils::Point<f64, smithay::utils::Logical> {
-        let (w_i, h_i) = self.output_size;
-        let (w, h) = (f64::from(w_i), f64::from(h_i));
-        smithay::utils::Point::from((pos.x.clamp(0.0, w), pos.y.clamp(0.0, h)))
+        if layer.is_some_and(|rect| !rect.to_f64().contains(location)) {
+            return None;
+        }
+        Some((focus, base.to_f64()))
     }
 
     fn on_pointer_relative_motion<E: PointerMotionEvent<LibinputInputBackend>>(&mut self, evt: &E) {
@@ -932,8 +931,7 @@ impl HalmasuitState {
         };
         let serial = SERIAL_COUNTER.next_serial();
         let delta = evt.delta();
-        let mut location = pointer.current_location() + delta;
-        location = self.clamp_pointer(location);
+        let location = self.desktop.clamp(pointer.current_location() + delta);
         let focus = self.pointer_focus(location);
         pointer.motion(
             self,
@@ -958,8 +956,9 @@ impl HalmasuitState {
         let Some(pointer) = self.seat.get_pointer() else {
             return;
         };
-        let (w, h) = self.output_size;
-        let location = evt.position_transformed((w, h).into());
+        let location = self
+            .desktop
+            .clamp(evt.position_transformed(self.desktop.size));
         let focus = self.pointer_focus(location);
         pointer.motion(
             self,
@@ -1066,8 +1065,9 @@ impl HalmasuitState {
         let Some(touch) = self.seat.get_touch() else {
             return;
         };
-        let (w, h) = self.output_size;
-        let location = evt.position_transformed((w, h).into());
+        let location = self
+            .desktop
+            .clamp(evt.position_transformed(self.desktop.size));
         let focus = self.pointer_focus(location);
         touch.down(
             self,
@@ -1105,8 +1105,9 @@ impl HalmasuitState {
         let Some(touch) = self.seat.get_touch() else {
             return;
         };
-        let (w, h) = self.output_size;
-        let location = evt.position_transformed((w, h).into());
+        let location = self
+            .desktop
+            .clamp(evt.position_transformed(self.desktop.size));
         let focus = self.pointer_focus(location);
         touch.motion(
             self,
@@ -1916,16 +1917,17 @@ impl XdgShellHandler for HalmasuitState {
             emit(&Event::LuksPromptShown);
             tracing::info!("luks prompt toplevel mapped (centered, self-sized)");
         } else {
-            let (w, h): (i32, i32) = self
-                .primary_output()
-                .current_mode()
-                .map_or((1280, 800), |m| (m.size.w, m.size.h));
+            let size = self.desktop.size;
             surface.with_pending_state(|state| {
-                state.size = Some((w, h).into());
+                state.size = Some(size);
                 state.states.set(xdg_toplevel::State::Activated);
                 state.states.set(xdg_toplevel::State::Fullscreen);
             });
-            tracing::info!(w, h, "xdg_toplevel mapped as fullscreen foreground");
+            tracing::info!(
+                w = size.w,
+                h = size.h,
+                "xdg_toplevel mapped as fullscreen foreground"
+            );
         }
         // Creating an xdg role is not mapping it. A session toplevel
         // enters the visible scene in apply_swap_action.
@@ -1938,7 +1940,7 @@ impl XdgShellHandler for HalmasuitState {
         // R6 (convergence epic): emit `wl_surface.enter` for the
         // toplevel so the client picks the correct buffer scale,
         // transform, and frame timing. The foreground toplevel is
-        // composited at the origin of EVERY output (see
+        // spans the desktop across all outputs (see
         // `scene_elements`), so it enters all of them. Sub-tree walks
         // (subsurfaces) are out of scope until a client needs them (the
         // root surface is sufficient for HiDPI / scale negotiation in
@@ -4923,15 +4925,10 @@ fn main() -> io::Result<()> {
         (Some(token), uid, svc)
     };
 
-    // Cache output-mode-derived constants once from the PRIMARY output
-    // (outputs[0]); the modes are stable across the compositor's
-    // lifetime in v1 (no hot-plug), so input and VBlank hot paths read
-    // these cached values rather than re-locking `current_mode()` per
-    // event/frame.
+    // Input and xdg configuration cover the same desktop. Use the
+    // primary display as the refresh reference for the spanning surface.
+    let desktop = desktop::Desktop::new(&outputs);
     let primary_output = &outputs[0];
-    let output_size = primary_output
-        .current_mode()
-        .map_or((1280_i32, 800_i32), |m| (m.size.w, m.size.h));
     let refresh_period = std::time::Duration::from_nanos(
         1_000_000_000_000_u64
             / u64::try_from(
@@ -4959,7 +4956,7 @@ fn main() -> io::Result<()> {
         presentation_seq: 0,
         cursor_status: CursorImageStatus::default_named(),
         frame_pending: false,
-        output_size,
+        desktop,
         refresh_period,
         _viewporter_state: viewporter_state,
         _fractional_scale_state: fractional_scale_state,

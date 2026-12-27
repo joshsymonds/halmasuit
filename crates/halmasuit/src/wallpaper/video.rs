@@ -26,13 +26,12 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use smithay::backend::allocator::Fourcc;
-use smithay::backend::renderer::element::Kind;
-use smithay::backend::renderer::element::texture::{TextureBuffer, TextureRenderElement};
+use smithay::backend::renderer::element::texture::TextureBuffer;
 use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture};
-use smithay::utils::{Logical, Point, Rectangle, Size, Transform};
+use smithay::utils::{Logical, Rectangle, Size, Transform};
 use tracing::{debug, error, info, warn};
 
-use super::backend::{FallbackKind, WallpaperBackend};
+use super::backend::{FallbackKind, WallpaperBackend, texture_element};
 use super::decoder_relay::{DecoderRelay, RelayError};
 use crate::drm::SceneElement;
 
@@ -183,7 +182,8 @@ impl WallpaperBackend for VideoBackend {
     fn render_element(
         &mut self,
         renderer: &mut GlesRenderer,
-        output_size: Size<i32, Logical>,
+        viewport: Rectangle<i32, Logical>,
+        desktop_size: Size<i32, Logical>,
     ) -> io::Result<SceneElement> {
         // Poll on vblank as well as the 100 ms keepalive so startup
         // after the drop and frame delivery needn't wait for the timer.
@@ -248,20 +248,11 @@ impl WallpaperBackend for VideoBackend {
             );
         }
 
-        // 3. Render whatever's current (placeholder until first frame
-        //    arrives; last good frame thereafter). Source = the
-        //    texture's own extent (NOT None — same gotcha as
-        //    ImageBackend), so smithay scales it to the full output.
-        let src = Rectangle::<f64, Logical>::from_size(self.current_size.to_f64());
-        Ok(SceneElement::Wallpaper(
-            TextureRenderElement::from_texture_buffer(
-                Point::<f64, smithay::utils::Physical>::from((0.0, 0.0)),
-                &self.current_buffer,
-                None,
-                Some(src),
-                Some(output_size),
-                Kind::Unspecified,
-            ),
+        Ok(texture_element(
+            &self.current_buffer,
+            self.current_size,
+            viewport,
+            desktop_size,
         ))
     }
 }

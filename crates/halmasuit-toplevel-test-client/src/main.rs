@@ -5,7 +5,8 @@
 // verify halmasuit composites a real xdg toplevel fullscreen over the
 // splash BACKGROUND (z-order + xdg-shell mapping). Not production
 // code; patterned on sctk's xdg `window` example, trimmed to one
-// solid colour and no resize logic.
+// solid colour by default. HALMASUIT_TESTCLIENT_DESKTOP encodes each
+// column's x coordinate and reports pointer motion for the two-head VM.
 
 #![deny(unsafe_code)]
 // reason: sctk's idiomatic State struct uses the *_state field names;
@@ -19,8 +20,10 @@ use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::reexports::client::globals::registry_queue_init;
 use smithay_client_toolkit::reexports::client::protocol::wl_shm::Format;
-use smithay_client_toolkit::reexports::client::protocol::{wl_output, wl_surface};
-use smithay_client_toolkit::reexports::client::{Connection, QueueHandle};
+use smithay_client_toolkit::reexports::client::protocol::{
+    wl_output, wl_pointer, wl_seat, wl_surface,
+};
+use smithay_client_toolkit::reexports::client::{Connection, Dispatch, QueueHandle, delegate_noop};
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
 use smithay_client_toolkit::registry_handlers;
 use smithay_client_toolkit::shell::WaylandSurface;
@@ -63,6 +66,12 @@ fn main() -> anyhow::Result<()> {
     let compositor = CompositorState::bind(&globals, &qh)?;
     let xdg_shell = XdgShell::bind(&globals, &qh)?;
     let shm = Shm::bind(&globals, &qh)?;
+    let desktop = std::env::var_os("HALMASUIT_TESTCLIENT_DESKTOP").is_some();
+    if desktop {
+        // Halmasuit's single seat always has a pointer.
+        let seat: wl_seat::WlSeat = globals.bind(&qh, 1..=1, ())?;
+        seat.get_pointer(&qh, ());
+    }
 
     let surface = compositor.create_surface(&qh);
     let window = xdg_shell.create_window(surface, WindowDecorations::RequestServer, &qh);
@@ -81,6 +90,7 @@ fn main() -> anyhow::Result<()> {
         window,
         pool,
         color,
+        desktop,
         width: 0,
         height: 0,
     };
@@ -100,6 +110,7 @@ struct State {
     window: Window,
     pool: SlotPool,
     color: [u8; 4],
+    desktop: bool,
     width: u32,
     height: u32,
 }
@@ -117,9 +128,14 @@ impl WindowHandler for State {
         configure: WindowConfigure,
         _serial: u32,
     ) {
-        // halmasuit sends the output mode size (it configures the
-        // toplevel fullscreen). Fall back to the virtio-gpu-pci
-        // default if it ever defers.
+        if self.desktop {
+            // Report the actual configure before applying any fallback.
+            assert!(configure.is_fullscreen());
+            let (Some(w), Some(h)) = configure.new_size else {
+                panic!("missing desktop size");
+            };
+            eprintln!("toplevel-test-client: fullscreen {w}x{h}");
+        }
         let w = configure.new_size.0.map_or(1280, std::num::NonZeroU32::get);
         let h = configure.new_size.1.map_or(800, std::num::NonZeroU32::get);
         self.width = w;
@@ -137,13 +153,43 @@ impl State {
             .pool
             .create_buffer(w, h, stride, Format::Argb8888)
             .expect("create_buffer");
-        for px in canvas.as_chunks_mut::<4>().0 {
-            px.copy_from_slice(&self.color);
+        let pixels = canvas.as_chunks_mut::<4>().0;
+        if self.desktop {
+            for row in pixels.chunks_exact_mut(usize::try_from(w).expect("positive width")) {
+                for (x, pixel) in row.iter_mut().enumerate() {
+                    let [low, high, ..] = x.to_le_bytes();
+                    *pixel = [high, 0xAB, low, 0xFF];
+                }
+            }
+        } else {
+            pixels.fill(self.color);
         }
         let surface = self.window.wl_surface();
         surface.damage_buffer(0, 0, w, h);
         buffer.attach_to(surface).expect("attach_to");
         self.window.commit();
+    }
+}
+
+delegate_noop!(State: ignore wl_seat::WlSeat);
+
+impl Dispatch<wl_pointer::WlPointer, ()> for State {
+    fn event(
+        _: &mut Self,
+        _: &wl_pointer::WlPointer,
+        event: wl_pointer::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_pointer::Event::Motion {
+            surface_x,
+            surface_y,
+            ..
+        } = event
+        {
+            eprintln!("toplevel-test-client: motion {surface_x:.0},{surface_y:.0}");
+        }
     }
 }
 

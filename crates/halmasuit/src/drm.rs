@@ -391,6 +391,7 @@ pub struct DrmBackend {
     /// own allocator/exporter clone of the GBM device. Always non-empty (`setup`
     /// errors if zero outputs initialize).
     outputs: Vec<OutputSurface>,
+    desktop_size: smithay::utils::Size<i32, smithay::utils::Logical>,
     /// GLES renderer bound to the GBM device's EGL display (the render
     /// node when one is configured), SHARED across every output. Used to
     /// clear + composite each output's scene every vblank.
@@ -1104,6 +1105,7 @@ where
     Ok((
         DrmBackend {
             outputs: output_surfaces,
+            desktop_size: crate::desktop::Desktop::new(&outputs).size,
             renderer,
             dmabuf_main_device,
             wallpaper,
@@ -1244,7 +1246,7 @@ impl DrmBackend {
         &mut self,
         loc: smithay::utils::Point<f64, smithay::utils::Logical>,
     ) {
-        // Halmasuit's single output is 1:1 scale, so logical == physical;
+        // All outputs use 1:1 scale, so logical == physical;
         // round-to-nearest for pixel alignment.
         #[allow(
             clippy::cast_possible_truncation,
@@ -1260,7 +1262,7 @@ impl DrmBackend {
     /// freshly-baked Named pixmap when Named, or surface-tree
     /// elements when Surface. Always at index 0 (topmost — drawn LAST
     /// in front-to-back order).
-    fn cursor_elements(&mut self) -> Vec<SceneElement> {
+    fn cursor_elements(&mut self, output: &Output) -> Vec<SceneElement> {
         use smithay::backend::renderer::element::Kind;
         use smithay::input::pointer::CursorImageStatus;
 
@@ -1273,6 +1275,7 @@ impl DrmBackend {
             return Vec::new();
         }
         let scale = smithay::utils::Scale::from(1.0);
+        let pointer = self.cursor.pointer_loc - output.current_location().to_physical(1);
         match self.cursor.status.clone() {
             CursorImageStatus::Hidden => Vec::new(),
             CursorImageStatus::Named(name) => {
@@ -1316,8 +1319,8 @@ impl DrmBackend {
                     .as_ref()
                     .expect("just baked above if needs_bake was true");
                 let loc = smithay::utils::Point::from((
-                    self.cursor.pointer_loc.x - cached.hotspot.0,
-                    self.cursor.pointer_loc.y - cached.hotspot.1,
+                    pointer.x - cached.hotspot.0,
+                    pointer.y - cached.hotspot.1,
                 ));
                 match MemoryRenderBufferRenderElement::from_buffer(
                     &mut self.renderer,
@@ -1349,10 +1352,8 @@ impl DrmBackend {
                             (l.hotspot.x, l.hotspot.y)
                         })
                 });
-                let loc = smithay::utils::Point::from((
-                    self.cursor.pointer_loc.x - hotspot.0,
-                    self.cursor.pointer_loc.y - hotspot.1,
-                ));
+                let loc =
+                    smithay::utils::Point::from((pointer.x - hotspot.0, pointer.y - hotspot.1));
                 let elements: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
                     smithay::backend::renderer::element::surface::render_elements_from_surface_tree(
                         &mut self.renderer,
@@ -1416,7 +1417,7 @@ impl DrmBackend {
         // R8b-render: cursor goes at INDEX 0 (topmost — drawn LAST in
         // front-to-back order). Build first so we can prepend at the
         // end without an extra Vec move.
-        let cursor_elements = self.cursor_elements();
+        let cursor_elements = self.cursor_elements(output);
         let mut elements: Vec<SceneElement> = Vec::new();
         // A surface's popups (greeter dropdowns, menus) sit above it:
         // render is front-to-back, so they go first, topmost popup
@@ -1464,8 +1465,8 @@ impl DrmBackend {
             }
         }
         if let Some(top) = foreground {
-            // Rootfs: a single fullscreen toplevel (greeter/session) at
-            // the origin (v1: one output, no window management).
+            // Translate the desktop into this CRTC's viewport. Popups and
+            // subsurfaces inherit the same translation, layers stay local.
             // Initramfs: the LUKS prompt is a self-sized window centered
             // over the wallpaper, which shows (and reacts) around it.
             let loc = if self.in_initramfs {
@@ -1483,7 +1484,8 @@ impl DrmBackend {
                     .map_or((0, 0), |s| (s.w, s.h));
                 centered_origin(output_size, surface_size).into()
             } else {
-                (0, 0).into()
+                let origin = output.current_location();
+                (-origin.x, -origin.y).into()
             };
             push_surface_at(&mut self.renderer, top, loc);
         }
@@ -1529,10 +1531,12 @@ impl DrmBackend {
         let mut marked = false;
         if let Some(slot) = wallpaper_slot(elements.len(), self.wallpaper.has_backend()) {
             debug_assert_eq!(slot, elements.len(), "wallpaper is the bottom-most element");
-            let osize = output.current_mode().map(|m| m.size).unwrap_or_default();
-            let dst =
-                smithay::utils::Size::<i32, smithay::utils::Logical>::from((osize.w, osize.h));
-            if let Some(element) = self.wallpaper.render_element(&mut self.renderer, dst)? {
+            let viewport = crate::desktop::viewport(output);
+            let osize = viewport.size;
+            if let Some(element) =
+                self.wallpaper
+                    .render_element(&mut self.renderer, viewport, self.desktop_size)?
+            {
                 // Keep clients (including the LUKS prompt) above the dissolve.
                 // The wallpaper itself remains the final, full-screen layer.
                 if output == &self.outputs[0].output

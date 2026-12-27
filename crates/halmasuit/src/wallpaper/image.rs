@@ -6,7 +6,7 @@
 // at construction time into a tightly-packed RGBA8 `TextureBuffer`,
 // and every frame's `render_element` rebuilds the cheap
 // `TextureRenderElement` view of that same buffer scaled to the
-// output. The decode happens synchronously during `new`, satisfying
+// desktop. The decode happens synchronously during `new`, satisfying
 // the frame-0 readiness invariant the no-flash gate depends on
 // (epic G1/R3/R6).
 
@@ -14,12 +14,11 @@ use std::io;
 use std::path::Path;
 
 use smithay::backend::allocator::Fourcc;
-use smithay::backend::renderer::element::Kind;
-use smithay::backend::renderer::element::texture::{TextureBuffer, TextureRenderElement};
+use smithay::backend::renderer::element::texture::TextureBuffer;
 use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture};
-use smithay::utils::{Logical, Point, Rectangle, Size, Transform};
+use smithay::utils::{Logical, Rectangle, Size, Transform};
 
-use super::backend::WallpaperBackend;
+use super::backend::{WallpaperBackend, texture_element};
 use crate::drm::SceneElement;
 
 /// Decode the wallpaper image file at `path` into tightly-packed
@@ -53,11 +52,8 @@ fn decode(path: &Path) -> io::Result<(Vec<u8>, i32, i32)> {
 /// Owns the GPU-imported texture and its logical pixel size. The
 /// size is load-bearing: `TextureRenderElement::from_texture_buffer`
 /// with `src = None` defaults the source to the DESTINATION logical
-/// size (the full output), NOT the texture's extent — which makes
-/// the sampler read far outside the texture and clamp every pixel to
-/// the edge texel (a uniform smear of the bottom-right pixel). We
-/// pass an explicit `src` of exactly this texture rectangle so the
-/// whole image is sampled and stretched to fill the output.
+/// size instead of the texture's extent. Sample the viewport's
+/// share of the texture explicitly to avoid smearing edge texels.
 pub struct ImageBackend {
     buffer: TextureBuffer<GlesTexture>,
     size: Size<i32, Logical>,
@@ -98,22 +94,14 @@ impl WallpaperBackend for ImageBackend {
     fn render_element(
         &mut self,
         _renderer: &mut GlesRenderer,
-        output_size: Size<i32, Logical>,
+        viewport: Rectangle<i32, Logical>,
+        desktop_size: Size<i32, Logical>,
     ) -> io::Result<SceneElement> {
-        // Destination = the full output (stretch, no aspect
-        // preservation). Source = the wallpaper texture's OWN extent
-        // (NOT None — see the struct doc): smithay scales src→dst,
-        // so this samples the whole image and stretches it to fill.
-        let src = Rectangle::<f64, Logical>::from_size(self.size.to_f64());
-        Ok(SceneElement::Wallpaper(
-            TextureRenderElement::from_texture_buffer(
-                Point::<f64, smithay::utils::Physical>::from((0.0, 0.0)),
-                &self.buffer,
-                None,
-                Some(src),
-                Some(output_size),
-                Kind::Unspecified,
-            ),
+        Ok(texture_element(
+            &self.buffer,
+            self.size,
+            viewport,
+            desktop_size,
         ))
     }
 }
