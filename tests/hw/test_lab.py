@@ -578,8 +578,12 @@ class FakeGnomon:
         self.calls.append(("local", command))
         if command == ("git", "-C", REPO, "rev-parse", "HEAD"):
             return _ok(f"{REV}\n")
-        if command == ("bash", f"{REPO}/tests/hw/build-handoff.sh", REPO, REV):
-            return _ok("/nix/store/aaaa-halmasuit-production-toplevel\n/nix/store/aaaa-halmasuit-production-uki\n")
+        if command == ("git", "-C", REPO, "show", f"{REV}:tests/lib/desktop.patch"):
+            return _ok("desktop patch from HEAD\n")
+        handoff = ("bash", f"{REPO}/tests/hw/build-handoff.sh", REPO, REV)
+        if command in (handoff, (*handoff, "--desktop")):
+            revision = "" if command == handoff else "d" * 40 + "\n"
+            return _ok(revision + "/nix/store/aaaa-halmasuit-production-toplevel\n/nix/store/aaaa-halmasuit-production-uki\n")
         if len(command) == 3 and command[:2] == ("test", "-e") and Path(command[2]).is_absolute():
             if Path(command[2]).name == RETURN_FILE:
                 return self._return_file(command[2])
@@ -605,6 +609,8 @@ class FakeGnomon:
     def _gnomon(self, argv: tuple[str, ...]) -> lab.Result:
         if argv == ("cat", BOOT_ID):
             return _ok(f"{self.current_boot}\n")
+        if argv == ("readlink", "/run/current-system") and self.selected == LAB:
+            return _ok(f"/nix/store/aaaa-{self.lab_exp}-toplevel\n")
         if argv == ("loginctl", "list-sessions", "--no-legend"):
             return _ok("".join(f"{sid} 1000 josh - -\n" for sid, _, _ in self.sessions))
         if (
@@ -1830,6 +1836,38 @@ class LabRunnerTest(unittest.TestCase):
         self.assertEqual(gnomon.probe_starts, [])
         self.assertEqual(gnomon.selected, DEFAULT)
         self.assertEqual(gnomon.events.count("reboot"), 2)
+
+    def test_desktop_checks_and_removes_the_one_shot_then_leaves_the_session_running(self) -> None:
+        name = "halmasuit-production"
+        gnomon = FakeGnomon(login_on_lab_boot=[("c1", "user", "wayland")], firmware=firmware_fixtures())
+        code, _, err = self.run_queue([name], gnomon, ["--desktop"])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(gnomon.events.count("reboot"), 1)
+        self.assertEqual(gnomon.selected, LAB)
+        self.assertEqual(gnomon.default, DEFAULT)
+        self.assertEqual(gnomon.esp, {DEFAULT, OLD})
+        self.assertIsNone(gnomon.oneshot)
+        self.assertEqual(gnomon.probe_starts, [])
+        self.assertNotIn(("remote", HOLD_GREETER), gnomon.calls)
+        checked = gnomon.calls.index(("remote", ("readlink", "/run/current-system")))
+        removed = gnomon.calls.index(("remote", ("sudo", "-n", "rm", "-f", ESP)))
+        self.assertLess(checked, removed)
+        self.assertIn(("remote", ("ls", "-1", "/nix/var/nix/profiles")), gnomon.calls[removed:])
+        run = self.single_run_dir(name)
+        self.assertEqual(json.loads((run / "record.json").read_text())["default"], DEFAULT)
+        self.assertEqual((run / "desktop.patch").read_text(), "desktop patch from HEAD\n")
+        self.assertEqual((run / "journal.json").read_text(), journal_of(gnomon.current_boot))
+        self.assertTrue((run / "firmware/acpi/tables/FPDT").exists())
+
+    def test_desktop_requires_only_production_without_camera_or_attended_return(self) -> None:
+        name = "halmasuit-production"
+        for args in (["baseline"], [name, name], ["--handoff", name], ["--attended", name]):
+            with self.subTest(args=args):
+                gnomon = FakeGnomon()
+                with self.assertRaises(SystemExit) as caught:
+                    self.run_queue(args, gnomon, ["--desktop"])
+                self.assertEqual(caught.exception.code, 2)
+                self.assertEqual(gnomon.calls, [])
 
     def test_halmasuit_production_holds_the_lab_boot_without_a_probe(self) -> None:
         name = "halmasuit-production"

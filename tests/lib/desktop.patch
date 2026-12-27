@@ -1,0 +1,26 @@
+--- a/hosts/gnomon/lab-halmasuit.nix
++++ b/hosts/gnomon/lab-halmasuit.nix
+@@ -52,16 +52,14 @@
+     halmasuit.lab.probe.enable = lib.mkForce false;
+     halmasuit.lab.crcSampler.enable = lib.mkForce false;
+     services.halmasuit.rendering.firmwareDissolve = "fit";
+-    boot.initrd.systemd.services.halmasuit.environment.HALMASUIT_LAB_CAMERA_SYNC = "1";
++    boot.initrd.systemd.services.halmasuit.environment.HALMASUIT_LAB_FLIP_TIMING = "1";
+     halmasuit.lab.u2fOffServices = lib.mkForce [];
+-    systemd.timers.lab-auto-return = {
+-      wantedBy = [ "timers.target" ];
+-      timerConfig.OnBootSec = "9min";
+-    };
+-    systemd.services.lab-auto-return = {
+-      description = "Return from the unattended Halmasuit hardware check";
+-      serviceConfig.Type = "oneshot";
+-      script = "systemctl reboot";
++    halmasuit.lab.displayManagerUnit = lib.mkForce "halmasuit.service";
++    fileSystems."/home".neededForBoot = true;
++    services.halmasuit.niriSession.package = lib.mkForce inputs.halmasuit.packages.x86_64-linux.niri-hosted;
++    systemd.user.services.dms = {
++      overrideStrategy = "asDropin";
++      serviceConfig.ExecStart = lib.mkForce [ "" "${inputs.halmasuit.packages.x86_64-linux.dms-hosted}/bin/dms run --session" ];
+     };
+   };
+ }

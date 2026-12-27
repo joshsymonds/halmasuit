@@ -451,6 +451,36 @@ The runner holds the greeter for 30 seconds and reboots into the previous
 default. This uses the existing greeter-only path. The separate
 `--attended` option is for interactive login experiments.
 
+**Test the desktop.** The trial `20261227T062922Z-halmasuit-desktop`
+on `d925208` recorded 119.72 and 119.08 completed flips/s over 56 seconds
+on DP-3 and DP-2. A steady flip rate cannot rule out intermittent bad
+pixels. Authentication stalled at the greeter and Gnomon returned to
+generation 930. The white square was the camera sync pulse.
+
+The `halmasuit-live-signin` VM now checks that PAM starts on username
+selection, DMS survives one rejection and the retry reaches hosted
+niri's first frame. Its empty U2F enrollment exercises password fallback.
+The two-output VM checks both halves of one surface and pointer motion
+on the second output. A separate Hexrain recording passed login, lock,
+unlock and shutdown with one compositor PID. These cover different
+parts of the trial. The remaining hardware checks include a registered
+key and whether the opaque wallpaper fix eliminates visible flicker.
+
+For the next attended desktop trial, log out first and run
+`just lab-run halmasuit-production --desktop` from Vermissian. This
+one-shot retains flip timing and the boot watchdog, disables the camera
+pulse and CRC sampling, and has no scheduled return. The runner checks
+the booted system, removes the temporary entry, verifies the default
+and saves a boot snapshot. A normal reboot returns to that default.
+Runner success covers boot and cleanup only.
+
+Check security-key login and password fallback, the single greeter
+panel, Hexrain across the seam and any flicker on either head. Check
+that the pointer crosses both ways, the home directory is available,
+and DMS starts once. Niri sees one wide output, so tiling and
+maximization operate across the full desktop. Check lock, unlock and
+shutdown with the same wallpaper still running.
+
 **Analyze offline.** Set `run` to the saved run directory. With ffmpeg
 and ffprobe available, use coordinates in the upright video in pixels,
 in the order x, y, width, height. Crop the marker inside the white square.

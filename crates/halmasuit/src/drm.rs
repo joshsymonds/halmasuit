@@ -267,6 +267,7 @@ fn flip_timestamp(meta: Option<smithay::backend::drm::DrmEventMetadata>) -> Opti
 /// on each successful queue. Keep the marker bit attached to those frames.
 #[derive(Default)]
 struct CameraSync {
+    pulse_enabled: bool,
     in_flight: Option<bool>,
     deferred: Option<bool>,
     phase: CameraPhase,
@@ -297,7 +298,7 @@ impl CameraSync {
         }
     }
 
-    /// Retire the probe after the OFF flip, or the first secondary flip.
+    /// Retire after the first flip unless filming the primary's pulse.
     fn completed(&mut self, output: &Output, primary: bool, flip_us: Option<u64>) -> bool {
         let Some(visible) = std::mem::replace(&mut self.in_flight, self.deferred.take()) else {
             return false;
@@ -306,7 +307,7 @@ impl CameraSync {
             (CameraPhase::Submitted, _) => {
                 self.phase = CameraPhase::Delay(Instant::now());
                 tracing::info!(connector = %output.name(), flip_us, "handoff complete");
-                !primary
+                !primary || !self.pulse_enabled
             }
             (CameraPhase::Delay(_), true) | (CameraPhase::Pulse(_), false) => {
                 if visible {
@@ -889,6 +890,8 @@ where
         .collect::<Vec<_>>();
     let cursor_size = drm.cursor_size();
     let camera_sync = std::env::var("HALMASUIT_LAB_CAMERA_SYNC").as_deref() == Ok("1");
+    let flip_timing =
+        camera_sync || std::env::var("HALMASUIT_LAB_FLIP_TIMING").as_deref() == Ok("1");
 
     // One CRTC + surface + DrmCompositor + Output per connected
     // connector. Outputs are laid out left-to-right starting at x=0
@@ -1030,8 +1033,11 @@ where
             scanout,
             inherited_flip,
             dissolve: None,
-            camera_sync: camera_sync.then(CameraSync::default),
-            cadence: camera_sync.then(FlipWindow::default),
+            camera_sync: flip_timing.then_some(CameraSync {
+                pulse_enabled: camera_sync,
+                ..CameraSync::default()
+            }),
+            cadence: flip_timing.then(FlipWindow::default),
             #[cfg(feature = "frame_audit")]
             seqs: scanout_copy::SeqBook::default(),
         });

@@ -12,6 +12,12 @@ archives of local halmasuit HEAD and gnomon's nix-config HEAD. This adds the
 NVIDIA traces, camera pulse and completed flip timing to halmasuit-production
 for one greeter hold with the CRC sampler disabled.
 Leave the greeter untouched while filming. The runner handles the return.
+For a real session, log out first and use `just lab-run halmasuit-production --desktop`.
+This builds from the same archives with flip timing, hosted niri and DMS, and
+no camera pulse or reboot timer. After checking the boot ID, selected entry and
+running system, the runner removes the entry, verifies the original default and
+generations, saves a boot snapshot and exits. The next normal reboot returns
+to the original default. No login or return signal is required.
 Before anything is staged, the run points two GC roots on gnomon at the built
 images: /nix/var/nix/gcroots/halmasuit-lab/toplevel at the lab toplevel and
 /nix/var/nix/gcroots/halmasuit-lab/uki at the lab UKI. Each run replaces existing
@@ -495,7 +501,7 @@ class RunLog:
 
     def __init__(self, root: Path, stamp: str, name: str, emit: Callable[[str], None]) -> None:
         self.directory = root / f"{stamp}-{name}"
-        self.directory.mkdir(parents=True, exist_ok=False)
+        self.directory.mkdir(mode=0o700, parents=True, exist_ok=False)
         self._emit = emit
 
     def say(self, message: str) -> None:
@@ -533,7 +539,9 @@ class Lab:
         self.probe_user = probe_user
         self.emit = emit
 
-    def run_experiment(self, name: str, attended: bool = False, *, handoff: bool = False) -> None:
+    def run_experiment(
+        self, name: str, attended: bool = False, *, handoff: bool = False, desktop: bool = False
+    ) -> None:
         plan = EXPERIMENTS[name]
         run = RunLog(self.state_root, self.clock.stamp(), name, self.emit)
         netconsole = NetconsoleLog(run.directory / NETCONSOLE_LOG)
@@ -543,24 +551,21 @@ class Lab:
             listener = self.layer.netconsole(self.netconsole_port, netconsole.record)
             head = self._head_rev()
             run.say(f"experiment {name} from halmasuit {head}")
-            if handoff:
-                script = self.repo_root / "tests/hw/build-handoff.sh"
-                built = self.layer.local(["bash", str(script), str(self.repo_root), head])
-                paths = _ok(built, "Gnomon handoff build").splitlines()
-                if len(paths) != 2 or any(not p.startswith("/nix/store/") for p in paths):
-                    raise LabError(f"expected handoff toplevel and UKI, got {paths!r}")
-                toplevel, uki = paths
-                run.say(f"camera handoff build: {toplevel} {uki}")
+            if handoff or desktop:
+                toplevel, uki = self._build_handoff(run, head, desktop)
             else:
                 toplevel = self._build(name, "toplevel", head)
                 uki = self._build(name, "uki", head)
             self._point_gc_roots(toplevel, uki)
             image = self._uki_image(uki)
             self._stage(image)
-            self._remove_entry()
+            if not desktop:
+                self._remove_entry()
             self._check_esp_room(image)
             listing, pre = self._record()
             run.say(f"pre-run bootctl list:\n{listing.rstrip()}")
+            if desktop and LAB_ENTRY in pre.entries:
+                raise LabError(f"refusing to replace existing {LAB_ENTRY}")
             boot_before = self._require_boot_id()
             mac = self._read_mac() if plan.poweroff else None
             run.save(
@@ -590,6 +595,19 @@ class Lab:
                 lab_boot = self._await_boot("lab entry to boot", boot_before, LAB_ENTRY)
                 booted_from = lab_boot
                 run.say(f"lab entry booted as {lab_boot}")
+                if desktop:
+                    current = _ok(self.layer.remote(["readlink", "/run/current-system"]), "current system").strip()
+                    if current != toplevel:
+                        raise LabError(f"booted {current}, expected {toplevel}")
+                    self._remove_entry()
+                    installed = False
+                    _compare(pre, self._record()[1])
+                    run.say(f"one-shot removed, default {pre.default} and generations verified")
+                    self._collect_firmware(run)
+                    self._collect_journal(run, lab_boot)
+                    run.say(f"leaving the desktop running, boot snapshot in {run.directory}")
+                    run.say("PASS")
+                    return
                 self._collect_firmware(run)
                 if plan.hold:
                     hold_reason = self._hold()
@@ -620,7 +638,10 @@ class Lab:
             else:
                 returned = self._await_boot("default entry to return", booted_from, pre.default)
             run.say(f"gnomon returned to {pre.default} as {returned}")
-            self._collect_journal(run, boot_before, lab_boot, returned)
+            if lab_boot is None:
+                lab_boot = self._lab_boot_after(run, boot_before, returned)
+            if lab_boot is not None:
+                self._collect_journal(run, lab_boot)
             self._await_display_manager()
             self._remove_entry()
             _, post = self._record()
@@ -647,6 +668,24 @@ class Lab:
             self.layer.local(["git", "-C", str(self.repo_root), "rev-parse", "HEAD"]),
             "git rev-parse HEAD",
         ).strip()
+
+    def _build_handoff(self, run: RunLog, head: str, desktop: bool) -> tuple[str, str]:
+        command = ["bash", str(self.repo_root / "tests/hw/build-handoff.sh"), str(self.repo_root), head]
+        if desktop:
+            patch = self.layer.local(["git", "-C", str(self.repo_root), "show", f"{head}:tests/lib/desktop.patch"])
+            (run.directory / "desktop.patch").write_text(_ok(patch, "read desktop patch"), encoding="utf-8")
+            command.append("--desktop")
+        paths = _ok(self.layer.local(command), "Gnomon handoff build").splitlines()
+        if desktop:
+            if not paths or not re.fullmatch("[0-9a-f]{40}", paths[0]):
+                raise LabError("desktop build did not report the nix-config revision")
+            run.say(f"desktop build from nix-config {paths.pop(0)}")
+        if len(paths) != 2 or any(not p.startswith("/nix/store/") for p in paths):
+            raise LabError(f"expected handoff toplevel and UKI, got {paths!r}")
+        toplevel, uki = paths
+        mode = "desktop" if desktop else "camera handoff"
+        run.say(f"{mode} build: {toplevel} {uki}")
+        return toplevel, uki
 
     def _build(self, name: str, kind: str, head: str) -> str:
         installable = f"{self.nix_config}#labSystems.gnomon.{name}.config.system.build.{kind}"
@@ -1187,12 +1226,8 @@ class Lab:
             destination.parent.mkdir(parents=True, exist_ok=True)
             destination.write_bytes(data)
 
-    def _collect_journal(self, run: RunLog, before: str, lab_boot: str | None, returned: str) -> None:
+    def _collect_journal(self, run: RunLog, lab_boot: str) -> None:
         """Save the lab boot's journal as journal.json; a lab boot gnomon cannot give is noted, not failed."""
-        if lab_boot is None:
-            lab_boot = self._lab_boot_after(run, before, returned)
-            if lab_boot is None:
-                return
         # journalctl -b takes the undashed id; /proc prints boot ids dashed.
         result = self.layer.remote(
             ["sudo", "-n", "journalctl", "-b", _boot_key(lab_boot), "-o", "json", "--all", "--no-pager"]
@@ -1253,14 +1288,19 @@ def main(
     clock: Clock | None = None,
 ) -> int:
     parser = argparse.ArgumentParser(
-        description="Boot gnomon into lab experiments and verify it returns to its default."
+        description="Boot gnomon once per experiment and verify its default is preserved."
     )
     parser.add_argument("experiments", nargs="+", metavar="EXPERIMENT", choices=sorted(EXPERIMENTS))
-    parser.add_argument(
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument(
         "--handoff", action="store_true",
         help="build halmasuit-production on Gnomon with NVIDIA tracing, camera sync and flip timing without CRC sampling",
     )
-    parser.add_argument(
+    modes.add_argument(
+        "--desktop", action="store_true",
+        help="boot halmasuit-production once, save a boot snapshot and leave the desktop running",
+    )
+    modes.add_argument(
         "--attended",
         action="store_true",
         help="hold the halmasuit boot for a person to log in at the greeter, then wait for the return file",
@@ -1301,6 +1341,8 @@ def main(
     options = parser.parse_args(argv)
     if options.handoff and options.experiments != ["halmasuit-production"]:
         parser.error("--handoff requires just halmasuit-production")
+    if options.desktop and options.experiments != ["halmasuit-production"]:
+        parser.error("--desktop requires just halmasuit-production")
     if options.attended and options.experiments != ["halmasuit"]:
         parser.error(ATTENDED_REFUSAL)
     runner = Lab(
@@ -1317,7 +1359,7 @@ def main(
     )
     for name in options.experiments:
         try:
-            runner.run_experiment(name, attended=options.attended, handoff=options.handoff)
+            runner.run_experiment(name, attended=options.attended, handoff=options.handoff, desktop=options.desktop)
         except LabError as err:
             print(f"lab-run: {name} failed: {err}; queue stopped", file=sys.stderr)
             return 1
