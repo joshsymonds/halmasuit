@@ -244,16 +244,24 @@
           # `nix build` with no attribute builds the compositor.
           default = self.packages.${system}.halmasuit;
 
+          # Opt-in timing comparison. Use the driver to get fresh samples.
+          halmasuit-pacing = import ./tests/halmasuit-pacing.nix {
+            inherit system nixpkgs;
+            niri-flake = niriFlake;
+            inherit (self.packages.${system}) niri-hosted halmasuit halmasuit-session
+              halmasuit-layer-shell-test-client halmasuit-toplevel-test-client halmasuit-vm-client;
+          };
+
           # Opt in only for the nested session. Standalone niri retains
           # its own backdrop and lock fallback.
           niri-hosted = niriFlake.packages.${system}.niri-unstable.overrideAttrs (old:
             let
-              # wayland-egl is already pinned through Smithay. Add the direct
-              # edge to both Cargo and Nix's vendor manifest.
+              # Both crates are already pinned through Smithay. Add the direct
+              # edges to both Cargo and Nix's vendor manifest.
               edges = names: builtins.concatStringsSep "\n " (map (name: "${builtins.toJSON name},") names);
               before = [ "tracy-client" "wayland-backend" "wayland-client" ];
               lockFileContents = builtins.replaceStrings
-                [ (edges before) ] [ (edges (before ++ [ "wayland-egl" ])) ]
+                [ (edges before) ] [ (edges (before ++ [ "wayland-egl" "wayland-protocols" ])) ]
                 (builtins.readFile "${old.src}/Cargo.lock");
             in {
               patches = (old.patches or [ ]) ++ [ ./nix/niri-hosted.patch ];

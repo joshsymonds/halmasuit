@@ -1,0 +1,426 @@
+//! One feedback request belongs to one applied surface commit. A spanning
+//! commit can reach several CRTCs. Only the first flip carrying it wins.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::{Rc, Weak};
+use std::time::Duration;
+
+use smithay::backend::drm::{DrmEventMetadata, DrmEventTime};
+use smithay::backend::renderer::element::{Id, RenderElementPresentationState, RenderElementStates};
+use smithay::desktop::utils::SurfacePresentationFeedback;
+use smithay::output::Output;
+use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::Kind;
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::utils::{Clock, Monotonic};
+use smithay::wayland::compositor::with_states;
+use smithay::wayland::presentation::{PresentationFeedbackCachedState, Refresh};
+
+/// Smithay discards unanswered callbacks on drop. Share only between
+/// snapshots of the *same* commit, never across a new surface commit.
+type Feedback<T> = Rc<RefCell<Option<T>>>;
+type Frame<T> = Vec<(Feedback<T>, Kind)>;
+
+/// After the first successful queue only scanout owns the callback.
+/// A replacement frame can still include the same unchanged commit
+/// (e.g. a cursor repaint while waiting for a flip).
+enum Commit<T> {
+    Pending(Feedback<T>),
+    Queued(Weak<RefCell<Option<T>>>),
+}
+
+impl<T> Commit<T> {
+    fn new(value: T) -> Self {
+        Self::Pending(Rc::new(RefCell::new(Some(value))))
+    }
+
+    fn queued(&mut self) -> Option<Feedback<T>> {
+        match self {
+            Self::Pending(feedback) => {
+                let frame = Rc::clone(feedback);
+                *self = Self::Queued(Rc::downgrade(&frame));
+                Some(frame)
+            }
+            Self::Queued(weak) => weak
+                .upgrade()
+                .filter(|feedback| feedback.borrow().is_some()),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Commits(HashMap<Id, Commit<SurfacePresentationFeedback>>);
+
+impl Commits {
+    /// Called on application of cached state, including synchronized children,
+    /// before any swap or repaint can consume the new buffers.
+    pub(super) fn commit(&mut self, surface: &WlSurface) {
+        with_states(surface, |states| {
+            if !states.cached_state.has::<PresentationFeedbackCachedState>() {
+                return;
+            }
+            let id = Id::from(surface);
+            if let Some(feedback) = SurfacePresentationFeedback::from_states(states, Kind::empty())
+            {
+                self.0.insert(id, Commit::new(feedback));
+            } else {
+                self.0.remove(&id);
+            }
+        });
+    }
+
+    /// Drop failed, occluded and no-damage commits after every head
+    /// has had the opportunity to include them.
+    pub(super) fn finish_repaint(&mut self) {
+        self.0
+            .retain(|_, commit| matches!(commit, Commit::Queued(weak) if weak.strong_count() != 0));
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
+fn snapshot<T>(commits: &mut HashMap<Id, Commit<T>>, states: &RenderElementStates) -> Frame<T> {
+    let mut frame = Vec::new();
+    if commits.is_empty() {
+        return frame;
+    }
+    for (id, state) in &states.states {
+        let Some(commit) = commits.get_mut(id) else {
+            continue;
+        };
+        if state.visible_area == 0 {
+            continue;
+        }
+        let flags = match state.presentation_state {
+            RenderElementPresentationState::Skipped => continue,
+            RenderElementPresentationState::ZeroCopy => Kind::ZeroCopy,
+            RenderElementPresentationState::Rendering { .. } => Kind::empty(),
+        };
+        if let Some(feedback) = commit.queued() {
+            frame.push((feedback, flags));
+        }
+    }
+    frame
+}
+
+/// Both scanout paths have one outstanding flip and one replaceable
+/// successor per CRTC. Even a wallpaper-only frame occupies its slot.
+/// A lost flip leaves an empty placeholder until scanout acknowledges it.
+#[derive(Default)]
+struct Flips<T> {
+    // Private scanout cookie, never exposed as the display's MSC.
+    next_cookie: u64,
+    in_flight: Option<(u64, Frame<T>)>,
+    deferred: Option<(u64, Frame<T>)>,
+}
+
+impl<T> Flips<T> {
+    fn queued(&mut self, frame: Frame<T>) {
+        let tagged = (self.next_cookie, frame);
+        self.next_cookie = self.next_cookie.wrapping_add(1);
+        if self.in_flight.is_some() {
+            self.deferred = Some(tagged);
+        } else {
+            self.in_flight = Some(tagged);
+        }
+    }
+
+    fn discard(&mut self) {
+        for (_, frame) in self.in_flight.iter_mut().chain(&mut self.deferred) {
+            frame.clear();
+        }
+    }
+
+    fn completed(&mut self, result: &std::io::Result<Option<u64>>) -> Option<Frame<T>> {
+        match result {
+            Ok(Some(cookie)) => {
+                let (expected, frame) =
+                    std::mem::replace(&mut self.in_flight, self.deferred.take())?;
+                (expected == *cookie).then_some(frame)
+            }
+            Ok(None) => {
+                self.deferred = None;
+                self.in_flight = None;
+                None
+            }
+            Err(_) => {
+                // Both presenters consume the old flip before trying to
+                // submit the deferred frame. Only that submission can fail.
+                let previous = self.in_flight.take();
+                self.deferred.take().and(previous).map(|(_, frame)| frame)
+            }
+        }
+    }
+}
+
+pub(super) struct Presentation {
+    flips: Flips<SurfacePresentationFeedback>,
+    refresh: Refresh,
+}
+
+impl Presentation {
+    pub(super) fn new(millihz: i32) -> Self {
+        Self {
+            flips: Flips {
+                next_cookie: 0,
+                in_flight: None,
+                deferred: None,
+            },
+            refresh: refresh(millihz),
+        }
+    }
+
+    pub(super) const fn next_cookie(&self) -> u64 {
+        self.flips.next_cookie
+    }
+
+    pub(super) fn queued(&mut self, commits: &mut Commits, states: &RenderElementStates) {
+        self.flips.queued(snapshot(&mut commits.0, states));
+    }
+
+    pub(super) fn discard(&mut self) {
+        self.flips.discard();
+    }
+
+    /// A failed in-place draw can invalidate the deferred CPU-copy
+    /// texture. The dumb buffer already in flight remains intact.
+    pub(super) fn discard_deferred(&mut self) {
+        if let Some((_, frame)) = &mut self.flips.deferred {
+            frame.clear();
+        }
+    }
+
+    pub(super) fn completed(
+        &mut self,
+        output: &Output,
+        result: &std::io::Result<Option<u64>>,
+        meta: Option<DrmEventMetadata>,
+    ) {
+        let Some(frame) = self.flips.completed(result) else {
+            return;
+        };
+        if frame.is_empty() {
+            return;
+        }
+        let (time, seq, flags) = timing(meta, || Clock::<Monotonic>::new().now().into());
+        for (feedback, kind) in frame {
+            if let Some(mut feedback) = feedback.take() {
+                feedback.presented(
+                    output,
+                    crate::presentation_clock_id(),
+                    time,
+                    self.refresh,
+                    seq,
+                    flags | kind,
+                );
+            }
+        }
+    }
+}
+
+fn refresh(millihz: i32) -> Refresh {
+    let period = u64::try_from(millihz)
+        .ok()
+        .and_then(|rate| 1_000_000_000_000_u64.checked_div(rate))
+        .and_then(|ns| u32::try_from(ns).ok());
+    period.map_or(Refresh::Unknown, |ns| {
+        Refresh::fixed(Duration::from_nanos(u64::from(ns)))
+    })
+}
+
+fn timing(meta: Option<DrmEventMetadata>, now: impl FnOnce() -> Duration) -> (Duration, u64, Kind) {
+    // A page-flip event proves hardware completion even if its timestamp
+    // cannot be used in the CLOCK_MONOTONIC domain. MSC is independent.
+    let flags = Kind::Vsync | Kind::HwCompletion;
+    let seq = meta.map_or(0, |event| u64::from(event.sequence));
+    match meta.map(|event| event.time) {
+        Some(DrmEventTime::Monotonic(time)) if !time.is_zero() => {
+            (time, seq, flags | Kind::HwClock)
+        }
+        _ => (now(), seq, flags),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use smithay::backend::renderer::element::RenderElementState;
+
+    use super::*;
+
+    fn frame(value: u32) -> Frame<u32> {
+        vec![(Rc::new(RefCell::new(Some(value))), Kind::empty())]
+    }
+
+    fn finish(flips: &mut Flips<u32>) -> Option<u32> {
+        let cookie = flips.in_flight.as_ref()?.0;
+        flips
+            .completed(&Ok(Some(cookie)))?
+            .into_iter()
+            .find_map(|(request, _)| request.take())
+    }
+
+    #[test]
+    fn old_flip_cannot_answer_new_commit_and_only_latest_deferred_survives() {
+        let mut flips = Flips::default();
+        flips.queued(Vec::new());
+        let superseded = frame(1);
+        let dropped = Rc::downgrade(&superseded[0].0);
+        flips.queued(superseded);
+        flips.queued(frame(2));
+        assert!(dropped.upgrade().is_none());
+        assert_eq!(finish(&mut flips), None);
+        flips.queued(frame(3));
+        assert_eq!(finish(&mut flips), Some(2));
+        assert_eq!(finish(&mut flips), Some(3));
+        assert_eq!(finish(&mut flips), None);
+    }
+
+    #[test]
+    fn a_mismatched_scanout_cookie_never_claims_a_frame() {
+        let mut flips = Flips::default();
+        flips.queued(frame(1));
+        assert!(flips.completed(&Ok(Some(42))).is_none());
+        assert_eq!(finish(&mut flips), None);
+    }
+
+    #[test]
+    fn lost_flip_keeps_its_place_and_failed_successor_is_never_credited() {
+        let mut flips = Flips::default();
+        flips.queued(frame(1));
+        flips.discard();
+        flips.queued(frame(2));
+        assert_eq!(finish(&mut flips), None);
+        flips.queued(frame(3));
+        let failure = Err(std::io::Error::other("deferred submit failed"));
+        let completed = flips.completed(&failure).unwrap();
+        assert_eq!(completed[0].0.take(), Some(2));
+        assert_eq!(finish(&mut flips), None);
+        flips.queued(frame(4));
+        assert!(flips.completed(&Ok(None)).is_none());
+        assert_eq!(finish(&mut flips), None);
+    }
+
+    #[test]
+    fn only_rendered_heads_race_to_answer_the_same_commit_once() {
+        let root = Id::new();
+        let child = Id::new();
+        let hidden = Id::new();
+        let mut commits = HashMap::from([
+            (root.clone(), Commit::new(1)),
+            (child.clone(), Commit::new(2)),
+            (hidden.clone(), Commit::new(3)),
+        ]);
+        let rendered = RenderElementState {
+            visible_area: 100,
+            presentation_state: RenderElementPresentationState::Rendering { reason: None },
+            needs_capture: false,
+        };
+        let mut states = RenderElementStates::default();
+        states.states.insert(root.clone(), rendered);
+        states.states.insert(
+            hidden,
+            RenderElementState {
+                visible_area: 0,
+                presentation_state: RenderElementPresentationState::Skipped,
+                ..rendered
+            },
+        );
+        let mut left = Flips::default();
+        let left_frame = snapshot(&mut commits, &states);
+        assert_eq!(left_frame.len(), 1);
+        left.queued(left_frame);
+        states.states.insert(
+            child.clone(),
+            RenderElementState {
+                presentation_state: RenderElementPresentationState::ZeroCopy,
+                ..rendered
+            },
+        );
+        let mut right = Flips::default();
+        right.queued(snapshot(&mut commits, &states));
+        states.states.remove(&child);
+        commits.insert(root, Commit::new(4));
+        left.queued(snapshot(&mut commits, &states));
+        commits.clear();
+        let mut answers: Vec<_> = right
+            .completed(&Ok(Some(0)))
+            .unwrap()
+            .into_iter()
+            .filter_map(|(request, flags)| Some((request.take()?, flags)))
+            .collect();
+        answers.sort_by_key(|(value, _)| *value);
+        assert_eq!(answers, [(1, Kind::empty()), (2, Kind::ZeroCopy)]);
+        assert_eq!(finish(&mut left), None);
+        assert_eq!(finish(&mut left), Some(4));
+    }
+
+    #[test]
+    fn repaint_of_same_commit_survives_replacement_without_owning_a_lost_frame() {
+        let id = Id::new();
+        let mut commits = HashMap::from([(id.clone(), Commit::new(7))]);
+        let mut states = RenderElementStates::default();
+        states.states.insert(
+            id,
+            RenderElementState {
+                visible_area: 100,
+                presentation_state: RenderElementPresentationState::Rendering { reason: None },
+                needs_capture: false,
+            },
+        );
+        let mut flips = Flips::default();
+        flips.queued(Vec::new());
+        flips.queued(snapshot(&mut commits, &states));
+        flips.queued(snapshot(&mut commits, &states));
+        assert_eq!(finish(&mut flips), None);
+        assert_eq!(finish(&mut flips), Some(7));
+        assert_eq!(snapshot(&mut commits, &states), Frame::new());
+    }
+
+    #[test]
+    fn drm_clock_preserves_epoch_precision_and_output_sequence() {
+        let timestamp = Duration::new(123_456, 123_456_789);
+        let event = DrmEventMetadata {
+            time: DrmEventTime::Monotonic(timestamp),
+            sequence: u32::MAX,
+        };
+        assert_eq!(
+            timing(Some(event), || panic!("unexpected fallback")),
+            (
+                timestamp,
+                u64::from(u32::MAX),
+                Kind::Vsync | Kind::HwCompletion | Kind::HwClock
+            )
+        );
+    }
+
+    #[test]
+    fn fallback_preserves_available_msc_but_never_claims_hardware_time() {
+        let now = Duration::from_secs(123_456);
+        let flags = Kind::Vsync | Kind::HwCompletion;
+        assert_eq!(timing(None, || now), (now, 0, flags));
+        for time in [
+            DrmEventTime::Monotonic(Duration::ZERO),
+            DrmEventTime::Realtime(std::time::SystemTime::UNIX_EPOCH),
+        ] {
+            let event = DrmEventMetadata { time, sequence: 12 };
+            assert_eq!(timing(Some(event), || now), (now, 12, flags));
+        }
+    }
+
+    #[test]
+    fn fixed_modes_use_each_heads_millihertz_and_fit_the_wire() {
+        assert_eq!(
+            refresh(60_000),
+            Refresh::fixed(Duration::from_nanos(16_666_666))
+        );
+        assert_eq!(
+            refresh(143_980),
+            Refresh::fixed(Duration::from_nanos(1_000_000_000_000 / 143_980))
+        );
+        for rate in [-1, 0, 1] {
+            assert_eq!(refresh(rate), Refresh::Unknown);
+        }
+    }
+}

@@ -23,6 +23,8 @@
 #     graphical-session.target is active;
 #   - hosted niri exposes both DRM heads with independent workspaces
 #     and can move a window and fullscreen it on just the second head;
+#   - a paced client inside niri gets presentation feedback with the
+#     right connector, refresh period and monotonic times on each head;
 #   - the user's shell (DMS, a user unit wanted by
 #     graphical-session.target, as home-manager installs it) starts
 #     and maps its layer surfaces in the nested niri;
@@ -219,6 +221,7 @@ pkgs.testers.runNixOSTest {
     import time
 
     sys.path.insert(0, "${./lib}")
+    import pacing
     import visual
     import wayland_handover
 
@@ -480,7 +483,21 @@ pkgs.testers.runNixOSTest {
 
     visual.wait_scene_settled(machine)
     visual.capture(machine, "unlocked")
-    check_window_move(niri_msg(first_socket))
+    msg = niri_msg(first_socket)
+    check_window_move(msg)
+    # The user manager carries niri's inner WAYLAND_DISPLAY. Run to exit
+    # on each focused head before changing focus or tearing down the session.
+    for head in heads:
+        name = head["connector"]
+        machine.succeed(f"{msg} action focus-monitor {name}")
+        pacing.measure(
+            machine,
+            "systemd-run --user -M alice@ --quiet --pipe --wait --collect /run/current-system/sw/bin/env",
+            "${halmasuit-toplevel-test-client}/bin/halmasuit-toplevel-test-client",
+            f"{runtime}/{name}.jsonl", name, head["mode_millihz"], frames=16,
+        )
+        samples = (machine.out_dir / f"{name}.jsonl").read_text().splitlines()
+        pacing.assert_relayed(samples, wire("niri"))
     logout(1, first_session, first_display)
     check_foreground(["greeter", "session", "greeter"])
     ended = [e for e in visual.introspect_events(machine) if e["event"] == "session_ended"]

@@ -60,6 +60,7 @@ use crate::wallpaper::{
     wallpaper_slot,
 };
 
+mod presentation;
 mod scanout_copy;
 mod takeover;
 
@@ -201,6 +202,8 @@ struct OutputSurface {
     crtc: crtc::Handle,
     /// How this output's frames reach the CRTC.
     scanout: Scanout,
+    presentation: presentation::Presentation,
+    last_vblank: Option<Instant>,
     /// True until the first flip on an unchanged atomic display completes.
     inherited_flip: bool,
     /// Only the primary can inherit the firmware picture. A modeset
@@ -360,7 +363,7 @@ enum Scanout {
             DrmCompositor<
                 GbmAllocator<DrmDeviceFd>,
                 GbmFramebufferExporter<DrmDeviceFd>,
-                (),
+                u64,
                 DrmDeviceFd,
             >,
         >,
@@ -392,6 +395,7 @@ pub struct DrmBackend {
     /// own allocator/exporter clone of the GBM device. Always non-empty (`setup`
     /// errors if zero outputs initialize).
     outputs: Vec<OutputSurface>,
+    commits: presentation::Commits,
     desktop_size: smithay::utils::Size<i32, smithay::utils::Logical>,
     /// GLES renderer bound to the GBM device's EGL display (the render
     /// node when one is configured), SHARED across every output. Used to
@@ -434,13 +438,6 @@ pub struct DrmBackend {
     /// `set_frame_counter` before the render loop starts, so there is
     /// exactly ONE counter (epic anti-pattern: no second copy).
     frame_counter: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    /// Epic #53: timestamp of the most recent observed vblank (any
-    /// output). The wallpaper keepalive timer reads this to render
-    /// ONLY as a stall backstop — when the vblank-driven render loop
-    /// has gone quiet (no recent flip: relay-dead, or a no-damage
-    /// shutdown gap) — so it never double-renders against a healthy
-    /// per-vblank render loop. `None` until the first vblank.
-    last_vblank: Option<std::time::Instant>,
     /// Set on entry to wallpaper-only shutdown. Count actual DRM flip
     /// completions separately from frames queued by the render loop.
     shutdown_flips: Option<u64>,
@@ -542,7 +539,7 @@ impl DrmBackend {
 /// Outcome of `DrmBackend::tick_wallpaper` — encodes both the
 /// fallback-swap state-machine step AND whether the active backend
 /// needs a per-tick render. `main.rs`'s wallpaper-tick callback
-/// matches on this to decide whether to call `render_one_frame`.
+/// passes it to `DrmBackend::recover_wallpaper` for each output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WallpaperTickAction {
     /// No render needed this tick. Static-wallpaper config (image)
@@ -995,7 +992,7 @@ where
             let compositor = DrmCompositor::<
                 GbmAllocator<DrmDeviceFd>,
                 GbmFramebufferExporter<DrmDeviceFd>,
-                (),
+                u64,
                 DrmDeviceFd,
             >::new(
                 OutputModeSource::Auto(output.downgrade()),
@@ -1030,6 +1027,8 @@ where
             output,
             crtc: crtc_handle,
             scanout,
+            presentation: presentation::Presentation::new(output_mode.refresh),
+            last_vblank: None,
             inherited_flip,
             dissolve: None,
             camera_sync: flip_timing.then_some(CameraSync {
@@ -1110,6 +1109,7 @@ where
     Ok((
         DrmBackend {
             outputs: output_surfaces,
+            commits: presentation::Commits::default(),
             desktop_size: crate::desktop::Desktop::new(&outputs).size,
             renderer,
             dmabuf_main_device,
@@ -1127,8 +1127,6 @@ where
             // (before the render loop starts, so this initial Arc is
             // never incremented).
             frame_counter: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            // Epic #53: no vblank observed yet.
-            last_vblank: None,
             shutdown_flips: None,
             // Epic #71 R3.2: overlay starts hidden; chord toggles it.
             overlay: None,
@@ -1170,7 +1168,8 @@ impl DrmBackend {
     /// # Errors
     /// Bubbles DROP_MASTER ioctl errno. The caller logs and continues —
     /// the VT switch proceeds regardless.
-    pub fn pause(&self) -> io::Result<()> {
+    pub fn pause(&mut self) -> io::Result<()> {
+        self.discard_presentations();
         // DRM master is per-DEVICE: every per-CRTC `OutputSurface`
         // shares the one /dev/dri/card0 fd, so releasing once via any
         // surface drops the device's master designation.
@@ -1572,6 +1571,7 @@ impl DrmBackend {
     }
 
     pub fn begin_shutdown(&mut self) {
+        self.discard_presentations();
         self.outputs[0].dissolve = None;
         self.shutdown_flips = Some(0);
     }
@@ -1663,6 +1663,23 @@ impl DrmBackend {
         )
     }
 
+    pub fn surface_committed(
+        &mut self,
+        surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+    ) {
+        self.commits.commit(surface);
+        if self.shutdown_flips.is_some() {
+            self.commits.clear();
+        }
+    }
+
+    pub fn discard_presentations(&mut self) {
+        self.commits.clear();
+        for surface in &mut self.outputs {
+            surface.presentation.discard();
+        }
+    }
+
     /// Render one frame with no foreground toplevel — the frame-0 /
     /// no-layers shape. The scene is the wallpaper plane (when
     /// configured); `clear_color` is the transient GL clear the
@@ -1694,7 +1711,9 @@ impl DrmBackend {
         foreground: Option<&smithay::reexports::wayland_server::protocol::wl_surface::WlSurface>,
         clear_color: [u8; 4],
     ) -> io::Result<bool> {
-        self.render_all(foreground, clear_color)
+        let result = self.render_all(foreground, clear_color);
+        self.commits.finish_repaint();
+        result
     }
 
     /// Composite + queue a frame on every output. Returns `Ok(true)` if
@@ -1719,6 +1738,7 @@ impl DrmBackend {
             let (mut elements, marked) = self.scene_elements(&output, foreground)?;
             let queued = render_one_output(
                 &mut self.outputs[i],
+                &mut self.commits,
                 &mut self.renderer,
                 &mut elements,
                 clear_color,
@@ -1786,6 +1806,7 @@ impl DrmBackend {
         let (mut elements, marked) = self.scene_elements(&output, foreground)?;
         let queued = render_one_output(
             &mut self.outputs[i],
+            &mut self.commits,
             &mut self.renderer,
             &mut elements,
             clear_color,
@@ -1816,20 +1837,24 @@ impl DrmBackend {
             || (self.outputs[0].dissolve.is_some() && output == &self.outputs[0].output)
     }
 
-    /// Epic #53: record that a vblank was just observed. Called from the
-    /// VBlank handler so the keepalive timer can distinguish a healthy
-    /// per-vblank render loop from a stalled one.
-    pub fn note_vblank(&mut self) {
-        self.last_vblank = Some(std::time::Instant::now());
-    }
-
-    /// Epic #53: has the per-vblank render loop stalled — no vblank
-    /// within `threshold`? `true` before the first vblank. The keepalive
-    /// timer renders (re-primes the loop) ONLY when this is `true`, so it
-    /// never double-renders against a healthy vblank loop.
-    #[must_use]
-    pub fn vblank_stale(&self, threshold: std::time::Duration) -> bool {
-        self.last_vblank.is_none_or(|t| t.elapsed() >= threshold)
+    /// Recover an animated output independently. A busy sibling cannot
+    /// mask a stall or force a healthy head to repaint. A replacement
+    /// wallpaper still needs to reach all outputs on the same tick.
+    pub fn recover_wallpaper(
+        &mut self,
+        action: WallpaperTickAction,
+        foreground: Option<&smithay::reexports::wayland_server::protocol::wl_surface::WlSurface>,
+        clear_color: [u8; 4],
+    ) {
+        let now = Instant::now();
+        for i in 0..self.outputs.len() {
+            let surface = &self.outputs[i];
+            if needs_repaint(action, surface.last_vblank, now)
+                && let Err(e) = self.render_output(surface.crtc, foreground, clear_color)
+            {
+                tracing::warn!(error = %e, ?action, output = i, "wallpaper-tick backstop render failed");
+            }
+        }
     }
 
     /// Total frames the render path has queued for scanout. Monotonic,
@@ -2102,8 +2127,9 @@ impl DrmBackend {
     /// on `crtc`. Called from the `DrmEvent::VBlank(crtc)` callback in
     /// calloop. Releases that output's previous front buffer for reuse.
     /// Returns the flipped `Output` (cloned) so the caller can drive
-    /// per-output frame-callbacks / presentation feedback, or `None`
-    /// if no output owns that CRTC (should not happen).
+    /// per-output frame callbacks. Presentation feedback is resolved
+    /// here from the scanout cookie. Returns `None` for an unknown CRTC
+    /// or a vblank with no outstanding frame.
     ///
     /// # Errors
     ///
@@ -2121,15 +2147,17 @@ impl DrmBackend {
         let completed = match &mut surface.scanout {
             Scanout::Compositor(compositor) => compositor
                 .frame_submitted()
-                .map(|frame| frame.is_some())
                 .map_err(|e| io::Error::other(format!("frame_submitted: {e}"))),
             Scanout::CpuCopy(copy) => copy.frame_submitted(&mut self.renderer),
         };
+        surface
+            .presentation
+            .completed(&surface.output, &completed, meta);
         if let Some(window) = &mut surface.cadence {
             // The vblank still acknowledges the old frame if submitting
             // the deferred one failed. Never credit that failed successor.
             let acknowledged = match &completed {
-                Ok(flipped) => *flipped,
+                Ok(flipped) => flipped.is_some(),
                 Err(_) => surface
                     .camera_sync
                     .as_mut()
@@ -2149,9 +2177,10 @@ impl DrmBackend {
                 }
             }
         }
-        if !completed? {
+        if completed?.is_none() {
             return Ok(None);
         }
+        surface.last_vblank = Some(Instant::now());
         if let Some(dissolve) = &mut surface.dissolve {
             dissolve.presented();
         }
@@ -2190,6 +2219,16 @@ fn submit_presented(
     }
 }
 
+fn needs_repaint(action: WallpaperTickAction, last_flip: Option<Instant>, now: Instant) -> bool {
+    match action {
+        WallpaperTickAction::Idle => false,
+        WallpaperTickAction::RenderAndSwapped => true,
+        WallpaperTickAction::RenderContinuous => {
+            last_flip.is_none_or(|last| now.duration_since(last) >= Duration::from_millis(200))
+        }
+    }
+}
+
 /// A failed page flip has not shown the picture. Discard both the
 /// animation and its already-built layer so the retry, recorder and
 /// frame audit all see the same wallpaper without advancing it twice.
@@ -2207,14 +2246,16 @@ fn cancel_dissolve(dissolve: &mut Option<Dissolve>, elements: &mut Vec<SceneElem
 /// damage, `Ok(false)` if the composition had no damage.
 fn render_one_output(
     surface: &mut OutputSurface,
+    commits: &mut presentation::Commits,
     renderer: &mut GlesRenderer,
     elements: &mut Vec<SceneElement>,
     clear_color: [u8; 4],
     marked: bool,
 ) -> io::Result<bool> {
     let color = xrgb_le_to_color32f(clear_color);
+    let cookie = surface.presentation.next_cookie();
     let mut synchronous_retry = false;
-    match &mut surface.scanout {
+    let states = match &mut surface.scanout {
         Scanout::Compositor(compositor) => loop {
             let render_res = compositor
                 .render_frame::<_, SceneElement>(renderer, elements, color, FrameFlags::DEFAULT)
@@ -2224,15 +2265,17 @@ fn render_one_output(
                 return Ok(false);
             }
 
+            // Without an exportable fence KMS cannot wait for GLES.
+            // This applies to normal flips as well as modeset retries.
+            if render_res.needs_sync()
+                && let PrimaryPlaneElement::Swapchain(ref slot) = render_res.primary_element
+            {
+                slot.sync.wait().map_err(io::Error::other)?;
+            }
             if synchronous_retry {
                 // commit_frame permits modesetting without first disconnecting
                 // the display. It consumes the frame synchronously, with no
                 // VBlank event. Queue a full repaint to start the normal loop.
-                if render_res.needs_sync()
-                    && let PrimaryPlaneElement::Swapchain(ref slot) = render_res.primary_element
-                {
-                    slot.sync.wait().map_err(io::Error::other)?;
-                }
                 drop(render_res);
                 compositor.commit_frame().map_err(io::Error::other)?;
                 if let Some(sync) = &mut surface.camera_sync {
@@ -2243,8 +2286,9 @@ fn render_one_output(
                 synchronous_retry = false;
                 continue;
             }
-            match compositor.queue_frame(()) {
-                Ok(()) => break,
+            let states = render_res.states;
+            match compositor.queue_frame(cookie) {
+                Ok(()) => break states,
                 Err(FrameError::DrmError(error))
                     if surface.inherited_flip && takeover::requires_modeset(&error) =>
                 {
@@ -2260,16 +2304,20 @@ fn render_one_output(
             }
         },
         Scanout::CpuCopy(copy) => loop {
-            match copy.render(renderer, elements, color, surface.inherited_flip)? {
+            let (result, states) = copy
+                .render(renderer, elements, color, surface.inherited_flip, cookie)
+                .inspect_err(|_| surface.presentation.discard_deferred())?;
+            match result {
                 scanout_copy::RenderResult::Unchanged => return Ok(false),
-                scanout_copy::RenderResult::Queued => break,
+                scanout_copy::RenderResult::Queued => break states,
                 scanout_copy::RenderResult::RetryModeset => {
                     surface.inherited_flip = false;
                     cancel_dissolve(&mut surface.dissolve, elements);
                 }
             }
         },
-    }
+    };
+    surface.presentation.queued(commits, &states);
     if let Some(sync) = &mut surface.camera_sync {
         if sync.in_flight.is_some() {
             sync.deferred = Some(marked);
@@ -2284,6 +2332,23 @@ fn render_one_output(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wallpaper_recovery_only_repaints_stalled_heads_unless_the_source_changed() {
+        use WallpaperTickAction::{Idle, RenderAndSwapped, RenderContinuous};
+        let start = Instant::now();
+        let now = start + Duration::from_millis(200);
+        let heads = [Some(now), Some(start), None];
+        assert_eq!(
+            heads.map(|t| needs_repaint(RenderContinuous, t, now)),
+            [false, true, true]
+        );
+        assert_eq!(heads.map(|t| needs_repaint(Idle, t, now)), [false; 3]);
+        assert_eq!(
+            heads.map(|t| needs_repaint(RenderAndSwapped, t, now)),
+            [true; 3]
+        );
+    }
 
     #[test]
     fn flip_windows_count_intervals_and_reset_on_missing_or_reversed_time() {

@@ -12,6 +12,99 @@ Gnomon is a daily development and gaming machine. Develop on Vermissian and
 disposable machines. Reserve a scheduled Gnomon boot for a specific candidate
 and a physical question that remains after the other checks.
 
+## Daily desktop and gaming performance
+
+Use signed commit `62ae282` as the starting point and fallback for the
+first two-monitor trial. Keep one Halmasuit process and one wallpaper
+clock from the initramfs through shutdown. Compare hosted and standalone
+Niri using the same revision, display modes, driver and workload.
+
+1. **Track presentation end to end.** Associate feedback with the actual
+   surface commit and the frame queued on its CRTC. Resolve it once on
+   presentation or discard. Carry the output, clock, timestamp, refresh
+   and sequence through Niri. Keep callbacks for pacing separate from
+   evidence that the buffer reached scanout.
+2. **Measure before optimizing.** Exercise both outputs in the handover
+   VM. Compare frame intervals, submit-to-presentation time and discards
+   with the same client on hosted and standalone Niri. Keep timing runs
+   separate from other load. Check login and presentation on the T4
+   using virtual KMS. These runs measure the software path. Physical
+   input latency and monitor behavior still need a hardware comparison.
+3. **Reduce avoidable work.** Trace missed refreshes, extra copies and
+   idle redraws. Separate the cost of an animated wallpaper from the
+   cost of an unchanged session. Test fullscreen direct scanout with a
+   composited fallback for overlays, lock and session changes, keeping
+   DRM ownership in Halmasuit. Evaluate VRR on supported outputs.
+
+The hardware targets are less than one refresh interval of additional
+input latency, sustained game throughput within 3% of standalone Niri,
+comparable p99 frame intervals and independent mixed-refresh displays.
+Record raw samples and run-to-run variation. Preserve the existing
+login, lock, no-flash and shutdown checks throughout.
+
+### Reproducing the timing measurements
+
+Run `just pacing OUT` with a fresh output directory and an idle host.
+The driver runs two guests in sequence. Both use four vCPUs, a single
+virtio display and llvmpipe. The standalone Niri test fixture permits
+software EGL on that one card. It still drives KMS. The hosted guest
+uses Halmasuit's software path and a real broker login. Both display
+the same fullscreen SHM client, changing a 64×64 region 120 times.
+Each submission waits for the preceding feedback and a frame callback.
+This measures a serialized workload. It includes scheduling delay and
+startup effects and cannot predict uncapped game throughput.
+
+Compare `native.jsonl` and `hosted.jsonl` with `pacing.json`. Discards
+count toward the submission total. Intervals span any discarded frames.
+Keep the two-monitor handover VM separate. Its Wayland trace checks
+the timestamp, refresh period, sequence and timing flags against the
+outer presentation event for each presented sample.
+
+Two serial comparisons on Vermissian with the shared Winit connection
+on 2026-12-27 gave these results. Both guests used 1280×800 at 74.994 Hz
+on a shared build host. Each row covers 120 presentations and no discards.
+The time columns show median / p99 in milliseconds.
+
+| Run | Path | Hz | Frame interval | Submit to present | Present to receipt |
+| --- | --- | ---: | ---: | ---: | ---: |
+| A | Standalone | 72.80 | 13.69 / 14.55 | 13.15 / 13.99 | 0.48 / 1.31 |
+| A | Hosted | 49.05 | 20.65 / 26.55 | 19.70 / 27.64 | 0.87 / 1.84 |
+| B | Standalone | 72.94 | 13.72 / 14.71 | 13.16 / 14.02 | 0.47 / 1.40 |
+| B | Hosted | 47.97 | 20.94 / 27.45 | 19.91 / 26.41 | 0.94 / 1.84 |
+
+The original private connection left 82 of 120 hosted feedback events
+waiting over half a second. With Winit's shared backend and a wakeup
+on queue delivery, the longest wait across both runs was 2.15 ms.
+The remaining gap is mostly before presentation. Trace render, queue
+and flip times separately next. Virtio reported zero for the sequence
+number throughout, so verify advancing counters on another KMS driver.
+
+For the T4, apply `tests/hw/ec2-hosted.patch` in a temporary checkout
+of nix-config (tested from `3905c3ee`). Pass that checkout to
+`just lab-ec2-run --login --nix-config CHECKOUT`. The patch selects
+hosted Niri and starts the same client as labuser. Check the
+`halmasuit-timing` records in the second boot journal separately from
+the runner's login verdict. Virtual KMS, frame recording and CPU copy
+make this a functional check.
+
+### Fullscreen direct scanout
+
+First record Smithay's actual plane assignments and fallback reasons
+per output. Its DRM compositor already attempts eligible assignments.
+Start with Niri's final EGL buffer. Mark it opaque only while the
+entire rendered output is opaque. Advertise scanout formats and
+modifiers that the renderer can also import. Keep atomic validation
+and a composited fallback for every transition.
+
+Then evaluate forwarding a single untransformed, opaque, fullscreen
+application DMA-BUF through Niri. Hold the buffer until scanout
+retires it and preserve synchronization across both compositors.
+Return to composition for effects, overlays, capture or a software
+cursor. Invalidate damage history when switching paths. On lock,
+retire pending desktop candidates and verify a protective frame has
+reached every output before claiming physical coverage. Keep DRM
+master and the animation clock in Halmasuit throughout.
+
 ## Step 0 — Make each run answer a question
 
 Use the smallest existing test that observes the change. Extend a scenario

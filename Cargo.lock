@@ -796,6 +796,8 @@ name = "halmasuit-toplevel-test-client"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "nix",
+ "serde_json",
  "smithay-client-toolkit",
 ]
 

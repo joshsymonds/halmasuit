@@ -163,6 +163,19 @@ test:
 test-vm-only +names:
     @just test-vm '' "$@"
 
+# Run the standalone and hosted workloads serially, outside the VM sweep.
+[positional-arguments]
+pacing out:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    driver=$(nix build --no-link --print-out-paths .#halmasuit-pacing.driver)
+    mkdir -p "$1"
+    out=$(realpath "$1")
+    vm=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/pacing.XXXXXXXX")
+    trap 'rm -r -- "$vm"' EXIT
+    (cd "$vm" && "$driver/bin/nixos-test-driver" -o "$out") 2>&1 | tee "$out/driver.log"
+    cat "$out/pacing.json"
+
 # Full headless sweep by default. login-flash checks PID continuity.
 # halmasuit-session-handover checks nested niri, DMS and the frame stream.
 #

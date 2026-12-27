@@ -1,0 +1,35 @@
+--- a/src/backend/tty.rs
++++ b/src/backend/tty.rs
+@@ -27,7 +27,6 @@
+     DrmDevice, DrmDeviceFd, DrmEvent, DrmEventMetadata, DrmEventTime, DrmNode, NodeType, VrrSupport,
+ };
+ use smithay::backend::egl::context::ContextPriority;
+-use smithay::backend::egl::{EGLDevice, EGLDisplay};
+ use smithay::backend::libinput::{LibinputInputBackend, LibinputSessionInterface};
+ use smithay::backend::renderer::gles::GlesRenderer;
+ use smithay::backend::renderer::multigpu::gbm::GbmGlesBackend;
+@@ -801,20 +800,8 @@
+         let mut try_initialize_gpu = || {
+-            let display = unsafe { EGLDisplay::new(gbm.clone())? };
+-            let egl_device = EGLDevice::device_for_display(&display)?;
+-
+-            // Software EGL devices (e.g., llvmpipe/softpipe) are rejected for now. They have some
+-            // problems (segfault on importing dmabufs from other renderers) and need to be
+-            // excluded from some places like DRM leasing.
+-            ensure!(
+-                !egl_device.is_software(),
+-                "software EGL renderers are skipped"
+-            );
+-
+-            let render_node = egl_device
+-                .try_get_render_node()
+-                .ok()
+-                .flatten()
+-                .unwrap_or(node);
++            // Single-card llvmpipe VM. Software EGL has no render node
++            // of its own. Register the GBM device under Niri's primary key.
++            ensure!(node == self.primary_node, "expected a single DRM card");
++            let render_node = self.primary_render_node;
+             self.gpu_manager
+                 .as_mut()
+                 .add_node(render_node, gbm.clone())

@@ -178,9 +178,6 @@ struct HalmasuitState {
     /// for it; halmasuit emits the events from the VBlank handler.
     /// R9 (convergence).
     _presentation_state: smithay::wayland::presentation::PresentationState,
-    /// Monotonic counter for the presentation `sequence` field —
-    /// increments once per VBlank. R9.
-    presentation_seq: u64,
     /// Cursor image state — the latest `wl_pointer.set_cursor` from
     /// the focused client. R8b tracks this; R8b-render will
     /// composite the `Surface` variant as an overlay above the
@@ -831,7 +828,7 @@ impl HalmasuitState {
             tracing::warn!("VT relsig with no home VT fd; ignoring");
             return;
         };
-        if let Some(backend) = self.drm_backend.as_ref()
+        if let Some(backend) = self.drm_backend.as_mut()
             && let Err(e) = backend.pause()
         {
             tracing::warn!(error = %e, "DRM pause on VT relsig failed");
@@ -1380,6 +1377,10 @@ impl CompositorHandler for HalmasuitState {
         // `render_elements_from_surface_tree` sees no current buffer
         // and the surface paints nothing.
         smithay::backend::renderer::utils::on_commit_buffer_handler::<Self>(surface);
+
+        if let Some(backend) = &mut self.drm_backend {
+            backend.surface_committed(surface);
+        }
 
         // R3 (convergence epic): a synchronized subsurface's commit
         // is CACHED at the parent and applied only when the parent
@@ -4121,7 +4122,7 @@ const fn should_log_degraded(n: u32) -> bool {
     n <= 5 || n.is_power_of_two()
 }
 
-fn notify_presented_clients(state: &mut HalmasuitState, output: &Output) {
+fn send_frame_callbacks(state: &HalmasuitState, output: &Output) {
     // R2 (convergence epic): post-present frame-callback
     // emission. Wayland spec Appendix A `wl_surface::frame`
     // requires the server to notify clients when it's a good
@@ -4168,46 +4169,10 @@ fn notify_presented_clients(state: &mut HalmasuitState, output: &Output) {
             frame_output,
         );
     }
+}
 
-    // R9 (convergence): emit wp_presentation_feedback.presented
-    // for any surface that requested it on its last commit.
-    // smithay's `take_presentation_feedback_surface_tree` walks
-    // the cached feedback per surface; we drive it for the
-    // foreground tree + each layer on the flipped output.
-    let kind = smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::Kind::Vsync;
-    let mut feedback = smithay::desktop::utils::OutputPresentationFeedback::new(output);
-    if let Some(toplevel) = state.foreground_toplevel.as_ref() {
-        smithay::desktop::utils::take_presentation_feedback_surface_tree(
-            toplevel.wl_surface(),
-            &mut feedback,
-            frame_output,
-            |_, _| kind,
-        );
-    }
-    for layer in &layers {
-        smithay::desktop::utils::take_presentation_feedback_surface_tree(
-            layer.wl_surface(),
-            &mut feedback,
-            |_, _| Some(output.clone()),
-            |_, _| kind,
-        );
-    }
-    // Modes are fixed at startup. Cache the period on the presenting
-    // output so a slower head never advertises the primary's cadence.
-    let refresh = *output.user_data().get_or_insert(|| {
-        let millihz = output.current_mode().map_or(60_000, |mode| mode.refresh);
-        let period = Duration::from_nanos(
-            1_000_000_000_000 / u64::try_from(millihz.max(1)).expect("positive refresh"),
-        );
-        smithay::wayland::presentation::Refresh::fixed(period)
-    });
-    state.presentation_seq = state.presentation_seq.wrapping_add(1);
-    feedback.presented::<_, smithay::utils::Monotonic>(
-                time,
-                refresh,
-                state.presentation_seq,
-                smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::Kind::Vsync,
-            );
+fn presentation_clock_id() -> u32 {
+    u32::try_from(libc::CLOCK_MONOTONIC).expect("CLOCK_MONOTONIC fits u32 on Linux")
 }
 
 /// DRM vblank / error handler invoked by the calloop source registered
@@ -4243,7 +4208,7 @@ fn handle_drm_event(
             };
             if !state.shutting_down {
                 state.popups.cleanup();
-                notify_presented_clients(state, &output);
+                send_frame_callbacks(state, &output);
             }
 
             // Epic #53: VBLANK-DRIVEN continuous render. Re-render the
@@ -4264,20 +4229,17 @@ fn handle_drm_event(
                     .as_ref()
                     .map(|t| t.wl_surface().clone())
             };
-            let wants_continuous = state
-                .drm_backend
-                .as_ref()
-                .is_some_and(|backend| backend.wallpaper_wants_continuous(&output));
-            if let Some(backend) = state.drm_backend.as_mut() {
-                backend.note_vblank();
-                if wants_continuous
-                    && let Err(e) = backend.render_output(crtc, fg.as_ref(), HALMASUIT_BRAND_CLEAR)
-                {
-                    tracing::warn!(error = %e, "vblank render_output failed");
-                }
+            if let Some(backend) = state.drm_backend.as_mut()
+                && backend.wallpaper_wants_continuous(&output)
+                && let Err(e) = backend.render_output(crtc, fg.as_ref(), HALMASUIT_BRAND_CLEAR)
+            {
+                tracing::warn!(error = %e, "vblank render_output failed");
             }
         }
         smithay::backend::drm::DrmEvent::Error(e) => {
+            if let Some(backend) = &mut state.drm_backend {
+                backend.discard_presentations();
+            }
             tracing::warn!(error = %e, "DRM device error");
         }
     }
@@ -4626,14 +4588,10 @@ fn main() -> io::Result<()> {
         HalmasuitState,
     >(&display_handle);
 
-    // R9 (convergence): wp_presentation global. CLOCK_MONOTONIC is
-    // what halmasuit's start_time / VBlank timestamps use, so the
-    // client's `presented` event timestamps are directly comparable
-    // to its other monotonic samples.
+    // DRM timestamps and the fallback clock share this absolute epoch.
     let presentation_state = smithay::wayland::presentation::PresentationState::new::<HalmasuitState>(
         &display_handle,
-        u32::try_from(libc::CLOCK_MONOTONIC)
-            .expect("CLOCK_MONOTONIC is c_int=1 on Linux; fits u32"),
+        presentation_clock_id(),
     );
 
     let mut dmabuf_state = smithay::wayland::dmabuf::DmabufState::new();
@@ -4952,7 +4910,6 @@ fn main() -> io::Result<()> {
         dmabuf_state,
         _dmabuf_global: dmabuf_global,
         _presentation_state: presentation_state,
-        presentation_seq: 0,
         cursor_status: CursorImageStatus::default_named(),
         frame_pending: false,
         desktop,
@@ -5134,35 +5091,12 @@ fn main() -> io::Result<()> {
                     // decoder frames reach the screen until kernel halt.
                     let action = state.drm_backend.as_mut().map(|backend| {
                         let action = backend.tick_wallpaper();
-                        // Epic #53: the per-vblank render loop (VBlank
-                        // handler → render_output) is now the normal
-                        // driver for continuous wallpapers. This keepalive
-                        // timer renders ONLY as a backstop: when a
-                        // fallback just swapped (RenderAndSwapped — the new
-                        // content must reach the screen) OR when the vblank
-                        // loop has STALLED (RenderContinuous but no vblank
-                        // within 2 keepalive ticks — relay-dead, or a
-                        // no-damage gap incl. through shutdown). When the
-                        // vblank loop is healthy this renders NOTHING → no
-                        // double-render. (tick_wallpaper itself still runs
-                        // every tick for poll_pending + the fallback-swap
-                        // state machine — those can't ride vblanks.)
-                        let should_render = match action {
-                            drm::WallpaperTickAction::RenderAndSwapped => true,
-                            drm::WallpaperTickAction::RenderContinuous => {
-                                backend.vblank_stale(Duration::from_millis(200))
-                            }
-                            drm::WallpaperTickAction::Idle => false,
-                        };
-                        if should_render
-                            && let Err(e) = backend.render_one_frame(HALMASUIT_BRAND_CLEAR)
-                        {
-                            tracing::warn!(
-                                error = %e,
-                                ?action,
-                                "wallpaper-tick backstop render failed",
-                            );
-                        }
+                        let foreground = state
+                            .foreground_toplevel
+                            .as_ref()
+                            .filter(|_| !state.shutting_down)
+                            .map(ToplevelSurface::wl_surface);
+                        backend.recover_wallpaper(action, foreground, HALMASUIT_BRAND_CLEAR);
                         action
                     });
                     // Epic #42 R3 (gen-406 tightening): every ~1s emit a

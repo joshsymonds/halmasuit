@@ -1,20 +1,25 @@
 //! Halmasuit supplies one input and session boundary (winit's xdg toplevel).
 //! Each physical monitor gets its own Niri output and EGL window below it.
+use std::collections::HashMap;
 use std::mem;
+use std::sync::Arc;
+use std::task::{self, Wake, Waker};
 use std::time::Duration;
 
 use anyhow::{ensure, Context};
+use calloop::LoopSignal;
 use smithay::backend::egl::EGLSurface;
 use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::backend::renderer::{Frame, Renderer};
 use smithay::backend::winit::WinitGraphicsBackend;
+use smithay::desktop::utils::OutputPresentationFeedback;
 use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
-use smithay::reexports::winit::raw_window_handle::{
-    HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle,
-};
-use smithay::utils::{Rectangle, Transform};
-use wayland_client::backend::{Backend, ObjectId};
+use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::Kind;
+use smithay::reexports::winit::platform::wayland::Window;
+use smithay::utils::{ClockSource, Monotonic, Rectangle, Transform};
+use smithay::wayland::presentation::Refresh;
+use wayland_client::backend::ObjectId;
 use wayland_client::globals::{registry_queue_init, GlobalListContents};
 use wayland_client::protocol::{
     wl_callback, wl_compositor::WlCompositor, wl_region::WlRegion, wl_registry::WlRegistry,
@@ -22,9 +27,9 @@ use wayland_client::protocol::{
 };
 use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, Proxy, QueueHandle};
 use wayland_egl::WlEglSurface;
+use wayland_protocols::wp::presentation_time::client::{wp_presentation, wp_presentation_feedback};
 
 use crate::niri::{Hosted, Niri, RedrawState};
-use crate::utils::get_monotonic_time;
 use niri_config::OutputName;
 
 type Graphics = WinitGraphicsBackend<GlesRenderer>;
@@ -36,7 +41,7 @@ pub(super) struct Head {
 }
 
 // Drop the EGL window before the Wayland surface, and all children before
-// the parent window owning the foreign display.
+// the parent window owning the display.
 pub(super) struct Target {
     pub egl: EGLSurface,
     surface: WlSurface,
@@ -46,31 +51,34 @@ pub(super) struct Target {
 
 pub(super) struct Host {
     queue: EventQueue<Events>,
+    events: Events,
+    presentation: Option<wp_presentation::WpPresentation>,
     mapped: bool,
+    waker: Option<Waker>,
 }
 
 impl Host {
     pub fn connect(backend: &mut Graphics) -> anyhow::Result<(Self, Vec<Head>)> {
         let window = backend.window();
-        let RawDisplayHandle::Wayland(display) = window.display_handle()?.as_raw() else {
-            anyhow::bail!("hosted niri needs a Wayland display");
-        };
-        let RawWindowHandle::Wayland(parent) = window.window_handle()?.as_raw() else {
-            anyhow::bail!("hosted niri needs a Wayland window");
-        };
-        // SAFETY: both raw handles come from the same live winit window.
-        // The guest connection never owns its display. Winit outlives the
-        // hosts' event queue and targets, and owns all reads from the fd.
-        let conn = Connection::from_backend(unsafe {
-            Backend::from_foreign_display(display.display.as_ptr().cast())
-        });
-        let id =
-            unsafe { ObjectId::from_ptr(WlSurface::interface(), parent.surface.as_ptr().cast())? };
-        let parent = WlSurface::from_id(&conn, id)?;
+        // Share Winit's backend so its pump thread also wakes on events
+        // for our children. A second libwayland queue on the same display
+        // can have pending events while Winit sees an empty socket.
+        let parent = window
+            .cast_ref::<Window>()
+            .context("hosted niri needs a Wayland window")?
+            .surface()
+            .clone();
+        let conn = Connection::from_backend(
+            parent
+                .backend()
+                .upgrade()
+                .context("Wayland display closed")?,
+        );
         let (globals, queue) = registry_queue_init::<Events>(&conn)?;
         let qh = queue.handle();
         let compositor: WlCompositor = globals.bind(&qh, 1..=5, ())?;
         let sub: WlSubcompositor = globals.bind(&qh, 1..=1, ())?;
+        let presentation = globals.bind(&qh, 1..=2, ()).ok();
         let empty = compositor.create_region(&qh, ());
         // Winit seeds its list from the registry and can also append the
         // same outputs on initial new_output callbacks. Deduplicate by
@@ -155,7 +163,10 @@ impl Host {
         heads.sort_by_key(|head| head.output.current_location().x);
         Ok((
             Self {
+                waker: None,
                 queue,
+                events: Events::default(),
+                presentation,
                 mapped: false,
             },
             heads,
@@ -167,13 +178,27 @@ impl Host {
         backend: &mut Graphics,
         heads: &mut [Head],
         index: usize,
+        mut feedback: OutputPresentationFeedback,
     ) -> anyhow::Result<()> {
         let head = &mut heads[index];
         let target = head.target.as_mut().unwrap();
-        target
-            .surface
-            .frame(&self.queue.handle(), head.output.clone());
+        let qh = self.queue.handle();
+        target.surface.frame(&qh, head.output.clone());
+
+        // EGL commits this child surface. Its frame callback can release the
+        // next redraw before the host resolves this particular submission.
+        let output = self.events.outputs.entry(head.output.clone()).or_default();
+        let request = self
+            .presentation
+            .as_ref()
+            .filter(|_| output.pending.len() < MAX_PENDING_PER_OUTPUT)
+            .map(|p| p.feedback(&target.surface, &qh, head.output.clone()));
         target.egl.swap_buffers(None)?;
+        if let Some(request) = request {
+            output.pending.insert(request.id(), feedback);
+        } else {
+            feedback.discarded();
+        }
         target.submitted = true;
 
         // The first commit is synchronized across every output. Never map an
@@ -199,26 +224,44 @@ impl Host {
     // Winit pumps the shared Wayland socket. Only dispatch events on our
     // private queue here, never register a second reader for the same fd.
     pub fn dispatch(&mut self, niri: &mut Niri) {
-        let mut ready = Events::default();
-        if let Err(err) = self.queue.dispatch_pending(&mut ready) {
+        // Winit may dispatch the shared backend during its final pre-sleep
+        // pump. Arm the Rust queue's waker as part of draining it.
+        let waker = self
+            .waker
+            .get_or_insert_with(|| Waker::from(Arc::new(WakeLoop(niri.stop_signal.clone()))));
+        let mut cx = task::Context::from_waker(waker);
+        if let task::Poll::Ready(Err(err)) =
+            self.queue.poll_dispatch_pending(&mut cx, &mut self.events)
+        {
             error!("host event dispatch failed: {err}");
             niri.stop_signal.stop();
             return;
         }
-        for output in ready.0 {
+        for (output, time) in self.events.presented.drain(..) {
+            let state = niri.output_state.get_mut(&output).unwrap();
+            state.frame_clock.presented(time);
+        }
+        for output in self.events.ready.drain(..) {
             let state = niri.output_state.get_mut(&output).unwrap();
             let RedrawState::WaitingForVBlank { redraw_needed } =
                 mem::take(&mut state.redraw_state)
             else {
                 unreachable!("frame callback without submission");
             };
-            state.frame_clock.presented(get_monotonic_time());
             if redraw_needed || state.unfinished_animations_remain {
                 niri.queue_redraw(&output);
             } else {
                 niri.send_frame_callbacks(&output);
             }
         }
+    }
+}
+
+struct WakeLoop(LoopSignal);
+
+impl Wake for WakeLoop {
+    fn wake(self: Arc<Self>) {
+        self.0.wakeup();
     }
 }
 
@@ -230,8 +273,24 @@ impl Head {
     }
 }
 
+// Bound outstanding protocol objects if a host keeps sending frame callbacks
+// but stops answering presentation requests. Never reuse a pending slot.
+const MAX_PENDING_PER_OUTPUT: usize = 8;
+
 #[derive(Default)]
-struct Events(Vec<Output>);
+struct OutputFeedback {
+    pending: HashMap<ObjectId, OutputPresentationFeedback>,
+    latest: Duration,
+}
+
+#[derive(Default)]
+struct Events {
+    ready: Vec<Output>,
+    presented: Vec<(Output, Duration)>,
+    clock_id: Option<u32>,
+    outputs: HashMap<Output, OutputFeedback>,
+}
+
 delegate_noop!(Events: ignore WlCompositor);
 delegate_noop!(Events: ignore WlSubcompositor);
 delegate_noop!(Events: ignore WlRegion);
@@ -259,6 +318,93 @@ impl Dispatch<wl_callback::WlCallback, Output> for Events {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        state.0.push(output.clone());
+        state.ready.push(output.clone());
     }
+}
+
+impl Dispatch<wp_presentation::WpPresentation, ()> for Events {
+    fn event(
+        state: &mut Self,
+        _: &wp_presentation::WpPresentation,
+        event: wp_presentation::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wp_presentation::Event::ClockId { clk_id } = event {
+            state.clock_id = Some(clk_id);
+        }
+    }
+}
+
+impl Dispatch<wp_presentation_feedback::WpPresentationFeedback, Output> for Events {
+    fn event(
+        state: &mut Self,
+        request: &wp_presentation_feedback::WpPresentationFeedback,
+        event: wp_presentation_feedback::Event,
+        output: &Output,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        use wp_presentation_feedback::Event;
+
+        // Each child covers exactly one output. Smithay sends sync_output
+        // for that Niri output to each client's own wl_output bindings.
+        if matches!(event, Event::SyncOutput { .. }) {
+            return;
+        }
+        let head = state.outputs.get_mut(output).unwrap();
+        let Some(mut feedback) = head.pending.remove(&request.id()) else {
+            return;
+        };
+        match event {
+            Event::Presented {
+                tv_sec_hi,
+                tv_sec_lo,
+                tv_nsec,
+                refresh,
+                seq_hi,
+                seq_lo,
+                flags,
+            } => {
+                // Niri advertises CLOCK_MONOTONIC and Smithay uses signed
+                // timespec seconds. Never substitute a local timestamp.
+                let seconds = join_words(tv_sec_hi, tv_sec_lo);
+                if state.clock_id != Some(Monotonic::ID as u32)
+                    || i64::try_from(seconds).is_err()
+                    || tv_nsec >= 1_000_000_000
+                {
+                    feedback.discarded();
+                    return;
+                }
+                let time = Duration::new(seconds, tv_nsec);
+                let refresh = match refresh {
+                    0 => Refresh::Unknown,
+                    ns => Refresh::Fixed(Duration::from_nanos(u64::from(ns))),
+                };
+                // GLES composited the client buffers even if the host scanned
+                // out our EGL buffer directly. Only timing flags carry over.
+                let flags = Kind::from_bits_truncate(flags.into())
+                    & (Kind::Vsync | Kind::HwClock | Kind::HwCompletion);
+                feedback.presented::<_, Monotonic>(
+                    time,
+                    refresh,
+                    join_words(seq_hi, seq_lo),
+                    flags,
+                );
+                // A late result still belongs to its clients, but must not
+                // move this output's prediction clock backwards.
+                if time > head.latest {
+                    head.latest = time;
+                    state.presented.push((output.clone(), time));
+                }
+            }
+            Event::Discarded => feedback.discarded(),
+            _ => unreachable!(),
+        }
+    }
+}
+
+fn join_words(hi: u32, lo: u32) -> u64 {
+    (u64::from(hi) << 32) | u64::from(lo)
 }

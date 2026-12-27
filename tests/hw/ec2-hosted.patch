@@ -1,0 +1,30 @@
+diff --git a/hosts/ec2/classes/halmasuit-lab.nix b/hosts/ec2/classes/halmasuit-lab.nix
+index 4fc5b96a..cfc8d1a9 100644
+--- a/hosts/ec2/classes/halmasuit-lab.nix
++++ b/hosts/ec2/classes/halmasuit-lab.nix
+@@ -56,4 +56,25 @@
+   };
+
++  # Run the same nested compositor as the desktop trial. Collect
++  # application feedback on the T4's virtual output after real login.
++  services.halmasuit.niriSession.package = lib.mkForce inputs.halmasuit.packages.x86_64-linux.niri-hosted;
++  systemd.user.services.halmasuit-timing = {
++    description = "Report hosted Wayland presentation samples";
++    wantedBy = ["graphical-session.target"];
++    after = ["halmasuit-niri.service"];
++    partOf = ["graphical-session.target"];
++    unitConfig.ConditionUser = "labuser";
++    serviceConfig = {
++      Type = "exec";
++      SyslogIdentifier = "halmasuit-timing";
++    };
++    script = ''
++      export HALMASUIT_TIMING_FRAMES=24
++      export HALMASUIT_TIMING_FILE="$XDG_RUNTIME_DIR/timing.jsonl"
++      ${inputs.halmasuit.packages.x86_64-linux.halmasuit-toplevel-test-client}/bin/halmasuit-toplevel-test-client
++      cat "$HALMASUIT_TIMING_FILE"
++    '';
++  };
++
+   halmasuit.lab = {
+     enable = true;

@@ -7,14 +7,16 @@
 // code; patterned on sctk's xdg `window` example, trimmed to one
 // solid colour by default. HALMASUIT_TESTCLIENT_DESKTOP encodes each
 // column's x coordinate and reports pointer motion for the two-head VM.
+// An absolute HALMASUIT_TIMING_FILE selects the finite presentation probe.
 
 #![deny(unsafe_code)]
 // reason: sctk's idiomatic State struct uses the *_state field names;
 // renaming would diverge from every sctk downstream example.
 #![allow(clippy::struct_field_names)]
-// reason: shm buffer dims are u32 on the wire but i32 in sctk's
-// create_buffer API; our sizes are bounded well below i32::MAX.
-#![allow(clippy::cast_possible_wrap)]
+
+mod timing;
+
+use std::path::PathBuf;
 
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
@@ -31,7 +33,7 @@ use smithay_client_toolkit::shell::xdg::XdgShell;
 use smithay_client_toolkit::shell::xdg::window::{
     Window, WindowConfigure, WindowDecorations, WindowHandler,
 };
-use smithay_client_toolkit::shm::slot::SlotPool;
+use smithay_client_toolkit::shm::slot::{Buffer, SlotPool};
 use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use smithay_client_toolkit::{
     delegate_compositor, delegate_output, delegate_registry, delegate_shm, delegate_xdg_shell,
@@ -53,6 +55,9 @@ fn parse_color(spec: &str) -> anyhow::Result<[u8; 4]> {
 }
 
 fn main() -> anyhow::Result<()> {
+    let timing_file = std::env::var_os("HALMASUIT_TIMING_FILE")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute());
     let color = match std::env::var("HALMASUIT_TESTCLIENT_COLOR") {
         Ok(s) => parse_color(&s)?,
         Err(_) => DEFAULT_COLOR_BGRA,
@@ -66,7 +71,8 @@ fn main() -> anyhow::Result<()> {
     let compositor = CompositorState::bind(&globals, &qh)?;
     let xdg_shell = XdgShell::bind(&globals, &qh)?;
     let shm = Shm::bind(&globals, &qh)?;
-    let desktop = std::env::var_os("HALMASUIT_TESTCLIENT_DESKTOP").is_some();
+    let desktop =
+        timing_file.is_none() && std::env::var_os("HALMASUIT_TESTCLIENT_DESKTOP").is_some();
     if desktop {
         // Halmasuit's single seat always has a pointer.
         let seat: wl_seat::WlSeat = globals.bind(&qh, 1..=1, ())?;
@@ -77,7 +83,9 @@ fn main() -> anyhow::Result<()> {
     let window = xdg_shell.create_window(surface, WindowDecorations::RequestServer, &qh);
     window.set_title("halmasuit-toplevel-test-client");
     window.set_app_id("halmasuit.test.toplevel");
-    window.commit();
+    if timing_file.is_none() {
+        window.commit();
+    }
 
     let pool = SlotPool::new(1920 * 1080 * 4, &shm)?;
 
@@ -93,7 +101,12 @@ fn main() -> anyhow::Result<()> {
         desktop,
         width: 0,
         height: 0,
+        timing: None,
     };
+
+    if let Some(path) = timing_file {
+        return timing::run(&path, &globals, conn, event_queue, &mut state);
+    }
 
     eprintln!("toplevel-test-client: bound, waiting for configure");
     loop {
@@ -113,10 +126,15 @@ struct State {
     desktop: bool,
     width: u32,
     height: u32,
+    timing: Option<timing::Timing>,
 }
 
 impl WindowHandler for State {
     fn request_close(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Window) {
+        if self.timing.is_some() {
+            eprintln!("toplevel-test-client: closed before timing completed");
+            std::process::exit(1);
+        }
         std::process::exit(0);
     }
 
@@ -140,19 +158,23 @@ impl WindowHandler for State {
         let h = configure.new_size.1.map_or(800, std::num::NonZeroU32::get);
         self.width = w;
         self.height = h;
-        self.paint();
+        if let Some(timing) = &mut self.timing {
+            timing.fullscreen =
+                configure.is_fullscreen() && matches!(configure.new_size, (Some(_), Some(_)));
+            return;
+        }
+        self.paint().expect("paint toplevel");
         eprintln!("toplevel-test-client: painted {w}x{h}");
     }
 }
 
 impl State {
-    fn paint(&mut self) {
-        let (w, h) = (self.width as i32, self.height as i32);
-        let stride = w * 4;
-        let (buffer, canvas) = self
-            .pool
-            .create_buffer(w, h, stride, Format::Argb8888)
-            .expect("create_buffer");
+    fn background(&mut self) -> anyhow::Result<Buffer> {
+        let (w, h) = (i32::try_from(self.width)?, i32::try_from(self.height)?);
+        let stride = w
+            .checked_mul(4)
+            .ok_or_else(|| anyhow::anyhow!("SHM stride overflow"))?;
+        let (buffer, canvas) = self.pool.create_buffer(w, h, stride, Format::Argb8888)?;
         let pixels = canvas.as_chunks_mut::<4>().0;
         if self.desktop {
             for row in pixels.chunks_exact_mut(usize::try_from(w).expect("positive width")) {
@@ -164,10 +186,16 @@ impl State {
         } else {
             pixels.fill(self.color);
         }
+        Ok(buffer)
+    }
+
+    fn paint(&mut self) -> anyhow::Result<()> {
+        let buffer = self.background()?;
         let surface = self.window.wl_surface();
-        surface.damage_buffer(0, 0, w, h);
-        buffer.attach_to(surface).expect("attach_to");
+        surface.damage_buffer(0, 0, buffer.stride() / 4, buffer.height());
+        buffer.attach_to(surface)?;
         self.window.commit();
+        Ok(())
     }
 }
 
@@ -210,7 +238,11 @@ impl CompositorHandler for State {
         _: wl_output::Transform,
     ) {
     }
-    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {}
+    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {
+        if let Some(timing) = &mut self.timing {
+            timing.frame_ready = true;
+        }
+    }
     fn surface_enter(
         &mut self,
         _: &Connection,

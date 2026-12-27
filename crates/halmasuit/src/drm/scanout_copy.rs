@@ -16,7 +16,7 @@ use std::io;
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::drm::{DrmDeviceFd, DrmSurface, PlaneConfig, PlaneState};
 use smithay::backend::renderer::damage::OutputDamageTracker;
-use smithay::backend::renderer::element::RenderElement;
+use smithay::backend::renderer::element::{RenderElement, RenderElementStates};
 use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture};
 use smithay::backend::renderer::{Bind, Color32F, ExportMem, Offscreen};
 use smithay::output::Output;
@@ -210,29 +210,28 @@ pub enum FlipCompletion {
 /// most one rendered frame waits behind it.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct FlipScheduler {
-    in_flight: bool,
-    pending: bool,
+    in_flight: Option<u64>,
+    pending: Option<u64>,
 }
 
 impl FlipScheduler {
-    /// A frame was rendered; `damaged` is whether the scene changed.
-    pub const fn frame_rendered(&mut self, damaged: bool) -> FrameAction {
-        if !damaged {
+    /// A damaged frame carries the same opaque cookie as GBM user data.
+    pub const fn frame_rendered(&mut self, cookie: Option<u64>) -> FrameAction {
+        if cookie.is_none() {
             FrameAction::Nothing
-        } else if self.in_flight {
-            self.pending = true;
+        } else if self.in_flight.is_some() {
+            self.pending = cookie;
             FrameAction::Defer
         } else {
-            self.in_flight = true;
+            self.in_flight = cookie;
             FrameAction::Present
         }
     }
 
     /// The in-flight flip completed (its vblank arrived).
-    pub fn flip_completed(&mut self) -> FlipCompletion {
-        self.in_flight = false;
-        if std::mem::take(&mut self.pending) {
-            self.in_flight = true;
+    pub const fn flip_completed(&mut self) -> FlipCompletion {
+        self.in_flight = self.pending.take();
+        if self.in_flight.is_some() {
             FlipCompletion::PresentPending
         } else {
             FlipCompletion::Idle
@@ -443,24 +442,26 @@ impl CopyScanout {
         elements: &[E],
         clear_color: Color32F,
         inherited_flip: bool,
-    ) -> io::Result<RenderResult> {
+        cookie: u64,
+    ) -> io::Result<(RenderResult, RenderElementStates)> {
         let age = usize::from(self.rendered);
         let mut target = Bind::bind(renderer, &mut self.texture)
             .map_err(|e| io::Error::other(format!("scan-out copy bind: {e}")))?;
-        let damaged = self
+        let rendered = self
             .damage
             .render_output(renderer, &mut target, age, elements, clear_color)
-            .map_err(|e| io::Error::other(format!("scan-out copy render_output: {e:?}")))?
-            .damage
-            .is_some();
+            .map_err(|e| io::Error::other(format!("scan-out copy render_output: {e:?}")))?;
+        let damaged = rendered.damage.is_some();
+        let states = rendered.states;
         // The target borrows the texture, which `submit` needs next.
         drop(target);
         self.rendered = true;
-        match self.scheduler.frame_rendered(damaged) {
-            FrameAction::Nothing => Ok(RenderResult::Unchanged),
-            FrameAction::Defer => Ok(RenderResult::Queued),
-            FrameAction::Present => self.submit(renderer, inherited_flip),
-        }
+        let result = match self.scheduler.frame_rendered(damaged.then_some(cookie)) {
+            FrameAction::Nothing => RenderResult::Unchanged,
+            FrameAction::Defer => RenderResult::Queued,
+            FrameAction::Present => self.submit(renderer, inherited_flip)?,
+        };
+        Ok((result, states))
     }
 
     /// The in-flight flip completed. If a frame was deferred behind it,
@@ -469,7 +470,7 @@ impl CopyScanout {
     /// # Errors
     ///
     /// Returns an error if the deferred frame cannot be read back or flipped.
-    pub fn frame_submitted(&mut self, renderer: &mut GlesRenderer) -> io::Result<bool> {
+    pub fn frame_submitted(&mut self, renderer: &mut GlesRenderer) -> io::Result<Option<u64>> {
         let completed = self.scheduler.in_flight;
         if self.scheduler.flip_completed() == FlipCompletion::PresentPending {
             self.submit(renderer, false)?;
@@ -645,15 +646,15 @@ mod tests {
     #[test]
     fn idle_damaged_frame_presents_immediately() {
         let mut sched = FlipScheduler::default();
-        assert_eq!(sched.frame_rendered(true), FrameAction::Present);
+        assert_eq!(sched.frame_rendered(Some(1)), FrameAction::Present);
     }
 
     #[test]
     fn undamaged_frame_queues_nothing_idle_or_in_flight() {
         let mut sched = FlipScheduler::default();
-        assert_eq!(sched.frame_rendered(false), FrameAction::Nothing);
-        assert_eq!(sched.frame_rendered(true), FrameAction::Present);
-        assert_eq!(sched.frame_rendered(false), FrameAction::Nothing);
+        assert_eq!(sched.frame_rendered(None), FrameAction::Nothing);
+        assert_eq!(sched.frame_rendered(Some(1)), FrameAction::Present);
+        assert_eq!(sched.frame_rendered(None), FrameAction::Nothing);
         assert_eq!(
             sched.flip_completed(),
             FlipCompletion::Idle,
@@ -664,36 +665,39 @@ mod tests {
     #[test]
     fn damaged_frame_during_a_flip_is_deferred() {
         let mut sched = FlipScheduler::default();
-        assert_eq!(sched.frame_rendered(true), FrameAction::Present);
-        assert_eq!(sched.frame_rendered(true), FrameAction::Defer);
+        assert_eq!(sched.frame_rendered(Some(1)), FrameAction::Present);
+        assert_eq!(sched.frame_rendered(Some(2)), FrameAction::Defer);
     }
 
     #[test]
     fn deferred_frame_presents_on_completion() {
         let mut sched = FlipScheduler::default();
-        assert_eq!(sched.frame_rendered(true), FrameAction::Present);
-        assert_eq!(sched.frame_rendered(true), FrameAction::Defer);
+        assert_eq!(sched.frame_rendered(Some(1)), FrameAction::Present);
+        assert_eq!(sched.frame_rendered(Some(2)), FrameAction::Defer);
+        assert_eq!(sched.frame_rendered(Some(3)), FrameAction::Defer);
+        assert_eq!(sched.in_flight, Some(1));
         assert_eq!(sched.flip_completed(), FlipCompletion::PresentPending);
+        assert_eq!(sched.in_flight, Some(3));
         // The deferred frame is now in flight, so the next one defers again.
-        assert_eq!(sched.frame_rendered(true), FrameAction::Defer);
+        assert_eq!(sched.frame_rendered(Some(4)), FrameAction::Defer);
     }
 
     #[test]
     fn completion_without_a_waiting_frame_presents_nothing() {
         let mut sched = FlipScheduler::default();
-        assert_eq!(sched.frame_rendered(true), FrameAction::Present);
+        assert_eq!(sched.frame_rendered(Some(1)), FrameAction::Present);
         assert_eq!(sched.flip_completed(), FlipCompletion::Idle);
-        assert_eq!(sched.frame_rendered(true), FrameAction::Present);
+        assert_eq!(sched.frame_rendered(Some(1)), FrameAction::Present);
     }
 
     #[test]
     fn failed_flip_leaves_the_scheduler_idle() {
         let mut sched = FlipScheduler::default();
-        assert_eq!(sched.frame_rendered(true), FrameAction::Present);
-        assert_eq!(sched.frame_rendered(true), FrameAction::Defer);
+        assert_eq!(sched.frame_rendered(Some(1)), FrameAction::Present);
+        assert_eq!(sched.frame_rendered(Some(2)), FrameAction::Defer);
         sched.flip_failed();
         assert_eq!(sched.flip_completed(), FlipCompletion::Idle);
-        assert_eq!(sched.frame_rendered(true), FrameAction::Present);
+        assert_eq!(sched.frame_rendered(Some(1)), FrameAction::Present);
     }
 
     #[cfg(feature = "frame_audit")]
