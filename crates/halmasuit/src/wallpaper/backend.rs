@@ -44,6 +44,11 @@ pub trait WallpaperBackend: Send {
         None
     }
 
+    /// True when physical activity resumes a paused wallpaper.
+    fn activity(&mut self) -> bool {
+        false
+    }
+
     /// An appearance cue. Only backends with lifecycle animation consume it.
     /// A changed target wakes visible heads even between samples.
     fn set_phase(&mut self, _phase: super::Phase) -> bool {

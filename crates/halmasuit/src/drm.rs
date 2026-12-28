@@ -1691,6 +1691,12 @@ impl DrmBackend {
         Ok(marked)
     }
 
+    pub fn greeter_activity(&mut self) {
+        if self.wallpaper.activity() {
+            self.request_repaint();
+        }
+    }
+
     pub fn set_wallpaper_phase(&mut self, phase: crate::wallpaper::Phase) {
         if self.wallpaper.set_phase(phase) {
             for head in &mut self.outputs {

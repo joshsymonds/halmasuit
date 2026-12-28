@@ -8,6 +8,8 @@ pub(super) struct Motion {
     start: Duration,
     from: f32,
     target: Phase,
+    timeout: Option<Duration>,
+    last_activity: Duration,
 }
 
 impl Default for Motion {
@@ -16,11 +18,36 @@ impl Default for Motion {
             start: Duration::ZERO,
             from: 0.,
             target: Phase::Boot,
+            timeout: None,
+            last_activity: Duration::ZERO,
         }
     }
 }
 
 impl Motion {
+    pub(super) fn with_timeout(timeout: Option<Duration>) -> Self {
+        Self {
+            timeout,
+            ..Self::default()
+        }
+    }
+
+    pub(super) const fn activity(&mut self, at: Duration) {
+        self.last_activity = at;
+    }
+
+    fn pause_at(&self) -> Option<Duration> {
+        if self.target != Phase::Greeter {
+            return None;
+        }
+        let deadline = self.last_activity.checked_add(self.timeout?)?;
+        Some(deadline.max(self.start + Duration::from_secs_f32(self.turn().1)))
+    }
+
+    pub(super) fn idle(&self, at: Duration) -> bool {
+        self.pause_at().is_some_and(|deadline| at >= deadline)
+    }
+
     pub(super) fn retarget(&mut self, at: Duration, target: Phase) -> bool {
         if self.target == target || self.target == Phase::Shutdown {
             return false;
@@ -28,13 +55,14 @@ impl Motion {
         self.from = self.position(at);
         self.start = at;
         self.target = target;
+        self.activity(at);
         true
     }
 
     fn turn(&self) -> (f32, f32) {
         let to: f32 = match self.target {
             Phase::Boot => 1.,
-            Phase::Locked => 2.,
+            Phase::Greeter | Phase::Locked => 2.,
             Phase::Desktop => 3.,
             Phase::Shutdown => 0.,
         };
@@ -56,7 +84,10 @@ impl Motion {
         const HZ: u64 = 30;
         const NS: u64 = 1_000_000_000;
         if self.target != Phase::Desktop {
-            return (at, None);
+            return (
+                self.pause_at().map_or(at, |deadline| at.min(deadline)),
+                None,
+            );
         }
         let settled = self.start + Duration::from_secs_f32(self.turn().1);
         let Some(elapsed) = at.checked_sub(settled) else {
@@ -115,6 +146,36 @@ mod tests {
         assert_eq!(m.sample(ms(601_024)), (ms(601_024), None));
         m.retarget(ms(601_025), Phase::Shutdown);
         assert_eq!(m.sample(ms(601_026)), (ms(601_026), None));
+    }
+
+    #[test]
+    fn idle_is_opt_in_and_only_pauses_a_finished_lock_turn() {
+        let s = Duration::from_secs;
+        let mut m = Motion::default();
+        m.retarget(s(3), Phase::Greeter);
+        assert!(!m.idle(s(600)));
+        let mut m = Motion {
+            timeout: Some(s(30)),
+            ..Motion::default()
+        };
+        assert!(!m.idle(s(60)));
+        m.retarget(s(1), Phase::Locked);
+        assert!(!m.idle(s(59)));
+        m.retarget(s(60), Phase::Greeter);
+        assert!(!m.idle(s(89)));
+        assert!(m.idle(s(90)));
+        assert_eq!(m.sample(s(600)), (s(90), None));
+        m.activity(s(90));
+        assert!(!m.idle(s(91)));
+        assert!(m.idle(s(120)));
+        assert!(m.retarget(s(120), Phase::Desktop));
+        assert!(!m.idle(s(130)));
+        assert_eq!(m.position(s(123)), 3.);
+        m.retarget(s(130), Phase::Greeter);
+        assert!(m.idle(s(160)));
+        m.retarget(s(160), Phase::Shutdown);
+        assert!(!m.idle(s(160)));
+        assert_eq!(m.position(s(163)), 0.);
     }
 
     #[test]

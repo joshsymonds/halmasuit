@@ -29,6 +29,7 @@ pub use video::VideoBackend;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
     Boot,
+    Greeter,
     Locked,
     Desktop,
     Shutdown,
@@ -79,6 +80,10 @@ impl WallpaperEngine {
     #[must_use]
     pub fn has_backend(&self) -> bool {
         self.backend.is_some()
+    }
+
+    pub(crate) fn activity(&mut self) -> bool {
+        self.backend.as_mut().is_some_and(|b| b.activity())
     }
 
     pub(crate) fn set_phase(&mut self, phase: Phase) -> bool {

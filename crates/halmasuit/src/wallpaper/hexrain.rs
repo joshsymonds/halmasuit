@@ -49,7 +49,13 @@ impl Hexrain {
             scene: scene::Scene::load(dir)?,
             pipeline: pipeline::Pipeline::new(renderer, dir)?,
             epoch: None,
-            motion: motion::Motion::default(),
+            motion: motion::Motion::with_timeout(
+                std::env::var("HALMASUIT_GREETER_IDLE_SECS")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .filter(|s| *s > 0)
+                    .map(Duration::from_secs),
+            ),
             // Offline stills and benchmarks default to the ordinary desktop.
             stage: 3.,
             time: Duration::ZERO,
@@ -160,12 +166,32 @@ impl WallpaperBackend for Hexrain {
     }
 
     fn set_phase(&mut self, phase: super::Phase) -> bool {
-        let at = self.epoch.map_or(Duration::ZERO, |start| start.elapsed());
-        self.motion.retarget(at, phase)
+        let paused = self.motion.idle(self.time);
+        let at = if paused {
+            self.time
+        } else {
+            self.epoch.map_or(Duration::ZERO, |start| start.elapsed())
+        };
+        let changed = self.motion.retarget(at, phase);
+        if changed && paused {
+            self.epoch = Instant::now().checked_sub(self.time);
+        }
+        changed
+    }
+
+    fn activity(&mut self) -> bool {
+        let paused = self.motion.idle(self.time);
+        if paused {
+            // Resume from the exact held frame, without advancing stars by the time away.
+            self.epoch = Instant::now().checked_sub(self.time);
+        }
+        self.motion
+            .activity(self.epoch.map_or(Duration::ZERO, |start| start.elapsed()));
+        paused
     }
 
     fn wants_continuous_render(&self) -> bool {
-        true
+        !self.motion.idle(self.time)
     }
 
     fn render_element(

@@ -520,7 +520,7 @@ impl HalmasuitState {
             && matches!(self.session, SessionState::Greeter)
             && let Some(backend) = &mut self.drm_backend
         {
-            backend.set_wallpaper_phase(wallpaper::Phase::Locked);
+            backend.set_wallpaper_phase(wallpaper::Phase::Greeter);
         }
     }
 
@@ -568,6 +568,11 @@ impl HalmasuitState {
         self.validate_input_focus();
         if !self.accept_scene_input(&event) {
             return;
+        }
+        if matches!(self.session, SessionState::Greeter)
+            && let Some(backend) = &mut self.drm_backend
+        {
+            backend.greeter_activity();
         }
         match event {
             InputEvent::Keyboard { event } => {
@@ -5418,7 +5423,7 @@ fn main() -> io::Result<()> {
                             boot_ending = true;
                             tracing::info!("boot ending, targeting locked wallpaper");
                             if let Some(backend) = &mut state.drm_backend {
-                                backend.set_wallpaper_phase(wallpaper::Phase::Locked);
+                                backend.set_wallpaper_phase(wallpaper::Phase::Greeter);
                             }
                         }
                         if !context::seat_ready()? {
