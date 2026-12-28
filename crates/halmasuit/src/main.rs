@@ -510,6 +510,16 @@ struct PendingLayer {
 }
 
 impl HalmasuitState {
+    // Wait for a mapped greeter. The disk prompt is still part of boot.
+    fn show_greeter_wallpaper(&mut self) {
+        if !self.in_initramfs
+            && self.session.foreground() == Foreground::Greeter
+            && let Some(backend) = &mut self.drm_backend
+        {
+            backend.set_wallpaper_phase(wallpaper::Phase::Locked);
+        }
+    }
+
     fn active_client(&self, client: &ClientState) -> bool {
         !self.shutting_down
             && client.owns_foreground(&self.session, self.in_initramfs, self.greeter_uid)
@@ -1169,10 +1179,38 @@ impl HalmasuitState {
         }
     }
 
+    /// Hosted Niri sets these titles on its shared root (nix/niri-outputs.rs).
+    /// Both strings are client-controlled appearance hints, never lock authority.
+    fn hosted_wallpaper_phase(&self) -> Option<wallpaper::Phase> {
+        use smithay::backend::renderer::utils::with_renderer_surface_state;
+        use smithay::wayland::compositor::with_states;
+        use smithay::wayland::shell::xdg::XdgToplevelSurfaceData;
+
+        let root = self.foreground_toplevel.as_ref()?.wl_surface();
+        if self.session.foreground() != Foreground::Session
+            || !self.active_surface(root)
+            || !with_renderer_surface_state(root, |s| s.view().is_some()).unwrap_or(false)
+        {
+            return None;
+        }
+        with_states(root, |states| {
+            let data = states
+                .data_map
+                .get::<XdgToplevelSurfaceData>()?
+                .lock()
+                .ok()?;
+            match (data.app_id.as_deref(), data.title.as_deref()) {
+                (Some("niri"), Some("niri (hosted locked)")) => Some(wallpaper::Phase::Locked),
+                (Some("niri"), Some("niri (hosted desktop)")) => Some(wallpaper::Phase::Desktop),
+                _ => None,
+            }
+        })
+    }
+
     /// Retire the outgoing scene before rendering the new foreground.
     /// Wayland destruction callbacks may run later, so remove layers
     /// synchronously and only promote this login's pending layers.
-    fn switch_layers(&self) {
+    fn switch_layers(&mut self) {
         for output in &self.outputs {
             let mut map = layer_map_for_output(output);
             let layers: Vec<_> = map.layers().cloned().collect();
@@ -1181,6 +1219,14 @@ impl HalmasuitState {
             }
         }
         if self.session.foreground() == Foreground::Session {
+            // A parked or background desktop may have changed its title
+            // while hidden. Re-read the selected root on every handoff.
+            let phase = self
+                .hosted_wallpaper_phase()
+                .unwrap_or(wallpaper::Phase::Desktop);
+            if let Some(backend) = &mut self.drm_backend {
+                backend.set_wallpaper_phase(phase);
+            }
             for layer in self.layer_shell_state.layer_surfaces() {
                 if !layer.alive() || !self.active_surface(layer.wl_surface()) {
                     continue;
@@ -1296,6 +1342,7 @@ impl HalmasuitState {
                 }
             }
         }
+        self.show_greeter_wallpaper();
         self.switch_layers();
         self.revoke_stale_clients(action);
         // Re-composite now so the swap/revert is visible this frame and
@@ -1592,6 +1639,7 @@ impl HalmasuitState {
             && self.session.foreground() == Foreground::Greeter
         {
             let _ = self.greeter_swap.greeter_first_frame();
+            self.show_greeter_wallpaper();
         }
         // Only greeter layers compete for focus. During the session
         // input stays with the nested compositor's toplevel.
@@ -1696,6 +1744,7 @@ impl HalmasuitState {
             self.clear_focus_if(surface);
             return;
         }
+        self.show_greeter_wallpaper();
         // Emit a transition marker ONCE per focus change. The
         // current_focus check avoids spamming the log on every
         // VBlank-driven commit. VM tests poll this marker to
@@ -1902,6 +1951,18 @@ impl WlrLayerShellHandler for HalmasuitState {
 impl XdgShellHandler for HalmasuitState {
     fn xdg_shell_state(&mut self) -> &mut XdgShellState {
         &mut self.xdg_shell_state
+    }
+
+    fn title_changed(&mut self, surface: ToplevelSurface) {
+        if self.foreground_toplevel.as_ref() == Some(&surface)
+            && let Some(phase) = self.hosted_wallpaper_phase()
+            && let Some(backend) = &mut self.drm_backend
+        {
+            let locked = matches!(phase, wallpaper::Phase::Locked);
+            backend.set_wallpaper_phase(phase);
+            tracing::info!(locked, "hosted wallpaper hint");
+            self.frame_pending = true;
+        }
     }
 
     fn new_toplevel(&mut self, surface: ToplevelSurface) {

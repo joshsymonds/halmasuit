@@ -1,6 +1,7 @@
 //! DMS Hexrain. A dispatch samples one desktop clock, builds one grid
 //! and one light field, and shades just the viewports that are due.
 //! All passes stay on the compositor's GLES context.
+mod motion;
 mod pipeline;
 mod scene;
 
@@ -29,7 +30,9 @@ struct Prepared {
 pub struct Hexrain {
     scene: scene::Scene,
     pipeline: pipeline::Pipeline,
-    epoch: Instant,
+    epoch: Option<Instant>,
+    motion: motion::Motion,
+    stage: f32,
     time: Duration,
     prepared: Option<Prepared>,
     // Retain separate textures even for identically-sized outputs. Frame
@@ -42,11 +45,24 @@ impl Hexrain {
         Ok(Self {
             scene: scene::Scene::load(dir)?,
             pipeline: pipeline::Pipeline::new(renderer, dir)?,
-            epoch: Instant::now(),
+            epoch: None,
+            motion: motion::Motion::default(),
+            // Offline stills and benchmarks default to the ordinary desktop.
+            stage: 3.,
             time: Duration::ZERO,
             prepared: None,
             targets: HashMap::new(),
         })
+    }
+
+    #[cfg(feature = "preview")]
+    pub(crate) fn preview_stage(&mut self, stage: f32) -> io::Result<()> {
+        if !(0.0..=3.0).contains(&stage) {
+            return Err(io::Error::other("expected Hexrain stage between 0 and 3"));
+        }
+        self.stage = stage;
+        self.prepared = None;
+        Ok(())
     }
 
     pub(crate) fn frame(
@@ -74,6 +90,10 @@ impl Hexrain {
                 (&mut slot.insert(Prepared { at, canvas, frame }).frame, true)
             }
         };
+        frame
+            .values
+            .get_mut("hsStage")
+            .expect("scene supplies hsStage")[0] = self.stage;
         // Coordinates in the GLES viewport fit exactly in f32.
         #[expect(
             clippy::cast_precision_loss,
@@ -119,7 +139,13 @@ impl Hexrain {
 
 impl WallpaperBackend for Hexrain {
     fn begin_frame(&mut self) {
-        self.time = self.epoch.elapsed();
+        self.time = self.epoch.get_or_insert_with(Instant::now).elapsed();
+        self.stage = self.motion.position(self.time);
+    }
+
+    fn set_phase(&mut self, phase: super::Phase) {
+        let at = self.epoch.map_or(Duration::ZERO, |start| start.elapsed());
+        self.motion.retarget(at, phase);
     }
 
     fn wants_continuous_render(&self) -> bool {

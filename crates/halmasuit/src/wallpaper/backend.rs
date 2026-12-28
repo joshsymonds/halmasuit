@@ -39,6 +39,9 @@ pub trait WallpaperBackend: Send {
     /// becomes ready later advances independently on its own flip.
     fn begin_frame(&mut self) {}
 
+    /// An appearance cue. Only backends with lifecycle animation consume it.
+    fn set_phase(&mut self, _phase: super::Phase) {}
+
     /// Render this output's viewport of the shared desktop wallpaper.
     /// The returned element covers the output starting at its local (0, 0).
     ///

@@ -1638,7 +1638,12 @@ impl DrmBackend {
         Ok(marked)
     }
 
+    pub fn set_wallpaper_phase(&mut self, phase: crate::wallpaper::Phase) {
+        self.wallpaper.set_phase(phase);
+    }
+
     pub fn begin_shutdown(&mut self) {
+        self.set_wallpaper_phase(crate::wallpaper::Phase::Shutdown);
         self.discard_presentations();
         self.outputs[0].dissolve = None;
         self.shutdown_flips = Some(0);

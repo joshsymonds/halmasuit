@@ -42,7 +42,8 @@
      };
      halmasuit.lab.probe.enable = lib.mkForce false;
      halmasuit.lab.crcSampler.enable = lib.mkForce false;
-     services.halmasuit.rendering.firmwareDissolve = "fit";
+-    services.halmasuit.rendering.firmwareDissolve = "fit";
++    services.halmasuit.rendering.firmwareDissolve = null;
 -    boot.initrd.systemd.services.halmasuit.environment.HALMASUIT_LAB_CAMERA_SYNC = "1";
 +    boot.initrd.systemd.services.halmasuit.environment.HALMASUIT_LAB_FLIP_TIMING = "1";
      halmasuit.lab.u2fOffServices = lib.mkForce [];

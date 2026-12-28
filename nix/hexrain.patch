@@ -1,0 +1,161 @@
+--- a/chrome_hexrain_cells.frag
++++ b/chrome_hexrain_cells.frag
+@@ -33,6 +33,7 @@
+ layout(std140, binding = 0) uniform buf {
+     mat4 qt_Matrix;
+     float qt_Opacity;
++    float hsStage;  // 0 black, 1 boot, 2 wall, 3 desktop
+     float iTime;
+     float cellSize;
+     float heightClock;     // ∫ heightDriftSpeed dt (SunField.advance)
+@@ -111,12 +112,19 @@
+     return lean * 0.70710678 * ubuf.tiltMax;
+ }
+
+-// Flip-wave phase of the cell at `center` (0 → 1 over flipDuration once
+-// the wave reaches it; hex steps from the origin delay the start).
++// A half-turn for each material change. Even stages show the underside.
++// Reverse the same path on relock or power-off, including halfway through
++// a turn. Offset adjacent rows slightly so the rims remain distinguishable.
+ float cellFlipPhase(vec2 center, float pitchY) {
+-    float steps = distance(center, vec2(ubuf.flipOriginX, ubuf.flipOriginY)) / max(pitchY, 1.0);
+-    return clamp((ubuf.iTime - ubuf.flipStartTime - steps * ubuf.flipPropDelay)
+-                 / max(ubuf.flipDuration, 0.001), 0.0, 1.0);
++    if (ubuf.hsStage >= 3.0) return 0.0;
++    vec2 mid = 0.5 * ubuf.iResolution.xy;
++    float ring = length(center - mid) / length(mid);
++    float row = floor(center.y / pitchY + 0.5);
++    float r = clamp(0.94 * ring + 0.06 * mod(row, 2.0), 0.0, 1.0);
++    bool outward = ubuf.hsStage < 1.0 || ubuf.hsStage >= 2.0;
++    float delay = 0.64 * (outward ? r : 1.0 - r);
++    float p = clamp((fract(ubuf.hsStage) - delay) / 0.36, 0.0, 1.0);
++    return outward ? 1.0 - p : p;
+ }
+
+ vec4 axisAngle(vec3 axis, float angle) {
+@@ -139,7 +147,7 @@
+ // itself that no longer lines up with its neighbours; about a symmetry
+ // line it lands exactly on its own outline.
+ vec2 flipAxis(vec2 center) {
+-    vec2 out_ = center - vec2(ubuf.flipOriginX, ubuf.flipOriginY);
++    vec2 out_ = center - 0.5 * ubuf.iResolution.xy;
+     if (length(out_) < 0.001) return vec2(1.0, 0.0);
+     float stride = PI3 * 0.5;
+     float angle = floor(atan(out_.x, -out_.y) / stride + 0.5) * stride;
+--- a/chrome_hexrain.frag
++++ b/chrome_hexrain.frag
+@@ -26,6 +26,7 @@
+ layout(std140, binding = 0) uniform buf {
+     mat4 qt_Matrix;
+     float qt_Opacity;
++    float hsStage;  // 0 black, 1 boot, 2 wall, 3 desktop
+     float iTime;
+     float intensity;
+     float cellSize;
+@@ -420,7 +421,7 @@
+     // order into a ~20% slower pass.
+     vec4 q = cellTexel(hit.cell, 8.0);      // orientation (scale-local → world)
+     vec4 pose = cellTexel(hit.cell, 9.0);   // height, flip angle, flip axis
+-    bool turning = ubuf.iTime > ubuf.flipStartTime;
++    bool turning = fract(ubuf.hsStage) > 0.0;
+     vec3 world = ro + rd * hit.t;
+     vec4 lightA = lightAt(world.xy, 0.0);   // underglow, front reach
+     vec4 lightB = lightAt(world.xy, 1.0);   // front colour, front darkness
+@@ -545,6 +546,37 @@
+         if (pour > 0.0)
+             color = mix(color, underlayer(ro, rd, pour), pour * halo);
+     }
++    // The ray hit chooses the material. Do not tint the projected
++    // lattice cell: a neighbouring tile may be crossing this pixel.
++    if (ubuf.hsStage < 3.0) {
++        float opening = max(0.0, sin(pose.y));
++        vec3 ice = vec3(0.27, 0.73, 1.0);
++        float shine = pow(max(0.0, dot(normal,
++            normalize(vec3(-0.4, -0.72, 0.56)))), 12.0);
++        if (hit.face > 0.5) {
++            // A solid, narrow metal rim silhouetted against the backlight.
++            float lip = smoothstep(0.56, 1.0, abs(hit.p.z) / halfT);
++            return ice * (0.027 + 0.30 * shine + 0.49 * lip);
++        }
++        if (hit.side < 0.0) {
++            if (ubuf.hsStage < 1.0) return ice * opening * (0.025 + 0.17 * shine);
++            float key = max(0.0, dot(normal, normalize(vec3(-0.45, -0.84, 0.32))));
++            float raised = clamp(0.5 + pose.x / (2.0 * ubuf.heightRange), 0.0, 1.0);
++            float edge = 1.0 - smoothstep(0.0, 2.0, apothem - hexExtent(hit.p.xy));
++            float wash = dot(underglow, vec3(0.27, 0.62, 0.11));
++            float stone = (0.049 + 0.105 * raised + key * 0.24 + wash * 0.26)
++                        * (1.0 - 0.6 * shadow) * (1.0 - 0.36 * lightB.a);
++            return vec3(max(0.005, stone + edge * (0.72 * key - 0.17))
++                        + opening * (0.10 + 0.48 * shine));
++        }
++        if (ubuf.hsStage < 2.0) {
++            float lum = dot(color, vec3(0.25, 0.60, 0.15));
++            float edge = exp(-0.86 * abs(apothem - hexExtent(hit.p.xy)));
++            color = vec3(0.007, 0.022, 0.061) + lum * vec3(0.36, 0.72, 1.06)
++                  + ice * 0.18 * edge;
++        }
++        color += ice * opening * (0.09 + 0.6 * shine);
++    }
+     return color;
+ }
+
+@@ -588,11 +620,18 @@
+     vec4 d03, d45;
+     cellDeltas(cell, d03, d45);
+     float opening = edgeOpening(d03, d45, local, halfT);
+-    if (ubuf.iTime > ubuf.flipStartTime) {
+-        float steps = distance(px, vec2(ubuf.flipOriginX, ubuf.flipOriginY)) / max(pitchY, 1.0);
+-        float phase = clamp((ubuf.iTime - ubuf.flipStartTime - steps * ubuf.flipPropDelay)
+-                            / max(ubuf.flipDuration, 0.001), 0.0, 1.0);
+-        opening = max(opening, sin(3.14159265 * smoothstep(0.0, 1.0, phase)));
++    if (ubuf.hsStage < 3.0) {
++        float angle = cellTexel(cell, 9.0).y;
++        float spill = max(0.0, sin(angle));
++        vec3 light = underlayer(ro, rd, max(spill, opening));
++        vec3 ice = vec3(0.27, 0.73, 1.0);
++        float lum = dot(light, vec3(0.25, 0.60, 0.15));
++        vec3 base = ubuf.hsStage < 2.0 ? ice * (0.14 + lum) : light;
++        vec3 back = ubuf.hsStage < 1.0 ? vec3(0.0) : vec3(min(lum, 0.30));
++        // The revealed light source is behind the geometry. Keep a
++        // minimum radiance even on the dark side of the moving sun field.
++        return mix(base, back, smoothstep(0.0, 3.14159265, angle))
++             + spill * (ice * 0.56 + light * 0.46);
+     }
+     return underlayer(ro, rd, opening);
+ }
+@@ -667,7 +706,9 @@
+     if (mainCoverage >= 1.0)
+         return color;
+     if (otherCoverage > 0.0)
+-        color += standInScale(other, ro, rd, i, apothem, halfT) * otherCoverage;
++        color += (ubuf.hsStage < 3.0
++                  ? shadeScale(other, ro, rd, i, pitchX, pitchY, apothem, halfT)
++                  : standInScale(other, ro, rd, i, apothem, halfT)) * otherCoverage;
+     float gap = 1.0 - coverage - behindCoverage;
+     if (gap > 0.0)
+         color += gapGlow(px, cellIdx, local, ro, rd, pitchY, halfT) * gap;
+@@ -678,7 +719,9 @@
+     // Map this window's [0,1] quad coords into the virtual canvas. For
+     // single-monitor surfaces windowGeom.xy = 0 and windowGeom.zw =
+     // iResolution.xy, so this reduces to the original formula.
+-    vec2 px = qt_TexCoord0 * ubuf.windowGeom.zw + ubuf.windowGeom.xy;
++    // Halmasuit draws exactly one fragment per output pixel. Interpolated
++    // UVs give different edge hits when the canvas spans multiple heads.
++    vec2 px = gl_FragCoord.xy + ubuf.windowGeom.xy;
+     float i = max(1.0, ubuf.cellSize);
+
+     // ── Hex tiling ─────────────────────────────────────────────────
+@@ -784,6 +827,13 @@
+
+     // ── Mix 2D and 3D looks ────────────────────────────────────────
+     vec3 finalColor = mix(finalColor2D, color3D, ubuf.modeAmount);
++    // The desktop's flat accent layer must not cover the holes or
++    // shine through the back of a turning tile.
++    if (ubuf.hsStage < 3.0) {
++        float angle = cellTexel(cellIdx, 9.0).y;
++        float accent = ubuf.hsStage >= 2.0 ? 1.0 - smoothstep(0.0, 0.6, angle) : 0.0;
++        finalColor = mix(color3D, finalColor, accent);
++    }
+     float a = mix(alpha2D, 1.0, ubuf.modeAmount);
+
+     fragColor = vec4(finalColor * ubuf.intensity * ubuf.qt_Opacity,

@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#0a0c11">
+<title>Hexrain · Halmasuit</title>
+<style>
+*{box-sizing:border-box}
+body{background:#0a0c11;color:#edf2fd;margin:0;font:15px system-ui,sans-serif;display:grid;min-height:100svh;place-items:center}
+main{width:min(94vw,1500px,max(760px,calc((100svh - 265px)*1.77778)));padding:24px 0}
+header,section,nav,button,h1,footer{display:flex;align-items:center}
+header,footer{justify-content:space-between}
+h1{font-size:21px;font-weight:550;letter-spacing:-.04em;margin:0;gap:12px}
+svg{height:20px;width:20px;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
+h1 svg{width:32px;height:34px;color:#8bd6ff}
+h1 span,footer{font-size:13px;color:#939eaf;letter-spacing:0;font-weight:400}
+h1 span{border-left:1px solid #394150;padding-left:13px}
+nav{gap:2px;border:1px solid #2a303c;border-radius:10px;padding:3px}
+button,select,a{font:inherit;color:inherit;cursor:pointer}
+button,select{background:transparent;border:none;font-size:13px;justify-content:center;gap:8px;height:34px;padding:0 10px;border-radius:7px;color:#b4bed0}
+button:hover,select:hover,a:hover{background:#202735;color:#fff}
+nav button[aria-pressed=true]{background:#27364a;color:#bae6ff}
+button span,time{font:12px ui-monospace,monospace;opacity:.78;font-variant-numeric:tabular-nums}
+video{display:block;cursor:pointer;width:100%;aspect-ratio:16/9;background:black;margin:18px 0 13px;border-radius:6px;outline:1px solid #242935}
+video:fullscreen{width:100vw;height:100vh;object-fit:contain;margin:0;border-radius:0}
+section{gap:4px}
+strong{font-weight:500;font-size:14px;margin:0 10px;flex:1}
+time{margin-right:8px}
+select{color-scheme:dark}
+#play{color:#0a101e;background:#a1dcff;width:36px;padding:0}
+#play:hover{background:#daefff}
+#play svg{fill:currentColor;stroke:none}
+input{width:100%;height:22px;margin:8px 0 0;background:none;appearance:none;cursor:pointer}
+input::-webkit-slider-runnable-track{background:linear-gradient(to right,#91d6ff var(--p),#303846 var(--p));height:4px;border-radius:5px}
+input::-webkit-slider-thumb{appearance:none;background:#e6f6ff;width:12px;height:12px;margin-top:-4px;border-radius:50%}
+input::-moz-range-track{background:#303846;height:4px}
+input::-moz-range-progress{background:#91d6ff;height:4px}
+input::-moz-range-thumb{background:#e6f6ff;border:none;width:12px;height:12px}
+#chapters{display:flex}
+#chapters button{border-radius:0;position:relative;justify-content:start;padding:0 0 0 9px;color:#96a4b8;font-size:12px}
+#chapters button:before{content:"";position:absolute;left:0;width:1px;height:11px;background:#47546b}
+#chapters button[aria-current=true]{color:#a1dcff}
+#chapters button[aria-current=true]:before{background:currentColor}
+footer{border-top:1px solid #262d39;margin-top:15px;padding-top:15px;gap:14px}
+a{text-decoration:none;color:#bcd9ed;white-space:nowrap}
+:focus-visible{outline:2px solid #91d6ff;outline-offset:2px}
+@media(max-width:720px){
+main{width:94vw}h1 span,button span{display:none}
+#chapters{display:grid;grid-template-columns:repeat(3,1fr);gap:4px;margin-top:10px}
+#chapters button{width:100%!important;background:#131822;justify-content:center;border-radius:5px}
+#chapters button:before{display:none}
+#chapters button[aria-current=true]{background:#27364a}
+time{font-size:10px;margin-right:0}strong{font-size:12px;margin:0 3px}
+footer{font-size:12px}button,select{padding:0 6px}
+}
+</style>
+<main>
+<header>
+<h1><svg viewBox="0 0 34 38" aria-hidden="true"><path d="M17 1 32 10v18L17 37 2 28V10Z M2 10l15 9 15-9M17 19v18 M9.5 5.5l15 9v18" /></svg>Hexrain<span>Halmasuit · Two-sided tiles</span></h1>
+<nav aria-label="Timing"><button data-cut="study">Study <span>16 s</span></button><button data-cut="quick">Fast <span>7 s</span></button></nav>
+</header>
+<video muted playsinline loop preload="auto" aria-label="Hexrain tiles rotating from black through boot, lock, desktop and shutdown"></video>
+<section>
+<button id="play" aria-label="Play"><svg viewBox="0 0 24 24"><path d="M6 3v18l15-9Z"/></svg></button>
+<button id="restart" aria-label="Restart" title="Restart"><svg viewBox="0 0 24 24"><path d="M4 10a8.5 8.5 0 1 1 1 7M4 4v6h6"/></svg></button>
+<strong id="phase">Boot</strong><time></time>
+<select aria-label="Playback speed"><option value=".25">¼×</option><option value=".5">½×</option><option value="1" selected>1×</option><option value="1.5">1.5×</option><option value="2">2×</option></select>
+<button id="full" aria-label="Fullscreen" title="Fullscreen"><svg viewBox="0 0 24 24"><path d="M3 9V3h6M15 3h6v6M21 15v6h-6M9 21H3v-6"/></svg></button>
+</section>
+<input type="range" aria-label="Position in seconds" min="0" value="0" step="0.001">
+<div id="chapters"></div>
+<footer><span id="note"></span><a download>Download MP4 ↓</a></footer>
+</main>
+<script>
+const $ = s=>document.querySelector(s);
+const video=$('video'), seek=$('input'), speed=$('select'), play=$('#play');
+const names=['Boot','Lock','Unlock','Relock','Shutdown','Power off'];
+const cuts={
+  study:{at:[0,2.55,5.4,9.5,12,13.9,16],note:'Full rotations and a pause on each material.'},
+  quick:{at:[0,1.05,2.5,5.5,5.96,6.42,7],note:'Live turn speeds. Desktop to black in 1.38 s.'}
+};
+let cut;
+function paint(){
+  const t=video.currentTime, end=cut.at.at(-1);
+  seek.value=t;
+  seek.style.setProperty('--p',100*t/end+'%');
+  $('time').textContent=t.toFixed(2)+' / '+end+' s';
+  const current=Math.min(5,cut.at.findLastIndex(x=>t>=x));
+  $('#phase').textContent=names[current];
+  [...$('#chapters').children].forEach((b,i)=>b.setAttribute('aria-current',i===current));
+}
+function resume(){video.play().catch(()=>{});}
+function toggle(){if(video.paused)resume();else video.pause();}
+function start(name){
+  cut=cuts[name];
+  document.querySelectorAll('nav button').forEach(b=>b.setAttribute('aria-pressed',b.dataset.cut===name));
+  seek.max=cut.at.at(-1);
+  $('#note').textContent=cut.note;
+  $('#chapters').replaceChildren(...names.map((title,i)=>{
+    const b=document.createElement('button');
+    b.textContent=title;
+    b.style.flex=(cut.at[i+1]-cut.at[i])+' 1 0';
+    b.onclick=()=>{video.currentTime=cut.at[i];resume()};
+    return b;
+  }));
+  video.src=$('a').href=name+'.mp4';
+  video.defaultPlaybackRate=video.playbackRate=Number(speed.value);
+  history.replaceState(null,'','#'+name);
+  paint();
+  if(!matchMedia('(prefers-reduced-motion: reduce)').matches)resume();
+}
+document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>start(b.dataset.cut));
+video.onplay=video.onpause=()=>{
+  play.setAttribute('aria-label',video.paused?'Play':'Pause');
+  $('#play path').setAttribute('d',video.paused?'M6 3v18l15-9Z':'M5 4h5v16H5ZM14 4h5v16h-5Z');
+};
+video.ontimeupdate=video.onseeked=paint;
+video.onerror=()=>{$('#note').textContent='Playback failed. Try the MP4 download.'};
+play.onclick=video.onclick=toggle;
+$('#restart').onclick=()=>{video.currentTime=0;resume()};
+$('#full').onclick=()=>video.requestFullscreen?video.requestFullscreen():video.webkitEnterFullscreen();
+speed.onchange=()=>video.playbackRate=Number(speed.value);
+seek.oninput=()=>{video.pause();video.currentTime=Number(seek.value);paint()};
+document.onkeydown=e=>{
+  if(e.target.matches('input,select'))return;
+  if(e.code==='Space'){e.preventDefault();toggle()}
+  if(['ArrowLeft','ArrowRight'].includes(e.code)){
+    e.preventDefault();video.pause();video.currentTime+=(e.code==='ArrowRight'?1:-1)/60;
+  }
+};
+start(location.hash==='#quick'?'quick':'study');
+</script>
+</html>

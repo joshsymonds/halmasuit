@@ -761,8 +761,11 @@
           dontWrapQtApps = true;
         } ''
           mkdir -p "$out"
+          cp ${dmsSource}/quickshell/Shaders/frag/chrome_hexrain*.frag .
+          chmod u+w *.frag
+          patch -p1 --fuzz=0 < ${./nix/hexrain.patch}
           for shader in chrome_hexrain_cells chrome_hexrain_light chrome_hexrain; do
-            qsb --glsl "300 es" -o "$shader.qsb" ${dmsSource}/quickshell/Shaders/frag/"$shader.frag"
+            qsb --glsl "300 es" -o "$shader.qsb" "$shader.frag"
             qsb -x "glsl,300 es" -o "$out/$shader.frag" "$shader.qsb"
           done
           cp ${dmsSource}/quickshell/Shaders/scenes/wallpaper.json "$out/scene.json"

@@ -24,6 +24,15 @@ pub use image::ImageBackend;
 pub use shader::ShaderBackend;
 pub use video::VideoBackend;
 
+/// Visual target only. No input, authentication or presentation depends on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Boot,
+    Locked,
+    Desktop,
+    Shutdown,
+}
+
 /// The wallpaper engine. Owns the active backend (or none — the
 /// legacy clear-only path used by non-visual integration tests) and
 /// builds the bottom-most scene element for the renderer to composite.
@@ -69,6 +78,12 @@ impl WallpaperEngine {
     #[must_use]
     pub fn has_backend(&self) -> bool {
         self.backend.is_some()
+    }
+
+    pub(crate) fn set_phase(&mut self, phase: Phase) {
+        if let Some(backend) = &mut self.backend {
+            backend.set_phase(phase);
+        }
     }
 
     pub fn begin_frame(&mut self) {

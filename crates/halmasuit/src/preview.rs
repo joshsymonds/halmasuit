@@ -123,7 +123,7 @@ fn still(
     args: impl Iterator<Item = std::ffi::OsString>,
 ) -> io::Result<()> {
     let args = args.collect::<Vec<_>>();
-    let [dims, heads, ms] = args.as_slice() else {
+    let [dims, heads, ms, extra @ ..] = args.as_slice() else {
         return Err(io::Error::other(
             "expected head size, head count and milliseconds",
         ));
@@ -147,6 +147,13 @@ fn still(
     let output = output(size);
     let mut renderer = preview_renderer()?;
     let mut scene = Scene::load(&mut renderer, path)?;
+    match (&mut scene, extra) {
+        (_, []) => {}
+        (Scene::Hexrain(hexrain), [stage]) => {
+            hexrain.preview_stage(stage.to_string_lossy().parse().map_err(io::Error::other)?)?;
+        }
+        _ => return Err(io::Error::other("expected an optional Hexrain stage")),
+    }
     let at = Duration::from_millis(u64::from(ms));
     let frame = i32::try_from((u64::from(ms) * 60 + 500) / 1000).map_err(io::Error::other)?;
     let elements = (0..count)

@@ -108,6 +108,9 @@ impl Scene {
                 values.insert(key, rgba);
             }
         }
+        // The host has no DMS panel. Keep the underlying terrain continuous.
+        values.insert("barZoneEnabled".into(), vec![0.]);
+        values.insert("hsStage".into(), vec![3.]);
         values.insert("cellSize".into(), vec![fround(cell_size)]);
         values.insert("qt_Opacity".into(), vec![1.]);
         values.insert(
@@ -413,7 +416,7 @@ mod tests {
             u["colorPrimary"],
             [88. / 255., 151. / 255., 226. / 255., 1.]
         );
-        assert_eq!(u["barZoneEnabled"], [1.]);
+        assert_eq!(u["barZoneEnabled"], [0.]);
         assert_eq!(u["canvasGeom"], [0., 0., 5120., 1440.]);
         assert_eq!(u["heightClock"], [49.3824]);
         assert_eq!(u["frontSun3"], [0.; 4]);

@@ -34,6 +34,9 @@ use niri_config::OutputName;
 
 type Graphics = WinitGraphicsBackend<GlesRenderer>;
 
+pub(super) const DESKTOP_TITLE: &str = "niri (hosted desktop)";
+const LOCKED_TITLE: &str = "niri (hosted locked)";
+
 pub(super) struct Head {
     pub output: Output,
     pub damage: OutputDamageTracker,
@@ -54,6 +57,7 @@ pub(super) struct Host {
     events: Events,
     presentation: Option<wp_presentation::WpPresentation>,
     mapped: bool,
+    locked_title: bool,
     waker: Option<Waker>,
 }
 
@@ -170,9 +174,24 @@ impl Host {
                 events: Events::default(),
                 presentation,
                 mapped: false,
+                locked_title: false,
             },
             heads,
         ))
+    }
+
+    // Mirror the confirmed lock on the shared root, once per change.
+    // The wallpaper hint is independent of lock acknowledgement and input.
+    pub fn update_title(&mut self, backend: &Graphics, locked: bool) {
+        if self.locked_title == locked {
+            return;
+        }
+        self.locked_title = locked;
+        let title = if locked { LOCKED_TITLE } else { DESKTOP_TITLE };
+        backend.window().set_title(title);
+        if let Err(err) = self.queue.flush() {
+            warn!("could not flush hosted window title: {err}");
+        }
     }
 
     pub fn submit(

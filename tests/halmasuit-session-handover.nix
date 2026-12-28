@@ -31,7 +31,8 @@
 #   - keyboard input reaches niri and its child can write to the
 #     mounted home as alice;
 #   - DMS locks niri through ext-session-lock, consumes the keyboard
-#     during authentication, then returns it to the same desktop;
+#     during authentication, then returns it to the same desktop.
+#     The wallpaper cue stays locked until the successful unlock.
 #   - additional niri and Sway desktops open in the background, take
 #     input in launch order and exit when the primary logs out;
 #   - a clean logout returns to the greeter and a second login passes
@@ -291,6 +292,15 @@ pkgs.testers.runNixOSTest {
             if e["event"] == "foreground_changed"
         ]
         assert actual == expected, f"foreground ordering wrong: {actual}"
+
+    def check_wallpaper_hints(expected):
+        # The image fixture has no shader. Check what reached the host
+        # backend alongside DMS's independent ext-session-lock trace.
+        marker = shlex.quote("hosted wallpaper hint")
+        wait_for_event(marker, len(expected))
+        lines = machine.succeed(f"journalctl -b -u halmasuit -o cat | grep -F {marker}")
+        actual = [json.loads(line)["fields"]["locked"] for line in lines.splitlines()]
+        assert actual == expected, f"unexpected hosted wallpaper hints: {actual}"
 
     machine.start()
     machine.wait_for_unit("multi-user.target")
@@ -567,6 +577,7 @@ pkgs.testers.runNixOSTest {
     machine.succeed(lock + "lock")
     machine.wait_until_succeeds(f"grep -qF '.locked()' {runtime}/dms.wire", timeout=30)
     machine.succeed(lock + "isLocked | grep -x true")
+    check_wallpaper_hints([True])
     machine.wait_until_succeeds(
         f"test $(grep -cF '.get_lock_surface(' {runtime}/dms.wire) -eq 2", timeout=30
     )
@@ -601,12 +612,14 @@ pkgs.testers.runNixOSTest {
     machine.wait_until_fails(f"test -d /proc/{failed_prompt}", timeout=10)
     machine.succeed(lock + "isLocked | grep -x true")
     machine.fail(f"grep -qF '.unlock_and_destroy()' {runtime}/dms.wire")
+    check_wallpaper_hints([True])
     visual.wait_scene_settled(machine)
     machine.send_chars("testpassword")
     machine.send_key("ret")
     machine.wait_until_succeeds(f"grep -qF '.unlock_and_destroy()' {runtime}/dms.wire", timeout=30)
     machine.succeed(lock + "isLocked | grep -x false")
     wayland_handover.assert_lock_cycle(wire("dms"))
+    check_wallpaper_hints([True, False])
     machine.succeed(
         f"test -S {shlex.quote(first_socket)}",
         f"test $(loginctl show-session {first_session} -p Active --value) = yes",
@@ -666,6 +679,9 @@ pkgs.testers.runNixOSTest {
             keys.clear()
 
     sway_pid = check_desktops(second_socket, writes)
+    # A second Niri setting its initial title in the background must
+    # not produce another foreground title change.
+    check_wallpaper_hints([True, False])
     logout(2, second_session, second_display)
     machine.wait_until_fails(f"test -d /proc/{sway_pid}", timeout=30)
     assert machine.succeed("cat /home/alice/handover").splitlines() == writes
