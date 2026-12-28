@@ -1,6 +1,7 @@
 //! One ordinary layer-shell client per desktop. No connection to the host
 //! Wayland server and no access to its scene or input protocols.
 
+mod dma;
 mod provider;
 
 use std::fs::File;
@@ -11,7 +12,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use halmasuit::wallpaper_wire::{self as wire, FRAME, STATIC, VISIBLE};
+use halmasuit::wallpaper_wire::{self as wire, DMA, FRAME, RELEASE, VISIBLE};
 use nix::poll::{PollFd, PollFlags, poll};
 use smithay::reexports::rustix::fs::{MemfdFlags, memfd_create};
 use wayland_client::protocol::{
@@ -29,6 +30,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 struct State {
     compositor: Option<wl_compositor::WlCompositor>,
     shell: Option<shell::ZwlrLayerShellV1>,
+    dma: Option<dma::Factory>,
     shm: Option<wl_shm::WlShm>,
     outputs: Vec<Output>,
     heads: Vec<Head>,
@@ -46,7 +48,10 @@ struct Head {
     size: [i32; 2],
     // A configure or a frame callback grants at most one pull.
     ready: bool,
-    outstanding: u8,
+    dma: Option<dma::Factory>,
+    importing: Option<dma::Params>,
+    outstanding: Vec<(wl_buffer::WlBuffer, Option<u64>)>,
+    releases: Vec<u64>,
     pending: Option<u8>,
     still: bool,
     provider: Option<provider::Source>,
@@ -139,17 +144,8 @@ impl State {
                 role.set_keyboard_interactivity(layer::KeyboardInteractivity::None);
                 surface.commit();
                 socket.set_nonblocking(true)?;
-                self.heads.push(Head {
-                    surface,
-                    socket,
-                    size: [w, h],
-                    ready: false,
-                    outstanding: 0,
-                    pending: None,
-                    still: false,
-                    provider: None,
-                    check: None,
-                });
+                self.heads
+                    .push(Head::new(surface, socket, [w, h], self.dma.clone()));
                 // Sway can still be negotiating its initial mode. Use
                 // the host layout even if the first wl_output.mode is small.
                 if self.outputs.len() != 1 || more == [0] {
@@ -166,6 +162,28 @@ impl State {
 }
 
 impl Head {
+    const fn new(
+        surface: wl_surface::WlSurface,
+        socket: UnixStream,
+        size: [i32; 2],
+        dma: Option<dma::Factory>,
+    ) -> Self {
+        Self {
+            surface,
+            socket,
+            size,
+            dma,
+            ready: false,
+            importing: None,
+            outstanding: Vec::new(),
+            releases: Vec::new(),
+            pending: None,
+            still: false,
+            provider: None,
+            check: None,
+        }
+    }
+
     fn advance(
         &mut self,
         shm: &wl_shm::WlShm,
@@ -184,7 +202,12 @@ impl Head {
             result?;
             self.pending = None;
         }
-        if self.ready && self.outstanding < 2 {
+        while let Some(lease) = self.releases.pop() {
+            let mut message = [RELEASE; 9];
+            message[1..].copy_from_slice(&lease.to_le_bytes());
+            self.socket.write_all(&message)?;
+        }
+        if self.ready && self.importing.is_none() && self.outstanding.len() < wire::SLOTS {
             if self.check.is_some_and(|time| time <= Instant::now()) {
                 self.check = Some(Instant::now() + Duration::from_millis(500));
                 if self.provider.is_none() {
@@ -203,7 +226,7 @@ impl Head {
                 }
             }
             if !self.still {
-                self.pull(FRAME)?;
+                self.pull(if self.dma.is_some() { DMA } else { FRAME })?;
             }
         }
         Ok(())
@@ -225,6 +248,9 @@ impl Head {
         let mut code = [0];
         let (file, still) = if request == VISIBLE {
             self.socket.read_exact(&mut code)?;
+            if code != [VISIBLE] {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
             let Some(source) = self.provider.as_mut() else {
                 return Ok(());
             };
@@ -235,30 +261,51 @@ impl Head {
             source.mapped = true;
             (frame, true)
         } else {
-            let file = File::from(wire::receive(&self.socket, &mut code)?);
-            if !matches!(code[0], FRAME | STATIC) || !wire::valid(&file, self.size[0], self.size[1])
-            {
-                return Err(io::ErrorKind::InvalidData.into());
+            let (file, frame) = wire::receive_frame(&self.socket, self.size, request)?;
+            match frame {
+                wire::Frame::Dma(plane) => {
+                    let factory = self.dma.as_ref().ok_or(io::ErrorKind::InvalidData)?;
+                    self.importing = Some(dma::import(factory, &file, plane, self.size, index, qh));
+                    return Ok(());
+                }
+                wire::Frame::Shm(still) => {
+                    self.dma = None;
+                    (file, still)
+                }
             }
-            (file, code[0] == STATIC)
         };
-        self.attach(&file, shm, qh, index)?;
-        self.outstanding += 1;
+        let buffer = self.shm_buffer(&file, shm, qh)?;
+        self.commit(buffer, None, still, qh, index);
+        Ok(())
+    }
+
+    fn commit(
+        &mut self,
+        buffer: wl_buffer::WlBuffer,
+        lease: Option<u64>,
+        still: bool,
+        qh: &QueueHandle<State>,
+        index: usize,
+    ) {
+        let [w, h] = self.size;
+        self.surface.attach(Some(&buffer), 0, 0);
+        self.surface.damage_buffer(0, 0, w, h);
+        self.surface.frame(qh, index);
+        self.surface.commit();
+        self.outstanding.push((buffer, lease));
         // Wait for this desktop's first authorized frame before
         // contacting a user producer.
         self.check.get_or_insert_with(Instant::now);
         self.still = still;
         self.ready = false;
-        Ok(())
     }
 
-    fn attach(
+    fn shm_buffer(
         &self,
         file: &File,
         shm: &wl_shm::WlShm,
         qh: &QueueHandle<State>,
-        index: usize,
-    ) -> io::Result<()> {
+    ) -> io::Result<wl_buffer::WlBuffer> {
         let [w, h] = self.size;
         let len = wire::length(w, h).ok_or(io::ErrorKind::InvalidInput)?;
         // Inner compositors can require a writable MAP_SHARED wl_shm pool.
@@ -271,13 +318,9 @@ impl Head {
         let mut local = File::from(memfd_create("background", MemfdFlags::CLOEXEC)?);
         local.write_all(&bytes)?;
         let pool = shm.create_pool(local.as_fd(), len, qh, ());
-        let buffer = pool.create_buffer(0, w, h, w * 4, wl_shm::Format::Xrgb8888, qh, index);
+        let buffer = pool.create_buffer(0, w, h, w * 4, wl_shm::Format::Xrgb8888, qh, ());
         pool.destroy();
-        self.surface.attach(Some(&buffer), 0, 0);
-        self.surface.damage_buffer(0, 0, w, h);
-        self.surface.frame(qh, index);
-        self.surface.commit();
-        Ok(())
+        Ok(buffer)
     }
 }
 
@@ -299,6 +342,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
             match interface.as_str() {
                 "wl_compositor" if version >= 4 => {
                     state.compositor = Some(registry.bind(name, 4, qh, ()));
+                }
+                "zwp_linux_dmabuf_v1" if version >= 3 => {
+                    registry.bind::<dma::Factory, _, _>(name, 3, qh, ());
                 }
                 "wl_shm" => state.shm = Some(registry.bind(name, 1, qh, ())),
                 "zwlr_layer_shell_v1" => state.shell = Some(registry.bind(name, 1, qh, ())),
@@ -360,16 +406,25 @@ impl Dispatch<wl_callback::WlCallback, usize> for State {
     }
 }
 
-impl Dispatch<wl_buffer::WlBuffer, usize> for State {
+impl Dispatch<wl_buffer::WlBuffer, ()> for State {
     fn event(
         state: &mut Self,
         buffer: &wl_buffer::WlBuffer,
         _: wl_buffer::Event,
-        index: &usize,
+        (): &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        state.heads[*index].outstanding -= 1;
+        // Server-created wl_buffers don't inherit their params' user data.
+        // Match the actual proxy, including for out-of-order releases.
+        for head in &mut state.heads {
+            if let Some(i) = head.outstanding.iter().position(|(b, _)| b == buffer) {
+                if let (_, Some(lease)) = head.outstanding.swap_remove(i) {
+                    head.releases.push(lease);
+                }
+                break;
+            }
+        }
         buffer.destroy();
     }
 }

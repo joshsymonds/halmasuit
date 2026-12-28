@@ -31,19 +31,50 @@
                  if let Some(ModKey::Alt) = config.input.mod_key {
                      ModKey::Super
                  } else {
+--- a/src/backend/tty.rs
++++ b/src/backend/tty.rs
+@@ -1815,7 +1815,7 @@
+         }
+     }
+
+-    fn on_estimated_vblank_timer(&self, niri: &mut Niri, output: Output) {
++    fn on_estimated_vblank_timer(niri: &mut Niri, output: Output) {
+         let span = tracy_client::span!("Tty::on_estimated_vblank_timer");
+
+         let name = output.name();
+@@ -3053,7 +3053,8 @@
+     Ok(())
+ }
+
+-fn queue_estimated_vblank_timer(
++// Shared with hosted outputs when no frame was submitted.
++pub(super) fn queue_estimated_vblank_timer(
+     niri: &mut Niri,
+     output: Output,
+     target_presentation_time: Duration,
+@@ -3090,9 +3091,7 @@
+     let token = niri
+         .event_loop
+         .insert_source(timer, move |_, _, data| {
+-            data.backend
+-                .tty()
+-                .on_estimated_vblank_timer(&mut data.niri, output.clone());
++            Tty::on_estimated_vblank_timer(&mut data.niri, output.clone());
+             TimeoutAction::Drop
+         })
+         .unwrap();
 --- a/src/backend/winit.rs
 +++ b/src/backend/winit.rs
-@@ -1,5 +1,8 @@
+@@ -1,5 +1,7 @@
 +#[path = "hosted.rs"]
 +mod hosted;
 +use hosted::{Head, Host};
-+use smithay::backend::renderer::Bind;
  use std::cell::{Cell, RefCell};
 -use std::collections::HashMap;
  use std::mem;
  use std::rc::Rc;
  use std::sync::{Arc, Mutex};
-@@ -30,9 +33,9 @@
+@@ -30,9 +32,9 @@
 
  pub struct Winit {
      config: Rc<RefCell<Config>>,
@@ -55,7 +86,7 @@
      render_node: Option<DrmNode>,
      dmabuf_global: Option<DmabufGlobal>,
      #[cfg(feature = "xdp-gnome-screencast")]
-@@ -44,78 +47,105 @@
+@@ -44,78 +46,105 @@
      pub fn new(
          config: Rc<RefCell<Config>>,
          event_loop: LoopHandle<State>,
@@ -216,7 +247,7 @@
                      output.change_current_state(
                          Some(Mode {
                              size,
-@@ -148,16 +178,16 @@
+@@ -148,16 +177,16 @@
                  }
                  WinitEvent::Input(event) => state.process_input_event(event),
                  WinitEvent::Focus(_) => (),
@@ -236,7 +267,7 @@
              render_node: None,
              dmabuf_global: None,
              #[cfg(feature = "xdp-gnome-screencast")]
-@@ -216,7 +246,31 @@
+@@ -216,7 +245,31 @@
              debug!("couldn't create GBM device for screencasting: {err:?}");
          };
 
@@ -269,82 +300,50 @@
      }
 
      fn fetch_render_node(&mut self) -> anyhow::Result<DrmNode> {
-@@ -321,15 +375,23 @@
+@@ -321,15 +374,22 @@
              draw_damage(&mut output_state.debug_damage_tracker, &mut elements);
          }
 
 -        // Hand them over to winit.
-+        let index = self.heads.iter().position(|h| h.output == *output).unwrap();
-+        let head = &mut self.heads[index];
++        if let Some(host) = &mut self.host {
++            return host
++                .render(&mut self.backend, &mut self.heads, output, niri, &elements)
++                .unwrap_or_else(|err| {
++                    error!("hosted render failed on {}: {err:#}", output.name());
++                    niri.stop_signal.stop();
++                    RenderResult::Skipped
++                });
++        }
++
          let res = {
--            let (renderer, mut framebuffer) = self.backend.bind().unwrap();
+             let (renderer, mut framebuffer) = self.backend.bind().unwrap();
 -            // FIXME: currently impossible to call due to a mutable borrow.
 -            //
 -            // let age = self.backend.buffer_age().unwrap();
 -            let age = 0;
 -            self.damage_tracker
 -                .render_output(renderer, &mut framebuffer, age, &elements, [0.; 4])
-+            let (renderer, mut framebuffer) = if let Some(target) = &mut head.target {
-+                let renderer = self.backend.renderer();
-+                // Offscreen effects drop their texture targets during render_to_vec.
-+                // Drain Smithay's deferred FBO deletions before switching to the
-+                // window surface. On NVIDIA a still-bound FBO can leave the EGL
-+                // back buffer unchanged, even after waiting for GPU completion.
-+                renderer.cleanup_texture_cache().unwrap();
-+                let fb = renderer.bind(&mut target.egl).unwrap();
-+                (renderer, fb)
-+            } else {
-+                self.backend.bind().unwrap()
-+            };
-+            head.damage
++            // Keep upstream's full repaint for the standalone Winit window.
++            self.heads[0]
++                .damage
 +                .render_output(renderer, &mut framebuffer, 0, &elements, [0.; 4])
                  .unwrap()
          };
 
-@@ -349,15 +411,19 @@
-                 }
-             }
+@@ -387,6 +447,13 @@
+     pub fn toggle_debug_tint(&mut self) {
+         let renderer = self.backend.renderer();
+         renderer.set_debug_flags(renderer.debug_flags() ^ DebugFlags::TINT);
++        self.invalidate_hosted();
++    }
++
++    pub fn invalidate_hosted(&mut self) {
++        for head in &mut self.heads {
++            head.invalidate();
++        }
+     }
 
--            self.backend.submit(Some(damage)).unwrap();
--
--            let mut presentation_feedbacks = niri.take_presentation_feedbacks(output, &res.states);
--            presentation_feedbacks.presented::<_, smithay::utils::Monotonic>(
--                get_monotonic_time(),
--                Refresh::Unknown,
--                0,
--                wp_presentation_feedback::Kind::empty(),
--            );
-+            let mut feedback = niri.take_presentation_feedbacks(output, &res.states);
-+            if let Some(host) = &mut self.host {
-+                host.submit(&mut self.backend, &mut self.heads, index, feedback)
-+                    .unwrap();
-+            } else {
-+                self.backend.submit(Some(damage)).unwrap();
-+                feedback.presented::<_, smithay::utils::Monotonic>(
-+                    get_monotonic_time(),
-+                    Refresh::Unknown,
-+                    0,
-+                    wp_presentation_feedback::Kind::empty(),
-+                );
-+            }
-
-             rv = RenderResult::Submitted;
-         } else {
-@@ -375,9 +441,11 @@
-
-         output_state.frame_callback_sequence = output_state.frame_callback_sequence.wrapping_add(1);
-
--        // FIXME: this should wait until a frame callback from the host compositor, but it redraws
--        // right away instead.
--        if output_state.unfinished_animations_remain {
-+        if self.host.is_some() && rv == RenderResult::Submitted {
-+            output_state.redraw_state = RedrawState::WaitingForVBlank {
-+                redraw_needed: false,
-+            };
-+        } else if output_state.unfinished_animations_remain {
-             self.backend.window().request_redraw();
-         }
-
+     pub fn import_dmabuf(&mut self, dmabuf: &Dmabuf) -> bool {
 --- a/src/input/mod.rs
 +++ b/src/input/mod.rs
 @@ -54,3 +54,3 @@
@@ -411,7 +410,7 @@
 +            winit.update_host_title(matches!(self.niri.lock_state, LockState::Locked(_)));
 +        }
 
-@@ -1018,4 +1030,9 @@
+@@ -1009,4 +1021,9 @@
      pub fn move_cursor(&mut self, location: Point<f64, Logical>) {
 +        // Forward programmatic moves only. Parent input arrives separately
 +        // through on_pointer_motion_absolute and must never echo back.
@@ -421,7 +420,18 @@
          let mut under = match self.niri.pointer_visibility {
              PointerVisibility::Disabled => PointContents::default(),
              _ => self.niri.contents_under(location),
-@@ -2069,14 +2086,17 @@
+@@ -1779,6 +1796,10 @@
+             }
+         };
+
++        // Shader and clipping changes can leave element IDs and commits intact.
++        if let Backend::Winit(winit) = &mut self.backend {
++            winit.invalidate_hosted();
++        }
+         self.niri.config_error_notification.hide();
+
+         // Find & orphan removed named workspaces.
+@@ -2069,14 +2090,17 @@
                      let resolution = output.current_mode().unwrap().size;
                      guess_monitor_scale(size_mm, resolution)
                  });
@@ -442,7 +452,7 @@
                  transform = Transform::Flipped180;
              }
 
-@@ -3062,6 +3082,7 @@
+@@ -3062,6 +3086,7 @@
              output: Output,
              name: OutputName,
              position: Option<Point<i32, Logical>>,
@@ -450,7 +460,7 @@
              config: Option<niri_config::Position>,
          }
 
-@@ -3076,6 +3097,7 @@
+@@ -3076,6 +3101,7 @@
                  output: output.clone(),
                  name: name.clone(),
                  position,
@@ -458,7 +468,7 @@
                  config,
              });
          }
-@@ -3093,8 +3115,12 @@
+@@ -3093,8 +3119,12 @@
          // back to comparing the connector name, which should always be unique.
          outputs.sort_unstable_by(|a, b| a.name.compare(&b.name));
 
@@ -473,7 +483,7 @@
 
          trace!(
              "placing outputs in order: {:?}",
-@@ -3111,12 +3137,14 @@
+@@ -3111,12 +3141,14 @@
                  output,
                  name,
                  position,
@@ -488,7 +498,7 @@
                  .map(|pos| Point::from((pos.x, pos.y)))
                  .filter(|pos| {
                      // Ensure that the requested position does not overlap any existing output.
-@@ -3149,6 +3177,7 @@
+@@ -3149,6 +3181,7 @@
                          true
                      }
                  })
@@ -496,7 +506,7 @@
                  .unwrap_or_else(|| {
                      let x = self
                          .global_space
-@@ -3193,7 +3222,7 @@
+@@ -3193,7 +3226,7 @@
                  let resolution = output.current_mode().unwrap().size;
                  guess_monitor_scale(size_mm, resolution)
              });
@@ -505,7 +515,7 @@
 
          let mut transform = panel_orientation(&output)
              + c.map(|c| ipc_transform_to_smithay(c.transform))
-@@ -3205,8 +3234,11 @@
+@@ -3205,8 +3238,11 @@
              .to_array_unpremul();
          backdrop_color[3] = 1.;
 
@@ -519,7 +529,7 @@
              transform = Transform::Flipped180;
          }
 
-@@ -4640,25 +4672,32 @@
+@@ -4640,25 +4676,32 @@
              push
          };
 
@@ -567,7 +577,7 @@
          }
 
          // If the session is locked, draw the lock surface.
-@@ -4675,6 +4714,14 @@
+@@ -4675,6 +4718,14 @@
                  );
              }
 
@@ -582,7 +592,7 @@
              // Draw the solid color background.
              push(
                  SolidColorRenderElement::from_buffer(
-@@ -4830,7 +4877,9 @@
+@@ -4830,7 +4881,9 @@
 
              // We don't expect more than one workspace when render_above_top_layer().
              if let Some((ws, _geo)) = mon.workspaces_with_render_geo().next() {
@@ -593,7 +603,7 @@
              }
          } else {
              push_popups_from_layer!(Layer::Top);
-@@ -4875,7 +4924,9 @@
+@@ -4875,7 +4928,9 @@
                  push_normal_from_layer!(Layer::Bottom, ns, xray_pos, process!(geo));
                  push_normal_from_layer!(Layer::Background, ns, xray_pos, process!(geo));
 
@@ -604,7 +614,7 @@
              }
          }
 
-@@ -4885,7 +4936,9 @@
+@@ -4885,7 +4940,9 @@
          push_popups_from_layer!(Layer::Background, true);
          push_normal_from_layer!(Layer::Background, true);
 

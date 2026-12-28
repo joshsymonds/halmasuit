@@ -12,6 +12,7 @@ pub mod shader;
 pub mod video;
 
 use std::io;
+use std::time::Instant;
 
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::utils::{Logical, Rectangle, Size};
@@ -80,16 +81,12 @@ impl WallpaperEngine {
         self.backend.is_some()
     }
 
-    pub(crate) fn set_phase(&mut self, phase: Phase) {
-        if let Some(backend) = &mut self.backend {
-            backend.set_phase(phase);
-        }
+    pub(crate) fn set_phase(&mut self, phase: Phase) -> bool {
+        self.backend.as_mut().is_some_and(|b| b.set_phase(phase))
     }
 
-    pub fn begin_frame(&mut self) {
-        if let Some(backend) = &mut self.backend {
-            backend.begin_frame();
-        }
+    pub fn begin_frame(&mut self) -> Option<Instant> {
+        self.backend.as_mut().and_then(|b| b.begin_frame())
     }
 
     /// Build the bottom-most scene element for the current frame, or

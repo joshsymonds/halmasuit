@@ -99,6 +99,34 @@ The remaining gap is mostly before presentation. Trace render, queue
 and flip times separately next. Virtio reported zero for the sequence
 number throughout, so verify advancing counters on another KMS driver.
 
+### Demand-driven desktop comparison, 2026-12-28
+
+One paired `just pacing` comparison on Vermissian used the same workload
+and mode as above. Each path reported all 120 submissions presented and
+zero discards. Values below are median / p99 in milliseconds.
+
+| Code | Path | Frame interval | Submit to present | Present to receipt |
+| --- | --- | ---: | ---: | ---: |
+| `dfbe5a9` | Standalone | 13.61 / 13.85 | 13.26 / 13.51 | 0.30 / 0.50 |
+| Working tree | Standalone | 13.61 / 13.88 | 13.24 / 13.63 | 0.30 / 0.51 |
+| `dfbe5a9` | Hosted | 7.32 / 9.24 | 6.98 / 8.89 | 0.30 / 0.51 |
+| Working tree | Hosted | 2.17 / 2.59 | 1.88 / 2.35 | 0.26 / 0.35 |
+
+Virtio completed flips faster than the reported 74.994 Hz with sequence
+zero. Standalone Niri logged its vblank throttle in both runs. Compare
+the hosted rows to each other for this serialized software workload.
+The different pacing prevents a native versus hosted speed comparison.
+This test does not exercise physical scanout, gaming or a GPU wallpaper
+provider.
+
+For the next attended hardware trial, check the same two 1440p heads at
+120 Hz. Compare the settled desktop, an opaque full-screen window and a
+return to desktop using [the cadence counters](tests/hw/wallpaper-profile.md).
+Check both the interval crossing login and the following windows. On
+`dfbe5a9` the crossing itself was 8.3 ms and the 183 ms gap started about
+25 ms later. Record GPU utilization and power alongside the wallpaper
+client's read and write byte counts to distinguish DMA-BUF from SHM.
+
 For the T4, apply `tests/hw/ec2-hosted.patch` in a temporary checkout
 of nix-config (tested from `3905c3ee`). Pass that checkout to
 `just lab-ec2-run --login --nix-config CHECKOUT`. The patch selects

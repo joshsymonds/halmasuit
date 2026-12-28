@@ -1,33 +1,56 @@
-//! A single in-flight PBO per output. Only the engine element enters the
-//! private framebuffer. The scene can sample its texture immediately,
-//! while the CPU waits for a *later* turn with a signalled fence.
+//! One sample in progress per output. Only draw the engine element. A
+//! DMA target is writable by the desktop forever and can never be a host
+//! scene element. Only the private SHM staging texture can serve both.
+
+mod dma;
 
 use std::fs::File;
 use std::io;
+use std::os::unix::net::UnixStream;
+use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
 use halmasuit::wallpaper_wire::{self as wire, FRAME, STATIC};
 use smithay::backend::allocator::Fourcc;
+use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::egl::fence::EGLFence;
 use smithay::backend::renderer::element::texture::{TextureBuffer, TextureRenderElement};
 use smithay::backend::renderer::element::{Element, Kind, RenderElement};
-use smithay::backend::renderer::gles::{GlesMapping, GlesRenderer, GlesTexture};
+use smithay::backend::renderer::gles::{GlesMapping, GlesRenderer, GlesTarget, GlesTexture};
+use smithay::backend::renderer::sync::SyncPoint;
 use smithay::backend::renderer::{Bind, ExportMem, Frame, Offscreen, Renderer};
 use smithay::output::Output;
 use smithay::utils::{Rectangle, Transform};
 
 use super::{DrmBackend, SceneElement, timing, xrgb_le_to_color32f};
 use crate::HALMASUIT_BRAND_CLEAR;
+use crate::wallpaper_feed::Subscription;
+
+enum Pixels {
+    Dma(Dmabuf),
+    Shm(GlesMapping),
+}
 
 #[derive(Default)]
 pub(super) struct Feed {
     pub(super) requested: bool,
-    pending: Option<(GlesMapping, EGLFence, u8)>,
+    owner: Weak<Subscription>,
+    pool: dma::Pool<Dmabuf>,
+    target: Option<Dmabuf>,
+    pending: Option<(Pixels, EGLFence, u8)>,
     image: Option<File>,
-    last: Option<Instant>,
+    last_readback: Option<Instant>,
+    pub(super) next_sample: Option<Instant>,
 }
 
 impl Feed {
+    // Never copy the same cached animation frame on each client callback.
+    // Keep the readback bandwidth limit independent of the shader rate.
+    fn due(&self) -> Option<Instant> {
+        self.next_sample
+            .max(self.last_readback.map(|at| at + PERIOD))
+    }
+
     pub(super) fn sample(
         &mut self,
         renderer: &mut GlesRenderer,
@@ -39,15 +62,16 @@ impl Feed {
         if !std::mem::take(&mut self.requested) {
             return source;
         }
-        self.last = Some(Instant::now());
         let timer = timing.map(|t| (t, timing::now_us()));
-        let result = render(renderer, output, &source);
+        let size = crate::desktop::viewport(output).size;
+        let kind = if animated { FRAME } else { STATIC };
+        let result = self.render(renderer, [size.w, size.h], &source, kind);
         if let Some((timing, start)) = timer {
             timing.sampled(start);
         }
         match result {
-            Ok((texture, mapping, fence)) => {
-                self.pending = Some((mapping, fence, if animated { FRAME } else { STATIC }));
+            Ok(None) => source,
+            Ok(Some(texture)) => {
                 let buffer =
                     TextureBuffer::from_texture(renderer, texture, 1, Transform::Normal, None);
                 SceneElement::Wallpaper(TextureRenderElement::from_texture_buffer(
@@ -66,96 +90,218 @@ impl Feed {
         }
     }
 
-    fn ready(&mut self, renderer: &mut GlesRenderer) -> io::Result<Option<(u8, File)>> {
-        if let Some(image) = &self.image {
-            return Ok(Some((STATIC, image.try_clone()?)));
+    fn render(
+        &mut self,
+        renderer: &mut GlesRenderer,
+        size: [i32; 2],
+        source: &SceneElement,
+        kind: u8,
+    ) -> io::Result<Option<GlesTexture>> {
+        let dma = self.target.take();
+        if !matches!(
+            source,
+            SceneElement::Wallpaper(_) | SceneElement::WallpaperShader(_)
+        ) {
+            return Err(io::ErrorKind::InvalidInput.into());
         }
+        let [w, h] = size;
+        wire::length(w, h).ok_or(io::ErrorKind::InvalidInput)?;
+        if let Some(mut buffer) = dma {
+            match render_dma(renderer, &mut buffer, size, source) {
+                Ok(fence) => {
+                    self.pending = Some((Pixels::Dma(buffer), fence, kind));
+                    return Ok(None);
+                }
+                Err(error) => tracing::debug!(%error, "wallpaper DMA draw failed, using SHM"),
+            }
+        }
+        self.last_readback = Some(Instant::now());
+        let mut tex: GlesTexture = renderer
+            .create_buffer(Fourcc::Abgr8888, (w, h).into())
+            .map_err(io::Error::other)?;
+        let mut target = renderer.bind(&mut tex).map_err(io::Error::other)?;
+        drop(draw(renderer, &mut target, size, source)?);
+        let mapping = renderer
+            .copy_framebuffer(
+                &target,
+                Rectangle::from_size((w, h).into()),
+                Fourcc::Abgr8888,
+            )
+            .map_err(io::Error::other)?;
+        let fence = EGLFence::create(renderer.egl_context().display()).map_err(io::Error::other)?;
+        fence
+            .client_wait(Some(Duration::ZERO), true)
+            .map_err(io::Error::other)?;
+        drop(target);
+        self.pending = Some((Pixels::Shm(mapping), fence, kind));
+        Ok(Some(tex))
+    }
+
+    fn ready(
+        &mut self,
+        renderer: &mut GlesRenderer,
+        peer: &Rc<Subscription>,
+        socket: &UnixStream,
+    ) -> io::Result<bool> {
         let Some((_, fence, _)) = &self.pending else {
-            return Ok(None);
+            return Ok(false);
         };
         if !fence
             .client_wait(Some(Duration::ZERO), false)
             .map_err(io::Error::other)?
         {
-            return Ok(None);
+            return Ok(false);
         }
-        let (mapping, _, kind) = self.pending.take().expect("checked above");
-        let bytes = renderer.map_texture(&mapping).map_err(io::Error::other)?;
-        let frame = wire::immutable(bytes)?;
-        if kind == STATIC {
-            self.image = Some(frame.try_clone()?);
+        let (pixels, _, kind) = self.pending.take().expect("checked above");
+        match pixels {
+            Pixels::Dma(buffer) => {
+                let lease = peer.next_lease()?;
+                let plane = wire::Plane {
+                    stride: buffer.strides().next().unwrap(),
+                    lease,
+                    still: kind == STATIC,
+                };
+                wire::send(socket, &plane.encode(), &buffer.handles().next().unwrap())?;
+                self.pool.publish(peer, lease, buffer);
+            }
+            Pixels::Shm(mapping) => {
+                let bytes = renderer.map_texture(&mapping).map_err(io::Error::other)?;
+                let frame = wire::immutable(bytes)?;
+                wire::send(socket, &[kind], &frame)?;
+                if kind == STATIC {
+                    self.image = Some(frame);
+                }
+            }
         }
-        Ok(Some((kind, frame)))
+        Ok(true)
     }
 }
 
-fn render(
+fn render_dma(
     renderer: &mut GlesRenderer,
-    output: &Output,
+    buffer: &mut Dmabuf,
+    size: [i32; 2],
     source: &SceneElement,
-) -> io::Result<(GlesTexture, GlesMapping, EGLFence)> {
-    if !matches!(
-        source,
-        SceneElement::Wallpaper(_) | SceneElement::WallpaperShader(_)
-    ) {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    let size = crate::desktop::viewport(output).size;
-    wire::length(size.w, size.h).ok_or(io::ErrorKind::InvalidInput)?;
-    let mut tex: GlesTexture = renderer
-        .create_buffer(Fourcc::Abgr8888, (size.w, size.h).into())
-        .map_err(io::Error::other)?;
-    let mut target = renderer.bind(&mut tex).map_err(io::Error::other)?;
-    let area = Rectangle::from_size((size.w, size.h).into());
-    {
-        let mut frame = renderer
-            .render(&mut target, area.size, Transform::Normal)
-            .map_err(io::Error::other)?;
-        // Always initialize every texel. A damage tracker may skip the clear
-        // below an opaque element, even if a custom fragment shader discards.
-        frame
-            .clear(xrgb_le_to_color32f(HALMASUIT_BRAND_CLEAR), &[area])
-            .map_err(io::Error::other)?;
-        source
-            .draw(&mut frame, source.src(), area, &[area], &[], None)
-            .map_err(io::Error::other)?;
-        // Same GL queue. The fence below covers both the draw and the transfer.
-        drop(frame.finish().map_err(io::Error::other)?);
-    }
-    let mapping = renderer
-        .copy_framebuffer(
-            &target,
-            Rectangle::from_size((size.w, size.h).into()),
-            Fourcc::Abgr8888,
-        )
-        .map_err(io::Error::other)?;
-    let fence = EGLFence::create(renderer.egl_context().display()).map_err(io::Error::other)?;
-    fence
-        .client_wait(Some(Duration::ZERO), true)
-        .map_err(io::Error::other)?;
-    drop(target);
-    Ok((tex, mapping, fence))
+) -> io::Result<EGLFence> {
+    let mut target = renderer.bind(buffer).map_err(io::Error::other)?;
+    // Smithay flushes the queue when exporting this fence. No FD is
+    // published until a later turn observes completion.
+    draw(renderer, &mut target, size, source)?
+        .get::<EGLFence>()
+        .cloned()
+        .ok_or_else(|| io::ErrorKind::Unsupported.into())
 }
+
+fn draw(
+    renderer: &mut GlesRenderer,
+    target: &mut GlesTarget<'_>,
+    size: [i32; 2],
+    source: &SceneElement,
+) -> io::Result<SyncPoint> {
+    let area = Rectangle::from_size(<(i32, i32)>::from(size).into());
+    let mut frame = renderer
+        .render(target, area.size, Transform::Normal)
+        .map_err(io::Error::other)?;
+    // Initialize every texel, even if a custom fragment shader discards.
+    frame
+        .clear(xrgb_le_to_color32f(HALMASUIT_BRAND_CLEAR), &[area])
+        .map_err(io::Error::other)?;
+    source
+        .draw(&mut frame, source.src(), area, &[area], &[], None)
+        .map_err(io::Error::other)?;
+    frame.finish().map_err(io::Error::other)
+}
+
+const PERIOD: Duration = Duration::from_millis(33);
 
 impl DrmBackend {
-    pub(crate) fn pull_wallpaper(&mut self, head: usize) -> io::Result<Option<(u8, File)>> {
-        let surface = &mut self.outputs[head];
+    /// Only a pending foreground pull needs a deadline. Once a transfer is
+    /// queued its GL fence has no calloop fd; check readiness without waiting.
+    pub(crate) fn next_pull(&self, head: usize) -> Instant {
+        let feed = &self.outputs[head].feed;
+        let now = Instant::now();
+        if feed.pending.is_none()
+            && !feed.requested
+            && let Some(deadline) = feed.due().filter(|at| *at > now)
+        {
+            return deadline;
+        }
+        now + Duration::from_millis(2)
+    }
+
+    pub(crate) fn retain_wallpaper(&mut self, foreground: u32) {
+        for surface in &mut self.outputs {
+            let feed = &mut surface.feed;
+            feed.pool.retain(foreground);
+            if feed
+                .owner
+                .upgrade()
+                .is_none_or(|peer| peer.pid != foreground)
+            {
+                feed.pending = None;
+                feed.target = None;
+                feed.requested = false;
+            }
+        }
+    }
+
+    pub(crate) fn release_wallpaper(&mut self, peer: &Rc<Subscription>, lease: u64) {
+        self.outputs[peer.head].feed.pool.release(peer, lease);
+    }
+
+    pub(crate) fn pull_wallpaper(
+        &mut self,
+        peer: &Rc<Subscription>,
+        socket: &UnixStream,
+        mut dma: bool,
+    ) -> io::Result<bool> {
+        let surface = &mut self.outputs[peer.head];
         let feed = &mut surface.feed;
-        if feed.image.is_some() || feed.pending.is_some() {
+        if feed.requested {
+            return Ok(false);
+        }
+        if feed.pending.is_some() {
+            if !feed.owner.ptr_eq(&Rc::downgrade(peer)) {
+                return Ok(false);
+            }
             let timer = surface.cadence.as_mut().map(|t| (t, timing::now_us()));
-            let result = feed.ready(&mut self.renderer);
+            let result = feed.ready(&mut self.renderer, peer, socket);
             if let Some((timing, start)) = timer {
                 timing.ready(start);
             }
-            return result;
+            if result.is_err() && matches!(feed.pending, Some((Pixels::Dma(_), _, _))) {
+                // Fence query failed. Discard this allocation and retry the
+                // same pull through a fresh private SHM staging texture.
+                feed.pending = None;
+                dma = false;
+            } else {
+                return result;
+            }
+        }
+        if !dma && let Some(image) = &feed.image {
+            wire::send(socket, &[STATIC], image)?;
+            return Ok(true);
         }
         // Bound readback bandwidth even if a client ignores frame callbacks.
-        if feed
-            .last
-            .is_some_and(|t| t.elapsed() < Duration::from_millis(33))
-        {
-            return Ok(None);
+        if feed.due().is_some_and(|at| at > Instant::now()) {
+            return Ok(false);
         }
+        let viewport = crate::desktop::viewport(&surface.output);
+        if dma {
+            feed.target = feed
+                .pool
+                .acquire(
+                    peer,
+                    &self.renderer,
+                    &mut self.wallpaper_allocator,
+                    [viewport.size.w, viewport.size.h],
+                )
+                .inspect_err(|error| {
+                    tracing::debug!(%error, "wallpaper DMA unavailable, using SHM");
+                })
+                .ok();
+        }
+        feed.owner = Rc::downgrade(peer);
         feed.requested = true;
         if self.wallpaper.wants_continuous_render() {
             // An opaque desktop can leave no flip or deadline to wake us.
@@ -164,7 +310,6 @@ impl DrmBackend {
         } else {
             // Static scanout may be idle indefinitely. Sample its existing
             // texture once without scheduling a repaint.
-            let viewport = crate::desktop::viewport(&surface.output);
             let Some(element) = self.wallpaper.render_element(
                 &mut self.renderer,
                 viewport,
@@ -182,6 +327,27 @@ impl DrmBackend {
                 surface.cadence.as_deref_mut(),
             );
         }
-        Ok(None)
+        Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn export_follows_the_next_distinct_sample_and_respects_readback_rate() {
+        let now = Instant::now();
+        let mut feed = Feed {
+            next_sample: Some(now + PERIOD * 2),
+            ..Feed::default()
+        };
+        assert_eq!(feed.due(), feed.next_sample);
+        feed.last_readback = Some(now);
+        assert_eq!(feed.due(), feed.next_sample);
+        feed.next_sample = None;
+        assert_eq!(feed.due(), Some(now + PERIOD));
+        feed.last_readback = None;
+        assert_eq!(feed.due(), None);
     }
 }

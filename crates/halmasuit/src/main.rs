@@ -985,6 +985,7 @@ impl HalmasuitState {
         pointer.frame(self);
         if let Some(backend) = self.drm_backend.as_mut() {
             backend.set_pointer_location(location);
+            self.frame_pending |= !matches!(self.cursor_status, CursorImageStatus::Hidden);
         }
     }
 
@@ -1470,8 +1471,22 @@ impl CompositorHandler for HalmasuitState {
         // and the surface paints nothing.
         smithay::backend::renderer::utils::on_commit_buffer_handler::<Self>(surface);
 
+        let synced = smithay::wayland::compositor::is_sync_subsurface(surface);
+        let local =
+            if !synced && !self.shutting_down && self.session.foreground() == Foreground::Session {
+                self.foreground_toplevel
+                    .as_ref()
+                    .and_then(|top| self.desktop.local_commit(top.wl_surface(), surface))
+            } else {
+                None
+            };
         if let Some(backend) = &mut self.drm_backend {
-            backend.surface_committed(surface);
+            backend.surface_committed(surface, local);
+        }
+        // The desktop root, focus and layout are unchanged on a local
+        // buffer update. The backend has already dirtied the owning CRTC.
+        if local.is_some() {
+            return;
         }
 
         // R3 (convergence epic): a synchronized subsurface's commit
@@ -1479,7 +1494,7 @@ impl CompositorHandler for HalmasuitState {
         // commits (wl_subsurface contract). Skip downstream work —
         // smithay holds the state until the parent's commit
         // propagates it (smallvil pattern).
-        if smithay::wayland::compositor::is_sync_subsurface(surface) {
+        if synced {
             return;
         }
         // A commit on a desync subsurface implicitly commits the root
@@ -2211,6 +2226,7 @@ impl SeatHandler for HalmasuitState {
         self.cursor_status = image.clone();
         if let Some(backend) = self.drm_backend.as_mut() {
             backend.set_cursor_status(image);
+            self.frame_pending = true;
         }
     }
 }
@@ -5421,7 +5437,7 @@ fn main() -> io::Result<()> {
             .map_err(|e| io::Error::other(format!("insert pivot-poll timer: {e}")))?;
     }
 
-    // Main loop: wait briefly for any source to fire, then flush any
+    // Wait for a source or a deadline, then flush any
     // pending outgoing events to clients. flush_clients lives on the
     // DisplayHandle (cloned earlier) since Display itself is now owned
     // by the calloop source above.
@@ -5441,22 +5457,42 @@ fn main() -> io::Result<()> {
     // pump the loop until it disconnects or `GRACEFUL_SESSION_CLOSE_GRACE`
     // elapses.
     let mut closing: Option<(Vec<ClientId>, Instant)> = None;
+    let mut pull = None;
     loop {
         run_loop_iteration(&mut consecutive_errors, || {
-            let timeout = state
-                .drm_backend
-                .as_ref()
-                .and_then(drm::DrmBackend::next_animation)
-                .unwrap_or(Duration::MAX)
-                .min(Duration::from_millis(16));
+            let now = Instant::now();
+            let timeout = [
+                state
+                    .drm_backend
+                    .as_ref()
+                    .and_then(drm::DrmBackend::next_animation),
+                state
+                    .lock_retry()
+                    .map(|at| at.saturating_duration_since(now)),
+                pull.map(|at: Instant| at.saturating_duration_since(now)),
+                closing
+                    .as_ref()
+                    .map(|(_, at)| at.saturating_duration_since(now)),
+                (state.overlay == Some(Overlay::Kernel)).then_some(Duration::from_millis(150)),
+            ]
+            .into_iter()
+            .flatten()
+            .min();
             event_loop
-                .dispatch(Some(timeout), &mut state)
+                .dispatch(timeout, &mut state)
                 .map_err(io::Error::other)?;
             state.advance_lock();
             if state.overlay == Some(Overlay::Kernel) {
                 state.refresh_kernel_log(false);
             }
-            state.dispatch_wallpaper();
+            // Deliver input and completed frame callbacks before potentially
+            // expensive GPU work. Rendering may release buffers or finish
+            // feedback, so flush those events again before sleeping.
+            state
+                .display_handle
+                .flush_clients()
+                .map_err(io::Error::other)?;
+            pull = state.dispatch_wallpaper();
             state.repaint();
             state
                 .display_handle

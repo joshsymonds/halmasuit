@@ -60,6 +60,21 @@ impl HalmasuitState {
         })
     }
 
+    pub(super) fn lock_retry(&self) -> Option<Instant> {
+        let lock = &self.switching.lock;
+        lock.owner?;
+        if self.shutting_down || self.should_exit || self.drm_backend.is_none() {
+            return None;
+        }
+        if lock.pending() {
+            return lock.retry_frame;
+        }
+        if self.greeter.is_some() || self.session.is_some() || lock.sleeping {
+            return None;
+        }
+        lock.retry_ui
+    }
+
     /// Called once per dispatch. Static scenes also need a retry after
     /// transient KMS failure. Never credit a timeout or synthetic output.
     pub(super) fn advance_lock(&mut self) {

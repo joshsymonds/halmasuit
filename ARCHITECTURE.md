@@ -280,12 +280,31 @@ Transitions:
 
 **Hosted wallpaper**
 
+One-shot calloop sources wake the host for wallpaper connections and
+requests. Only the active login can rearm its sources. A parked peer
+cannot keep the display loop awake with an unread request. The loop
+sleeps until input, a Wayland request, a flip or the earliest deadline
+for animation, a pending export, lock retry, diagnostics or shutdown.
+
 The per-login `.wallpaper` socket accepts the login UID. Halmasuit checks
 the inner display socket's SO_PEERCRED against the visible desktop on
 each pull. The engine alone supplies the full-output texture. The feed
-never receives a scene, cursor, diagnostic or transition texture. One
-pending pixel transfer per output can complete behind an EGL fence.
-The client copies sealed XBGR pixels into disposable XRGB layer buffers.
+never receives a scene, cursor, diagnostic or transition texture.
+
+When both ends support linear XRGB8888, the host draws the wallpaper
+into a separate single-plane DMA-BUF. It waits for the export fence
+without blocking the event loop and sends the descriptor to that
+subscription only. The host never samples these writable exports.
+Two slots per output bound the pool. Reuse needs both the matching
+Wayland buffer release and an idle GPU buffer. Parking or retiring the
+subscription drops the pool. Unsupported allocations and imports fall
+back to sealed XBGR pixels copied into disposable XRGB layer buffers.
+
+Settled desktop Hexrain shares a 30 Hz timeline across the outputs.
+A covered head only needs a new wallpaper sample for an actual pull.
+Client damage, pointer motion and active turns can still run at the
+display rate. Each hosted Niri head tracks scene damage separately
+from the repairs required for its particular EGL back buffer.
 
 Optional still-image producers serve clients over a login-specific
 abstract socket with UID checks at both ends. The producer has no
@@ -859,8 +878,17 @@ compositor's display. Both displays have their own seats and outputs.
   transitions can still submit immediately. After a client update the
   scheduler allows up to a quarter refresh interval (at most 2 ms) for
   the client to answer its frame callback. A new commit wakes it early.
+  A desynchronized leaf that still covers exactly its original viewport
+  dirties only that output and completes feedback there. Mapping changes,
+  descendants and spanning surfaces retain the full repaint path.
+  The host flushes input and frame callbacks before collecting exports
+  and drawing, then flushes buffer releases before sleeping.
   A spanning commit may reach several outputs. Its first successful flip
   resolves feedback once. One output skipping it leaves the others eligible.
+  For ordinary GBM frames, KMS waits on exported fences where possible.
+  When the GPU is still busy and KMS cannot wait on its behalf, the host
+  can retain a prepared frame and its presentation requests until the
+  fence signals. Only a successful submission enters the flip queue.
   The [wallpaper profiler](tests/hw/wallpaper-profile.md) isolates shader
   cost from the number of renders submitted per flip.
 - [`wp_pointer_warp_v1`](https://wayland.app/protocols/pointer-warp-v1)

@@ -57,6 +57,29 @@ impl Desktop {
         self.areas.iter().position(|area| *area == bounds)
     }
 
+    fn local_head(
+        &self,
+        previous: Option<usize>,
+        bounds: Rectangle<i32, Logical>,
+    ) -> Option<usize> {
+        previous.filter(|&index| self.areas[index] == bounds)
+    }
+
+    /// A desynchronized leaf may update without repainting its siblings.
+    /// Both the last mapped bounds and the newly applied view must cover
+    /// exactly the same head. Descendants could extend beyond those bounds.
+    pub fn local_commit(&self, root: &WlSurface, child: &WlSurface) -> Option<usize> {
+        use smithay::wayland::compositor::get_parent;
+        if get_parent(child).as_ref() != Some(root) || !get_children(child).is_empty() {
+            return None;
+        }
+        let previous = with_states(child, |states| {
+            states.data_map.get::<SessionHead>()?.0.get()
+        })?;
+        let view = with_renderer_surface_state(child, |state| state.view())??;
+        self.local_head(Some(previous), Rectangle::new(view.offset, view.dst))
+    }
+
     /// Only direct children have offsets relative to the desktop. Reserve
     /// output-local pacing for exact viewport matches so spanning clients
     /// and ordinary subsurfaces still advance on the first flip.
@@ -113,6 +136,10 @@ mod tests {
         let left = Rectangle::new((0, 0).into(), (1920, 1080).into());
         let right = Rectangle::new((1920, 0).into(), left.size);
         let desktop = Desktop::from_areas(vec![left, right]);
+        assert_eq!(desktop.local_head(Some(1), right), Some(1));
+        assert_eq!(desktop.local_head(Some(0), right), None);
+        assert_eq!(desktop.local_head(None, right), None);
+        assert_eq!(desktop.local_head(Some(0), left.merge(right)), None);
         assert_eq!(desktop.head_index(left), Some(0));
         assert_eq!(desktop.head_index(right), Some(1));
         assert_eq!(desktop.head_index(left.merge(right)), None);

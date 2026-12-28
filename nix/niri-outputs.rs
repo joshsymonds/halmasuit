@@ -8,18 +8,19 @@ use std::time::Duration;
 
 use anyhow::{ensure, Context};
 use calloop::LoopSignal;
-use smithay::backend::egl::EGLSurface;
+use smithay::backend::egl::{EGLError, EGLSurface, SwapBuffersError};
 use smithay::backend::renderer::damage::OutputDamageTracker;
+use smithay::backend::renderer::element::{Element, RenderElement, RenderElementStates};
 use smithay::backend::renderer::gles::GlesRenderer;
-use smithay::backend::renderer::{Frame, Renderer};
+use smithay::backend::renderer::{Bind, Frame, Renderer};
 use smithay::backend::winit::WinitGraphicsBackend;
 use smithay::desktop::utils::OutputPresentationFeedback;
 use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
 use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::Kind;
 use smithay::reexports::winit::platform::wayland::Window;
-use smithay::utils::{ClockSource, Monotonic, Rectangle, Transform};
+use smithay::utils::{ClockSource, Monotonic, Physical, Rectangle, Size, Transform};
 use smithay::wayland::presentation::Refresh;
-use wayland_client::backend::ObjectId;
+use wayland_client::backend::{ObjectId, WaylandError};
 use wayland_client::globals::{registry_queue_init, GlobalListContents};
 use wayland_client::protocol::{
     wl_callback, wl_compositor::WlCompositor, wl_region::WlRegion, wl_registry::WlRegistry,
@@ -31,6 +32,7 @@ use wayland_egl::WlEglSurface;
 use wayland_protocols::wp::pointer_warp::v1::client::wp_pointer_warp_v1::WpPointerWarpV1;
 use wayland_protocols::wp::presentation_time::client::{wp_presentation, wp_presentation_feedback};
 
+use crate::backend::{tty, RenderResult};
 use crate::niri::{Hosted, Niri, RedrawState};
 use niri_config::OutputName;
 
@@ -41,6 +43,7 @@ const LOCKED_TITLE: &str = "niri (hosted locked)";
 
 pub(super) struct Head {
     pub output: Output,
+    /// Damage relative to this head's last submitted frame.
     pub damage: OutputDamageTracker,
     pub target: Option<Target>,
 }
@@ -48,13 +51,19 @@ pub(super) struct Head {
 // Drop the EGL window before the Wayland surface, and all children before
 // the parent window owning the display.
 pub(super) struct Target {
-    pub egl: EGLSurface,
+    egl: EGLSurface,
+    /// Repair history for the buffers of this EGL window only.
+    repaint: OutputDamageTracker,
+    has_buffer_age: bool,
+    locked: bool,
+    opaque: bool,
     surface: WlSurface,
     role: WlSubsurface,
     submitted: bool,
 }
 
 pub(super) struct Host {
+    compositor: WlCompositor,
     queue: EventQueue<Events>,
     events: Events,
     presentation: Option<wp_presentation::WpPresentation>,
@@ -104,6 +113,11 @@ impl Host {
         monitors.dedup_by_key(|monitor| monitor.native_id());
         ensure!(!monitors.is_empty(), "Halmasuit advertised no monitors");
         let ctx = backend.renderer().egl_context();
+        let has_buffer_age = ctx
+            .display()
+            .extensions()
+            .iter()
+            .any(|ext| ext == "EGL_EXT_buffer_age");
         let mut heads = Vec::new();
         for monitor in monitors {
             let name = monitor
@@ -169,6 +183,10 @@ impl Host {
                 damage: OutputDamageTracker::new(size, 1., Transform::Flipped180),
                 target: Some(Target {
                     egl,
+                    has_buffer_age,
+                    repaint: OutputDamageTracker::new(size, 1., Transform::Flipped180),
+                    locked: false,
+                    opaque: false,
                     surface,
                     role,
                     submitted: false,
@@ -179,6 +197,7 @@ impl Host {
         heads.sort_by_key(|head| head.output.current_location().x);
         Ok((
             Self {
+                compositor,
                 waker: None,
                 queue,
                 events: Events::default(),
@@ -215,51 +234,126 @@ impl Host {
         }
     }
 
-    pub fn submit(
+    pub fn render(
         &mut self,
         backend: &mut Graphics,
         heads: &mut [Head],
-        index: usize,
-        mut feedback: OutputPresentationFeedback,
-    ) -> anyhow::Result<()> {
-        let head = &mut heads[index];
-        let target = head.target.as_mut().unwrap();
-        let qh = self.queue.handle();
-        target.surface.frame(&qh, head.output.clone());
-
-        // EGL commits this child surface. Its frame callback can release the
-        // next redraw before the host resolves this particular submission.
-        let output = self.events.outputs.entry(head.output.clone()).or_default();
-        let request = self
-            .presentation
-            .as_ref()
-            .filter(|_| output.pending.len() < MAX_PENDING_PER_OUTPUT)
-            .map(|p| p.feedback(&target.surface, &qh, head.output.clone()));
-        target.egl.swap_buffers(None)?;
-        if let Some(request) = request {
-            output.pending.insert(request.id(), feedback);
-        } else {
-            feedback.discarded();
+        output: &Output,
+        niri: &mut Niri,
+        elements: &[impl RenderElement<GlesRenderer>],
+    ) -> anyhow::Result<RenderResult> {
+        let head = heads.iter_mut().find(|h| h.output == *output).unwrap();
+        let size = output.current_mode().unwrap().size;
+        let locked = niri.is_locked();
+        let opaque = !locked && fully_opaque(size, elements);
+        let target = head.target.as_ref().unwrap();
+        if target.locked != locked || target.opaque != opaque {
+            // Never carry pre-lock pixels or an old coverage proof across a transition.
+            head.invalidate();
         }
-        target.submitted = true;
 
-        // The first commit is synchronized across every output. Never map an
-        // empty root while an output is still waiting for its first frame.
+        // Smithay recreates the EGL window on BAD_SURFACE. Retry once with
+        // fresh histories, keeping the synchronized first map all-or-nothing.
+        let mut retry = true;
+        loop {
+            // Scene damage compares against the last swap. An old (or unknown)
+            // back buffer alone must never cause a new frame on an idle head.
+            let (damage, states) = head.damage.damage_output(1, elements)?;
+            niri.update_primary_scanout_output(output, &states);
+            let Some(damage) = damage else {
+                niri.take_presentation_feedbacks(output, &states)
+                    .discarded();
+                let next = niri.output_state[output]
+                    .frame_clock
+                    .next_presentation_time();
+                tty::queue_estimated_vblank_timer(niri, output.clone(), next);
+                return Ok(RenderResult::NoDamage);
+            };
+            let target = head.target.as_mut().unwrap();
+            let wait = niri
+                .config
+                .borrow()
+                .debug
+                .wait_for_frame_completion_before_queueing;
+            let states = target.paint(backend.renderer(), elements, states, wait)?;
+            let qh = self.queue.handle();
+            if target.opaque != opaque {
+                if opaque {
+                    let region = self.compositor.create_region(&qh, ());
+                    region.add(0, 0, size.w, size.h);
+                    target.surface.set_opaque_region(Some(&region));
+                    region.destroy();
+                } else {
+                    target.surface.set_opaque_region(None);
+                }
+            }
+            let frame = target.surface.frame(&qh, output.clone());
+            let feedbacks = self.events.outputs.entry(output.clone()).or_default();
+            let request = self
+                .presentation
+                .as_ref()
+                .filter(|_| feedbacks.pending.len() < MAX_PENDING_PER_OUTPUT)
+                .map(|p| p.feedback(&target.surface, &qh, output.clone()));
+            // EGL damage is relative to the front buffer. Repairs of older
+            // back buffers are private to this renderer.
+            let mut damage = egl_damage(size.h, damage);
+            match target.egl.swap_buffers(Some(&mut damage)) {
+                Err(SwapBuffersError::EGLSwapBuffers(EGLError::BadSurface)) if retry => {
+                    retry = false;
+                    head.invalidate();
+                    continue;
+                }
+                result => result?,
+            }
+
+            feedbacks.frame = Some(frame.id());
+            let mut feedback = niri.take_presentation_feedbacks(output, &states);
+            if let Some(request) = request {
+                feedbacks.pending.insert(request.id(), feedback);
+            } else {
+                feedback.discarded();
+            }
+            target.locked = locked;
+            target.opaque = opaque;
+            target.submitted = true;
+            break;
+        }
+
         if !self.mapped && heads.iter().all(|h| h.target.as_ref().unwrap().submitted) {
-            let size = backend.window_size();
-            {
-                let (renderer, mut fb) = backend.bind()?;
-                let mut frame = renderer.render(&mut fb, size, Transform::Normal)?;
-                frame.clear([0.; 4].into(), &[Rectangle::from_size(size)])?;
-                let _ = frame.finish()?;
-            }
-            backend.submit(None)?;
-            for head in heads {
-                head.target.as_ref().unwrap().role.set_desync();
-            }
-            self.mapped = true;
+            self.map(backend, heads)?;
         }
-        self.queue.flush()?;
+        // Winit retries a full shared socket on its next pump.
+        match self.queue.flush() {
+            Err(WaylandError::Io(err)) if err.kind() == std::io::ErrorKind::WouldBlock => (),
+            result => result?,
+        }
+
+        let state = niri.output_state.get_mut(output).unwrap();
+        if let RedrawState::WaitingForEstimatedVBlankAndQueued(token) = state.redraw_state {
+            niri.event_loop.remove(token);
+        }
+        state.frame_callback_sequence = state.frame_callback_sequence.wrapping_add(1);
+        state.redraw_state = RedrawState::WaitingForVBlank {
+            redraw_needed: false,
+        };
+        Ok(RenderResult::Submitted)
+    }
+
+    // Commit the transparent input root exactly once, after every child
+    // has a buffer. Subsequent swaps are independent of the other heads.
+    fn map(&mut self, backend: &mut Graphics, heads: &[Head]) -> anyhow::Result<()> {
+        let size = backend.window_size();
+        {
+            let (renderer, mut fb) = backend.bind()?;
+            let mut frame = renderer.render(&mut fb, size, Transform::Normal)?;
+            frame.clear([0.; 4].into(), &[Rectangle::from_size(size)])?;
+            let _ = frame.finish()?;
+        }
+        backend.submit(None)?;
+        for head in heads {
+            head.target.as_ref().unwrap().role.set_desync();
+        }
+        self.mapped = true;
         Ok(())
     }
 
@@ -299,6 +393,47 @@ impl Host {
     }
 }
 
+impl Target {
+    fn paint(
+        &mut self,
+        renderer: &mut GlesRenderer,
+        elements: &[impl RenderElement<GlesRenderer>],
+        states: RenderElementStates,
+        wait: bool,
+    ) -> anyhow::Result<RenderElementStates> {
+        // Drain offscreen FBO deletions before switching targets (NVIDIA).
+        renderer.cleanup_texture_cache()?;
+        let age = if self.has_buffer_age {
+            // Bind only wraps the target. EGL requires this exact draw
+            // surface to be current before querying its back buffer.
+            // SAFETY: Winit owns this context on the event thread alone.
+            unsafe {
+                renderer
+                    .egl_context()
+                    .make_current_with_surface(&self.egl)?
+            };
+            self.egl
+                .buffer_age()
+                .and_then(|a| usize::try_from(a).ok())
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        // Smithay repaints the whole head for zero or insufficient history.
+        let mut fb = renderer.bind(&mut self.egl)?;
+        let res = self
+            .repaint
+            .render_output_with_states(renderer, &mut fb, age, elements, [0.; 4], states)?;
+        ensure!(res.damage.is_some(), "missing hosted repaint");
+        if wait {
+            if let Err(err) = res.sync.wait() {
+                warn!("error waiting for frame completion: {err:?}");
+            }
+        }
+        Ok(res.states)
+    }
+}
+
 struct WakeLoop(LoopSignal);
 
 impl Wake for WakeLoop {
@@ -308,6 +443,14 @@ impl Wake for WakeLoop {
 }
 
 impl Head {
+    pub fn invalidate(&mut self) {
+        if let Some(target) = &mut self.target {
+            let mode = self.damage.mode().clone();
+            self.damage = OutputDamageTracker::from_mode_source(mode.clone());
+            target.repaint = OutputDamageTracker::from_mode_source(mode);
+        }
+    }
+
     pub fn interval(&self) -> Option<Duration> {
         self.target.as_ref()?;
         let refresh = self.output.current_mode()?.refresh;
@@ -321,6 +464,7 @@ const MAX_PENDING_PER_OUTPUT: usize = 8;
 
 #[derive(Default)]
 struct OutputFeedback {
+    frame: Option<ObjectId>,
     pending: HashMap<ObjectId, OutputPresentationFeedback>,
     latest: Duration,
 }
@@ -351,9 +495,14 @@ impl Dispatch<wl_seat::WlSeat, WlSurface> for Events {
         _: &Connection,
         qh: &QueueHandle<Self>,
     ) {
-        if let wl_seat::Event::Capabilities { capabilities: WEnum::Value(caps) } = event {
+        if let wl_seat::Event::Capabilities {
+            capabilities: WEnum::Value(caps),
+        } = event
+        {
             if caps.contains(wl_seat::Capability::Pointer) {
-                state.pointer.get_or_insert_with(|| seat.get_pointer(qh, parent.clone()));
+                state
+                    .pointer
+                    .get_or_insert_with(|| seat.get_pointer(qh, parent.clone()));
             } else if let Some(pointer) = state.pointer.take() {
                 state.enter = None;
                 pointer.release();
@@ -375,7 +524,9 @@ impl Dispatch<wl_pointer::WlPointer, WlSurface> for Events {
             return;
         }
         match event {
-            wl_pointer::Event::Enter { surface, serial, .. } => {
+            wl_pointer::Event::Enter {
+                surface, serial, ..
+            } => {
                 state.enter = (&surface == parent).then_some((surface, serial));
             }
             wl_pointer::Event::Leave { .. } => state.enter = None,
@@ -399,13 +550,18 @@ impl Dispatch<WlRegistry, GlobalListContents> for Events {
 impl Dispatch<wl_callback::WlCallback, Output> for Events {
     fn event(
         state: &mut Self,
-        _: &wl_callback::WlCallback,
+        callback: &wl_callback::WlCallback,
         _: wl_callback::Event,
         output: &Output,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        state.ready.push(output.clone());
+        // A failed swap can leave a pending callback on the wl_surface.
+        let head = state.outputs.get_mut(output).unwrap();
+        if head.frame.as_ref() == Some(&callback.id()) {
+            head.frame = None;
+            state.ready.push(output.clone());
+        }
     }
 }
 
@@ -494,4 +650,96 @@ impl Dispatch<wp_presentation_feedback::WpPresentationFeedback, Output> for Even
 
 fn join_words(hi: u32, lo: u32) -> u64 {
     (u64::from(hi) << 32) | u64::from(lo)
+}
+
+type Rect = Rectangle<i32, Physical>;
+
+// Smithay damage uses top-left coordinates. EGL takes bottom-left rectangles.
+fn egl_damage(height: i32, damage: &[Rect]) -> Vec<Rect> {
+    damage
+        .iter()
+        .copied()
+        .map(|mut rect| {
+            rect.loc.y = height - rect.loc.y - rect.size.h;
+            rect
+        })
+        .collect()
+}
+
+// Only advertise a whole, proven head. In particular XRGB wallpaper passes
+// through the ordinary layer elements, with any opacity and crop applied.
+fn fully_opaque(size: Size<i32, Physical>, elements: &[impl Element]) -> bool {
+    if elements.iter().any(Element::is_framebuffer_effect) {
+        return false;
+    }
+    let head = Rectangle::from_size(size);
+    let scale = 1.0.into();
+    let mut regions = Vec::new();
+    for element in elements.iter().rev().filter(|e| e.alpha() == 1.) {
+        let geo = element.geometry(scale);
+        let Some(bounds) = geo.intersection(head) else {
+            continue;
+        };
+        for mut region in element.opaque_regions(scale) {
+            region.loc += geo.loc;
+            if let Some(clipped) = region.intersection(bounds) {
+                if clipped == head {
+                    return true;
+                }
+                // Bound union work even for highly fragmented client regions.
+                if regions.len() < 32 {
+                    regions.push(clipped);
+                }
+            }
+        }
+    }
+    regions.len() > 1 && head.subtract_rects(regions).is_empty()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smithay::backend::renderer::element::solid::{SolidColorBuffer, SolidColorRenderElement};
+    use smithay::backend::renderer::element::utils::{
+        CropRenderElement, Relocate, RelocateRenderElement, RescaleRenderElement,
+    };
+    use smithay::backend::renderer::element::Kind;
+
+    #[test]
+    fn damage_is_local_to_the_egl_window() {
+        let top = Rectangle::new((3, 0).into(), (8, 5).into());
+        let bottom = Rectangle::new((0, 77).into(), (9, 3).into());
+        assert_eq!(
+            egl_damage(80, &[top, bottom]),
+            [
+                Rectangle::new((3, 75).into(), top.size),
+                Rectangle::new((0, 0).into(), bottom.size),
+            ]
+        );
+    }
+
+    #[test]
+    fn wallpaper_coverage_survives_workspace_wrappers_but_not_gaps_or_fades() {
+        let size = (100, 80).into();
+        let wallpaper = SolidColorBuffer::new((100, 80), [0., 0., 0., 1.]);
+        // Match Niri's scale_relocate_crop for the normal background layer.
+        let layer = |x, alpha| {
+            let elem = SolidColorRenderElement::from_buffer(
+                &wallpaper,
+                (0, 0),
+                1.,
+                alpha,
+                Kind::ScanoutCandidate,
+            );
+            let elem = RescaleRenderElement::from_element(elem, (0, 0).into(), 1.);
+            let elem = RelocateRenderElement::from_element(elem, (x, 0), Relocate::Relative);
+            CropRenderElement::from_element(elem, 1.0, Rectangle::from_size(size)).unwrap()
+        };
+        assert!(fully_opaque(size, &[layer(0, 0.4), layer(0, 1.)]));
+        assert!(!fully_opaque(size, &[layer(0, 0.999)]));
+        assert!(!fully_opaque(size, &[layer(1, 1.)]));
+        assert!(fully_opaque(size, &[layer(-50, 1.), layer(50, 1.)]));
+        assert!(!fully_opaque(size, &[layer(-51, 1.), layer(50, 1.)]));
+        assert!(!fully_opaque(size, &[] as &[SolidColorRenderElement]));
+    }
 }

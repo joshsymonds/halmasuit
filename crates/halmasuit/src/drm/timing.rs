@@ -2,10 +2,13 @@
 //! slots across cadence windows, including when an immediate scene replaces
 //! a deferred one. Only a matching completion can attribute work to a flip.
 
+use smithay::backend::renderer::element::{Element, Id};
+use smithay::backend::renderer::utils::CommitCounter;
 use smithay::output::Output;
 use smithay::utils::{Clock, Monotonic};
 
 use super::FlipWindow;
+use super::render_sync::RenderSync;
 
 pub(super) fn now_us() -> u64 {
     Clock::<Monotonic>::new().now().as_micros()
@@ -16,6 +19,8 @@ struct Frame {
     cookie: u64,
     scene_start: u64,
     render_start: u64,
+    draw_end: u64,
+    sync: Option<RenderSync>,
     queue_start: u64,
     queued: u64,
     submitted: u64,
@@ -54,6 +59,7 @@ pub(super) struct Timing {
     finished: Option<Frame>,
     dispatch: u64,
     worst: Gap,
+    wallpaper: Option<(Id, CommitCounter)>,
 }
 
 impl Timing {
@@ -64,12 +70,25 @@ impl Timing {
         };
     }
 
+    // Count source changes before the optional wallpaper-only export
+    // creates a different texture. A cached draw retains both id and commit.
+    pub(super) fn wallpaper(&mut self, element: &impl Element, requested: bool) {
+        let key = (element.id().clone(), element.current_commit());
+        if self.wallpaper.as_ref() != Some(&key) {
+            self.window.wallpaper_changes += 1;
+            self.wallpaper = Some(key);
+        }
+        self.window.wallpaper_pulls += u64::from(requested);
+    }
+
     pub(super) fn sampled(&mut self, start: u64) {
         self.interval.sample_us += now_us().saturating_sub(start);
     }
 
     pub(super) fn ready(&mut self, start: u64) {
-        self.interval.ready_us += now_us().saturating_sub(start);
+        let elapsed = now_us().saturating_sub(start);
+        self.interval.ready_us += elapsed;
+        self.window.feed_ready_total_us += elapsed;
     }
 
     pub(super) fn render(&mut self) {
@@ -77,7 +96,12 @@ impl Timing {
         self.building.render_start = now_us();
     }
 
-    pub(super) fn queue(&mut self) {
+    pub(super) fn drawn(&mut self) {
+        self.building.draw_end = now_us();
+    }
+
+    pub(super) fn queue(&mut self, sync: RenderSync) {
+        self.building.sync = Some(sync);
         self.building.queue_start = now_us();
     }
 
@@ -162,6 +186,9 @@ impl Gap {
             message, connector = %output.name(), desktop_us,
             start_us = sample.map(|s| s.start_us), flip_us = sample.map(|s| s.flip_us),
             intervals = sample.map(|s| s.intervals), commits = sample.map(|s| s.commits),
+            wallpaper_changes = sample.map(|s| s.wallpaper_changes),
+            wallpaper_pulls = sample.map(|s| s.wallpaper_pulls),
+            feed_ready_total_us = sample.map(|s| s.feed_ready_total_us),
             renders = sample.map(|s| s.renders), replaced = sample.map(|s| s.replaced),
             max_gap_us = sample.map(|s| s.max_gap_us),
             gap_start_us = self.start, gap_end_us = self.end, gap_us = self.end - self.start,
@@ -173,6 +200,10 @@ impl Gap {
             scene_start_us = frame.map(|f| f.scene_start),
             scene_us = frame.map(|f| f.render_start - f.scene_start),
             render_sync_us = frame.map(|f| f.queue_start - f.render_start),
+            draw_us = frame.map(|f| f.draw_end - f.render_start),
+            sync = ?frame.and_then(|f| f.sync),
+            // Pending includes time back in dispatch, not just GPU work.
+            sync_us = frame.map(|f| f.queue_start - f.draw_end),
             queue_us = frame.map(|f| f.queued - f.queue_start),
             queued_us = frame.map(|f| f.queued),
             submitted_us = frame.map(|f| f.submitted),

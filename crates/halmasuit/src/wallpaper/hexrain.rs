@@ -25,6 +25,9 @@ struct Prepared {
     at: Duration,
     canvas: Size<i32, Logical>,
     frame: scene::Frame,
+    // Smithay tracks damage by buffer identity. Only a successful new
+    // color pass earns a new identity for this viewport.
+    buffers: HashMap<[i32; 4], TextureBuffer<GlesTexture>>,
 }
 
 pub struct Hexrain {
@@ -74,22 +77,33 @@ impl Hexrain {
     ) -> io::Result<SceneElement> {
         let size = viewport.size;
         let extent = [viewport.loc.x, viewport.loc.y, size.w, size.h];
-        let (frame, update) = match &mut self.prepared {
+        let element = |buffer: &TextureBuffer<_>| {
+            texture_element(buffer, size, Rectangle::from_size(size), size)
+        };
+        let prepared = match &mut self.prepared {
             Some(p) if p.canvas == canvas => {
-                let advance = p.at != at;
-                if advance {
+                if p.at != at {
                     self.scene.advance(&mut p.frame, at.as_secs_f64())?;
                     p.at = at;
+                    p.buffers.clear();
+                } else if let Some(buffer) = p.buffers.get(&extent) {
+                    return Ok(element(buffer));
                 }
-                (&mut p.frame, advance)
+                p
             }
             slot => {
                 let frame = self
                     .scene
                     .frame(at.as_secs_f64(), [canvas.w, canvas.h], extent)?;
-                (&mut slot.insert(Prepared { at, canvas, frame }).frame, true)
+                slot.insert(Prepared {
+                    at,
+                    canvas,
+                    frame,
+                    buffers: HashMap::new(),
+                })
             }
         };
+        let frame = &mut prepared.frame;
         frame
             .values
             .get_mut("hsStage")
@@ -116,11 +130,13 @@ impl Hexrain {
                 .map_err(io::Error::other)?,
             ),
         };
+        // If a sibling failed to allocate its target, the first successful
+        // draw still needs to build the shared grid and light field.
+        let update = prepared.buffers.is_empty();
         if let Err(error) = self.pipeline.draw(renderer, frame, target, update) {
             self.prepared = None;
             return Err(error);
         }
-        // Each draw gets a fresh element identity for Smithay damage tracking.
         let buffer = TextureBuffer::from_texture(
             renderer,
             target.clone(),
@@ -128,24 +144,24 @@ impl Hexrain {
             Transform::Normal,
             Some(vec![Rectangle::from_size((size.w, size.h).into())]),
         );
-        Ok(texture_element(
-            &buffer,
-            size,
-            Rectangle::from_size(size),
-            size,
-        ))
+        let drawn = element(&buffer);
+        prepared.buffers.insert(extent, buffer);
+        Ok(drawn)
     }
 }
 
 impl WallpaperBackend for Hexrain {
-    fn begin_frame(&mut self) {
-        self.time = self.epoch.get_or_insert_with(Instant::now).elapsed();
-        self.stage = self.motion.position(self.time);
+    fn begin_frame(&mut self) -> Option<Instant> {
+        let epoch = *self.epoch.get_or_insert_with(Instant::now);
+        let (time, next) = self.motion.sample(epoch.elapsed());
+        self.time = time;
+        self.stage = self.motion.position(time);
+        next.map(|deadline| epoch + deadline)
     }
 
-    fn set_phase(&mut self, phase: super::Phase) {
+    fn set_phase(&mut self, phase: super::Phase) -> bool {
         let at = self.epoch.map_or(Duration::ZERO, |start| start.elapsed());
-        self.motion.retarget(at, phase);
+        self.motion.retarget(at, phase)
     }
 
     fn wants_continuous_render(&self) -> bool {

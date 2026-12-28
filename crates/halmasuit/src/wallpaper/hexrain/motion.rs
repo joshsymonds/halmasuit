@@ -21,16 +21,17 @@ impl Default for Motion {
 }
 
 impl Motion {
-    pub(super) fn retarget(&mut self, at: Duration, target: Phase) {
+    pub(super) fn retarget(&mut self, at: Duration, target: Phase) -> bool {
         if self.target == target || self.target == Phase::Shutdown {
-            return;
+            return false;
         }
         self.from = self.position(at);
         self.start = at;
         self.target = target;
+        true
     }
 
-    pub(super) fn position(&self, at: Duration) -> f32 {
+    fn turn(&self) -> (f32, f32) {
         let to: f32 = match self.target {
             Phase::Boot => 1.,
             Phase::Locked => 2.,
@@ -45,7 +46,32 @@ impl Motion {
             3.0
         };
         let delta = to - self.from;
-        let duration = delta.abs() * seconds_per_turn;
+        (to, delta.abs() * seconds_per_turn)
+    }
+
+    /// Sample the shared timeline at display rate through the last turn.
+    /// Once settled, all heads use the same 30 Hz boundaries, including
+    /// after missing any number of samples while covered or awaiting a flip.
+    pub(super) fn sample(&self, at: Duration) -> (Duration, Option<Duration>) {
+        const HZ: u64 = 30;
+        const NS: u64 = 1_000_000_000;
+        if self.target != Phase::Desktop {
+            return (at, None);
+        }
+        let settled = self.start + Duration::from_secs_f32(self.turn().1);
+        let Some(elapsed) = at.checked_sub(settled) else {
+            return (at, None);
+        };
+        let second = settled + Duration::from_secs(elapsed.as_secs());
+        let frame = u64::from(elapsed.subsec_nanos()) * HZ / NS;
+        // Round up so waking exactly at the deadline selects the next frame.
+        let boundary = |n: u64| second + Duration::from_nanos((n * NS).div_ceil(HZ));
+        (boundary(frame), Some(boundary(frame + 1)))
+    }
+
+    pub(super) fn position(&self, at: Duration) -> f32 {
+        let (to, duration) = self.turn();
+        let delta = to - self.from;
         let elapsed = at.saturating_sub(self.start).as_secs_f32();
         if elapsed >= duration {
             to
@@ -58,6 +84,38 @@ impl Motion {
 #[cfg(test)]
 mod tests {
     use super::{Duration, Motion, Phase};
+
+    #[test]
+    fn only_settled_desktop_shares_thirty_samples_per_second() {
+        let ms = Duration::from_millis;
+        let mut m = Motion::default();
+        assert_eq!(m.sample(ms(4000)), (ms(4000), None));
+        m.retarget(ms(4000), Phase::Locked);
+        assert_eq!(m.sample(ms(8000)), (ms(8000), None));
+        assert!(m.retarget(ms(8000), Phase::Desktop));
+        assert_eq!(m.sample(ms(10999)), (ms(10999), None));
+        assert!(!m.retarget(ms(11000), Phase::Desktop));
+
+        let mut at = ms(11000);
+        for _ in 0..30 {
+            let (sample, next) = m.sample(at);
+            let next = next.unwrap();
+            assert_eq!(sample, at);
+            // A second head, late flip or client commit uses the same sample.
+            assert_eq!(
+                m.sample(next.checked_sub(Duration::from_nanos(1)).unwrap()),
+                (sample, Some(next))
+            );
+            at = next;
+        }
+        assert_eq!(at, ms(12000));
+        // Skip missed frames after a long cover without pausing the clock.
+        assert_eq!(m.sample(ms(601_023)).0, ms(601_000));
+        m.retarget(ms(601_023), Phase::Locked);
+        assert_eq!(m.sample(ms(601_024)), (ms(601_024), None));
+        m.retarget(ms(601_025), Phase::Shutdown);
+        assert_eq!(m.sample(ms(601_026)), (ms(601_026), None));
+    }
 
     #[test]
     fn early_login_and_mid_flip_relock_are_continuous() {

@@ -14,6 +14,7 @@
 
 use std::io;
 use std::path::PathBuf;
+use std::time::Instant;
 
 use smithay::backend::renderer::element::Kind;
 use smithay::backend::renderer::element::texture::{TextureBuffer, TextureRenderElement};
@@ -37,10 +38,17 @@ pub enum FallbackKind {
 pub trait WallpaperBackend: Send {
     /// All heads due in this dispatch share one instant. A head that
     /// becomes ready later advances independently on its own flip.
-    fn begin_frame(&mut self) {}
+    /// Return an absolute deadline when the current sample can be reused
+    /// across flips. Otherwise the ordinary per-flip policy applies.
+    fn begin_frame(&mut self) -> Option<Instant> {
+        None
+    }
 
     /// An appearance cue. Only backends with lifecycle animation consume it.
-    fn set_phase(&mut self, _phase: super::Phase) {}
+    /// A changed target wakes visible heads even between samples.
+    fn set_phase(&mut self, _phase: super::Phase) -> bool {
+        false
+    }
 
     /// Render this output's viewport of the shared desktop wallpaper.
     /// The returned element covers the output starting at its local (0, 0).

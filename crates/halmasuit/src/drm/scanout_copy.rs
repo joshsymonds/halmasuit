@@ -462,7 +462,8 @@ impl CopyScanout {
         drop(target);
         self.rendered = true;
         if let Some(timing) = timing {
-            timing.queue();
+            timing.drawn();
+            timing.queue(super::render_sync::RenderSync::Copy);
         }
         let result = match self.scheduler.frame_rendered(damaged.then_some(cookie)) {
             FrameAction::Nothing => RenderResult::Unchanged,
@@ -591,6 +592,9 @@ fn readback(
         ExportMem::copy_framebuffer(renderer, &fb, region, Fourcc::Abgr8888)
             .map_err(|e| io::Error::other(format!("scan-out copy readback: {e}")))?
     };
+    // Same GLES stream as the draw. Smithay maps the ReadPixels PBO
+    // with MAP_READ_BIT, synchronizing the transfer before CPU access.
+    // A separate wait on the earlier draw fence would be redundant.
     let rgba = ExportMem::map_texture(renderer, &mapping)
         .map_err(|e| io::Error::other(format!("scan-out copy map: {e}")))?;
     dst.write_rgba(rgba)

@@ -62,9 +62,12 @@ use crate::wallpaper::{
 
 mod feed;
 mod presentation;
+mod render_sync;
 mod scanout_copy;
 mod takeover;
 mod timing;
+
+use render_sync::{PreparedFrame, RenderSync};
 
 /// The transient GL clear color, as the RGB bytes of an `#0a0014`
 /// pixel: `red=0x0A, green=0x00, blue=0x14`. Under epic amendment
@@ -193,41 +196,62 @@ pub enum Repaint {
 #[derive(Default)]
 struct Redraw {
     dirty: bool,
+    /// Last scene's opaque coverage, independent of one-shot exports.
+    covered: bool,
     animation: Option<Instant>,
     last_activity: Option<Instant>,
     had_update: bool,
 }
 
 impl Redraw {
-    fn ready(&self, timing: Repaint, busy: bool, now: Instant) -> bool {
-        if matches!(timing, Repaint::Immediate) {
-            return true;
+    fn deadline(&self, busy: bool, now: Instant) -> Option<Instant> {
+        let due = if self.dirty { now } else { self.animation? };
+        // A flip usually wakes us first. A past deadline must not spin
+        // the event loop while that head still owns the scanout slot.
+        if busy && let Some(last) = self.last_activity {
+            return Some(due.max(last + STALL));
         }
-        if busy
-            && self
-                .last_activity
-                .is_some_and(|last| now.duration_since(last) < STALL)
-        {
-            return false;
-        }
-        self.dirty || self.animation.is_some_and(|deadline| now >= deadline)
+        Some(due)
     }
 
-    fn rendered(&mut self, now: Instant, busy: bool) {
+    fn ready(&self, timing: Repaint, busy: bool, now: Instant) -> bool {
+        matches!(timing, Repaint::Immediate)
+            || self.deadline(busy, now).is_some_and(|due| now >= due)
+    }
+
+    fn rendered(&mut self, now: Instant, busy: bool, next_sample: Option<Instant>) {
         // Bound retries while scanout is occupied. No-damage animation
         // attempts must not postpone the wallpaper timer's next retry.
         if busy {
             self.last_activity = Some(now);
         }
         self.had_update = std::mem::take(&mut self.dirty);
-        self.animation = None;
+        // A cache hit with no damage produces no flip to rearm the timer.
+        self.animation = if self.covered { None } else { next_sample };
     }
 
     fn flipped(&mut self, now: Instant, animation_wait: Option<Duration>) {
         self.last_activity = Some(now);
+        if self.covered || self.animation.is_some() {
+            return;
+        }
         // After a client update, let a frame-paced client respond to
         // its callback before committing the next wallpaper frame.
         self.animation = animation_wait.map(|wait| if self.had_update { now + wait } else { now });
+    }
+
+    fn needs_repaint(&self, action: WallpaperTickAction, now: Instant) -> bool {
+        match action {
+            WallpaperTickAction::Idle => false,
+            WallpaperTickAction::RenderAndSwapped => true,
+            WallpaperTickAction::RenderContinuous => {
+                !self.covered
+                    && self.animation.is_none()
+                    && self
+                        .last_activity
+                        .is_none_or(|last| now.duration_since(last) >= STALL)
+            }
+        }
     }
 }
 
@@ -256,6 +280,7 @@ struct OutputSurface {
     crtc: crtc::Handle,
     /// How this output's frames reach the CRTC.
     scanout: Scanout,
+    prepared: Option<PreparedFrame>,
     presentation: presentation::Presentation,
     redraw: Redraw,
     /// True until the first flip on an unchanged atomic display completes.
@@ -282,6 +307,9 @@ struct FlipWindow {
     // Applied commits during this head's window, including hidden surfaces.
     commits: u64,
     renders: u64,
+    wallpaper_changes: u64,
+    wallpaper_pulls: u64,
+    feed_ready_total_us: u64,
     replaced: u64,
 }
 
@@ -459,6 +487,7 @@ pub struct DrmBackend {
     /// node when one is configured), SHARED across every output. Used to
     /// clear + composite each output's scene every vblank.
     pub renderer: GlesRenderer,
+    wallpaper_allocator: GbmAllocator<DrmDeviceFd>,
     /// `dev_t` of the render node that `zwp_linux_dmabuf_v1` default
     /// feedback names as its main device. `None` when the opened DRM
     /// device has no render node; the dmabuf global then stays at
@@ -1086,6 +1115,7 @@ where
             output,
             crtc: crtc_handle,
             scanout,
+            prepared: None,
             presentation: presentation::Presentation::new(output_mode.refresh),
             redraw: Redraw::default(),
             inherited_flip,
@@ -1174,6 +1204,7 @@ where
             commits: presentation::Commits::default(),
             desktop_size: crate::desktop::Desktop::new(&outputs).size,
             renderer,
+            wallpaper_allocator: GbmAllocator::new(gbm, GbmBufferFlags::RENDERING),
             dmabuf_main_device,
             wallpaper,
             cursor: CursorRenderState {
@@ -1602,25 +1633,30 @@ impl DrmBackend {
             // The primary audit takes a separate wallpaper-only snapshot.
             // Keep the whole stack for takeover retries and camera pulses too.
             let primary = output == &self.outputs[0].output;
-            let keep_stack = primary
-                && (cfg!(feature = "frame_audit")
-                    || self.outputs[0].dissolve.is_some()
-                    || self.outputs[0].camera_sync.is_some());
+            let transition = primary
+                && (self.outputs[0].dissolve.is_some() || self.outputs[0].camera_sync.is_some());
             let surface = self
                 .outputs
                 .iter_mut()
                 .find(|s| &s.output == output)
                 .expect("configured output");
-            let occluded = !keep_stack
-                && !surface.feed.requested
+            surface.redraw.covered = !transition
                 && self.shutdown_flips.is_none()
                 && wallpaper_occluded(osize.to_physical(1), elements);
+            // A pull or an audit needs pixels for this scene only. Neither
+            // is evidence that the wallpaper will be visible on the next flip.
+            let occluded = surface.redraw.covered
+                && !surface.feed.requested
+                && !(primary && cfg!(feature = "frame_audit"));
             if let Some(element) = self.wallpaper.render_element(
                 &mut self.renderer,
                 viewport,
                 self.desktop_size,
                 occluded,
             )? {
+                if let Some(timing) = &mut surface.cadence {
+                    timing.wallpaper(&element, surface.feed.requested);
+                }
                 let element = surface.feed.sample(
                     &mut self.renderer,
                     output,
@@ -1656,7 +1692,14 @@ impl DrmBackend {
     }
 
     pub fn set_wallpaper_phase(&mut self, phase: crate::wallpaper::Phase) {
-        self.wallpaper.set_phase(phase);
+        if self.wallpaper.set_phase(phase) {
+            for head in &mut self.outputs {
+                head.feed.next_sample = None;
+                if !head.redraw.covered {
+                    head.redraw.dirty = true;
+                }
+            }
+        }
     }
 
     pub fn mark_desktop_swap(&mut self) {
@@ -1821,10 +1864,18 @@ impl DrmBackend {
     pub fn surface_committed(
         &mut self,
         surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+        local: Option<usize>,
     ) {
-        self.commits.commit(surface, self.outputs.len());
+        let heads = local.map_or(0..self.outputs.len(), |i| i..i + 1);
+        self.commits.commit(surface, heads.clone());
+        if let Some(i) = local {
+            self.outputs[i].redraw.dirty = true;
+        }
         if self.outputs[0].cadence.is_some() {
-            for timing in self.outputs.iter_mut().filter_map(|o| o.cadence.as_mut()) {
+            for timing in self.outputs[heads]
+                .iter_mut()
+                .filter_map(|o| o.cadence.as_mut())
+            {
                 timing.window.commits += 1;
             }
         }
@@ -1836,6 +1887,9 @@ impl DrmBackend {
     pub fn discard_presentations(&mut self) {
         self.commits.clear();
         for surface in &mut self.outputs {
+            if surface.cancel_prepared().is_some() {
+                surface.redraw.dirty = true;
+            }
             surface.presentation.discard();
         }
     }
@@ -1882,14 +1936,22 @@ impl DrmBackend {
         }
     }
 
-    /// Limit calloop's sleep to the earliest animated head. Static
-    /// displays need no timer, commits wake the loop through Wayland.
+    /// Wake for the earliest animation or outstanding host fence check.
+    /// A static head with no prepared frame needs no timer.
     pub fn next_animation(&self) -> Option<Duration> {
+        let now = Instant::now();
         self.outputs
             .iter()
-            .filter_map(|s| s.redraw.animation)
+            .filter_map(|s| {
+                if s.prepared.is_some() {
+                    Some(render_sync::RECHECK)
+                } else {
+                    s.redraw
+                        .deadline(s.presentation.in_flight(), now)
+                        .map(|t| t.saturating_duration_since(now))
+                }
+            })
             .min()
-            .map(|deadline| deadline.saturating_duration_since(Instant::now()))
     }
 
     /// Render ready heads together at the end of dispatch. Initial
@@ -1904,35 +1966,63 @@ impl DrmBackend {
     ) -> io::Result<bool> {
         let mut error = None;
         let mut any = false;
-        self.wallpaper.begin_frame();
+        let now = Instant::now();
+        let mut sample = None;
         // Frame-audit needs the PRIMARY output's element set after the
         // loop; capture it (only built under the feature gate).
         #[cfg(feature = "frame_audit")]
         let mut primary_audit: Option<(Output, Vec<SceneElement>)> = None;
 
         for i in 0..self.outputs.len() {
-            let surface = &self.outputs[i];
-            if !surface
-                .redraw
-                .ready(timing, surface.presentation.in_flight(), Instant::now())
+            let surface = &mut self.outputs[i];
+            let submitting = surface.prepared.is_some() && matches!(timing, Repaint::Scheduled);
+            if !submitting
+                && !surface
+                    .redraw
+                    .ready(timing, surface.presentation.in_flight(), now)
             {
                 continue;
             }
             let output = surface.output.clone();
-            let result = self.render_output(i, &output, foreground, clear_color);
-            let surface = &mut self.outputs[i];
-            surface
-                .redraw
-                .rendered(Instant::now(), surface.presentation.in_flight());
-            // No damage, occlusion and errors all count as attempts for
-            // this head only. Keep processing siblings on a local error.
-            self.commits.finish_repaint(i);
+            let result = if submitting {
+                // New commits stay dirty until this frame flips. Polling
+                // must never consume a repaint or sample another commit.
+                surface.submit_prepared()
+            } else {
+                // Keep unchanged commits alive through a replacement snapshot.
+                let _replaced = surface.cancel_prepared();
+                // Only newly drawn scenes advance the animation clock.
+                let next_sample = *sample.get_or_insert_with(|| self.wallpaper.begin_frame());
+                if surface.feed.requested {
+                    surface.feed.next_sample = next_sample;
+                }
+                let result = self.render_output(i, &output, foreground, clear_color, timing);
+                let surface = &mut self.outputs[i];
+                let deadline = if result.is_err() {
+                    // A failed scene cannot establish coverage. Keep the
+                    // existing stall backstop eligible for an animated head.
+                    surface.redraw.covered = false;
+                    None
+                } else if surface.dissolve.is_some() {
+                    None
+                } else {
+                    next_sample
+                };
+                surface
+                    .redraw
+                    .rendered(Instant::now(), surface.presentation.in_flight(), deadline);
+                self.commits.finish_repaint(i);
+                result
+            };
             match result {
                 Ok(Some(elements)) => {
                     any = true;
                     #[cfg(feature = "frame_audit")]
-                    if i == 0 {
-                        primary_audit = Some((output, elements));
+                    {
+                        self.record_queued(i, &output, &elements, clear_color);
+                        if i == 0 {
+                            primary_audit = Some((output, elements));
+                        }
                     }
                     #[cfg(not(feature = "frame_audit"))]
                     drop(elements);
@@ -1977,6 +2067,7 @@ impl DrmBackend {
         output: &Output,
         foreground: Option<&smithay::reexports::wayland_server::protocol::wl_surface::WlSurface>,
         clear_color: [u8; 4],
+        repaint: Repaint,
     ) -> io::Result<Option<Vec<SceneElement>>> {
         if let Some(timing) = &mut self.outputs[i].cadence {
             timing.scene();
@@ -1989,11 +2080,8 @@ impl DrmBackend {
             &mut elements,
             clear_color,
             marked,
+            repaint,
         )?;
-        #[cfg(feature = "frame_audit")]
-        if queued {
-            self.record_queued(i, output, &elements, clear_color);
-        }
         Ok(queued.then_some(elements))
     }
 
@@ -2021,7 +2109,7 @@ impl DrmBackend {
         }
         let now = Instant::now();
         for surface in &mut self.outputs {
-            if needs_repaint(action, surface.redraw.last_activity, now) {
+            if surface.redraw.needs_repaint(action, now) {
                 surface.redraw.dirty = true;
             }
         }
@@ -2058,8 +2146,8 @@ impl DrmBackend {
     }
 
     /// frame_audit only: submit the frame just queued on output `i` to the
-    /// recorder. Call after `render_one_output` returned `true` and before
-    /// the frame counter advances, so `seq` is this logical frame's id.
+    /// recorder. Call after successful queueing and before the frame
+    /// counter advances, so `seq` is this logical frame's id.
     /// The readback failing skips the frame and never fails the render.
     #[cfg(feature = "frame_audit")]
     fn record_queued(
@@ -2442,20 +2530,6 @@ fn wallpaper_occluded(size: Size<i32, Physical>, elements: &[impl Element]) -> b
         .is_empty()
 }
 
-fn needs_repaint(
-    action: WallpaperTickAction,
-    last_activity: Option<Instant>,
-    now: Instant,
-) -> bool {
-    match action {
-        WallpaperTickAction::Idle => false,
-        WallpaperTickAction::RenderAndSwapped => true,
-        WallpaperTickAction::RenderContinuous => {
-            last_activity.is_none_or(|last| now.duration_since(last) >= STALL)
-        }
-    }
-}
-
 /// A failed page flip has not shown the picture. Discard both the
 /// animation and its already-built layer so the retry, recorder and
 /// frame audit all see the same wallpaper without advancing it twice.
@@ -2470,7 +2544,7 @@ fn cancel_dissolve(dissolve: &mut Option<Dissolve>, elements: &mut Vec<SceneElem
 /// for scanout on one output. Free function (not a method) so the caller
 /// can pass disjoint `&mut` borrows of `self.outputs[i]` and
 /// `self.renderer`. Returns `Ok(true)` if a frame was rendered with
-/// damage, `Ok(false)` if the composition had no damage.
+/// damage and queued, `Ok(false)` for no damage or a pending fence.
 fn render_one_output(
     surface: &mut OutputSurface,
     commits: &presentation::Commits,
@@ -2478,6 +2552,7 @@ fn render_one_output(
     elements: &mut Vec<SceneElement>,
     clear_color: [u8; 4],
     marked: bool,
+    repaint: Repaint,
 ) -> io::Result<bool> {
     let color = xrgb_le_to_color32f(clear_color);
     if let Some(timing) = &mut surface.cadence {
@@ -2495,12 +2570,31 @@ fn render_one_output(
                 return Ok(false);
             }
 
-            // Without an exportable fence KMS cannot wait for GLES.
-            // This applies to normal flips as well as modeset retries.
-            if render_res.needs_sync()
-                && let PrimaryPlaneElement::Swapchain(ref slot) = render_res.primary_element
-            {
-                slot.sync.wait().map_err(io::Error::other)?;
+            if let Some(timing) = &mut surface.cadence {
+                timing.drawn();
+            }
+            let point = match &render_res.primary_element {
+                PrimaryPlaneElement::Swapchain(slot) => Some(&slot.sync),
+                PrimaryPlaneElement::Element(_) => None,
+            };
+            // Initial scanout and transitions submit immediately. Also
+            // keep recovery behind an outstanding flip synchronous. A
+            // vblank could otherwise promote a queued successor and
+            // invalidate Smithay's plane comparison for this frame.
+            let can_defer = matches!(repaint, Repaint::Scheduled)
+                && !surface.presentation.in_flight()
+                && !surface.inherited_flip
+                && !synchronous_retry;
+            let sync = RenderSync::prepare(point, render_res.needs_sync(), can_defer)
+                .inspect_err(|_| compositor.reset_buffer_ages())?;
+            if sync == RenderSync::Pending {
+                surface.prepared = Some(PreparedFrame {
+                    fence: point.expect("only a swapchain frame can need sync").clone(),
+                    feedback: commits.snapshot(&render_res.states),
+                    elements: std::mem::take(elements),
+                    marked,
+                });
+                return Ok(false);
             }
             if synchronous_retry {
                 // commit_frame permits modesetting without first disconnecting
@@ -2518,7 +2612,7 @@ fn render_one_output(
             }
             let states = render_res.states;
             if let Some(timing) = &mut surface.cadence {
-                timing.queue();
+                timing.queue(sync);
             }
             match compositor.queue_frame(cookie) {
                 Ok(()) => break states,
@@ -2557,22 +2651,28 @@ fn render_one_output(
             }
         },
     };
-    if let Some(timing) = &mut surface.cadence {
-        timing.queued(cookie, surface.presentation.in_flight());
-        if surface.presentation.has_deferred() {
-            timing.window.replaced += 1;
-        }
-    }
-    surface.presentation.queued(commits, &states);
-    if let Some(sync) = &mut surface.camera_sync {
-        if sync.in_flight.is_some() {
-            sync.deferred = Some(marked);
-        } else {
-            sync.submitted(&surface.output);
-            sync.in_flight = Some(marked);
-        }
-    }
+    surface.queued(cookie, commits.snapshot(&states), marked);
     Ok(true)
+}
+
+impl OutputSurface {
+    fn queued(&mut self, cookie: u64, feedback: presentation::Snapshot, marked: bool) {
+        if let Some(timing) = &mut self.cadence {
+            timing.queued(cookie, self.presentation.in_flight());
+            if self.presentation.has_deferred() {
+                timing.window.replaced += 1;
+            }
+        }
+        self.presentation.queued(feedback);
+        if let Some(sync) = &mut self.camera_sync {
+            if sync.in_flight.is_some() {
+                sync.deferred = Some(marked);
+            } else {
+                sync.submitted(&self.output);
+                sync.in_flight = Some(marked);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2593,7 +2693,7 @@ mod tests {
                 head.ready(Repaint::Scheduled, false, now),
                 "wake a static display"
             );
-            head.rendered(now, true);
+            head.rendered(now, true, None);
             for _ in 0..4 {
                 head.dirty = true;
                 assert!(!head.ready(Repaint::Scheduled, true, now));
@@ -2608,7 +2708,7 @@ mod tests {
             fast.ready(Repaint::Scheduled, false, now),
             "already dirty at flip"
         );
-        fast.rendered(now, true);
+        fast.rendered(now, true, None);
         fast.flipped(now, Some(wait));
         assert!(
             !fast.ready(Repaint::Scheduled, false, now),
@@ -2628,12 +2728,59 @@ mod tests {
             slow.ready(Repaint::Scheduled, true, now + STALL),
             "stalled static head retries"
         );
-        slow.rendered(now + STALL, true);
+        slow.rendered(now + STALL, true, None);
         slow.flipped(now + STALL, None);
         assert!(
             !slow.ready(Repaint::Scheduled, false, now + STALL),
             "static stays idle"
         );
+    }
+
+    #[test]
+    fn client_flips_and_no_damage_preserve_the_desktop_deadline_per_head() {
+        let start = Instant::now();
+        let wait = Duration::from_millis(2);
+        let due = start + Duration::from_millis(33);
+        let mut fast = Redraw::default();
+        let mut slow = Redraw::default();
+        for head in [&mut fast, &mut slow] {
+            head.rendered(start, true, Some(due));
+        }
+        for ms in [8, 16, 24, 32] {
+            let now = start + Duration::from_millis(ms);
+            fast.flipped(now, Some(wait));
+            assert_eq!(fast.deadline(false, now), Some(due));
+            assert!(!fast.ready(Repaint::Scheduled, false, now));
+            fast.dirty = true;
+            assert!(fast.ready(Repaint::Scheduled, false, now));
+            fast.rendered(now, ms != 32, Some(due));
+        }
+        assert!(fast.ready(Repaint::Scheduled, false, due));
+        assert!(!slow.ready(Repaint::Scheduled, true, due));
+        assert_eq!(slow.deadline(true, due), Some(start + STALL));
+        slow.flipped(due, Some(wait));
+        assert!(slow.ready(Repaint::Scheduled, false, due));
+    }
+
+    #[test]
+    fn pull_on_a_covered_head_does_not_restart_animation_or_stall_recovery() {
+        let now = Instant::now();
+        let mut head = Redraw {
+            covered: true,
+            ..Redraw::default()
+        };
+        for deadline in [None, Some(now + Duration::from_millis(33))] {
+            head.dirty = true;
+            assert!(head.ready(Repaint::Scheduled, false, now));
+            head.rendered(now, true, deadline);
+            head.flipped(now, Some(Duration::ZERO));
+            assert_eq!(head.deadline(false, now), None);
+            assert!(!head.needs_repaint(WallpaperTickAction::RenderContinuous, now + STALL));
+        }
+        head.covered = false;
+        head.rendered(now, true, None);
+        head.flipped(now, Some(Duration::ZERO));
+        assert!(head.ready(Repaint::Scheduled, false, now));
     }
 
     #[test]
@@ -2674,14 +2821,24 @@ mod tests {
         use WallpaperTickAction::{Idle, RenderAndSwapped, RenderContinuous};
         let start = Instant::now();
         let now = start + Duration::from_millis(200);
-        let heads = [Some(now), Some(start), None];
+        let heads = [Some(now), Some(start), None].map(|last_activity| Redraw {
+            last_activity,
+            ..Redraw::default()
+        });
         assert_eq!(
-            heads.map(|t| needs_repaint(RenderContinuous, t, now)),
+            heads
+                .each_ref()
+                .map(|head| head.needs_repaint(RenderContinuous, now)),
             [false, true, true]
         );
-        assert_eq!(heads.map(|t| needs_repaint(Idle, t, now)), [false; 3]);
         assert_eq!(
-            heads.map(|t| needs_repaint(RenderAndSwapped, t, now)),
+            heads.each_ref().map(|head| head.needs_repaint(Idle, now)),
+            [false; 3]
+        );
+        assert_eq!(
+            heads
+                .each_ref()
+                .map(|head| head.needs_repaint(RenderAndSwapped, now)),
             [true; 3]
         );
     }

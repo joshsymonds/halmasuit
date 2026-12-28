@@ -191,3 +191,15 @@ start the turn before `session_client_first_frame`. Only the wallpaper
 moves early. Foreground promotion still requires both events. On resume
 the parked desktop may already be ready, so a turn can continue after
 the desktop becomes interactive.
+
+Compare a settled desktop, an opaque full-screen window and a return to
+the desktop at the same modes. For each connector, divide the sum of each
+counter by the sum of `flip_us - start_us` in seconds over complete windows.
+`wallpaper_changes` counts distinct wallpaper element IDs or commits before
+export, so a cached Hexrain frame used for several client updates counts
+once. `wallpaper_pulls` counts requests serviced during scene construction.
+`feed_ready_total_us` measures time spent collecting exports across the
+window, including readiness checks. These are CPU wall times. Use GPU
+counters separately. An idle head that stops flipping will not emit another
+complete window until it resumes. A long interval across deliberate idle
+is not a measure of interactive latency.

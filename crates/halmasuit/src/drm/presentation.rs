@@ -3,6 +3,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::rc::{Rc, Weak};
 use std::time::Duration;
 
@@ -20,6 +21,7 @@ use smithay::wayland::presentation::{PresentationFeedbackCachedState, Refresh};
 /// snapshots of the *same* commit, never across a new surface commit.
 type Feedback<T> = Rc<RefCell<Option<T>>>;
 type Frame<T> = Vec<(Feedback<T>, Kind)>;
+pub(super) type Snapshot = Frame<SurfacePresentationFeedback>;
 
 /// Keep the request alive until each output has tried this commit once.
 /// Only scanout then owns it, but a replacement frame can still carry
@@ -30,8 +32,8 @@ enum Commit<T> {
 }
 
 impl<T> Commit<T> {
-    fn new(value: T, heads: usize) -> Self {
-        Self::Pending(Rc::new(RefCell::new(Some(value))), (0..heads).collect())
+    fn new(value: T, heads: Range<usize>) -> Self {
+        Self::Pending(Rc::new(RefCell::new(Some(value))), heads.collect())
     }
 
     fn feedback(&self) -> Option<Feedback<T>> {
@@ -60,7 +62,7 @@ pub(super) struct Commits(HashMap<Id, Commit<SurfacePresentationFeedback>>);
 impl Commits {
     /// Called on application of cached state, including synchronized children,
     /// before any swap or repaint can consume the new buffers.
-    pub(super) fn commit(&mut self, surface: &WlSurface, heads: usize) {
+    pub(super) fn commit(&mut self, surface: &WlSurface, heads: Range<usize>) {
         with_states(surface, |states| {
             if !states.cached_state.has::<PresentationFeedbackCachedState>() {
                 return;
@@ -73,6 +75,12 @@ impl Commits {
                 self.0.remove(&id);
             }
         });
+    }
+
+    // Capture before returning to dispatch. A second commit on the same
+    // surface can replace its feedback while the first render waits for GLES.
+    pub(super) fn snapshot(&self, states: &RenderElementStates) -> Snapshot {
+        snapshot(&self.0, states)
     }
 
     /// Drop failed, occluded and no-damage commits after every head
@@ -235,8 +243,8 @@ impl Presentation {
         self.flips.next_cookie
     }
 
-    pub(super) fn queued(&mut self, commits: &Commits, states: &RenderElementStates) {
-        self.flips.queued(snapshot(&commits.0, states));
+    pub(super) fn queued(&mut self, frame: Snapshot) {
+        self.flips.queued(frame);
     }
 
     pub(super) fn discard(&mut self) {
@@ -353,6 +361,33 @@ mod tests {
     }
 
     #[test]
+    fn commit_while_waiting_for_gles_cannot_inherit_prepared_feedback() {
+        let id = Id::new();
+        let mut commits = HashMap::from([(id.clone(), Commit::new(1, 0..1))]);
+        let mut states = RenderElementStates::default();
+        states.states.insert(
+            id.clone(),
+            RenderElementState {
+                visible_area: 1,
+                presentation_state: RenderElementPresentationState::Rendering { reason: None },
+                needs_capture: false,
+            },
+        );
+
+        let mut flips = Flips::default();
+        let prepared = snapshot(&commits, &states);
+        commits.retain(|_, commit| commit.sampled(0));
+        commits.insert(id, Commit::new(2, 0..1));
+        assert_eq!(finish(&mut flips), None);
+        assert_eq!(flips.next_cookie, 0);
+
+        flips.queued(prepared);
+        assert_eq!(finish(&mut flips), Some(1));
+        flips.queued(snapshot(&commits, &states));
+        assert_eq!(finish(&mut flips), Some(2));
+    }
+
+    #[test]
     fn old_flip_cannot_answer_new_commit_and_only_latest_deferred_survives() {
         let mut flips = Flips::default();
         flips.queued(Vec::new());
@@ -394,11 +429,18 @@ mod tests {
     }
 
     #[test]
+    fn skipped_local_commit_does_not_wait_for_an_idle_sibling() {
+        let mut commit = Commit::new(1, 1..2);
+        assert!(commit.sampled(0));
+        assert!(!commit.sampled(1));
+    }
+
+    #[test]
     fn skipped_commit_waits_for_the_other_head_even_across_repeated_fast_flips() {
         let id = Id::new();
         let mut commits = HashMap::from([
-            (id.clone(), Commit::new(1, 2)),
-            (Id::new(), Commit::new(2, 2)),
+            (id.clone(), Commit::new(1, 0..2)),
+            (Id::new(), Commit::new(2, 0..2)),
         ]);
         commits.retain(|_, commit| commit.sampled(0));
         commits.retain(|_, commit| commit.sampled(0));
@@ -425,9 +467,9 @@ mod tests {
         let child = Id::new();
         let hidden = Id::new();
         let mut commits = HashMap::from([
-            (root.clone(), Commit::new(1, 2)),
-            (child.clone(), Commit::new(2, 2)),
-            (hidden.clone(), Commit::new(3, 2)),
+            (root.clone(), Commit::new(1, 0..2)),
+            (child.clone(), Commit::new(2, 0..2)),
+            (hidden.clone(), Commit::new(3, 0..2)),
         ]);
         let rendered = RenderElementState {
             visible_area: 100,
@@ -458,7 +500,7 @@ mod tests {
         let mut right = Flips::default();
         right.queued(snapshot(&commits, &states));
         states.states.remove(&child);
-        commits.insert(root, Commit::new(4, 2));
+        commits.insert(root, Commit::new(4, 0..2));
         left.queued(snapshot(&commits, &states));
         commits.clear();
         let mut answers: Vec<_> = right
@@ -476,7 +518,7 @@ mod tests {
     #[test]
     fn repaint_of_same_commit_survives_replacement_without_owning_a_lost_frame() {
         let id = Id::new();
-        let mut commits = HashMap::from([(id.clone(), Commit::new(7, 1))]);
+        let mut commits = HashMap::from([(id.clone(), Commit::new(7, 0..1))]);
         let mut states = RenderElementStates::default();
         states.states.insert(
             id,

@@ -85,7 +85,7 @@ impl SessionEndpoint {
                 },
             )
             .map_err(io::Error::other)?;
-        let wallpaper = crate::wallpaper_feed::Listener::bind(&path.0)
+        let wallpaper = crate::wallpaper_feed::Listener::bind(&path.0, handle)
             .inspect_err(|error| tracing::warn!(%error,"login wallpaper feed disabled"))
             .ok();
         Ok(Self {
