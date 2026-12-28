@@ -7,6 +7,10 @@
 # the full token.
 extend-ignore-identifiers-re = ["^PNGs$", "^OTPs$"]
 
+[default.extend-identifiers]
+# Upstream DMS front palette time, removed in nix/hexrain.patch.
+fpt = "fpt"
+
 [default.extend-words]
 # Project-specific allow list grows here when typos misfires.
 halmasuit = "halmasuit"

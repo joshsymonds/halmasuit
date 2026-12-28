@@ -131,6 +131,7 @@ pub(super) fn draw(
             match uniform.name.as_str() {
                 "cellTex" => gl.Uniform1i(loc, 1),
                 "lightTex" => gl.Uniform1i(loc, 2),
+                "scatterTex" => gl.Uniform1i(loc, 3),
                 key => {
                     let Some(value) = values.get(key) else {
                         continue;

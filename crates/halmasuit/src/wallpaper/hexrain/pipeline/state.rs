@@ -19,7 +19,7 @@ pub(super) struct State<'a> {
     mask: [u8; 4],
     enabled: [u8; TESTS.len()],
     active: u32,
-    units: [(u32, u32); 2],
+    units: [(u32, u32); 3],
 }
 
 impl<'a> State<'a> {
@@ -47,7 +47,7 @@ impl<'a> State<'a> {
                 framebuffer: binding(gl::DRAW_FRAMEBUFFER_BINDING),
                 enabled: TESTS.map(|test| gl.IsEnabled(test)),
                 active: binding(gl::ACTIVE_TEXTURE),
-                units: [1, 2].map(|unit| {
+                units: [1, 2, 3].map(|unit| {
                     gl.ActiveTexture(gl::TEXTURE0 + unit);
                     let pair = (
                         binding(gl::TEXTURE_BINDING_2D),
@@ -101,7 +101,7 @@ impl Drop for State<'_> {
                     gl.Enable(test);
                 }
             }
-            for (unit, (tex, sampler)) in [1, 2].into_iter().zip(self.units) {
+            for (unit, (tex, sampler)) in [1, 2, 3].into_iter().zip(self.units) {
                 gl.ActiveTexture(gl::TEXTURE0 + unit);
                 gl.BindTexture(gl::TEXTURE_2D, tex);
                 gl.BindSampler(unit, sampler);

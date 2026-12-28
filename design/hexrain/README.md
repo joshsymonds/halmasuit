@@ -2,7 +2,7 @@
 
 Halmasuit starts the boot turn at its first redraw. A mapped system greeter
 selects the graphite wall. The first authenticated desktop frame switches
-to the ordinary palette. Shutdown runs the same sequence backwards and holds
+to the Satin desktop palette. Shutdown runs the same sequence backwards and holds
 black. Each event retargets the current motion. None delays input, login or
 power-off. All heads share the animation clock and the same virtual canvas.
 The DMS panel elevation is disabled in Halmasuit.
@@ -16,10 +16,17 @@ their own internal locks unless they also provide an appearance cue.
 The stage coordinate runs from 0 (black) through 1 (blue) and 2 (graphite)
 to 3 (desktop). Each unit turns the tiles 180 degrees. The cell pass sets
 the tile orientation and bounds. A stable hash of each tile’s canvas position
-picks its start time and symmetry axis. A normal flip lasts 1.6 seconds,
-with starts spread across the first 62% and each turn taking the remaining
-38% (608 ms). Shutdown uses half those durations. The final pass shades the
-face hit by each ray, with light coming through the space between tiles.
+picks its start time and symmetry axis across the whole field. A normal
+flip lasts three seconds. Thicker tiles move more slowly, with individual
+turns lasting 0.90 to 1.74 seconds. Shutdown halves those times.
+
+The moving tiles reveal light from the next face. A shared pass computes
+bloom and occasional shafts at half width and height across the canvas.
+The final pass shades geometry, direct light and edges at full resolution.
+At rest the renderer skips the bloom pass. The desktop also uses a
+separate program compiled from the same source with the stage fixed at 3.
+The Nix bundle applies the Satin material settings in
+`nix/hexrain-satin.json` over the pinned DMS scene.
 
 ## Offline preview
 

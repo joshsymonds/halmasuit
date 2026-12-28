@@ -1,0 +1,20 @@
+{
+  "backSunSize": 0.275,
+  "colorPrimary": "#568bff",
+  "colorPrimaryContainer": "#151b37",
+  "colorSecondary": "#bd52ed",
+  "colorTertiary": "#268bb8",
+  "domeHeight": 3.75,
+  "frontSunHeight": 285,
+  "frontSunSize": 0.324,
+  "frontSunStrength": 1.29,
+  "grainScale": 0.35,
+  "keyLight": 0.49,
+  "matteness": 0.88,
+  "modeAmount": 0.86,
+  "occlusion": 0.73,
+  "rimGlow": 0.56,
+  "scaleShadow": 0.83,
+  "seamGlow": 2.28,
+  "tiltMax": 0.19
+}

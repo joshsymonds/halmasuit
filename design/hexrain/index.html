@@ -57,7 +57,7 @@ footer{font-size:12px}button,select{padding:0 6px}
 <main>
 <header>
 <h1><svg viewBox="0 0 34 38" aria-hidden="true"><path d="M17 1 32 10v18L17 37 2 28V10Z M2 10l15 9 15-9M17 19v18 M9.5 5.5l15 9v18" /></svg>Hexrain<span>Halmasuit · Staggered tiles</span></h1>
-<nav aria-label="Timing"><button data-cut="study">Default <span>16 s</span></button><button data-cut="quick">Direct <span>10 s</span></button></nav>
+<nav aria-label="Timing"><button data-cut="study">Default <span>28 s</span></button><button data-cut="quick">Direct <span>17 s</span></button></nav>
 </header>
 <video muted playsinline loop preload="auto" aria-label="Hexrain tiles rotating from black through boot, lock, desktop and shutdown"></video>
 <section>
@@ -76,8 +76,8 @@ const $ = s=>document.querySelector(s);
 const video=$('video'), seek=$('input'), speed=$('select'), play=$('#play');
 const names=['Boot','Lock','Unlock','Relock','Shutdown','Power off'];
 const cuts={
-  study:{at:[0,2.55,5.4,10,13.95,14.75,16],note:'1.6 s per flip. Relock before shutdown.'},
-  quick:{at:[0,1.6,4.1,7.4,8.2,9,10],note:'Power off directly from the desktop in 2.4 s.'}
+  study:{at:[0,5.25,11.25,19,24.5,26,28],note:'3 s per flip. Relock before shutdown.'},
+  quick:{at:[0,3,7,12.5,14,15.5,17],note:'Power off directly from the desktop in 4.5 s.'}
 };
 let cut;
 function paint(){

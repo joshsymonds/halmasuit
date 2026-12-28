@@ -1,4 +1,4 @@
-//! DMS Hexrain's two desktop-wide data passes and per-output color pass.
+//! Shared Hexrain cell, light and transition scatter passes, then color per output.
 use std::ffi::CStr;
 use std::path::Path;
 use std::sync::{Arc, Mutex, Weak};
@@ -16,16 +16,21 @@ use super::{Uniforms, scene::Frame};
 mod program;
 mod state;
 
-const SHADERS: [&str; 3] = [
+const COLOR: usize = 2;
+const SCATTER: usize = 3;
+const DESKTOP: usize = 4;
+const SHADERS: [&str; 5] = [
     "chrome_hexrain_cells.frag",
     "chrome_hexrain_light.frag",
     "chrome_hexrain.frag",
+    "chrome_hexrain_scatter.frag",
+    "chrome_hexrain_desktop.frag",
 ];
 
 #[derive(Default)]
 struct Objects {
-    programs: [u32; 3],
-    textures: [u32; 2],
+    programs: [u32; SHADERS.len()],
+    textures: [u32; 3],
     framebuffer: u32,
     vao: u32,
 }
@@ -36,9 +41,9 @@ impl Objects {
         reason = "discard private texture storage on resize or failed draw"
     )]
     fn discard_textures(&mut self, gl: &Gles2) {
-        // SAFETY: the current context owns these two names. Zero is ignored.
+        // SAFETY: the current context owns these names. Zero is ignored.
         unsafe {
-            gl.DeleteTextures(2, mem::take(&mut self.textures).as_ptr());
+            gl.DeleteTextures(3, mem::take(&mut self.textures).as_ptr());
         }
     }
 
@@ -65,8 +70,8 @@ type Pending = Mutex<Vec<(usize, Objects)>>;
 
 pub(super) struct Pipeline {
     objects: Objects,
-    uniforms: [Vec<program::Uniform>; 3],
-    sizes: Option<[[i32; 2]; 2]>,
+    uniforms: [Vec<program::Uniform>; SHADERS.len()],
+    sizes: Option<[[i32; 2]; 3]>,
     cell_format: u32,
     context: usize,
     pending: Weak<Pending>,
@@ -134,6 +139,17 @@ impl Pipeline {
                 }
                 for (i, name) in SHADERS.iter().enumerate() {
                     let path = dir.join(name);
+                    // Original DMS bundles only have cells, light and color.
+                    if i == DESKTOP && !path.try_exists()? {
+                        continue;
+                    }
+                    if i == SCATTER
+                        && !pipeline.uniforms[COLOR]
+                            .iter()
+                            .any(|u| u.name == "scatterTex")
+                    {
+                        continue;
+                    }
                     let source = fs::read_to_string(&path).map_err(|e| {
                         io::Error::new(e.kind(), format!("{}: {e}", path.display()))
                     })?;
@@ -146,7 +162,7 @@ impl Pipeline {
                     pipeline.uniforms[i] = program::link(gl, id, &source)
                         .map_err(|e| io::Error::other(format!("{}: {e}", path.display())))?;
                 }
-                // The raised strip belongs to the edge of the desktop. Only
+                // Cell geometry belongs to the entire desktop. Only
                 // the final color pass sees the individual monitor viewport.
                 for uniform in &mut pipeline.uniforms[0] {
                     if uniform.name == "windowGeom" {
@@ -199,7 +215,7 @@ impl Pipeline {
             .map_err(io::Error::other)?
     }
 
-    #[expect(unsafe_code, reason = "bind the two data textures for the color pass")]
+    #[expect(unsafe_code, reason = "bind the shared textures for the color pass")]
     fn render(
         &mut self,
         gl: &Gles2,
@@ -207,46 +223,69 @@ impl Pipeline {
         target: &GlesTexture,
         update: bool,
     ) -> io::Result<()> {
-        let sizes = [frame.cells, frame.light];
+        let stage = frame.values["hsStage"][0];
+        let scatter = self.objects.programs[SCATTER] != 0;
+        let sizes = [
+            frame.cells,
+            frame.light,
+            if scatter { frame.scatter } else { [1, 1] },
+        ];
         let resized = self.sizes != Some(sizes);
         if resized {
             self.resize(gl, sizes)?;
         }
-        for (i, unit) in [gl::TEXTURE1, gl::TEXTURE2].into_iter().enumerate() {
+        // Only moving tiles scatter light. At rest the color shader never
+        // samples unit 3, and the desktop has its own specialized program.
+        for (i, (unit, pass)) in [
+            (gl::TEXTURE1, 0),
+            (gl::TEXTURE2, 1),
+            (gl::TEXTURE3, SCATTER),
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let texture = self.objects.textures[i];
-            // SAFETY: both units are saved by State. The texture names are
-            // live in this context and neither data shader samples them.
+            // SAFETY: State saves these units. Each pass can only sample
+            // textures produced by earlier passes, never its own attachment.
             unsafe {
                 gl.ActiveTexture(unit);
                 gl.BindTexture(gl::TEXTURE_2D, texture);
             }
-            if update || resized {
-                self.pass(gl, i, texture, sizes[i], &frame.values)?;
+            if (update || resized) && (pass != SCATTER || (scatter && stage.fract() != 0.)) {
+                self.pass(gl, pass, texture, sizes[i], &frame.values)?;
             }
         }
         self.sizes = Some(sizes);
         let size = target.size();
-        self.pass(gl, 2, target.tex_id(), [size.w, size.h], &frame.values)
+        let color = if self.objects.programs[DESKTOP] != 0 && stage >= 3.0 {
+            DESKTOP
+        } else {
+            COLOR
+        };
+        self.pass(gl, color, target.tex_id(), [size.w, size.h], &frame.values)
     }
 
     #[expect(
         unsafe_code,
         reason = "allocate immutable floating-point GLES textures"
     )]
-    fn resize(&mut self, gl: &Gles2, sizes: [[i32; 2]; 2]) -> io::Result<()> {
+    fn resize(&mut self, gl: &Gles2, sizes: [[i32; 2]; 3]) -> io::Result<()> {
         if sizes.iter().flatten().any(|&n| n <= 0) {
             return Err(io::Error::other("invalid Hexrain texture size"));
         }
         self.objects.discard_textures(gl);
         let textures = &mut self.objects.textures;
-        // SAFETY: the pipeline owns exactly two texture names. State leaves
-        // unit 2 active and restores its binding even on allocation errors.
+        // SAFETY: the pipeline owns exactly three texture names. State leaves
+        // unit 3 active and restores its binding even on allocation errors.
         unsafe {
-            gl.GenTextures(2, textures.as_mut_ptr());
-            for (i, (format, filter)) in
-                [(self.cell_format, gl::NEAREST), (gl::RGBA16F, gl::LINEAR)]
-                    .into_iter()
-                    .enumerate()
+            gl.GenTextures(3, textures.as_mut_ptr());
+            for (i, (format, filter)) in [
+                (self.cell_format, gl::NEAREST),
+                (gl::RGBA16F, gl::LINEAR),
+                (gl::RGBA16F, gl::LINEAR),
+            ]
+            .into_iter()
+            .enumerate()
             {
                 let [w, h] = sizes[i];
                 if textures[i] == 0 {

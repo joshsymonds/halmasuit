@@ -147,3 +147,23 @@ the same release binary with `--preview --profile DIR 120 3` and the recipe's
 
 Treat those as leads. Check any equivalent implementation at the original
 uniform values, geometry and times before drawing a performance conclusion.
+
+## Satin on Gnomon, 2026-12-28
+
+The `multipass` case now measures the packaged Satin desktop. To compare
+transitions we also ran the preview harness with stage overrides on the
+same GPU and driver. Each entry is the median GPU time in milliseconds
+per pair across four rounds of 120 pairs. The original three-pass desktop
+took 0.786 ms in this run.
+
+| Work | Full-resolution Satin preview | Packaged Satin shaders |
+| --- | ---: | ---: |
+| Desktop | 1.166 | 0.902 |
+| Boot to lock | 4.226 | 2.438 |
+| Middle 24% of boot to lock | 5.351 | 2.776 |
+| Unlock and first 0.6 s of desktop | 3.773 | 2.158 |
+
+The transition samples spread 120 pairs over each interval. Boot to lock
+starts at scene time 5.25 s and spans three seconds. Unlock starts at
+11.25 s. The regular `just profile-wallpaper` command measures the steady
+desktop only. These offscreen timings exclude scanout and session content.

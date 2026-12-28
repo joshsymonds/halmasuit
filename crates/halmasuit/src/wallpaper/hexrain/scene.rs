@@ -16,6 +16,7 @@ pub(super) struct Frame {
     resolution: [f32; 2],
     pub cells: [i32; 2],
     pub light: [i32; 2],
+    pub scatter: [i32; 2],
 }
 
 pub(super) struct Scene {
@@ -192,6 +193,7 @@ impl Scene {
             resolution: res,
             cells: [cols * CELL_TEXELS, rows],
             light: [light_cols * LIGHT_BLOCKS, light_rows],
+            scatter: [(width + 1) / 2, (height + 1) / 2],
         };
         self.advance(&mut frame, seconds)?;
         Ok(frame)
@@ -399,6 +401,15 @@ mod tests {
             shader[format!("{prefix}Speed")] = json!(speed);
         }
         json!({"shader":shader,"harness":{"speed":0.25}})
+    }
+
+    #[test]
+    fn scatter_covers_the_whole_canvas_with_odd_dimensions() {
+        let scene = Scene::parse(&bundle()).unwrap();
+        let frame = scene
+            .frame(1., [5119, 1439], [2560, 0, 2559, 1439])
+            .unwrap();
+        assert_eq!(frame.scatter, [2560, 720]);
     }
 
     #[test]
