@@ -26,10 +26,9 @@ pub enum SwapAction {
     /// Emitted exactly once.
     Swap,
     /// Revert the foreground to the greeter/splash (re-composite).
-    /// Emitted at most once, and only if a `Swap` had happened — a
-    /// session that ends before it ever became visible never produced
-    /// a swap, so there is nothing to revert (the greeter was never
-    /// torn down). Emitted exactly once in that case.
+    /// Emitted exactly once after a visible swap. If a session ends
+    /// before the swap, the foreground is still the greeter, even if
+    /// the greeter process has exited and needs replacing.
     Revert,
 }
 
@@ -53,8 +52,8 @@ enum Phase {
 /// The two-key flash-free swap gate for one greeter→session episode.
 ///
 /// After a swap, `SessionEnded`/disconnect reverts once. Before a
-/// swap, `SessionEnded`/disconnect just disarms the gate (no visible
-/// change — the greeter was never torn down).
+/// swap, `SessionEnded`/disconnect just disarms the gate. The caller
+/// tracks the greeter's lifetime separately.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SwapGate {
     phase: Phase,
@@ -140,8 +139,7 @@ impl SwapGate {
     }
 
     /// Revert trigger: the broker sent `SessionEnded`. Reverts iff a
-    /// swap had become visible; otherwise just disarms (the greeter
-    /// was never torn down — nothing on screen to undo).
+    /// swap had become visible. Otherwise just disarms.
     pub const fn session_ended(&mut self) -> SwapAction {
         self.revert_or_disarm()
     }
@@ -366,9 +364,8 @@ mod tests {
     #[test]
     fn session_ended_before_swap_disarms_no_revert() {
         // Session that never became visible (died between
-        // SessionOpened and its first frame): the greeter was never
-        // torn down, so there is nothing to revert — and a late first
-        // frame must NOT then swap to a dead session.
+        // SessionOpened and its first frame). A late first frame
+        // must NOT then swap to a dead session.
         let mut g = SwapGate::new();
         assert_eq!(g.session_opened(), SwapAction::None);
         assert_eq!(g.session_ended(), SwapAction::None);

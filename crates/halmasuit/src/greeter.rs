@@ -34,6 +34,9 @@ fn connect_supervisor(path: &Path) -> io::Result<UnixStream> {
 pub struct GreeterHandle {
     token: RegistrationToken,
     reply: Reply,
+    // A greeter may exit on greetd success even if the session dies
+    // before painting. Its supervisor EOF can trail the session exit.
+    recover_on_exit: bool,
 }
 
 impl GreeterHandle {
@@ -41,6 +44,7 @@ impl GreeterHandle {
         Self {
             token,
             reply: Reply::default(),
+            recover_on_exit: false,
         }
     }
 
@@ -191,7 +195,10 @@ impl HalmasuitState {
                         state.greeter = None;
                         return Ok(PostAction::Remove);
                     }
-                    let (action, event) = handle.reply.dispatch(stream, state.session.is_some());
+                    let recover = handle.recover_on_exit && state.session.is_none();
+                    let (action, event) = handle
+                        .reply
+                        .dispatch(stream, state.session.is_some() || handle.recover_on_exit);
                     if let Some(event) = event {
                         emit(&event);
                         if matches!(event, Event::GreeterSpawned { .. }) {
@@ -205,6 +212,9 @@ impl HalmasuitState {
                     }
                     if action == PostAction::Remove {
                         state.greeter = None;
+                        if recover {
+                            state.recover_greeter();
+                        }
                     }
                     Ok(action)
                 },
@@ -212,6 +222,20 @@ impl HalmasuitState {
             .map_err(|e| io::Error::other(e.error))?;
         self.greeter = Some(GreeterHandle::new(token));
         Ok(())
+    }
+
+    /// The seat never left the greeter. Preserve a live lease, or
+    /// request one replacement without announcing another transition.
+    pub(super) fn recover_greeter(&mut self) {
+        if let Some(handle) = &mut self.greeter {
+            handle.recover_on_exit = true;
+            return;
+        }
+        if let Err(e) = self.spawn_greeter(false) {
+            tracing::error!(error = %e, "could not request a greeter after failed login");
+        } else if self.greeter.is_some() {
+            self.greeter_swap = crate::swap_gate::GreeterSwapGate::new();
+        }
     }
 
     pub(super) fn retire_greeter(&mut self) {

@@ -1283,10 +1283,11 @@ impl HalmasuitState {
         }
         match action {
             swap_gate::SwapAction::None => {
-                // A pre-swap logout disarms the gate without changing
-                // the visible greeter. Keep both peers while arming.
+                // Keep both peers while arming. Once disarmed, the
+                // greeter may already have exited on greetd success.
                 if self.session.is_none() {
                     self.revoke_stale_clients(action);
+                    self.recover_greeter();
                 }
                 return;
             }
@@ -2896,8 +2897,8 @@ fn sync_connection(id: usize, state: &mut HalmasuitState) {
         }
         if discarded {
             // A failed launch can already have a client and a staged
-            // frame. Keep the greeter and revoke the failed login.
-            state.revoke_stale_clients(swap_gate::SwapAction::None);
+            // frame. Use the same cleanup as an early leader exit.
+            state.apply_swap_action(swap_gate::SwapAction::None);
         }
     } else if !cs.spawned {
         cs.finish_attempt(&state.loop_handle);
@@ -4819,6 +4820,33 @@ fn main() -> io::Result<()> {
     loop_handle
         .insert_source(signals, move |event, (), state: &mut HalmasuitState| {
             let sig = event.signal();
+            if matches!(sig, Signal::SIGINT | Signal::SIGTERM) {
+                // Sample before any shutdown handling can restore the VT.
+                // This is the mode at dispatch, not proof of what generated
+                // the signal. Log only signalfd metadata, never its payload.
+                let (mode, errno) = match state
+                    .vt
+                    .as_ref()
+                    .map(vt_switch::VtController::keyboard_mode)
+                {
+                    Some(Ok(mode)) => (Some(mode), None),
+                    Some(Err(error)) => (None, error.raw_os_error()),
+                    None => (None, None),
+                };
+                tracing::info!(
+                    target: "halmasuit::stop_signal",
+                    signal = ?sig,
+                    ssi_code = event.code(),
+                    ssi_pid = event.pid(),
+                    ssi_uid = event.uid(),
+                    vt_controller = state.vt.is_some(),
+                    vt_keyboard_mode = mode,
+                    vt_keyboard_errno = errno,
+                    shutdown_armed = state.shutdown_armed,
+                    shutting_down = state.shutting_down,
+                    "stop signal received"
+                );
+            }
             match sig {
                 Signal::SIGCHLD => reap_zombie_children(),
                 // The controlling tty can hang up even during bootstrap.

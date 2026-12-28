@@ -390,6 +390,15 @@ pkgs.testers.runNixOSTest {
         assert lease not in descriptors.splitlines(), f"greeter inherited {lease}"
         return (cgroup, supervisor, child, helper)
 
+    def next_instance(count):
+        machine.wait_until_succeeds(
+            f"test $(journalctl -u halmasuit -o cat | grep -cF greeter_spawned) -ge {count}",
+            timeout=60,
+        )
+        spawns = [e["pid"] for _, e in captured_events() if e["event"] == "greeter_spawned"]
+        assert len(spawns) == count, spawns
+        return greeter_instance(spawns[-1])
+
     def wait_for_cleanup(instance):
         cgroup, supervisor, child, helper = instance
         machine.wait_until_succeeds(
@@ -551,6 +560,18 @@ pkgs.testers.runNixOSTest {
         assert greeter_instance(greeter_pid) == initial_instance
         machine.succeed(f"test $(systemctl show -P MainPID halmasuit.service) = {pid}")
 
+    # The opposite ordering to halmasuit-session-handover. The leader
+    # and broker have already finished when the greeter finally exits.
+    with subtest("late greeter exit after a session that never painted"):
+        machine.succeed(f"kill -USR1 {greeter_pid}")
+        wait_for_cleanup(initial_instance)
+        replacement = next_instance(2)
+        assert replacement[0] != initial_instance[0], replacement
+        events = captured_events()
+        assert find(events, "greeter_died_pre_auth") is None
+        assert [e["to"] for _, e in events if e["event"] == "foreground_changed"] == ["greeter"]
+        machine.succeed(f"test $(systemctl show -P MainPID halmasuit.service) = {pid}")
+
     # ──────────────────────────────────────────────────────────────────
     # Suite 5: Clean shutdown
     # ──────────────────────────────────────────────────────────────────
@@ -573,24 +594,15 @@ pkgs.testers.runNixOSTest {
             f"halmasuit.service must be inactive (clean stop), got {active_state!r}"
         )
 
-        wait_for_cleanup(initial_instance)
+        wait_for_cleanup(replacement)
 
     # Exercise crash recovery only after the uninterrupted boot-to-stop checks.
     with subtest("renderer failure retires only its own greeter instance"):
-        def next_instance(count):
-            machine.wait_until_succeeds(
-                f"test $(journalctl -u halmasuit -o cat | grep -cF greeter_spawned) -ge {count}",
-                timeout=60,
-            )
-            spawns = [e["pid"] for _, e in captured_events() if e["event"] == "greeter_spawned"]
-            assert len(spawns) == count, spawns
-            return greeter_instance(spawns[-1])
-
         machine.succeed("systemctl start halmasuit.service")
-        before_failure = next_instance(2)
+        before_failure = next_instance(3)
         machine.succeed("systemctl kill --kill-whom=main --signal=SIGKILL halmasuit.service")
         wait_for_cleanup(before_failure)
-        recovered = next_instance(3)
+        recovered = next_instance(4)
         assert recovered[0] != before_failure[0], (before_failure, recovered)
 
     with subtest("greeter exits successfully with a live descendant"):

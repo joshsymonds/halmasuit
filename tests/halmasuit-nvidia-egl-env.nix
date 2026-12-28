@@ -1,7 +1,6 @@
 # tests/halmasuit-nvidia-egl-env.nix — regression gate for the
-# `__EGL_EXTERNAL_PLATFORM_CONFIG_DIRS` env var AND the
-# `nvidia-devnodes` ExecStartPre wiring on the nvidia rendering
-# backend.
+# NVIDIA EGL environment, initrd-only graphics link and shared
+# device-node setup in the initrd and rootfs units.
 #
 # Why this exists: we cannot replicate the actual NVIDIA-EGL failure
 # in CI (consumer Blackwell + single GPU has no passthrough route to
@@ -14,7 +13,7 @@
 #
 # Implementation: pure Nix-eval. Builds a synthetic `nixosSystem` with
 # the halmasuit module + nvidia backend + fromInitrd, reads the
-# generated initramfs halmasuit.service unit and the storePaths list
+# initramfs and rootfs halmasuit.service units and the storePaths list
 # directly out of the evaluated config, and asserts string contents
 # via a `runCommand` shell test. No VM, no kernel boot, no waiting on
 # multi-user.target — runs in ~3-5 seconds.
@@ -30,10 +29,11 @@
 let
   pkgs = import nixpkgs { inherit system; };
 
-  # Stand-ins for the real NVIDIA closure. Mesa has the right
-  # share/glvnd/egl_vendor.d shape to make the module eval pass; we
-  # only care about the OUTGOING env vars + ExecStartPre wiring.
-  stubNvidiaPackage   = pkgs.mesa;
+  # Give the stand-in its own store path so a hardcoded Mesa link
+  # cannot pass the NVIDIA backend check.
+  stubNvidiaPackage = pkgs.runCommand "stub-nvidia" { } ''
+    ln -s ${pkgs.mesa} "$out"
+  '';
   stubExtraStorePaths = [ pkgs.egl-wayland pkgs.egl-gbm ];
 
   expectedConfigDirs = pkgs.lib.makeSearchPath
@@ -118,7 +118,9 @@ let
   # text itself (which has `text = null` when the unit comes from
   # services.X; the rendered output lives in a sibling derivation).
   serviceEnv         = svc.environment;
-  serviceExecPre     = builtins.toString svc.serviceConfig.ExecStartPre;
+  serviceExecPre     = builtins.concatStringsSep "\n" svc.serviceConfig.ExecStartPre;
+  rootfsExecPre      = builtins.concatStringsSep "\n"
+    cfg.systemd.services.halmasuit.serviceConfig.ExecStartPre;
 
   # Pull the nvidia-devnodes script out of ExecStartPre — used by
   # the script-runtime simulation in check #7 below.
@@ -148,6 +150,10 @@ EOF
 ${serviceExecPre}
 EOF
 
+  cat > $out/rootfs-exec-start-pre.txt <<'EOF'
+${rootfsExecPre}
+EOF
+
   cat > $out/initrd-store-paths.txt <<'EOF'
 ${builtins.concatStringsSep "\n" initrdStorePaths}
 EOF
@@ -159,8 +165,10 @@ EOF
   fail() {
     echo "──── halmasuit.service environment ──"
     cat $out/service.env
-    echo "──── halmasuit.service ExecStartPre ─"
+    echo "──── initrd halmasuit.service ExecStartPre ─"
     cat $out/exec-start-pre.txt
+    echo "──── rootfs halmasuit.service ExecStartPre ─"
+    cat $out/rootfs-exec-start-pre.txt
     echo "──── initramfs storePaths ───────────"
     cat $out/initrd-store-paths.txt
     echo "─────────────────────────────────────"
@@ -210,9 +218,20 @@ EOF
       || fail "plugin descriptor dir $d has no *.json files"
   done
 
-  # ── (4) ExecStartPre includes the nvidia-devnodes script ─────────
+  # ── (4) Only the initrd may replace the graphics driver link ─────
+  # A rootfs restart must leave NixOS's full graphics farm intact.
+  link='${pkgs.coreutils}/bin/ln -sfn ${stubNvidiaPackage} /run/opengl-driver'
+  grep -qxF "$link" $out/exec-start-pre.txt \
+    || fail "initrd ExecStartPre missing NVIDIA driver link"
+  if grep -qF /run/opengl-driver $out/rootfs-exec-start-pre.txt; then
+    fail "rootfs ExecStartPre touches the system graphics driver link"
+  fi
+  grep -qE '/bin/install -d .* /run/halmasuit$' $out/exec-start-pre.txt \
+    || fail "ExecStartPre missing runtime directory setup"
   grep -qE 'halmasuit-nvidia-devnodes' $out/exec-start-pre.txt \
     || fail "ExecStartPre missing halmasuit-nvidia-devnodes"
+  grep -vxF "$link" $out/exec-start-pre.txt | cmp -s - $out/rootfs-exec-start-pre.txt \
+    || fail "rootfs ExecStartPre must retain the shared initrd setup"
 
   # ── (5) The devnodes script IS in initramfs storePaths ───────────
   # THE gen-383 regression gate. NixOS's initrd-builder follows

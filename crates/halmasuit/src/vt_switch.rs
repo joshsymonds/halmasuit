@@ -133,11 +133,17 @@ impl AsFd for VtController {
 }
 
 impl VtController {
+    /// Read the home VT's current kernel keyboard mode (K_OFF = 4).
+    /// The saved restoration mode cannot tell us what is active now.
+    pub fn keyboard_mode(&self) -> io::Result<libc::c_int> {
+        keyboard_mode(self.as_fd())
+    }
+
     pub fn mute(&mut self) -> io::Result<()> {
         // VT_ACTIVATE at startup can queue an extra acqsig. Do not
         // overwrite the original mode with our own K_OFF.
         if self.saved_mode.is_none() {
-            let mode = keyboard_mode(self.as_fd())?;
+            let mode = self.keyboard_mode()?;
             set_keyboard_mode(self.as_fd(), K_OFF)?;
             self.saved_mode = Some(mode);
         }
@@ -639,6 +645,17 @@ pub fn read_vt_signals(fd: BorrowedFd<'_>) -> io::Result<Vec<VtSignal>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keyboard_mode_reports_ioctl_failure_on_non_vt() {
+        let (socket, _peer) = std::os::unix::net::UnixStream::pair().expect("socket pair");
+        let controller = VtController {
+            fd: socket.into(),
+            saved_mode: None,
+        };
+        let error = controller.keyboard_mode().expect_err("socket is not a VT");
+        assert_eq!(error.raw_os_error(), Some(libc::ENOTTY));
+    }
 
     /// R2.1 chord detection: `XF86Switch_VT_1..=12` map to target VT
     /// 1..=12. The keysym range is contiguous + load-bearing — if

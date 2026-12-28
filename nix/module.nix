@@ -59,12 +59,18 @@ let
   '';
 
   # The unit's ExecStartPost: holds the unit in "activating" until the
-  # ready script has imported niri's display. TimeoutStartSec bounds it
-  # when niri never comes up.
+  # ready script has imported niri's display. Check systemd's MAINPID
+  # before accepting the marker, including if niri died before this
+  # helper started. TimeoutStartSec still bounds a live, stuck niri.
   niriSessionAwaitReady = pkgs.writeShellScript "halmasuit-niri-await-ready" ''
-    until [ -e "${niriSessionReadyMarker}" ]; do
+    while [[ $MAINPID =~ ^[1-9][0-9]*$ ]] && kill -0 "$MAINPID" 2>/dev/null; do
+      if [ -e "${niriSessionReadyMarker}" ]; then
+        exit 0
+      fi
       ${pkgs.coreutils}/bin/sleep 0.1
     done
+    echo "halmasuit-niri lost its main process before readiness" >&2
+    exit 1
   '';
 
   # The greeter's session command: niri-session's systemd flow around
@@ -417,6 +423,27 @@ let
     echo "halmasuit-nvidia-devnodes: done; /dev/nvidia* state:"
     ${pkgs.coreutils}/bin/ls -la /dev/nvidia* /dev/nvidiactl 2>&1 || true
   '';
+
+  # Shared by the initrd launch and explicit restarts after switch-root.
+  # Create the socket directory directly. RuntimeDirectory= makes the
+  # unit eligible for initrd-cleanup, breaking survival across the pivot.
+  commonExecStartPre = [
+    "${pkgs.coreutils}/bin/install -d -m 2755 -o ${toString cfg.compositorUid} -g ${greeterGid} /run/halmasuit"
+  ] ++ lib.optionals cfg.rendering.debugStrace [
+    "${pkgs.coreutils}/bin/install -d -m 0700 /run/halmasuit-debug"
+    "${pkgs.coreutils}/bin/install -m 0600 /dev/null /run/halmasuit-debug/egl-strace.log"
+  ] ++ lib.optionals (cfg.rendering.backend == "nvidia") [
+    # Pre-create /dev/nvidia* nodes that nvidia's proprietary
+    # modules don't auto-create via devtmpfs. The script is
+    # also listed in `boot.initrd.systemd.storePaths` so it
+    # lands inside the initramfs filesystem (NixOS does NOT
+    # follow unit-text references into the closure).
+    "${nvidiaDevnodesScript}"
+  ] ++ lib.optionals (cfg.diagnostic.recordFrames != null) [
+    # Frame recording (`diagnostic.recordFrames`): mode 0700,
+    # owned by the compositor UID.
+    "${pkgs.coreutils}/bin/install -d -m 0700 -o ${toString cfg.compositorUid} ${cfg.diagnostic.recordFrames}"
+  ];
 in
 {
   imports = [
@@ -1769,9 +1796,8 @@ in
    # Phase B: boot-from-initrd deployment. halmasuit registered as an
    # initramfs systemd unit; SurviveFinalKillSignal=yes keeps the
    # process alive across switch_root (RESEARCH.md Phase 2 / Plymouth's
-   # mechanism). NOT registered in rootfs systemd — rootfs systemd
-   # observes the surviving PID via /proc but doesn't manage it, same
-   # shape as `tests/drm-master-probe-phase2.nix`.
+   # mechanism). Rootfs systemd adopts the surviving unit without
+   # starting a second compositor.
    #
    # The deployment is mutually exclusive with `services.halmasuit.enable`:
    # rootfs-only and boot-from-initrd are two different topologies, not
@@ -1992,9 +2018,7 @@ in
        };
      };
 
-     # The Phase B unit. Registered ONLY in initramfs systemd; the
-     # rootfs side will observe the surviving PID via /proc but not
-     # manage a unit for it.
+     # Only the initrd pulls the Phase B unit into the boot transaction.
      boot.initrd.systemd.services.halmasuit = {
        description = "halmasuit (Phase B: initramfs survival)";
        wantedBy    = [ "initrd.target" ];
@@ -2030,26 +2054,10 @@ in
          Type           = "simple";
          NoNewPrivileges = true;
          LimitCORE = 0;
-         # ExecStartPre sets up two paths halmasuit needs before its
-         # main() reaches them, in the initramfs context:
-         #
-         # 1. `/run/opengl-driver` symlink. Mesa's GBM loader has a
-         #    baked-in search path `/run/opengl-driver/lib/gbm/<drv>_gbm.so`
-         #    that ignores `LIBGL_DRIVERS_PATH`. The rootfs systemd
-         #    activation script (hardware.graphics.enable) builds the
-         #    symlink farm at rootfs boot; in initramfs that activation
-         #    never runs. The symlink target tracks the rendering
-         #    backend: Mesa for software/mesa, the NVIDIA proprietary
-         #    closure for nvidia (which provides its own GBM backend
-         #    under `lib/gbm/`).
-         # 2. `/run/halmasuit/`. The Wayland socket lives here per
-         #    XDG_RUNTIME_DIR. Created by mkdir rather than
-         #    `RuntimeDirectory=` — `RuntimeDirectory=` makes systemd
-         #    consider this unit eligible for the rootfs's
-         #    `initrd-cleanup.service` sweep, which sends SIGTERM
-         #    post-pivot and breaks halmasuit's survival (the probe in
-         #    drm-master-probe-phase2 doesn't use `RuntimeDirectory=`
-         #    and survives cleanly).
+         # GBM looks under /run/opengl-driver/lib/gbm even when
+         # LIBGL_DRIVERS_PATH is set. Only the initrd needs a direct
+         # link to the backend package. On rootfs, NixOS tmpfiles
+         # owns this link and points it at the full graphics farm.
          ExecStartPre = let
            glDriverTarget =
              if cfg.rendering.backend == "nvidia"
@@ -2057,22 +2065,7 @@ in
              else "${pkgs.mesa}";
          in [
            "${pkgs.coreutils}/bin/ln -sfn ${glDriverTarget} /run/opengl-driver"
-           "${pkgs.coreutils}/bin/install -d -m 2755 -o ${toString cfg.compositorUid} -g ${greeterGid} /run/halmasuit"
-         ] ++ lib.optionals cfg.rendering.debugStrace [
-           "${pkgs.coreutils}/bin/install -d -m 0700 /run/halmasuit-debug"
-           "${pkgs.coreutils}/bin/install -m 0600 /dev/null /run/halmasuit-debug/egl-strace.log"
-         ] ++ lib.optionals (cfg.rendering.backend == "nvidia") [
-           # Pre-create /dev/nvidia* nodes that nvidia's proprietary
-           # modules don't auto-create via devtmpfs. The script is
-           # also listed in `boot.initrd.systemd.storePaths` so it
-           # lands inside the initramfs filesystem (NixOS does NOT
-           # follow unit-text references into the closure).
-           "${nvidiaDevnodesScript}"
-         ] ++ lib.optionals (cfg.diagnostic.recordFrames != null) [
-           # Frame recording (`diagnostic.recordFrames`): mode 0700,
-           # owned by the compositor UID.
-           "${pkgs.coreutils}/bin/install -d -m 0700 -o ${toString cfg.compositorUid} ${cfg.diagnostic.recordFrames}"
-         ];
+         ] ++ commonExecStartPre;
          # ExecStart: normally just the binary. When
          # `rendering.debugStrace` is set, wrap in strace -f -y
          # tracing file+ioctl syscalls to /run/halmasuit-debug/egl-strace.log
@@ -2111,8 +2104,7 @@ in
          HALMASUIT_COMPOSITOR_GID = toString cfg.compositorUid;
          HALMASUIT_PAM_SERVICE    = cfg.pamService;
 
-         # GL runtime. /run/opengl-driver symlink is created by the
-         # ExecStartPre above (points at pkgs.mesa); LD_LIBRARY_PATH
+         # GL runtime. Alongside the GBM driver link, LD_LIBRARY_PATH
          # carries libglvnd's libEGL/libGL dispatch and the chosen
          # backend's vendor library directory. The initramfs has no
          # NixOS hardware.graphics machinery, so the vendor library
@@ -2208,7 +2200,11 @@ in
      systemd.services.halmasuit = let
        initrdUnit = config.boot.initrd.systemd.services.halmasuit;
      in {
-       inherit (initrdUnit) description serviceConfig environment;
+       inherit (initrdUnit) description environment;
+       serviceConfig = initrdUnit.serviceConfig // {
+         # Never replace NixOS's /run/opengl-driver on a rootfs restart.
+         ExecStartPre = commonExecStartPre;
+       };
        unitConfig = {
          inherit (initrdUnit.unitConfig)
            DefaultDependencies IgnoreOnIsolate SurviveFinalKillSignal;

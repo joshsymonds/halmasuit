@@ -36,7 +36,9 @@
 #   - additional niri and Sway desktops open in the background, take
 #     input in launch order and exit when the primary logs out;
 #   - a clean logout returns to the greeter and a second login passes
-#     the same checks without a restart or flash.
+#     the same checks without a restart or flash;
+#   - losing the unit's MainPID during start-post after the greeter
+#     exits restores a focused greeter and allows a fresh login.
 #
 # Alice has no greeter group membership. The renderer authorizes her
 # session connection by peer UID and login.
@@ -66,6 +68,10 @@ let
   recordDisplay = pkgs.writeShellScript "record-niri-display" ''
     set -eu
     printf '%s' "$WAYLAND_DISPLAY" > "$XDG_RUNTIME_DIR/niri.upstream"
+    # Hold the real unit in ExecStartPost without ever painting.
+    if [ -e /run/hold-niri-start ]; then
+      exec ${pkgs.coreutils}/bin/sleep infinity
+    fi
     exec ${niri-hosted}/bin/niri "$@"
   '';
 
@@ -168,6 +174,7 @@ pkgs.testers.runNixOSTest {
         greeterCommand = "${pkgs.writeShellScript "halmasuit-handover-greeter" ''
           export HALMASUIT_TESTCLIENT_KEYBOARD=1
           export HALMASUIT_TESTCLIENT_LAYER=top
+          export HALMASUIT_TESTCLIENT_TAG=$$
           exec ${halmasuit-layer-shell-test-client}/bin/halmasuit-layer-shell-test-client
         ''}";
       };
@@ -400,10 +407,14 @@ pkgs.testers.runNixOSTest {
         assert active["Virtual-1"]["active_window_id"] != window_id, active
         machine.succeed(f"{msg} action close-window --id {window_id}")
 
-    def login(attempt):
+    def start_login(attempt):
+        events = visual.introspect_events(machine)
+        greeters = [e["pid"] for e in events if e["event"] == "greeter_spawned"]
+        assert len(greeters) == attempt and len(set(greeters)) == attempt, greeters
+        pid = greeters[-1]
         machine.wait_until_succeeds(
-            "test $(journalctl -b -o cat | grep -cF 'layer-shell-test-client: keyboard enter')"
-            f" -ge {attempt}", timeout=30,
+            f"journalctl -b -o cat | grep -F 'layer-shell-test-client[{pid}]: keyboard enter'",
+            timeout=30,
         )
         machine.succeed(
             "runuser -u halmasuit-greeter -- "
@@ -414,8 +425,9 @@ pkgs.testers.runNixOSTest {
         )
 
         wait_for_event("session_opened", attempt)
-        machine.wait_until_succeeds("pgrep -u alice -x niri", timeout=90)
+        return pid
 
+    def logind_session():
         # The user manager holds a `manager`-class session of its own; the
         # login is the `user`-class one.
         sessions = {
@@ -433,6 +445,13 @@ pkgs.testers.runNixOSTest {
         print(props)
         for want in ("Type=wayland", "Class=user", "Seat=seat0", "Active=yes"):
             assert want in props.splitlines(), f"alice's session lacks {want}: {props}"
+
+        return session
+
+    def login(attempt):
+        start_login(attempt)
+        machine.wait_until_succeeds("pgrep -u alice -x niri", timeout=90)
+        session = logind_session()
 
         # niri imports its display before the graphical target starts.
         machine.wait_until_succeeds(
@@ -716,6 +735,46 @@ pkgs.testers.runNixOSTest {
     machine.wait_until_fails(f"test -d /proc/{sway_pid}", timeout=30)
     assert machine.succeed("cat /home/alice/handover").splitlines() == writes
     check_foreground(["greeter", "session", "greeter", "session", "greeter"])
+    visual.assert_no_flash_stream(machine)
+
+    # Model a greeter that exits on greetd success, then an EGL startup
+    # failure before Niri invokes its ready command. Keep PAM, the unit,
+    # its ExecStartPost and the broker-launched session leader real.
+    machine.succeed("touch /run/hold-niri-start")
+    exiting_greeter = start_login(3)
+    unit = "halmasuit-niri.service"
+    machine.wait_until_succeeds(
+        f"{manager} show -P SubState {unit} | grep -x start-post", timeout=30
+    )
+    failed_session = logind_session()
+    waiter = int(machine.succeed(f"{manager} show -P ControlPID {unit}"))
+    assert waiter > 1, waiter
+    failed_display = machine.succeed(f"cat {runtime}/niri.upstream")
+    machine.succeed(f"test -S {failed_display}", f"test ! -e {runtime}/halmasuit-niri.ready")
+    machine.succeed(f"kill -TERM {exiting_greeter}")
+    machine.wait_until_succeeds(
+        "test $(systemctl show -P NConnections halmasuit-greeter.socket) = 0", timeout=10
+    )
+    machine.succeed("rm /run/hold-niri-start", f"{manager} kill --kill-whom=main -s KILL {unit}")
+    machine.wait_until_fails(f"test -d /proc/{waiter}", timeout=5)
+    machine.wait_until_succeeds(
+        "journalctl -b -o cat | grep -F 'halmasuit-niri lost its main process before readiness'",
+        timeout=5,
+    )
+    wait_for_event("session_ended", 3, timeout=15)
+    wait_for_event("greeter_spawned", 4, timeout=15)
+    events = visual.introspect_events(machine)
+    assert sum(e["event"] == "session_client_first_frame" for e in events) == 2
+    check_foreground(["greeter", "session", "greeter", "session", "greeter"])
+    machine.succeed(f"test ! -e {failed_display}")
+    machine.wait_until_fails(f"loginctl show-session {failed_session}", timeout=30)
+
+    # The replacement must take keyboard focus and support a full retry.
+    retry_session, _, retry_display = login(4)
+    assert retry_display != failed_display
+    check_foreground(["greeter", "session", "greeter", "session", "greeter", "session"])
+    logout(4, retry_session, retry_display)
+    machine.succeed(f"test $(systemctl show -P MainPID halmasuit.service) = {halmasuit_pid}")
     visual.assert_no_flash_stream(machine)
     print("halmasuit-session-handover: ALL ASSERTIONS PASSED")
   '';

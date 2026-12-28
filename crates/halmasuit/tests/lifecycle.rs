@@ -75,37 +75,50 @@ fn spawn() -> (Child, mpsc::Receiver<String>, TempDir) {
     (child, rx, runtime_dir)
 }
 
-/// Pull the next halmasuit-introspect event line, skipping over any
-/// tracing-subscriber envelopes from other crates (smithay emits its
-/// own info-level events at the same level on stderr). Filters by
-/// `target == "halmasuit::event"`, parses the two-layer JSON, and
-/// returns the inner halmasuit-introspect payload.
-fn next_event(rx: &mpsc::Receiver<String>) -> serde_json::Value {
+/// Skip unrelated tracing records sharing the same stderr stream.
+fn next_fields(rx: &mpsc::Receiver<String>, target: &str) -> serde_json::Value {
     let deadline = Instant::now() + TIMEOUT_EVENT;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         let line = match rx.recv_timeout(remaining) {
             Ok(s) => s,
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                panic!("no halmasuit::event line within {TIMEOUT_EVENT:?}")
+                panic!("no {target} line within {TIMEOUT_EVENT:?}")
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 panic!("halmasuit stderr closed before event arrived")
             }
         };
-        let envelope: serde_json::Value = serde_json::from_str(&line)
+        let mut envelope: serde_json::Value = serde_json::from_str(&line)
             .unwrap_or_else(|e| panic!("envelope parse failed for {line:?}: {e}"));
-        // Skip lines that aren't our event-target — smithay, calloop,
-        // etc. all emit on the same stderr stream.
-        if envelope["target"] != "halmasuit::event" {
-            continue;
+        if envelope["target"] == target {
+            return envelope["fields"].take();
         }
-        let inner = envelope["fields"]["json"].as_str().unwrap_or_else(|| {
-            panic!("halmasuit::event envelope missing fields.json string: {envelope}")
-        });
-        return serde_json::from_str(inner)
-            .unwrap_or_else(|e| panic!("inner JSON parse failed for {inner:?}: {e}"));
     }
+}
+
+fn next_event(rx: &mpsc::Receiver<String>) -> serde_json::Value {
+    let fields = next_fields(rx, "halmasuit::event");
+    let inner = fields["json"]
+        .as_str()
+        .unwrap_or_else(|| panic!("halmasuit::event missing fields.json string: {fields}"));
+    serde_json::from_str(inner)
+        .unwrap_or_else(|e| panic!("inner JSON parse failed for {inner:?}: {e}"))
+}
+
+/// kill(2) supplies the test process's identity. The synthetic display
+/// has no VT, so the diagnostic must not report a guessed mode.
+fn assert_stop_signal(rx: &mpsc::Receiver<String>, sig: Signal) {
+    let fields = next_fields(rx, "halmasuit::stop_signal");
+    assert_eq!(fields["signal"], sig.as_str());
+    assert_eq!(fields["ssi_code"], libc::SI_USER);
+    assert_eq!(fields["ssi_pid"], std::process::id());
+    assert_eq!(fields["ssi_uid"], nix::unistd::getuid().as_raw());
+    assert_eq!(fields["shutdown_armed"], true);
+    assert_eq!(fields["shutting_down"], false);
+    assert_eq!(fields["vt_controller"], false);
+    assert!(fields.get("vt_keyboard_mode").is_none());
+    assert!(fields.get("vt_keyboard_errno").is_none());
 }
 
 fn send_signal(child: &Child, sig: Signal) {
@@ -222,6 +235,7 @@ fn sigterm_emits_shutdown_signal_term_and_exits_cleanly() {
 
     send_signal(&child, Signal::SIGTERM);
 
+    assert_stop_signal(&rx, Signal::SIGTERM);
     let shutdown = next_event(&rx);
     assert_eq!(shutdown["event"], "shutdown", "shutdown event: {shutdown}");
     assert_eq!(
@@ -245,6 +259,7 @@ fn sigint_emits_shutdown_signal_int_and_exits_cleanly() {
 
     send_signal(&child, Signal::SIGINT);
 
+    assert_stop_signal(&rx, Signal::SIGINT);
     let shutdown = next_event(&rx);
     assert_eq!(shutdown["event"], "shutdown", "shutdown event: {shutdown}");
     assert_eq!(
