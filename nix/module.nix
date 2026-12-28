@@ -214,8 +214,8 @@ let
     let
       wp = cfg.wallpaper;
       jsonContent =
-        if wp.type == "image" then {
-          type   = "image";
+        if wp.type == "image" || wp.type == "hexrain" then {
+          type   = wp.type;
           source = "${wp.source}";
         } else if wp.type == "shader" then {
           type     = "shader";
@@ -570,10 +570,10 @@ in
       type = lib.types.nullOr (lib.types.submodule {
         options = {
           type = lib.mkOption {
-            type        = lib.types.enum [ "image" "shader" "video" ];
+            type        = lib.types.enum [ "image" "shader" "hexrain" "video" ];
             default     = "image";
             description = ''
-              Choose a PNG or BMP image, a GLSL fragment shader, or an
+              Choose a PNG or BMP image, a GLSL fragment shader, Hexrain, or an
               H.264/AV1 video in MP4, Matroska or WebM. Video decoding
               starts after the compositor drops privileges. Use a shader
               or image for a visible wallpaper during disk unlock.
@@ -582,8 +582,8 @@ in
           source = lib.mkOption {
             type        = lib.types.path;
             description = ''
-              Absolute path to the wallpaper file (image / shader
-              source / video). String-interpolated into the unit
+              Absolute path to the wallpaper file or, for Hexrain, the bundle
+              directory built by lib.mkHexrain. String-interpolated into the unit
               environment so a path literal is realized into the
               store; an absolute runtime path interpolates to itself.
             '';

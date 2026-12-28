@@ -305,6 +305,13 @@ impl ShaderBackend {
         })
     }
 
+    // All heads share the frame and delta uniforms. A covered head still
+    // advances them exactly once, without allocating uniforms or an element.
+    const fn advance_clock(&mut self, now: Instant) {
+        self.last_frame = now;
+        self.frame_counter = self.frame_counter.saturating_add(1);
+    }
+
     /// Build the same scene at wall-clock time or a selected preview instant.
     pub(crate) fn frame(
         &self,
@@ -411,6 +418,10 @@ impl WallpaperBackend for ShaderBackend {
         )
     }
 
+    fn occluded(&mut self) {
+        self.advance_clock(Instant::now());
+    }
+
     fn render_element(
         &mut self,
         _renderer: &mut GlesRenderer,
@@ -421,8 +432,7 @@ impl WallpaperBackend for ShaderBackend {
         let time_secs = now.duration_since(self.frame_start).as_secs_f32();
         let delta_secs = now.duration_since(self.last_frame).as_secs_f32();
         let frame_id = i32::try_from(self.frame_counter).unwrap_or(i32::MAX);
-        self.last_frame = now;
-        self.frame_counter = self.frame_counter.saturating_add(1);
+        self.advance_clock(now);
         Ok(self.frame(viewport, desktop_size, time_secs, delta_secs, frame_id))
     }
 }

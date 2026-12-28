@@ -189,19 +189,9 @@ struct HalmasuitState {
     /// rendered — clients' `set_cursor` succeeds (no protocol error)
     /// but no visible cursor appears.
     cursor_status: CursorImageStatus,
-    /// P1 (review-round-3): coalesce per-commit repaints.
-    /// `commit()` is called once per `wl_surface.commit` — a single
-    /// logical frame from a Qt/GTK client commonly fires 10+ commits
-    /// (root + N subsurfaces + cursor + popups). Pre-fix the commit
-    /// handler synchronously called `repaint()` each time, burning
-    /// the GPU on a tree that wouldn't update visibly until the next
-    /// VBlank anyway. Now the commit handler just sets this flag;
-    /// the main loop drains it once between dispatch and
-    /// flush_clients, doing one repaint per dispatch cycle regardless
-    /// of how many commits arrived. Swap / layer-destroy /
-    /// toplevel-destroy still render synchronously because those are
-    /// rare visible-state transitions that benefit from immediate
-    /// feedback.
+    /// Fold scene changes within a dispatch into one invalidation.
+    /// Each head then consumes it independently when ready for work.
+    /// Swap, teardown and shutdown still render synchronously.
     frame_pending: bool,
     /// Cached logical output rectangles for pointer and touch events.
     desktop: desktop::Desktop,
@@ -1442,9 +1432,7 @@ impl CompositorHandler for HalmasuitState {
         self.register_desktop(surface);
         self.maybe_emit_session_first_frame(surface);
         self.maybe_focus_foreground_toplevel(surface);
-        // P1: coalesce per-commit repaints. The main loop drains
-        // `frame_pending` once per dispatch cycle, doing one repaint
-        // per N commits instead of N repaints. See the field doc.
+        // Aggregate the tree before scheduling each head independently.
         self.frame_pending = true;
     }
 }
@@ -1793,42 +1781,29 @@ impl HalmasuitState {
         }
     }
 
-    /// Re-render the scene with the now-current buffers (synchronous
-    /// one-frame-per-commit; fine for these low-frequency scenes).
-    /// The foreground toplevel is composited above the layer
-    /// background by `render_layer_elements`.
-    ///
-    /// Keeps rendering when `shutting_down` is true so video and
-    /// shader wallpapers continue animating through shutdown. After
-    /// graceful_shutdown clears `foreground_toplevel`, the composite
-    /// is wallpaper-only — exactly the frame stream the user sees
-    /// from PrepareForShutdown to kernel halt.
+    /// Drain all scene changes and flip notifications from this dispatch
+    /// together, including wallpaper-only animation through shutdown.
     fn repaint(&mut self) {
-        // Epic #35 R1 observability: the wallpaper→greeter gate's
-        // current visible-foreground decision is consulted on every
-        // repaint. For now this is a trace-level diagnostic — the
-        // renderer's existing layer-compositing path already only
-        // draws surfaces with committed buffers, so the gate state
-        // and the actual composite are aligned by construction. The
-        // follow-up task in Epic #35 may add a render-side filter
-        // (e.g. skip a half-painted greeter layer if the gate still
-        // says Wallpaper); when it does, this is the consumer site.
-        tracing::trace!(
-            greeter_visible = ?self.greeter_swap.visible_foreground(),
-            "repaint"
-        );
-        let fg_surface = if self.shutting_down {
-            None
-        } else {
-            self.foreground_toplevel
-                .as_ref()
-                .map(|t| t.wl_surface().clone())
+        let changed = std::mem::take(&mut self.frame_pending);
+        let Some(backend) = &mut self.drm_backend else {
+            return;
         };
-        if let Some(backend) = self.drm_backend.as_mut()
-            && let Err(e) =
-                backend.render_layer_elements(fg_surface.as_ref(), HALMASUIT_BRAND_CLEAR)
+        if changed {
+            tracing::trace!(
+                greeter_visible = ?self.greeter_swap.visible_foreground(),
+                "repaint"
+            );
+            backend.request_repaint();
+        }
+        let foreground = self
+            .foreground_toplevel
+            .as_ref()
+            .filter(|_| !self.shutting_down)
+            .map(ToplevelSurface::wl_surface);
+        if let Err(e) =
+            backend.render_all(foreground, HALMASUIT_BRAND_CLEAR, drm::Repaint::Scheduled)
         {
-            tracing::warn!(error = %e, "render_layer_elements on commit failed");
+            tracing::warn!(error = %e, "scheduled repaint failed");
         }
     }
 }
@@ -4279,34 +4254,11 @@ fn handle_drm_event(
             let Some(output) = flipped else {
                 return;
             };
+            // The backend scheduled any animation for this head. Deliver
+            // callbacks now and collect same-dispatch commits before drawing.
             if !state.shutting_down {
                 state.popups.cleanup();
                 send_frame_callbacks(state, &output);
-            }
-
-            // Epic #53: VBLANK-DRIVEN continuous render. Re-render the
-            // just-flipped output so an animated wallpaper (shader/video)
-            // advances at the DISPLAY REFRESH — one render per vblank,
-            // vsync-locked — instead of the fixed-interval keepalive
-            // timer that previously capped it at 10 fps. render_output is
-            // damage-gated, so a constant frame queues nothing and the
-            // loop idles (no busy-loop); the keepalive timer re-primes
-            // any stall. Compute the foreground + want-flag under
-            // immutable borrows first, then the single mutable backend
-            // borrow (disjoint fields).
-            let fg = if state.shutting_down {
-                None
-            } else {
-                state
-                    .foreground_toplevel
-                    .as_ref()
-                    .map(|t| t.wl_surface().clone())
-            };
-            if let Some(backend) = state.drm_backend.as_mut()
-                && backend.wallpaper_wants_continuous(&output)
-                && let Err(e) = backend.render_output(crtc, fg.as_ref(), HALMASUIT_BRAND_CLEAR)
-            {
-                tracing::warn!(error = %e, "vblank render_output failed");
             }
         }
         smithay::backend::drm::DrmEvent::Error(e) => {
@@ -4445,6 +4397,7 @@ fn main() -> io::Result<()> {
             None => "none",
             Some(crate::wallpaper::WallpaperConfig::Image { .. }) => "image",
             Some(crate::wallpaper::WallpaperConfig::Shader { .. }) => "shader",
+            Some(crate::wallpaper::WallpaperConfig::Hexrain { .. }) => "hexrain",
             Some(crate::wallpaper::WallpaperConfig::Video { .. }) => "video",
         },
         needs_tick = wallpaper_needs_tick,
@@ -5107,9 +5060,8 @@ fn main() -> io::Result<()> {
     // Wallpaper-engine KEEPALIVE tick: a calloop timer at 100 ms.
     //
     // Animation rendering is NOT driven from here — Epic #53 moved that
-    // to the per-vblank render loop (the VBlank handler re-renders the
-    // just-flipped output via `render_output` when the wallpaper wants
-    // continuous render), so animated shader/video wallpapers advance at
+    // to the per-vblank render loop (each flip schedules only its
+    // own output), so animated shader/video wallpapers advance at
     // the DISPLAY REFRESH (vsync), not a fixed 10 fps cap. This timer
     // keeps only the duties that genuinely CANNOT ride vblanks, plus a
     // render backstop:
@@ -5272,19 +5224,19 @@ fn main() -> io::Result<()> {
     let mut closing: Option<(Vec<ClientId>, Instant)> = None;
     loop {
         run_loop_iteration(&mut consecutive_errors, || {
+            let timeout = state
+                .drm_backend
+                .as_ref()
+                .and_then(drm::DrmBackend::next_animation)
+                .unwrap_or(Duration::MAX)
+                .min(Duration::from_millis(16));
             event_loop
-                .dispatch(Some(Duration::from_millis(16)), &mut state)
+                .dispatch(Some(timeout), &mut state)
                 .map_err(io::Error::other)?;
             if state.overlay == Some(Overlay::Kernel) {
                 state.refresh_kernel_log(false);
             }
-            // P1: drain coalesced commit-driven repaints. Many
-            // wl_surface.commits in one dispatch cycle (root +
-            // subsurfaces + popups) become a single repaint here.
-            if state.frame_pending {
-                state.frame_pending = false;
-                state.repaint();
-            }
+            state.repaint();
             state
                 .display_handle
                 .flush_clients()

@@ -832,7 +832,16 @@ compositor's display. Both displays have their own seats and outputs.
   `wl_output`, `wl_shm`
 - `xdg-shell` (for greeter and niri to map top-level windows)
 - `linux-dmabuf-v1` (for niri to share GPU buffers efficiently)
-- `presentation-time` (for frame timing)
+- `presentation-time` ties each request to a surface commit. Each output
+  schedules its own repaint. While a flip is outstanding, normal client
+  updates and wallpaper animation coalesce before GPU work. Foreground
+  transitions can still submit immediately. After a client update the
+  scheduler allows up to a quarter refresh interval (at most 2 ms) for
+  the client to answer its frame callback. A new commit wakes it early.
+  A spanning commit may reach several outputs. Its first successful flip
+  resolves feedback once. One output skipping it leaves the others eligible.
+  The [wallpaper profiler](tests/hw/wallpaper-profile.md) isolates shader
+  cost from the number of renders submitted per flip.
 - `ext-session-lock-v1` is provided by the nested compositor today.
   Support on the outer display remains planned.
 - `wp_viewporter`, `wp_fractional_scale_v1` (modern display support)

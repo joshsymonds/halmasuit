@@ -1,14 +1,7 @@
-// halmasuit/src/wallpaper/config.rs — the wallpaper config schema.
-//
-// One discriminated union ([`WallpaperConfig`]) over the three
-// backend shapes (image / shader / video), plus the
-// declared-uniforms pipeline types ([`UniformBinding`],
-// [`StaticValue`]) the shader backend consumes. Phase-A wires
-// image + shader live; video is still a Phase-A stub (the
-// follow-up task fills it in). The four `UniformBinding` kinds are
-// all parseable from JSON; only `Auto*` and `Static` fire today —
-// `Event*` kinds wait for the bus-event epic.
-//
+// WallpaperConfig describes image, shader, Hexrain and video wallpapers.
+// Generic fragment shaders declare their uniform bindings in this file.
+// Hexrain reads the compiled three-pass bundle and matching DMS scene.
+
 // Loaded from env in [`from_env`]. Two paths:
 //
 //   1. `HALMASUIT_WALLPAPER_CONFIG` — a JSON file matching
@@ -26,7 +19,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-/// Top-level wallpaper config. Discriminated union over the three
+/// Top-level wallpaper config. Discriminated union over the four
 /// backend shapes. Deserialized from JSON the Nix module writes to
 /// `$HALMASUIT_WALLPAPER_CONFIG`; the simpler `$HALMASUIT_WALLPAPER_PATH`
 /// env-var-only path infers the variant from the file extension and
@@ -37,6 +30,11 @@ pub enum WallpaperConfig {
     /// Static image (PNG or BMP, via the `image` crate).
     Image {
         /// Absolute path to the image file.
+        source: PathBuf,
+    },
+    /// DMS scene and three GLES passes built together using lib.mkHexrain.
+    Hexrain {
+        /// Directory containing scene.json and the three compiled GLSL sources.
         source: PathBuf,
     },
     /// GLSL ES 100 fragment shader with a declared-uniforms
@@ -96,7 +94,7 @@ impl WallpaperConfig {
     pub const fn needs_tick(&self) -> bool {
         match self {
             Self::Image { .. } => false,
-            Self::Shader { .. } | Self::Video { .. } => true,
+            Self::Shader { .. } | Self::Hexrain { .. } | Self::Video { .. } => true,
         }
     }
 }
@@ -317,6 +315,14 @@ mod tests {
         // a new variant lands without a tick-policy decision, forcing
         // the author through the choice deliberately rather than
         // inheriting a silent default.
+    }
+
+    #[test]
+    fn hexrain_uses_the_shared_bundle_and_animation_clock() {
+        let cfg: WallpaperConfig =
+            serde_json::from_str(r#"{"type":"hexrain","source":"/nix/store/example-hexrain"}"#)
+                .unwrap();
+        assert!(cfg.needs_tick());
     }
 
     #[test]

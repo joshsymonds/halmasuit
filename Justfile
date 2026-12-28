@@ -93,6 +93,30 @@ preview run shader out *args:
     export LIBGL_ALWAYS_SOFTWARE=1
     exec cargo run --quiet -p halmasuit --bin halmasuit --features preview -- --preview "$@"
 
+# Reuse the caller's pinned DMS revision, as in the Gnomon lab image.
+hexrain-bundle:
+    @nix build --impure --no-link --print-out-paths --expr \
+        'let hs = builtins.getFlake (toString ./.); host = builtins.getFlake (builtins.getEnv "HOME" + "/nix-config"); in hs.lib.mkHexrain { dmsSource = host.inputs.dms; }'
+
+# Two offscreen 1440p heads, fixed work per sample. See tests/hw/wallpaper-profile.md.
+[positional-arguments]
+profile-wallpaper out pairs='120' rounds='3' scene='':
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export HALMASUIT_SCENE="$(realpath "${4:-$HOME/nix-config/modules/desktop/chrome-hexrain}")"
+    mkdir -p -- "$(dirname -- "$1")"
+    mkdir -m 700 -- "$1"
+    out=$(realpath "$1")
+    nix eval --offline --impure --json --file tests/hw/wallpaper-profile.nix > "$out/scene.json"
+    jq -er .glsl "$out/scene.json" > "$out/hexrain.glsl"
+    jq --arg source "$out/hexrain.glsl" '{type:"shader", $source, uniforms}' "$out/scene.json" > "$out/hexrain.json"
+    cp tests/fixtures/wallpaper-shader-motion.glsl "$out/cheap.glsl"
+    bundle=$(just hexrain-bundle)
+    cp -r "$bundle" "$out/multipass"
+    export LD_LIBRARY_PATH="$(pkg-config --variable=libdir egl)${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    cargo run --quiet --locked --offline --release -p halmasuit --bin halmasuit --features preview -- \
+        --preview --profile "$out" "$2" "$3" | tee "$out/samples.json"
+
 # Three seconds at 60 fps. Optional WIDTHxHEIGHT fit|stretch|center as for preview.
 [positional-arguments]
 preview-video run shader movie *geometry:
@@ -116,7 +140,9 @@ capture-hexrain run out scene='':
     #!/usr/bin/env bash
     set -euo pipefail
     export HALMASUIT_CAPTURE_RUN="$(realpath "$1")"
-    export HALMASUIT_SCENE="$(realpath "${3:-$HOME/nix-config/modules/desktop/chrome-hexrain}")"
+    scene="${3:-}"
+    if [[ -z "$scene" ]]; then scene=$(just hexrain-bundle); fi
+    export HALMASUIT_SCENE="$(realpath "$scene")"
     driver=$(nix build --no-link --print-out-paths --impure --expr \
         '(builtins.getFlake (toString ./.)).lib.recordHexrain (builtins.toPath (builtins.getEnv "HALMASUIT_SCENE"))')
     mkdir -m 700 "$2"

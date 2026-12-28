@@ -1,30 +1,12 @@
-# tests/visual-wallpaper-render-rate.nix — Epic #53.
-#
-# The RED gate for the vblank-driven-render fix. halmasuit drives
-# animated wallpaper backends (shader/video) from a fixed-interval
-# calloop timer (main.rs ~5476: `ToDuration(from_millis(100))` = 10 fps)
-# instead of the display vblank. That caps + jitters animation ("refresh
-# seems low" + time-based brightness lurch = "flashes darker/lighter").
-#
-# This is GPU-AGNOSTIC (the throttle is in the render loop), so it is
-# tested HERMETICALLY here — no GPU, no stygian. The NVIDIA scanout path
-# is covered separately by visual-nvidia-shader.nix.
-#
-# Mechanism: with HALMASUIT_LIVENESS_INTERVAL_MS set, halmasuit emits
-# `halmasuit-shutdown-liveness pid=N frames=M` to kmsg, where `frames` is
-# the always-on render counter (DrmBackend::frame_counter, bumped once
-# per render that queued a frame, drm.rs:1682). Sampling `frames` over a
-# wall-clock window gives the real render rate. An ANIMATED shader (output
-# changes every frame → damage every frame) means the render rate is the
-# animation rate.
-#
-# RED: ~10 fps (the 100 ms timer). GREEN (after vblank-driven render):
-# ~display refresh. Asserts >= 50 fps.
+# The shader alone must sustain the existing 50 fps gate. Then start a
+# small, frame-paced client and compare actual render work with completed
+# flips on that same head. The batch counter alone cannot detect waste.
 {
   system,
   nixpkgs,
   halmasuit,
   halmasuit-session,
+  halmasuit-layer-shell-test-client,
 }:
 let
   pkgs = import nixpkgs {
@@ -59,13 +41,18 @@ pkgs.testers.runNixOSTest {
         compositorUid   = 998;
         wallpaper = { type = "shader"; source = animatedShader; };
         greeterCommand = "${pkgs.writeShellScript "rate-greeter" ''
-          exec ${pkgs.coreutils}/bin/sleep infinity
+          while ! test -e /run/start-rate-client; do
+            ${pkgs.coreutils}/bin/sleep 0.1
+          done
+          export HALMASUIT_TESTCLIENT_CONTINUOUS=1 HALMASUIT_TESTCLIENT_SIZE=64x64
+          exec ${halmasuit-layer-shell-test-client}/bin/halmasuit-layer-shell-test-client
         ''}";
       };
 
       # The render-counter liveness line (→ kmsg); devkmsg=on lifts the
       # kmsg ratelimit so every line lands.
       systemd.services.halmasuit.environment.HALMASUIT_LIVENESS_INTERVAL_MS = "100";
+      systemd.services.halmasuit.environment.HALMASUIT_LAB_FLIP_TIMING = "1";
       boot.kernelParams = [ "printk.devkmsg=on" ];
 
       virtualisation.qemu.options = [
@@ -83,6 +70,7 @@ pkgs.testers.runNixOSTest {
     };
 
   testScript = ''
+    import json
     import re
     import time
 
@@ -117,14 +105,29 @@ pkgs.testers.runNixOSTest {
         f"render counter did not advance ({f0}->{f1}) — the animated shader "
         f"is not rendering at all in this VM."
     )
-    # The vblank-driven fix (Epic #53) must render an animated wallpaper at
-    # ~display refresh. The fixed 100 ms timer caps it at ~10 fps.
-    assert rate >= 50.0, (
-        f"render rate {rate:.1f} fps is below the display refresh — the "
-        f"animated wallpaper is THROTTLED by the fixed-interval timer, not "
-        f"vblank-driven. (~10 fps = the 100 ms timer; RED until the "
-        f"vblank-driven render lands.)"
-    )
+    machine.succeed("touch /run/start-rate-client")
+    # Require two busy windows so a wedged client cannot pass by idling.
+    deadline = time.monotonic() + 20
+    while True:
+        log = machine.succeed(
+            "journalctl -b -u halmasuit -o cat --grep='flip cadence' || true"
+        )
+        windows = [json.loads(line)["fields"] for line in log.splitlines()
+                   if "flip cadence" in line]
+        busy = [w for w in windows
+                if w["commits"] >= 5 and 2 * w["commits"] >= w["intervals"]]
+        if len(busy) >= 2:
+            break
+        assert time.monotonic() < deadline, windows
+        time.sleep(0.5)
+    for w in busy:
+        print(f"continuous client {w}")
+        assert w["replaced"] == 0, w
+        assert w["renders"] == w["intervals"], w
+    # Retain the original shader-only throughput check. Collect both
+    # measurements first so host contention can be distinguished from
+    # excess work between flips.
+    assert rate >= 50.0, f"shader-only render rate {rate:.1f} fps is below 50 fps"
     print("visual-wallpaper-render-rate: PASS — animated wallpaper renders "
           "at ~display refresh")
   '';

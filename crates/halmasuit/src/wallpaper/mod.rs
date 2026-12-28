@@ -1,25 +1,12 @@
-// halmasuit/src/wallpaper — the wallpaper engine.
-//
-// Owns the bottom-most scene element of every composited frame. Hosts
-// pluggable backends behind the [`WallpaperBackend`] trait: today only
-// [`ImageBackend`] is wired ([`ShaderBackend`] and [`VideoBackend`]
-// are typed stubs); the trait shape is the contract follow-up tasks
-// fill in. The engine is internally swap-capable (private API; no
-// public swap surface in this epic — see the wallpaper epic
-// description).
-//
-// Why this lives in its own module rather than inline in `drm.rs`:
-// the bottom-most plane is no longer "a static PNG hard-coded into
-// the renderer." It is a content surface with three plug-in shapes
-// (image / shader / video) and a uniform-pipeline contract that
-// admits bus-event-driven values (Phase-B). Keeping every backend
-// behind one trait, with one place that owns the engine, lets the
-// renderer call site stay backend-agnostic.
+//! The wallpaper engine owns the bottom plane. Image, shader, Hexrain and
+//! video backends share the desktop geometry and dispatch lifecycle. The
+//! engine also handles video fallback without changing the foreground.
 
 pub mod backend;
 pub mod config;
 pub mod decoder_relay;
 pub mod dissolve;
+pub mod hexrain;
 pub mod image;
 pub mod shader;
 pub mod video;
@@ -84,8 +71,15 @@ impl WallpaperEngine {
         self.backend.is_some()
     }
 
+    pub fn begin_frame(&mut self) {
+        if let Some(backend) = &mut self.backend {
+            backend.begin_frame();
+        }
+    }
+
     /// Build the bottom-most scene element for the current frame, or
-    /// `None` if no backend is configured. Called per output from
+    /// `None` if no backend is configured or the head is fully covered.
+    /// Called per output from
     /// `DrmBackend::scene_elements`; the result is appended LAST to
     /// the front-to-back element list so every surface composites
     /// over the wallpaper (epic G1/R3/R6 — frame 0 must already be
@@ -109,12 +103,19 @@ impl WallpaperEngine {
         renderer: &mut GlesRenderer,
         viewport: Rectangle<i32, Logical>,
         desktop_size: Size<i32, Logical>,
+        occluded: bool,
     ) -> io::Result<Option<SceneElement>> {
         let _ = self.maybe_swap_fallback(renderer);
-        self.backend.as_mut().map_or_else(
-            || Ok(None),
-            |b| b.render_element(renderer, viewport, desktop_size).map(Some),
-        )
+        let Some(backend) = self.backend.as_mut() else {
+            return Ok(None);
+        };
+        if occluded {
+            backend.occluded();
+            return Ok(None);
+        }
+        backend
+            .render_element(renderer, viewport, desktop_size)
+            .map(Some)
     }
 
     /// If the active backend has requested a fallback, construct it

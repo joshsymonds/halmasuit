@@ -32,15 +32,13 @@ pub enum FallbackKind {
     Image(PathBuf),
 }
 
-/// One pluggable wallpaper backend. See
-/// [`super::ImageBackend`](super::ImageBackend) for the live
-/// implementation; `ShaderBackend` and `VideoBackend` are typed
-/// stubs that follow-up tasks fill in.
-///
-/// Implementations are `Send`-bound so a backend can be moved across
-/// threads (the video backend will decode on a non-render task — epic
-/// anti-pattern "NO video decoder on the compositor render thread").
+/// One wallpaper backend. All GLES calls run on the compositor's render
+/// thread. Video decoding lives in its own process.
 pub trait WallpaperBackend: Send {
+    /// All heads due in this dispatch share one instant. A head that
+    /// becomes ready later advances independently on its own flip.
+    fn begin_frame(&mut self) {}
+
     /// Render this output's viewport of the shared desktop wallpaper.
     /// The returned element covers the output starting at its local (0, 0).
     ///
@@ -53,6 +51,12 @@ pub trait WallpaperBackend: Send {
         viewport: Rectangle<i32, Logical>,
         desktop_size: Size<i32, Logical>,
     ) -> io::Result<SceneElement>;
+
+    /// Advance a fully covered head without preparing a draw. Keep draining
+    /// video frames so the latest one is ready for upload on reveal.
+    fn occluded(&mut self) {
+        self.poll_pending();
+    }
 
     /// Optional background tick — called by a periodic calloop timer
     /// independent of the render path. Default no-op; only

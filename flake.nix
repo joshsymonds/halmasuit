@@ -753,6 +753,21 @@
       # Adapt the caller's Niri package, including its source and build options.
       lib.mkHostedNiri = import ./nix/niri-hosted.nix;
 
+      # Use the caller's pinned DMS source. Only the generated GLES shaders
+      # and scene data enter the initrd, never Qt or its compilation tools.
+      lib.mkHexrain = { pkgs ? nixpkgs.legacyPackages.x86_64-linux, dmsSource }:
+        pkgs.runCommand "halmasuit-hexrain" {
+          nativeBuildInputs = [ (pkgs.lib.getBin pkgs.qt6.qtshadertools) ];
+          dontWrapQtApps = true;
+        } ''
+          mkdir -p "$out"
+          for shader in chrome_hexrain_cells chrome_hexrain_light chrome_hexrain; do
+            qsb --glsl "300 es" -o "$shader.qsb" ${dmsSource}/quickshell/Shaders/frag/"$shader.frag"
+            qsb -x "glsl,300 es" -o "$out/$shader.frag" "$shader.qsb"
+          done
+          cp ${dmsSource}/quickshell/Shaders/scenes/wallpaper.json "$out/scene.json"
+        '';
+
       # Opt-in local recording. The shader comes from the same Nix
       # module used by the desktop, without another flake input.
       lib.recordHexrain = hexrain: (import ./tests/record-hexrain.nix {
@@ -1584,14 +1599,15 @@
           halmasuit-session = self.packages.x86_64-linux.halmasuit-session;
           ssimulacra2-cli   = self.packages.x86_64-linux.ssimulacra2-cli;
         };
-        # Epic #53: animated wallpaper must render at the display refresh
-        # (vblank-driven), NOT a fixed-interval timer cap. Hermetic — the
-        # throttle is GPU-agnostic. RED until vblank-driven render lands.
+        # Measure the production render loop. Both counters are always
+        # available. frame_audit would add two offscreen renders, pixel
+        # readbacks and analysis per flip to this software-rendered VM.
         visual-wallpaper-render-rate = import ./tests/visual-wallpaper-render-rate.nix {
           system = "x86_64-linux";
           inherit nixpkgs;
-          halmasuit         = self.packages.x86_64-linux.halmasuit-debug;
+          halmasuit         = self.packages.x86_64-linux.halmasuit;
           halmasuit-session = self.packages.x86_64-linux.halmasuit-session;
+          inherit (self.packages.x86_64-linux) halmasuit-layer-shell-test-client;
         };
         # Convergence epic R3: sync wl_subsurface commits are
         # aggregated to the parent atomic state, NOT applied

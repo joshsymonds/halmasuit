@@ -44,15 +44,15 @@ use smithay::backend::renderer::Color32F;
 use smithay::backend::renderer::element::memory::{
     MemoryRenderBuffer, MemoryRenderBufferRenderElement,
 };
-use smithay::backend::renderer::element::render_elements;
 use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
 use smithay::backend::renderer::element::texture::TextureRenderElement;
+use smithay::backend::renderer::element::{Element, render_elements};
 use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture};
 use smithay::output::{Mode as OutputMode, Output, OutputModeSource, PhysicalProperties, Subpixel};
 use smithay::reexports::drm::Device as BaseDrmDevice;
 use smithay::reexports::drm::control::Device as ControlDevice;
 use smithay::reexports::drm::control::{connector, crtc};
-use smithay::utils::DeviceFd;
+use smithay::utils::{DeviceFd, Physical, Rectangle, Size};
 
 use crate::wallpaper::dissolve::Dissolve;
 use crate::wallpaper::{
@@ -126,10 +126,9 @@ render_elements! {
     /// inner element handles cursor-specific damage tracking).
     /// `Wallpaper` / `WallpaperShader` are halmasuit's internal
     /// full-output background plane (image-backed and shader-backed
-    /// respectively), always the LAST element so every surface
-    /// composites over it (epic G1/R3/R6). Exactly one wallpaper
-    /// variant is produced per frame — the engine's active backend
-    /// picks which. `Memory` is a memory-buffer-backed element — used
+    /// respectively), always the LAST element when present so every
+    /// surface composites over it (epic G1/R3/R6). A fully obscured
+    /// head can omit this element. `Memory` is a memory-backed element used
     /// for BOTH the named-cursor pixmap from the loaded xcursor theme
     /// (R8b-render; prepended at INDEX 0, topmost) AND the Epic #71
     /// diagnostic overlay (R3.2/R-honest.6): a full-output buffer with
@@ -178,6 +177,58 @@ struct CachedNamed {
     buffer: MemoryRenderBuffer,
 }
 
+const STALL: Duration = Duration::from_millis(200);
+
+#[derive(Clone, Copy)]
+pub enum Repaint {
+    Scheduled,
+    Immediate,
+}
+
+/// One request per head, checked before scene construction. A dirty
+/// scene takes priority over an animation deadline. The scanout cookie
+/// queue is the authority on whether a flip is still outstanding.
+#[derive(Default)]
+struct Redraw {
+    dirty: bool,
+    animation: Option<Instant>,
+    last_activity: Option<Instant>,
+    had_update: bool,
+}
+
+impl Redraw {
+    fn ready(&self, timing: Repaint, busy: bool, now: Instant) -> bool {
+        if matches!(timing, Repaint::Immediate) {
+            return true;
+        }
+        if busy
+            && self
+                .last_activity
+                .is_some_and(|last| now.duration_since(last) < STALL)
+        {
+            return false;
+        }
+        self.dirty || self.animation.is_some_and(|deadline| now >= deadline)
+    }
+
+    fn rendered(&mut self, now: Instant, busy: bool) {
+        // Bound retries while scanout is occupied. No-damage animation
+        // attempts must not postpone the wallpaper timer's next retry.
+        if busy {
+            self.last_activity = Some(now);
+        }
+        self.had_update = std::mem::take(&mut self.dirty);
+        self.animation = None;
+    }
+
+    fn flipped(&mut self, now: Instant, animation_wait: Option<Duration>) {
+        self.last_activity = Some(now);
+        // After a client update, let a frame-paced client respond to
+        // its callback before committing the next wallpaper frame.
+        self.animation = animation_wait.map(|wait| if self.had_update { now + wait } else { now });
+    }
+}
+
 /// One physical output: its smithay `Output` (logical — owns the
 /// per-output `LayerMap`, the current mode, and the position in the
 /// global compositor space), the CRTC scanning it out (the vblank
@@ -203,7 +254,7 @@ struct OutputSurface {
     /// How this output's frames reach the CRTC.
     scanout: Scanout,
     presentation: presentation::Presentation,
-    last_vblank: Option<Instant>,
+    redraw: Redraw,
     /// True until the first flip on an unchanged atomic display completes.
     inherited_flip: bool,
     /// Only the primary can inherit the firmware picture. A modeset
@@ -225,6 +276,10 @@ struct FlipWindow {
     flip_us: u64,
     intervals: u64,
     max_gap_us: u64,
+    // Applied commits during this head's window, including hidden surfaces.
+    commits: u64,
+    renders: u64,
+    replaced: u64,
 }
 
 impl FlipWindow {
@@ -1028,7 +1083,7 @@ where
             crtc: crtc_handle,
             scanout,
             presentation: presentation::Presentation::new(output_mode.refresh),
-            last_vblank: None,
+            redraw: Redraw::default(),
             inherited_flip,
             dissolve: None,
             camera_sync: flip_timing.then_some(CameraSync {
@@ -1066,6 +1121,9 @@ where
                 WallpaperConfig::Image { source } => {
                     Box::new(ImageBackend::new(&mut renderer, &source)?)
                 }
+                WallpaperConfig::Hexrain { source } => Box::new(
+                    crate::wallpaper::hexrain::Hexrain::new(&mut renderer, &source)?,
+                ),
                 WallpaperConfig::Shader { source, uniforms } => {
                     Box::new(ShaderBackend::new(&mut renderer, &source, uniforms)?)
                 }
@@ -1379,8 +1437,8 @@ impl DrmBackend {
     /// surface subtree as a `SceneElement::Surface`
     /// (`render_elements_from_surface_tree`; the renderer lazily
     /// imports committed `wl_shm` buffers as `GlesTexture`s during the
-    /// draw). The wallpaper plane, when configured, is appended LAST
-    /// as `SceneElement::Wallpaper` — the bottom-most element, so
+    /// draw). The wallpaper plane, when configured and visible, is
+    /// appended LAST as the bottom-most element, so
     /// every surface composites over it and frame 0 (no surfaces) is
     /// already the wallpaper, never a solid clear (epic G1/R3/R6).
     /// The foreground toplevel sits above the wallpaper layers and
@@ -1537,15 +1595,25 @@ impl DrmBackend {
             debug_assert_eq!(slot, elements.len(), "wallpaper is the bottom-most element");
             let viewport = crate::desktop::viewport(output);
             let osize = viewport.size;
-            if let Some(element) =
-                self.wallpaper
-                    .render_element(&mut self.renderer, viewport, self.desktop_size)?
-            {
+            // The primary audit takes a separate wallpaper-only snapshot.
+            // Keep the whole stack for takeover retries and camera pulses too.
+            let primary = output == &self.outputs[0].output;
+            let keep_stack = primary
+                && (cfg!(feature = "frame_audit")
+                    || self.outputs[0].dissolve.is_some()
+                    || self.outputs[0].camera_sync.is_some());
+            let occluded = !keep_stack
+                && self.shutdown_flips.is_none()
+                && wallpaper_occluded(osize.to_physical(1), elements);
+            if let Some(element) = self.wallpaper.render_element(
+                &mut self.renderer,
+                viewport,
+                self.desktop_size,
+                occluded,
+            )? {
                 // Keep clients (including the LUKS prompt) above the dissolve.
                 // The wallpaper itself remains the final, full-screen layer.
-                if output == &self.outputs[0].output
-                    && let Some(dissolve) = &self.outputs[0].dissolve
-                {
+                if primary && let Some(dissolve) = &self.outputs[0].dissolve {
                     if let Some(frame) = dissolve.live_frame() {
                         elements.push(frame);
                     } else {
@@ -1553,7 +1621,7 @@ impl DrmBackend {
                         tracing::info!(connector = %output.name(), "firmware dissolve finished");
                     }
                 }
-                if output == &self.outputs[0].output
+                if primary
                     && self.shutdown_flips.is_none()
                     && self.outputs[0].dissolve.is_none()
                     && self.outputs[0]
@@ -1667,7 +1735,12 @@ impl DrmBackend {
         &mut self,
         surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
     ) {
-        self.commits.commit(surface);
+        self.commits.commit(surface, self.outputs.len());
+        if self.outputs[0].cadence.is_some() {
+            for window in self.outputs.iter_mut().filter_map(|o| o.cadence.as_mut()) {
+                window.commits += 1;
+            }
+        }
         if self.shutdown_flips.is_some() {
             self.commits.clear();
         }
@@ -1693,7 +1766,7 @@ impl DrmBackend {
     /// Returns an error if `scene_elements`, `render_frame`, or
     /// `queue_frame` fail.
     pub fn render_one_frame(&mut self, clear_color: [u8; 4]) -> io::Result<bool> {
-        self.render_all(None, clear_color)
+        self.render_layer_elements(None, clear_color)
     }
 
     /// Render a frame composed of the mapped layer-shell surfaces and
@@ -1711,50 +1784,77 @@ impl DrmBackend {
         foreground: Option<&smithay::reexports::wayland_server::protocol::wl_surface::WlSurface>,
         clear_color: [u8; 4],
     ) -> io::Result<bool> {
-        let result = self.render_all(foreground, clear_color);
-        self.commits.finish_repaint();
-        result
+        self.render_all(foreground, clear_color, Repaint::Immediate)
     }
 
-    /// Composite + queue a frame on every output. Returns `Ok(true)` if
-    /// at least one output queued a frame (non-empty damage). The
-    /// always-on `frame_counter` advances once per logical frame (not
-    /// per output); frame-audit (halmasuit-debug only) runs on the
-    /// primary output (index 0), matching the single-output test
-    /// substrate.
-    fn render_all(
+    /// Commits, cursor and overlay changes invalidate the scene. A
+    /// busy head keeps its own request across any number of dispatches.
+    pub fn request_repaint(&mut self) {
+        for surface in &mut self.outputs {
+            surface.redraw.dirty = true;
+        }
+    }
+
+    /// Limit calloop's sleep to the earliest animated head. Static
+    /// displays need no timer, commits wake the loop through Wayland.
+    pub fn next_animation(&self) -> Option<Duration> {
+        self.outputs
+            .iter()
+            .filter_map(|s| s.redraw.animation)
+            .min()
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+    }
+
+    /// Render ready heads together at the end of dispatch. Initial
+    /// scanout and explicit scene transitions may also queue a successor
+    /// behind an outstanding flip. Count one batch and audit the primary
+    /// only when it actually queued a frame.
+    pub fn render_all(
         &mut self,
         foreground: Option<&smithay::reexports::wayland_server::protocol::wl_surface::WlSurface>,
         clear_color: [u8; 4],
+        timing: Repaint,
     ) -> io::Result<bool> {
+        let mut error = None;
         let mut any = false;
+        self.wallpaper.begin_frame();
         // Frame-audit needs the PRIMARY output's element set after the
         // loop; capture it (only built under the feature gate).
         #[cfg(feature = "frame_audit")]
         let mut primary_audit: Option<(Output, Vec<SceneElement>)> = None;
 
         for i in 0..self.outputs.len() {
-            let output = self.outputs[i].output.clone();
-            let (mut elements, marked) = self.scene_elements(&output, foreground)?;
-            let queued = render_one_output(
-                &mut self.outputs[i],
-                &mut self.commits,
-                &mut self.renderer,
-                &mut elements,
-                clear_color,
-                marked,
-            )?;
-            any |= queued;
-            #[cfg(feature = "frame_audit")]
-            if queued {
-                self.record_queued(i, &output, &elements, clear_color);
+            let surface = &self.outputs[i];
+            if !surface
+                .redraw
+                .ready(timing, surface.presentation.in_flight(), Instant::now())
+            {
+                continue;
             }
-            #[cfg(feature = "frame_audit")]
-            if i == 0 && queued {
-                primary_audit = Some((output, elements));
+            let output = surface.output.clone();
+            let result = self.render_output(i, &output, foreground, clear_color);
+            let surface = &mut self.outputs[i];
+            surface
+                .redraw
+                .rendered(Instant::now(), surface.presentation.in_flight());
+            // No damage, occlusion and errors all count as attempts for
+            // this head only. Keep processing siblings on a local error.
+            self.commits.finish_repaint(i);
+            match result {
+                Ok(Some(elements)) => {
+                    any = true;
+                    #[cfg(feature = "frame_audit")]
+                    if i == 0 {
+                        primary_audit = Some((output, elements));
+                    }
+                    #[cfg(not(feature = "frame_audit"))]
+                    drop(elements);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    error.get_or_insert(e);
+                }
             }
-            #[cfg(not(feature = "frame_audit"))]
-            let _ = output;
         }
 
         if any {
@@ -1781,53 +1881,30 @@ impl DrmBackend {
             }
         }
 
-        Ok(any)
+        error.map_or(Ok(any), Err)
     }
 
-    /// Epic #53: render ONLY the output whose CRTC matches `crtc` — the
-    /// single-output analog of [`render_all`], for the per-vblank render
-    /// loop. The VBlank handler calls this for the just-flipped output so
-    /// an animated wallpaper re-renders at the display refresh (vsync),
-    /// not a fixed-interval timer. Damage-gated; bumps `frame_counter`
-    /// and runs the primary-output frame-audit exactly as `render_all`
-    /// does, but for the single matching output. Returns whether a frame
-    /// was queued; `Ok(false)` if no output matches `crtc` or there was
-    /// no damage (constant content → the loop idles, correctly).
-    pub fn render_output(
+    fn render_output(
         &mut self,
-        crtc: crtc::Handle,
+        i: usize,
+        output: &Output,
         foreground: Option<&smithay::reexports::wayland_server::protocol::wl_surface::WlSurface>,
         clear_color: [u8; 4],
-    ) -> io::Result<bool> {
-        let Some(i) = self.outputs.iter().position(|o| o.crtc == crtc) else {
-            return Ok(false);
-        };
-        let output = self.outputs[i].output.clone();
-        let (mut elements, marked) = self.scene_elements(&output, foreground)?;
+    ) -> io::Result<Option<Vec<SceneElement>>> {
+        let (mut elements, marked) = self.scene_elements(output, foreground)?;
         let queued = render_one_output(
             &mut self.outputs[i],
-            &mut self.commits,
+            &self.commits,
             &mut self.renderer,
             &mut elements,
             clear_color,
             marked,
         )?;
+        #[cfg(feature = "frame_audit")]
         if queued {
-            #[cfg(feature = "frame_audit")]
-            self.record_queued(i, &output, &elements, clear_color);
-            self.frame_counter
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            // Frame-audit runs on the PRIMARY output only (matches
-            // render_all). Best-effort: an audit failure never takes
-            // down the compositor.
-            #[cfg(feature = "frame_audit")]
-            if i == 0
-                && let Err(e) = self.audit_frame(&output, &elements, clear_color)
-            {
-                tracing::warn!(error = %e, "frame_audit readback failed");
-            }
+            self.record_queued(i, output, &elements, clear_color);
         }
-        Ok(queued)
+        Ok(queued.then_some(elements))
     }
 
     /// A static wallpaper needs flips only during the primary display's dissolve.
@@ -1846,13 +1923,16 @@ impl DrmBackend {
         foreground: Option<&smithay::reexports::wayland_server::protocol::wl_surface::WlSurface>,
         clear_color: [u8; 4],
     ) {
+        if action == WallpaperTickAction::RenderAndSwapped {
+            if let Err(e) = self.render_layer_elements(foreground, clear_color) {
+                tracing::warn!(error = %e, "wallpaper fallback render failed");
+            }
+            return;
+        }
         let now = Instant::now();
-        for i in 0..self.outputs.len() {
-            let surface = &self.outputs[i];
-            if needs_repaint(action, surface.last_vblank, now)
-                && let Err(e) = self.render_output(surface.crtc, foreground, clear_color)
-            {
-                tracing::warn!(error = %e, ?action, output = i, "wallpaper-tick backstop render failed");
+        for surface in &mut self.outputs {
+            if needs_repaint(action, surface.redraw.last_activity, now) {
+                surface.redraw.dirty = true;
             }
         }
     }
@@ -2168,6 +2248,7 @@ impl DrmBackend {
                 if let Some(sample) = window.observe(timestamp) {
                     tracing::info!(connector = %surface.output.name(), start_us = sample.start_us,
                         flip_us = sample.flip_us, intervals = sample.intervals,
+                        commits = sample.commits, renders = sample.renders, replaced = sample.replaced,
                         max_gap_us = sample.max_gap_us, "flip cadence");
                 }
                 if let Some(sync) = &mut surface.camera_sync
@@ -2177,10 +2258,15 @@ impl DrmBackend {
                 }
             }
         }
+        // A failed deferred submission can strand even a static
+        // transition. Try the current scene again at end of dispatch.
+        if completed.is_err() {
+            surface.redraw.dirty = true;
+        }
         if completed?.is_none() {
             return Ok(None);
         }
-        surface.last_vblank = Some(Instant::now());
+        let now = Instant::now();
         if let Some(dissolve) = &mut surface.dissolve {
             dissolve.presented();
         }
@@ -2193,7 +2279,12 @@ impl DrmBackend {
         }
         #[cfg(feature = "frame_audit")]
         self.record_split_completed(i);
-        Ok(Some(self.outputs[i].output.clone()))
+        let output = self.outputs[i].output.clone();
+        let presentation = &self.outputs[i].presentation;
+        let animate = self.wallpaper_wants_continuous(&output) && !presentation.in_flight();
+        let wait = animate.then(|| presentation.callback_wait());
+        self.outputs[i].redraw.flipped(now, wait);
+        Ok(Some(output))
     }
 }
 
@@ -2219,12 +2310,57 @@ fn submit_presented(
     }
 }
 
-fn needs_repaint(action: WallpaperTickAction, last_flip: Option<Instant>, now: Instant) -> bool {
+/// Skip preparation only. Smithay's OutputDamageTracker already subtracts
+/// opaque regions from the damage passed to PixelShaderElement::draw, so
+/// partially visible wallpaper keeps its original geometry and uniforms.
+fn wallpaper_occluded(size: Size<i32, Physical>, elements: &[impl Element]) -> bool {
+    // scene_elements has already translated each tree into this head at
+    // scale one. Opaque regions are still relative to their own element.
+    let head = Rectangle::from_size(size);
+    let scale = 1.0.into();
+    let mut opaque = elements
+        .iter()
+        .filter_map(|element| {
+            let geometry = element.geometry(scale);
+            Some((element, geometry.loc, geometry.intersection(head)?))
+        })
+        .flat_map(|(element, origin, bounds)| {
+            element
+                .opaque_regions(scale)
+                .into_iter()
+                .filter_map(move |mut region| {
+                    region.loc += origin;
+                    region.intersection(bounds)
+                })
+        });
+    // Only compute a union for multiple regions. Leave backdrop sampling
+    // to Smithay, which can expand damage under a framebuffer effect.
+    let Some(first) = opaque.next() else {
+        return false;
+    };
+    if elements.iter().any(Element::is_framebuffer_effect) {
+        return false;
+    }
+    if first == head {
+        return true;
+    }
+    let Some(second) = opaque.next() else {
+        return false;
+    };
+    head.subtract_rects([first, second].into_iter().chain(opaque))
+        .is_empty()
+}
+
+fn needs_repaint(
+    action: WallpaperTickAction,
+    last_activity: Option<Instant>,
+    now: Instant,
+) -> bool {
     match action {
         WallpaperTickAction::Idle => false,
         WallpaperTickAction::RenderAndSwapped => true,
         WallpaperTickAction::RenderContinuous => {
-            last_flip.is_none_or(|last| now.duration_since(last) >= Duration::from_millis(200))
+            last_activity.is_none_or(|last| now.duration_since(last) >= STALL)
         }
     }
 }
@@ -2246,13 +2382,16 @@ fn cancel_dissolve(dissolve: &mut Option<Dissolve>, elements: &mut Vec<SceneElem
 /// damage, `Ok(false)` if the composition had no damage.
 fn render_one_output(
     surface: &mut OutputSurface,
-    commits: &mut presentation::Commits,
+    commits: &presentation::Commits,
     renderer: &mut GlesRenderer,
     elements: &mut Vec<SceneElement>,
     clear_color: [u8; 4],
     marked: bool,
 ) -> io::Result<bool> {
     let color = xrgb_le_to_color32f(clear_color);
+    if let Some(window) = &mut surface.cadence {
+        window.renders += 1;
+    }
     let cookie = surface.presentation.next_cookie();
     let mut synchronous_retry = false;
     let states = match &mut surface.scanout {
@@ -2317,6 +2456,11 @@ fn render_one_output(
             }
         },
     };
+    if let Some(window) = &mut surface.cadence
+        && surface.presentation.has_deferred()
+    {
+        window.replaced += 1;
+    }
     surface.presentation.queued(commits, &states);
     if let Some(sync) = &mut surface.camera_sync {
         if sync.in_flight.is_some() {
@@ -2332,6 +2476,96 @@ fn render_one_output(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn commits_and_animation_share_one_slot_per_head() {
+        let now = Instant::now();
+        let wait = presentation::Presentation::new(120_000).callback_wait();
+        assert_eq!(wait, Duration::from_millis(2));
+        assert!(presentation::Presentation::new(240_000).callback_wait() < wait);
+        let mut fast = Redraw::default();
+        let mut slow = Redraw::default();
+        for head in [&mut fast, &mut slow] {
+            head.dirty = true;
+            assert!(
+                head.ready(Repaint::Scheduled, false, now),
+                "wake a static display"
+            );
+            head.rendered(now, true);
+            for _ in 0..4 {
+                head.dirty = true;
+                assert!(!head.ready(Repaint::Scheduled, true, now));
+            }
+        }
+        assert!(
+            slow.ready(Repaint::Immediate, true, now),
+            "transition bypasses pending flip"
+        );
+        fast.flipped(now, Some(wait));
+        assert!(
+            fast.ready(Repaint::Scheduled, false, now),
+            "already dirty at flip"
+        );
+        fast.rendered(now, true);
+        fast.flipped(now, Some(wait));
+        assert!(
+            !fast.ready(Repaint::Scheduled, false, now),
+            "allow callback client to reply"
+        );
+        assert!(
+            fast.ready(Repaint::Scheduled, false, now + wait),
+            "animate without a reply"
+        );
+        fast.dirty = true;
+        assert!(
+            fast.ready(Repaint::Scheduled, false, now),
+            "reply preempts animation deadline"
+        );
+        assert!(!slow.ready(Repaint::Scheduled, true, now + wait));
+        assert!(
+            slow.ready(Repaint::Scheduled, true, now + STALL),
+            "stalled static head retries"
+        );
+        slow.rendered(now + STALL, true);
+        slow.flipped(now + STALL, None);
+        assert!(
+            !slow.ready(Repaint::Scheduled, false, now + STALL),
+            "static stays idle"
+        );
+    }
+
+    #[test]
+    fn wallpaper_occlusion_matches_smithay_per_head() {
+        use smithay::backend::renderer::damage::OutputDamageTracker;
+        use smithay::backend::renderer::element::Kind;
+        use smithay::backend::renderer::element::solid::{
+            SolidColorBuffer, SolidColorRenderElement,
+        };
+        use smithay::utils::Transform;
+
+        let size = (100, 40).into();
+        let mut tracker = OutputDamageTracker::new(size, 1., Transform::Normal);
+        let panel = |x, width, alpha| {
+            let buffer = SolidColorBuffer::new((width, 40), [1.; 4]);
+            SolidColorRenderElement::from_buffer(&buffer, (x, 0), 1., alpha, Kind::Unspecified)
+        };
+        let wallpaper = panel(0, 100, 1.);
+        let mut check = |mut foreground: Vec<_>, visible| {
+            let hidden = wallpaper_occluded(size, &foreground);
+            foreground.push(wallpaper.clone());
+            let (_, states) = tracker.damage_output(1, &foreground).unwrap();
+            assert_eq!(states.states[wallpaper.id()].visible_area, visible);
+            assert_eq!(hidden, visible == 0);
+        };
+        check(vec![], 4000);
+        check(vec![panel(0, 100, 0.9)], 4000);
+        // Same surface translated into adjacent output viewports.
+        check(vec![panel(0, 100, 1.)], 0);
+        check(vec![panel(-100, 100, 1.)], 4000);
+        // Overlap cannot pay for a gap. A single column must keep animating.
+        check(vec![panel(-10, 70, 1.), panel(50, 50, 1.)], 0);
+        check(vec![panel(-10, 70, 1.), panel(50, 49, 1.)], 40);
+    }
 
     #[test]
     fn wallpaper_recovery_only_repaints_stalled_heads_unless_the_source_changed() {
@@ -2363,6 +2597,7 @@ mod tests {
                 flip_us: 1_100_100,
                 intervals: 2,
                 max_gap_us: 700_000,
+                ..FlipWindow::default()
             })
         );
         assert_eq!(
@@ -2372,6 +2607,7 @@ mod tests {
                 flip_us: 2_100_100,
                 intervals: 1,
                 max_gap_us: 1_000_000,
+                ..FlipWindow::default()
             })
         );
     }

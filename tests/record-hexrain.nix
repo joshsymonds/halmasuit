@@ -3,8 +3,13 @@
 { nixpkgs, packages, hexrain, niri-flake, dms, dank-greeter }:
 let
   pkgs = import nixpkgs { system = "x86_64-linux"; config.allowUnfree = true; };
-  scene = import hexrain { inherit (pkgs) lib; };
-  shader = scene.halmasuitSource pkgs;
+  # A prebuilt DMS bundle is also the input accepted by the live service.
+  # Explicit single-pass Nix scenes remain useful as the comparison case.
+  wallpaper = if builtins.pathExists (hexrain + "/chrome_hexrain_cells.frag")
+    then { type = "hexrain"; source = hexrain; }
+    else let scene = import hexrain { inherit (pkgs) lib; }; in {
+      type = "shader"; source = scene.halmasuitSource pkgs; inherit (scene) uniforms;
+    };
   inherit (packages) niri-hosted dms-hosted;
   traceClient = import ./lib/trace-client.nix pkgs;
   # The local capture recipe evaluates this driver with --impure.
@@ -25,8 +30,8 @@ pkgs.testers.runNixOSTest {
       ../nix/module.nix
       ./lib/test-user.nix
       (import ./lib/phase-b-golden.nix {
-        wallpaper = { type = "shader"; source = shader; inherit (scene) uniforms; };
-        wallpaperStorePaths = [ shader ];
+        inherit wallpaper;
+        wallpaperStorePaths = [ wallpaper.source ];
         lukshape = "side-volume";
         interactive = true;
         hosted = packages;

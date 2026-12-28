@@ -1,0 +1,340 @@
+//! DMS Hexrain's two desktop-wide data passes and per-output color pass.
+use std::ffi::CStr;
+use std::path::Path;
+use std::sync::{Arc, Mutex, Weak};
+use std::{fs, io, mem};
+
+use smithay::backend::egl::ffi::egl;
+use smithay::backend::renderer::Texture;
+use smithay::backend::renderer::gles::{
+    GlesRenderer, GlesTexture,
+    ffi::{self as gl, Gles2},
+};
+
+use super::{Uniforms, scene::Frame};
+
+mod program;
+mod state;
+
+const SHADERS: [&str; 3] = [
+    "chrome_hexrain_cells.frag",
+    "chrome_hexrain_light.frag",
+    "chrome_hexrain.frag",
+];
+
+#[derive(Default)]
+struct Objects {
+    programs: [u32; 3],
+    textures: [u32; 2],
+    framebuffer: u32,
+    vao: u32,
+}
+
+impl Objects {
+    #[expect(
+        unsafe_code,
+        reason = "discard private texture storage on resize or failed draw"
+    )]
+    fn discard_textures(&mut self, gl: &Gles2) {
+        // SAFETY: the current context owns these two names. Zero is ignored.
+        unsafe {
+            gl.DeleteTextures(2, mem::take(&mut self.textures).as_ptr());
+        }
+    }
+
+    #[expect(unsafe_code, reason = "release pipeline-owned GLES objects")]
+    fn delete(mut self, gl: &Gles2) {
+        self.discard_textures(gl);
+        // SAFETY: called only in the creating context. Ownership is consumed,
+        // array counts match storage, and unallocated names are zero.
+        unsafe {
+            for program in self.programs {
+                if program != 0 {
+                    gl.DeleteProgram(program);
+                }
+            }
+            gl.DeleteFramebuffers(1, &raw const self.framebuffer);
+            gl.DeleteVertexArrays(1, &raw const self.vao);
+        }
+    }
+}
+
+// WallpaperBackend is Send. A drop off the render thread defers deletion to
+// the next Hexrain use of this context. EGL frees remaining objects at teardown.
+type Pending = Mutex<Vec<(usize, Objects)>>;
+
+pub(super) struct Pipeline {
+    objects: Objects,
+    uniforms: [Vec<program::Uniform>; 3],
+    sizes: Option<[[i32; 2]; 2]>,
+    cell_format: u32,
+    context: usize,
+    pending: Weak<Pending>,
+    gl: Box<Gles2>,
+}
+
+impl Drop for Pipeline {
+    #[expect(
+        unsafe_code,
+        reason = "check thread-local EGL context before GLES deletion"
+    )]
+    fn drop(&mut self) {
+        let Some(pending) = self.pending.upgrade() else {
+            return;
+        };
+        let objects = mem::take(&mut self.objects);
+        // SAFETY: Smithay initialized EGL. GetCurrentContext takes no
+        // pointers and returns null when this thread has no current context.
+        if unsafe { egl::GetCurrentContext() }.addr() == self.context {
+            objects.delete(&self.gl);
+        } else {
+            pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((self.context, objects));
+        }
+    }
+}
+
+impl Pipeline {
+    #[expect(
+        unsafe_code,
+        reason = "allocate GLES objects in Smithay's current context"
+    )]
+    pub(super) fn new(renderer: &mut GlesRenderer, dir: &Path) -> io::Result<Self> {
+        let egl = renderer.egl_context();
+        let context = egl.get_context_handle().addr();
+        let pending = Arc::downgrade(
+            egl.user_data()
+                .get_or_insert_threadsafe(Arc::<Pending>::default),
+        );
+        renderer
+            .with_context(|gl| {
+                let mut pipeline = Self {
+                    objects: Objects::default(),
+                    uniforms: Default::default(),
+                    sizes: None,
+                    cell_format: cell_format(gl)?,
+                    context,
+                    pending,
+                    gl: Box::new(gl.clone()),
+                };
+                pipeline.cleanup(gl);
+                let objects = &mut pipeline.objects;
+                // SAFETY: GLES 3 context current throughout initialization. Each
+                // generated name is recorded immediately for Drop on any error.
+                unsafe {
+                    gl.GenVertexArrays(1, &raw mut objects.vao);
+                    gl.GenFramebuffers(1, &raw mut objects.framebuffer);
+                }
+                if objects.vao == 0 || objects.framebuffer == 0 {
+                    return Err(io::Error::other(
+                        "cannot allocate Hexrain VAO or framebuffer",
+                    ));
+                }
+                for (i, name) in SHADERS.iter().enumerate() {
+                    let path = dir.join(name);
+                    let source = fs::read_to_string(&path).map_err(|e| {
+                        io::Error::new(e.kind(), format!("{}: {e}", path.display()))
+                    })?;
+                    // SAFETY: current context, ownership transferred to pipeline.
+                    let id = unsafe { gl.CreateProgram() };
+                    if id == 0 {
+                        return Err(io::Error::other("cannot allocate Hexrain program"));
+                    }
+                    objects.programs[i] = id;
+                    pipeline.uniforms[i] = program::link(gl, id, &source)
+                        .map_err(|e| io::Error::other(format!("{}: {e}", path.display())))?;
+                }
+                // The raised strip belongs to the edge of the desktop. Only
+                // the final color pass sees the individual monitor viewport.
+                for uniform in &mut pipeline.uniforms[0] {
+                    if uniform.name == "windowGeom" {
+                        "canvasGeom".clone_into(&mut uniform.name);
+                    }
+                }
+                check_error(gl)?;
+                Ok(pipeline)
+            })
+            .map_err(io::Error::other)?
+    }
+
+    fn cleanup(&self, gl: &Gles2) {
+        if let Some(pending) = self.pending.upgrade() {
+            let mut queue = pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (_, objects) in queue.extract_if(.., |(context, _)| *context == self.context) {
+                objects.delete(gl);
+            }
+        }
+    }
+
+    pub(super) fn draw(
+        &mut self,
+        renderer: &mut GlesRenderer,
+        frame: &Frame,
+        target: &GlesTexture,
+        update: bool,
+    ) -> io::Result<()> {
+        if renderer.egl_context().get_context_handle().addr() != self.context
+            || self.pending.strong_count() == 0
+        {
+            return Err(io::Error::other("Hexrain renderer changed"));
+        }
+        renderer
+            .with_context(|gl| {
+                self.cleanup(gl);
+                let guard = state::State::enter(gl, self.objects.vao, self.objects.framebuffer);
+                let result = self.render(gl, frame, target, update);
+                drop(guard);
+                let gl_status = check_error(gl);
+                let status = result.and(gl_status);
+                if status.is_err() {
+                    self.objects.discard_textures(gl);
+                    self.sizes = None;
+                }
+                status
+            })
+            .map_err(io::Error::other)?
+    }
+
+    #[expect(unsafe_code, reason = "bind the two data textures for the color pass")]
+    fn render(
+        &mut self,
+        gl: &Gles2,
+        frame: &Frame,
+        target: &GlesTexture,
+        update: bool,
+    ) -> io::Result<()> {
+        let sizes = [frame.cells, frame.light];
+        let resized = self.sizes != Some(sizes);
+        if resized {
+            self.resize(gl, sizes)?;
+        }
+        for (i, unit) in [gl::TEXTURE1, gl::TEXTURE2].into_iter().enumerate() {
+            let texture = self.objects.textures[i];
+            // SAFETY: both units are saved by State. The texture names are
+            // live in this context and neither data shader samples them.
+            unsafe {
+                gl.ActiveTexture(unit);
+                gl.BindTexture(gl::TEXTURE_2D, texture);
+            }
+            if update || resized {
+                self.pass(gl, i, texture, sizes[i], &frame.values)?;
+            }
+        }
+        self.sizes = Some(sizes);
+        let size = target.size();
+        self.pass(gl, 2, target.tex_id(), [size.w, size.h], &frame.values)
+    }
+
+    #[expect(
+        unsafe_code,
+        reason = "allocate immutable floating-point GLES textures"
+    )]
+    fn resize(&mut self, gl: &Gles2, sizes: [[i32; 2]; 2]) -> io::Result<()> {
+        if sizes.iter().flatten().any(|&n| n <= 0) {
+            return Err(io::Error::other("invalid Hexrain texture size"));
+        }
+        self.objects.discard_textures(gl);
+        let textures = &mut self.objects.textures;
+        // SAFETY: the pipeline owns exactly two texture names. State leaves
+        // unit 2 active and restores its binding even on allocation errors.
+        unsafe {
+            gl.GenTextures(2, textures.as_mut_ptr());
+            for (i, (format, filter)) in
+                [(self.cell_format, gl::NEAREST), (gl::RGBA16F, gl::LINEAR)]
+                    .into_iter()
+                    .enumerate()
+            {
+                let [w, h] = sizes[i];
+                if textures[i] == 0 {
+                    return Err(io::Error::other("cannot allocate Hexrain texture"));
+                }
+                gl.BindTexture(gl::TEXTURE_2D, textures[i]);
+                gl.TexStorage2D(gl::TEXTURE_2D, 1, format, w, h);
+                for (key, value) in [
+                    (gl::TEXTURE_MIN_FILTER, filter),
+                    (gl::TEXTURE_MAG_FILTER, filter),
+                    (gl::TEXTURE_WRAP_S, gl::CLAMP_TO_EDGE),
+                    (gl::TEXTURE_WRAP_T, gl::CLAMP_TO_EDGE),
+                ] {
+                    gl.TexParameteri(gl::TEXTURE_2D, key, value.cast_signed());
+                }
+            }
+        }
+        check_error(gl)
+    }
+
+    #[expect(unsafe_code, reason = "attach a live texture to our draw framebuffer")]
+    fn pass(
+        &self,
+        gl: &Gles2,
+        i: usize,
+        texture: u32,
+        [w, h]: [i32; 2],
+        values: &Uniforms,
+    ) -> io::Result<()> {
+        // SAFETY: State bound our private FBO. The data texture or borrowed
+        // output is live through the draw and detached before returning.
+        unsafe {
+            gl.FramebufferTexture2D(
+                gl::DRAW_FRAMEBUFFER,
+                gl::COLOR_ATTACHMENT0,
+                gl::TEXTURE_2D,
+                texture,
+                0,
+            );
+            let status = gl.CheckFramebufferStatus(gl::DRAW_FRAMEBUFFER);
+            if status != gl::FRAMEBUFFER_COMPLETE {
+                return Err(io::Error::other(format!(
+                    "{}: incomplete framebuffer {status:#x}",
+                    SHADERS[i]
+                )));
+            }
+            gl.Viewport(0, 0, w, h);
+        }
+        program::draw(gl, self.objects.programs[i], &self.uniforms[i], values)
+    }
+}
+
+#[expect(
+    unsafe_code,
+    reason = "inspect the current GLES version and color buffer support"
+)]
+fn cell_format(gl: &Gles2) -> io::Result<u32> {
+    // SAFETY: GetString returns context-owned NUL-terminated strings valid
+    // until context destruction. Reject null before borrowing either one.
+    let string = |key| unsafe {
+        let p = gl.GetString(key);
+        if p.is_null() {
+            return Err(io::Error::other("missing GLES information"));
+        }
+        CStr::from_ptr(p.cast()).to_str().map_err(io::Error::other)
+    };
+    if !string(gl::VERSION)?.starts_with("OpenGL ES 3.") {
+        return Err(io::Error::other("Hexrain requires GLES 3"));
+    }
+    Ok(
+        if string(gl::EXTENSIONS)?
+            .split_ascii_whitespace()
+            .any(|ext| ext == "GL_EXT_color_buffer_float")
+        {
+            gl::RGBA32F
+        } else {
+            gl::RGBA16F
+        },
+    )
+}
+
+#[expect(unsafe_code, reason = "report GLES errors from the current context")]
+fn check_error(gl: &Gles2) -> io::Result<()> {
+    // SAFETY: called only in with_context, no pointer arguments.
+    let error = unsafe { gl.GetError() };
+    if error == gl::NO_ERROR {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!("Hexrain GLES error {error:#x}")))
+    }
+}

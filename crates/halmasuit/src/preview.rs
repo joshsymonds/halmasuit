@@ -50,18 +50,119 @@ fn output(size: Size<i32, Logical>) -> Output {
     output
 }
 
-fn shader(renderer: &mut GlesRenderer, path: &Path) -> io::Result<ShaderBackend> {
-    let cfg = if path.extension().is_some_and(|ext| ext == "json") {
-        config::from_json_file(path)?
-    } else {
-        config::infer_from_path(path.to_owned())
+enum Scene {
+    Shader(ShaderBackend),
+    Hexrain(Box<crate::wallpaper::hexrain::Hexrain>),
+}
+
+impl Scene {
+    fn load(renderer: &mut GlesRenderer, path: &Path) -> io::Result<Self> {
+        let cfg = if path.is_dir() {
+            WallpaperConfig::Hexrain {
+                source: path.to_owned(),
+            }
+        } else if path.extension().is_some_and(|ext| ext == "json") {
+            config::from_json_file(path)?
+        } else {
+            config::infer_from_path(path.to_owned())
+        };
+        match cfg {
+            WallpaperConfig::Shader { source, uniforms } => {
+                ShaderBackend::new(renderer, &source, uniforms).map(Self::Shader)
+            }
+            WallpaperConfig::Hexrain { source } => {
+                crate::wallpaper::hexrain::Hexrain::new(renderer, &source)
+                    .map(Box::new)
+                    .map(Self::Hexrain)
+            }
+            _ => Err(io::Error::other("expected a shader or Hexrain bundle")),
+        }
+    }
+
+    fn frame(
+        &mut self,
+        renderer: &mut GlesRenderer,
+        viewport: Rectangle<i32, Logical>,
+        canvas: Size<i32, Logical>,
+        at: Duration,
+        frame: i32,
+        hz: u16,
+    ) -> io::Result<SceneElement> {
+        match self {
+            Self::Shader(shader) => Ok(shader.frame(
+                viewport,
+                canvas,
+                at.as_secs_f32(),
+                if frame == 0 { 0. } else { 1. / f32::from(hz) },
+                frame,
+            )),
+            Self::Hexrain(shader) => shader.frame(renderer, viewport, canvas, at),
+        }
+    }
+}
+
+// The preview never takes the seat. A named EGL device lets a headless
+// benchmark use NVIDIA, whose driver lacks EGL_MESA_platform_surfaceless.
+fn preview_renderer() -> io::Result<GlesRenderer> {
+    let Some(node) = std::env::var_os("HALMASUIT_PREVIEW_RENDER_NODE") else {
+        return create_renderer(EGLSurfacelessDisplay);
     };
-    let WallpaperConfig::Shader { source, uniforms } = cfg else {
+    let path = fs::canonicalize(node)?;
+    let device = smithay::backend::egl::EGLDevice::enumerate()
+        .map_err(io::Error::other)?
+        .find(|d| d.render_device_path().is_ok_and(|p| p == path))
+        .ok_or_else(|| io::Error::other(format!("no EGL device for {}", path.display())))?;
+    create_renderer(device)
+}
+
+// Draw a fixed instant through the same texture/composition path used by DRM.
+// Keep the heads alive together so cross-output texture reuse is observable.
+fn still(
+    path: &Path,
+    out: &Path,
+    args: impl Iterator<Item = std::ffi::OsString>,
+) -> io::Result<()> {
+    let args = args.collect::<Vec<_>>();
+    let [dims, heads, ms] = args.as_slice() else {
         return Err(io::Error::other(
-            "expected a GLSL shader or shader wallpaper JSON",
+            "expected head size, head count and milliseconds",
         ));
     };
-    ShaderBackend::new(renderer, &source, uniforms)
+    let (w, h) = resolution(&dims.to_string_lossy())?;
+    let count = heads
+        .to_string_lossy()
+        .parse::<std::num::NonZeroU16>()
+        .map_err(io::Error::other)?
+        .get();
+    let ms = ms
+        .to_string_lossy()
+        .parse::<u32>()
+        .map_err(io::Error::other)?;
+    let width = w
+        .checked_mul(u32::from(count))
+        .ok_or_else(|| io::Error::other("canvas width overflow"))?;
+    let dim = |n| i32::try_from(n).map_err(io::Error::other);
+    let size = Size::from((dim(w)?, dim(h)?));
+    let canvas = Size::from((dim(width)?, size.h));
+    let output = output(size);
+    let mut renderer = preview_renderer()?;
+    let mut scene = Scene::load(&mut renderer, path)?;
+    let at = Duration::from_millis(u64::from(ms));
+    let frame = i32::try_from((u64::from(ms) * 60 + 500) / 1000).map_err(io::Error::other)?;
+    let elements = (0..count)
+        .map(|head| {
+            let viewport = Rectangle::new((i32::from(head) * size.w, 0).into(), size);
+            scene.frame(&mut renderer, viewport, canvas, at, frame, 60)
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    let mut image = image::RgbaImage::new(width, h);
+    for (head, element) in (0..count).zip(elements) {
+        let (bytes, _, _) = read_frame_rgba(&mut renderer, &output, &[element], Color32F::BLACK)?;
+        let tile = image::RgbaImage::from_raw(w, h, bytes)
+            .ok_or_else(|| io::Error::other("invalid RGBA layout"))?;
+        image::imageops::replace(&mut image, &tile, i64::from(head) * i64::from(w), 0);
+    }
+    image.save(out).map_err(io::Error::other)
 }
 
 pub fn run() -> io::Result<()> {
@@ -76,7 +177,13 @@ pub fn run() -> io::Result<()> {
     };
     let run = path()?;
     let wallpaper = path()?;
+    if run == Path::new("--profile") {
+        return profile::run(&wallpaper, args);
+    }
     let out = path()?;
+    if run == Path::new("--wallpaper") {
+        return still(&wallpaper, &out, args);
+    }
     let mut args = args.peekable();
     let root = run.join("firmware");
     let mut pixels = firmware(&root.join("acpi/bgrt"), &root.join("boot_params/data"))?;
@@ -100,21 +207,22 @@ pub fn run() -> io::Result<()> {
         i32::try_from(pixels.height()).map_err(io::Error::other)?,
     ));
     let output = output(size);
-    let mut renderer = create_renderer(EGLSurfacelessDisplay)?;
-    let shader = shader(&mut renderer, &wallpaper)?;
+    let mut renderer = preview_renderer()?;
+    let mut shader = Scene::load(&mut renderer, &wallpaper)?;
     let dissolve = Dissolve::new(&mut renderer, &pixels)?;
 
     fs::create_dir_all(&out)?;
     for ms in times {
-        let seconds = Duration::from_millis(u64::from(ms)).as_secs_f32();
+        let instant = Duration::from_millis(u64::from(ms));
         let frame = i32::try_from((u64::from(ms) * 60 + 500) / 1000).map_err(io::Error::other)?;
         let wallpaper = shader.frame(
+            &mut renderer,
             Rectangle::from_size(size),
             size,
-            seconds,
-            if frame == 0 { 0. } else { 1. / 60. },
+            instant,
             frame,
-        );
+            60,
+        )?;
         let scene = [
             dissolve.frame(Duration::from_millis(u64::from(ms))),
             wallpaper,
@@ -143,4 +251,250 @@ pub fn run() -> io::Result<()> {
         .map_err(io::Error::other)?;
     }
     Ok(())
+}
+
+// The preview feature and this source file are excluded from both installed
+// builds. Keep the timer entirely outside the compositor and its frame loop.
+mod profile {
+    use std::ffi::CStr;
+    use std::io;
+    use std::num::NonZeroU16;
+    use std::path::Path;
+    use std::time::Instant;
+
+    use serde_json::{Value, json};
+    use smithay::backend::allocator::Fourcc;
+    use smithay::backend::egl::EGLDevice;
+    use smithay::backend::renderer::damage::OutputDamageTracker;
+    use smithay::backend::renderer::gles::{GlesRenderer, GlesTarget, GlesTexture, ffi};
+    use smithay::backend::renderer::{Bind, Color32F, Offscreen};
+    use smithay::utils::{Rectangle, Transform};
+
+    use super::{Scene, preview_renderer};
+
+    const WIDTH: i32 = 2560;
+    const HEIGHT: i32 = 1440;
+    const HZ: u16 = 120;
+    const WARMUP: u16 = 4;
+
+    struct Head<'a> {
+        x: i32,
+        target: GlesTarget<'a>,
+        damage: OutputDamageTracker,
+    }
+
+    // A pair is an accounting unit. Both draws use the same scene time.
+    // No frame clock, readback, target allocation or waits in this loop.
+    fn draw(
+        renderer: &mut GlesRenderer,
+        heads: &mut [Head<'_>; 2],
+        scene: &mut Option<Scene>,
+        pairs: u16,
+    ) -> io::Result<u32> {
+        let mut submitted = 0;
+        for frame in 0..pairs {
+            for head in &mut *heads {
+                let element = scene
+                    .as_mut()
+                    .map(|program| {
+                        program.frame(
+                            renderer,
+                            Rectangle::new((head.x, 0).into(), (WIDTH, HEIGHT).into()),
+                            (2 * WIDTH, HEIGHT).into(),
+                            std::time::Duration::from_secs_f64(f64::from(frame) / f64::from(HZ)),
+                            i32::from(frame),
+                            HZ,
+                        )
+                    })
+                    .transpose()?;
+                // Age zero forces full damage even on repeated identical clears.
+                let result = head
+                    .damage
+                    .render_output(
+                        renderer,
+                        &mut head.target,
+                        0,
+                        element.as_slice(),
+                        Color32F::BLACK,
+                    )
+                    .map_err(io::Error::other)?;
+                if result.damage.is_none() {
+                    return Err(io::Error::other("profile render was skipped"));
+                }
+                submitted += 1;
+            }
+        }
+        Ok(submitted)
+    }
+
+    #[expect(
+        unsafe_code,
+        reason = "GLES driver identity and timer capability via Smithay"
+    )]
+    fn device(gl: &ffi::Gles2) -> (Value, i32) {
+        // SAFETY: Called inside with_context. Copy each GL-owned NUL-terminated
+        // string before leaving the current context.
+        let string = |name| unsafe {
+            let ptr = gl.GetString(name);
+            if ptr.is_null() {
+                return String::new();
+            }
+            CStr::from_ptr(ptr.cast()).to_string_lossy().into_owned()
+        };
+        let mut bits = 0;
+        if string(ffi::EXTENSIONS)
+            .split_ascii_whitespace()
+            .any(|ext| ext == "GL_EXT_disjoint_timer_query")
+        {
+            // SAFETY: Extension advertised and one GLint of writable storage.
+            unsafe {
+                gl.GetQueryivEXT(
+                    ffi::TIME_ELAPSED_EXT,
+                    ffi::QUERY_COUNTER_BITS_EXT,
+                    &raw mut bits,
+                );
+            }
+        }
+        (
+            json!({
+                "renderer": string(ffi::RENDERER),
+                "version": string(ffi::VERSION),
+                "timer_bits": bits,
+            }),
+            bits,
+        )
+    }
+
+    #[expect(
+        unsafe_code,
+        reason = "one GLES elapsed query and completion barrier per sample"
+    )]
+    fn sample(
+        renderer: &mut GlesRenderer,
+        heads: &mut [Head<'_>; 2],
+        scene: &mut Option<Scene>,
+        pairs: u16,
+        bits: i32,
+    ) -> io::Result<Value> {
+        draw(renderer, heads, scene, WARMUP)?;
+        let mut query = 0;
+        let mut disjoint = 0;
+        // SAFETY: All calls run in the same current Smithay context, with
+        // storage for one object/result. Only use EXT when the timer has bits.
+        renderer
+            .with_context(|gl| unsafe {
+                gl.Finish();
+                if bits > 0 {
+                    gl.GenQueriesEXT(1, &raw mut query);
+                    gl.GetIntegerv(ffi::GPU_DISJOINT_EXT, &raw mut disjoint);
+                    gl.BeginQueryEXT(ffi::TIME_ELAPSED_EXT, query);
+                }
+            })
+            .map_err(io::Error::other)?;
+
+        let start = Instant::now();
+        let result = draw(renderer, heads, scene, pairs);
+        let submit_ns = start.elapsed().as_nanos();
+        // SAFETY: Close and release the single query even on draw error.
+        let (wall_ns, gl_ns, error) = renderer
+            .with_context(|gl| unsafe {
+                if bits > 0 {
+                    gl.EndQueryEXT(ffi::TIME_ELAPSED_EXT);
+                }
+                gl.Finish();
+                let wall_ns = start.elapsed().as_nanos();
+                let mut elapsed = 0;
+                if bits > 0 {
+                    gl.GetQueryObjectui64vEXT(query, ffi::QUERY_RESULT_EXT, &raw mut elapsed);
+                    gl.GetIntegerv(ffi::GPU_DISJOINT_EXT, &raw mut disjoint);
+                    gl.DeleteQueriesEXT(1, &raw const query);
+                }
+                (wall_ns, elapsed, gl.GetError())
+            })
+            .map_err(io::Error::other)?;
+        let submissions = result?;
+        if error != ffi::NO_ERROR {
+            return Err(io::Error::other(format!("profile GL error {error:#x}")));
+        }
+        let valid = bits > 0 && disjoint == 0 && wall_ns < (1_u128 << bits);
+        Ok(json!({
+            "submissions": submissions, "submit_ns": submit_ns, "wall_ns": wall_ns,
+            "gl_elapsed_ns": valid.then_some(gl_ns), "disjoint": disjoint != 0,
+        }))
+    }
+
+    pub(super) fn run(
+        dir: &Path,
+        args: impl Iterator<Item = std::ffi::OsString>,
+    ) -> io::Result<()> {
+        let args = args.collect::<Vec<_>>();
+        let [pairs, rounds] = args.as_slice() else {
+            return Err(io::Error::other("expected pair and round counts"));
+        };
+        let count = |s: &std::ffi::OsString| {
+            s.to_string_lossy()
+                .parse::<NonZeroU16>()
+                .map(NonZeroU16::get)
+                .map_err(io::Error::other)
+        };
+        let (pairs, rounds) = (count(pairs)?, count(rounds)?);
+        let mut renderer = preview_renderer()?;
+        let (mut device, bits) = renderer.with_context(device).map_err(io::Error::other)?;
+        let egl = EGLDevice::device_for_display(renderer.egl_context().display()).ok();
+        device["mesa_software"] = json!(egl.as_ref().map(EGLDevice::is_software));
+        let cheap = Scene::load(&mut renderer, &dir.join("cheap.glsl"))?;
+        let hexrain = Scene::load(&mut renderer, &dir.join("hexrain.json"))?;
+        let mut cases = vec![
+            ("clear", None),
+            ("cheap", Some(cheap)),
+            ("hexrain", Some(hexrain)),
+        ];
+
+        let bundle = dir.join("multipass");
+        if bundle.is_dir() {
+            cases.push(("multipass", Some(Scene::load(&mut renderer, &bundle)?)));
+        }
+
+        let mut texture = || {
+            Offscreen::<GlesTexture>::create_buffer(
+                &mut renderer,
+                Fourcc::Abgr8888,
+                (WIDTH, HEIGHT).into(),
+            )
+            .map_err(io::Error::other)
+        };
+        let (mut left, mut right) = (texture()?, texture()?);
+        let mut heads = [
+            Head {
+                x: 0,
+                target: renderer.bind(&mut left).map_err(io::Error::other)?,
+                damage: OutputDamageTracker::new((WIDTH, HEIGHT), 1.0, Transform::Normal),
+            },
+            Head {
+                x: WIDTH,
+                target: renderer.bind(&mut right).map_err(io::Error::other)?,
+                damage: OutputDamageTracker::new((WIDTH, HEIGHT), 1.0, Transform::Normal),
+            },
+        ];
+        let mut samples = Vec::new();
+        for round in 1..=rounds {
+            for (name, scene) in &mut cases {
+                let mut timing = sample(&mut renderer, &mut heads, scene, pairs, bits)?;
+                timing["case"] = json!(*name);
+                timing["round"] = json!(round);
+                samples.push(timing);
+            }
+            cases.rotate_left(1);
+        }
+        let head_count = heads.len();
+        drop(heads);
+        println!(
+            "{}",
+            json!({
+                "device": device, "head_size": [WIDTH, HEIGHT], "heads": head_count,
+                "scene_hz": HZ, "warmup_pairs": WARMUP, "pairs": pairs, "samples": samples,
+            })
+        );
+        Ok(())
+    }
 }

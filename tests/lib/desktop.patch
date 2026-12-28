@@ -1,6 +1,6 @@
 --- a/hosts/gnomon/lab-halmasuit.nix
 +++ b/hosts/gnomon/lab-halmasuit.nix
-@@ -49,19 +49,45 @@
+@@ -49,25 +49,51 @@
    halmasuit-production = {
 -    imports = [common];
 +    imports = [
@@ -34,6 +34,12 @@
 +      })
 +    ];
      services.halmasuit.package = inputs.halmasuit.packages.x86_64-linux.halmasuit;
+     services.halmasuit.wallpaper = lib.mkForce {
+       type = "hexrain";
+       source = inputs.halmasuit.lib.mkHexrain {
+         dmsSource = inputs.dms;
+       };
+     };
      halmasuit.lab.probe.enable = lib.mkForce false;
      halmasuit.lab.crcSampler.enable = lib.mkForce false;
      services.halmasuit.rendering.firmwareDissolve = "fit";

@@ -1,0 +1,149 @@
+# Cost of a full wallpaper redraw
+
+Use an idle host with GLES 3 and a populated Cargo cache. The default uses
+surfaceless Mesa EGL. Set `HALMASUIT_PREVIEW_RENDER_NODE` to a render node
+such as `/dev/dri/renderD128` to select a particular EGL device. Check the
+renderer name in the result before interpreting the timings.
+Run as your desktop user in `nix develop --offline`. Choose a fresh directory.
+
+```sh
+just profile-wallpaper target/wall-a 120 4
+jq '.device, (.pairs as $n | .samples[] |
+    [.round, .case, .submissions,
+     (.gl_elapsed_ns | if . then . / $n / 1e6 else null end),
+     .wall_ns / $n / 1e6, .submit_ns / $n / 1e6])' target/wall-a/samples.json
+```
+
+The arguments are output directory, pairs per sample, rounds and optionally
+the old single-pass scene directory (default
+`~/nix-config/modules/desktop/chrome-hexrain`). The recipe uses its Nix
+generator and forces the same 5120×1440 desktop geometry as the old trial.
+`just hexrain-bundle` uses the DMS revision pinned in `~/nix-config` and the
+same qsb extraction as the Android wallpaper. The profile directory contains
+both versions and the control shader.
+
+Each round rotates through clear, a moving band, single-pass Hexrain and
+three-pass Hexrain. The release preview uses the real wallpaper backends
+and two persistent 2560×1440 ABGR8888 targets with horizontal offsets
+0 and 2560. Every sample warms up four pairs, drains, then replays the
+same times starting at zero in 1/120 s steps, unpaced. Both heads sample
+each time. Age zero forces full redraw even for an unchanged clear.
+No PNGs, pixel downloads, clients, KMS or compositor wakeups.
+
+The columns above are round, case, measured head submissions, GL elapsed,
+wall and submit milliseconds per **pair**. Each submission is a successful
+non-skipped Smithay output render. The 120-pair case submits 240 heads
+and covers 884,736,000 target pixels. One pair per refresh would leave
+8.33 ms for all work at 120 Hz. These samples measure offscreen throughput,
+with no information about flips, presentation feedback or input latency.
+
+- GL elapsed uses one `GL_EXT_disjoint_timer_query` across the whole sample.
+  This measures time on the GL timeline, including any gaps between draws.
+  Missing timer support, disjoint results or possible counter overflow give
+  null. Check the recorded renderer. On llvmpipe this is software time.
+- Wall runs through the final `glFinish`. Submit stops just before ending the
+  query and draining. Both are elapsed host times and can include scheduling
+  and driver stalls. They overlap GL execution.
+
+## Verify and compare
+
+For a quick check use `just profile-wallpaper target/smoke 2 4`. To test
+the wall-only fallback on Mesa, prefix that command with
+`MESA_EXTENSION_OVERRIDE=-GL_EXT_disjoint_timer_query` and use another
+directory. Expect zero timer bits and null GL durations there.
+
+```sh
+jq -e '.head_size == [2560,1440] and .heads == 2 and .scene_hz == 120
+  and .pairs == 2 and (.samples | length) == 16
+  and all(.samples[]; .submissions == 4 and .wall_ns >= .submit_ns)
+  and all(.samples | group_by(.round)[];
+          (map(.case) | sort) == ["cheap","clear","hexrain","multipass"])' target/smoke/samples.json
+```
+
+Repeat on the same renderer, driver, power state and host load. Keep all
+rounds and compare Hexrain against cheap within each round. Use clear to
+estimate the cost of submitting even the simplest full frame. For a shader
+change, verify the new scene inputs and check visuals separately, including
+the seam. For a scheduling change, keep both inputs identical and separately
+count actual renders, queue replacements and completed flips **per head**
+with the same committing client. The trial's D-Bus counter counts batches
+where any head queued. It cannot supply these counts. A reduction in
+submissions should leave this fixed-work comparison largely unchanged.
+
+## Gnomon, 2026-12-27
+
+Offscreen GLES on RTX 5070 Ti, NVIDIA 615.78.08. The baseline used the
+exact shader JSON from the cc1fe5c trial. The three-pass run used DMS
+3d80ce22 with the desktop edge elevation and the same animation speed.
+Four rounds of 120 pairs, both heads due at the same instant, yielded the
+following GPU timings in milliseconds per pair.
+
+| Path | Round 1 | Round 2 | Round 3 | Round 4 | Median |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Single pass | 3.329 | 3.351 | 3.349 | 3.575 | 3.350 |
+| Three passes | 0.808 | 0.804 | 0.804 | 0.800 | 0.804 |
+
+This includes the final texture composite. Different refresh phases can
+require separate prepasses. The benchmark does not include KMS, desktop
+clients, power management or input latency.
+
+For fixed-time RGB comparisons, use the release binary built above. The
+last three arguments specify per-head resolution, head count and elapsed
+milliseconds. Both cases render through Smithay and read the results back.
+
+```sh
+bundle=$(just hexrain-bundle)
+target/release/halmasuit --preview --wallpaper "$bundle" pair.png 2560x1440 2 12500
+target/release/halmasuit --preview --wallpaper "$bundle" span.png 5120x1440 1 12500
+```
+
+At 12.5 s on NVIDIA, the split and full renders differed by at most 3/255
+in any RGB channel and agreed across the eight columns around the seam.
+A separate llvmpipe comparison with the Android Java renderer driven by
+the desktop scene differed by at most 1/255 across 640×360 frames at 0,
+12.5 and 137.25 s and a two-head 1280×360 frame at 12.5 s. The old shader
+calculates lights per pixel. DMS interpolates a 32-pixel grid, so the old
+and new paths can differ in lighting even with identical settings. On the
+RTX 5070 Ti their mean absolute RGB differences at those three instants
+were 1.31, 1.93 and 0.033 levels out of 255, with peak channel differences
+of 36, 52 and 20. Reusing the scene uniform storage left the new path's
+three PNGs byte-identical to the first multipass implementation.
+
+## Vermissian, 2026-12-27
+
+Base `cc1fe5c`, shared host, AMD Ryzen 9 9955HX (radeonsi,
+raphael_mendocino, ACO), OpenGL ES 3.2 Mesa 26.3.0, 64-bit timer,
+`mesa_software=false`. The local `body.glsl` SHA-256 was
+`27c79d3ac68cc8a34cffd78f77aeb61cadefe891d83fe9c49924e6836216b0bb`.
+All samples submitted 240 head renders. Times below are milliseconds per
+pair. GL shows all three rounds in order. Wall and submit show medians.
+These results do not predict NVIDIA timings or explain Gnomon's SM activity.
+
+| Case | GL rounds | Wall | Submit |
+| --- | ---: | ---: | ---: |
+| Clear | 0.459 / 0.458 / 0.440 | 0.465 | 0.405 |
+| Moving band | 0.712 / 0.725 / 0.673 | 0.721 | 0.625 |
+| Hexrain | 118.697 / 119.298 / 120.021 | 119.532 | 103.317 |
+| Hexrain without suns | 61.605 / 65.574 / 68.956 | 65.707 | 56.738 |
+| Hexrain 2D only | 15.645 / 15.468 / 16.011 | 15.688 | 13.517 |
+
+The last two are diagnostic runs that change the picture in the probe only.
+To reproduce, copy `cheap.glsl` and `hexrain.json` into a new directory,
+keeping the original GLSL at the absolute path in the JSON. In each copy
+set the following `.uniforms.NAME.value.value` fields to zero, then run
+the same release binary with `--preview --profile DIR 120 3` and the recipe's
+`LD_LIBRARY_PATH`.
+
+- **Without suns** sets `frontSunCount`, `backSunCount`, `frontNegSunCount`,
+  `backNegSunCount` and `fastBackSunStrength`. Investigate `sunLight` first.
+  The shader computes placement noise for 15 slots plus the fast sun.
+  Placement depends on the frame and slot and could be shared across pixels.
+  Changing the lights also changes shadow branches, so the delta includes
+  downstream work.
+- **2D only** sets `modeAmount`. This bypasses both lighting and
+  `scaleField`. The remaining gap with suns disabled suggests checking
+  per-cell reuse of heights and orientation, six-neighbour tests and
+  shadowing. Even the 2D path evaluates three noise fields in `edgeStreams`.
+
+Treat those as leads. Check any equivalent implementation at the original
+uniform values, geometry and times before drawing a performance conclusion.
