@@ -757,26 +757,10 @@
       # and scene data enter the initrd, never Qt or its compilation tools.
       lib.mkHexrain = { pkgs ? nixpkgs.legacyPackages.x86_64-linux, dmsSource }:
         pkgs.runCommand "halmasuit-hexrain" {
-          nativeBuildInputs = [ (pkgs.lib.getBin pkgs.qt6.qtshadertools) pkgs.jq ];
+          nativeBuildInputs = [ (pkgs.lib.getBin pkgs.qt6.qtshadertools) ];
           dontWrapQtApps = true;
         } ''
-          mkdir -p "$out"
-          cp ${dmsSource}/quickshell/Shaders/frag/chrome_hexrain*.frag .
-          chmod u+w *.frag
-          patch -p1 --fuzz=0 < ${./nix/hexrain.patch}
-          compile_hexrain() {
-            local shader="$1" source="$2"
-            shift 2
-            qsb --glsl "300 es" "$@" -o "$shader.qsb" "$source.frag"
-            qsb -x "glsl,300 es" -o "$out/$shader.frag" "$shader.qsb"
-          }
-          for shader in chrome_hexrain_cells chrome_hexrain_light chrome_hexrain; do
-            compile_hexrain "$shader" "$shader"
-          done
-          compile_hexrain chrome_hexrain_scatter chrome_hexrain -D HS_SCATTER
-          compile_hexrain chrome_hexrain_desktop chrome_hexrain -D HS_DESKTOP
-          jq --slurpfile satin ${./nix/hexrain-satin.json} '.shader += $satin[0]' \
-            ${dmsSource}/quickshell/Shaders/scenes/wallpaper.json > "$out/scene.json"
+          bash ${dmsSource}/quickshell/Shaders/compile-hexrain halmasuit "$out"
         '';
 
       # Opt-in local recording. The shader comes from the same Nix

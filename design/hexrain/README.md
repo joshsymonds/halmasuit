@@ -25,8 +25,10 @@ bloom and occasional shafts at half width and height across the canvas.
 The final pass shades geometry, direct light and edges at full resolution.
 At rest the renderer skips the bloom pass. The desktop also uses a
 separate program compiled from the same source with the stage fixed at 3.
-The Nix bundle applies the Satin material settings in
-`nix/hexrain-satin.json` over the pinned DMS scene.
+DMS owns the Satin material, scene and build script in
+`quickshell/Shaders`. Halmasuit and Shrike use the same pinned DMS
+revision. The `halmasuit` build scatters across one desktop canvas.
+The `qt` and `android` builds use each surface’s oriented coordinates.
 
 ## Offline preview
 
