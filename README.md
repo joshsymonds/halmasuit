@@ -31,7 +31,31 @@ survive `switch_root`. Systemd supervises the greeter. The session broker
 handles PAM and launches the authenticated desktop. Halmasuit switches to the session once
 the broker reports it open and the client commits a nonempty buffer.
 
-## Switching desktops and users
+## Wallpaper inside a desktop
+
+The NixOS Niri session and extra Niri desktops start `halmasuit-wallpaper`.
+For Sway, replace the default background command with
+`exec halmasuit-wallpaper`. A custom session launcher must put the
+client on PATH and `export HALMASUIT_DISPLAY="$WAYLAND_DISPLAY"` before
+starting the nested compositor. The client uses a background layer with
+an empty input region. Native blur can sample the pixels behind a window.
+The boot layout at scale one is required.
+
+Halmasuit exports only its own wallpaper. The current transport uses
+a fenced GLES readback, a sealed file and a client-side copy to
+`wl_shm`. Animated backgrounds reuse the system shader or video frame
+and can lag a refresh or more. Each head can request at most about
+30 frames per second. Static images are cached. There is no DMA-BUF
+handoff yet.
+
+Run `halmasuit-wallpaper --provide /path/to/image.png` in the login to
+share a still image across its desktops. It stretches to each monitor.
+Stopping that process restores the system feed. The provider runs as
+the user and talks only to the background clients. It cannot change
+the host wallpaper. Removing the client leaves the transparent Niri
+desktop over Halmasuit's own background.
+
+## Switching and locking desktops
 
 These are independent opt-ins for an existing Halmasuit deployment.
 
@@ -40,6 +64,7 @@ services.halmasuit = {
   niriSession.enable = true;
   multipleDesktops = true;
   fastUserSwitching = true;
+  systemLock = true;
 };
 ```
 
@@ -56,6 +81,24 @@ Windows remain with the compositor that created them. Closing an extra
 desktop closes its windows. Logging out of the primary ends that login
 and its extra desktops. A nested lock covers its own compositor. Programs
 running as the same user share authority over desktop selection.
+
+**Lock this login.** With `systemLock`, run `halmasuitctl lock` inside the
+hosted desktop. It succeeds after a protected frame flips on every head.
+A timeout leaves the login parked. `halmasuitctl status` prints `unlocked`,
+`pending` or `locked`. Use `watch` for changes. All desktops in the login
+stay hidden until fresh PAM authentication at the system greeter. The
+selected desktop resumes if it is still running. No unlock command exists.
+
+Configure `greeterCommand` as for login. Use the `dms-hosted` package for
+both DankGreeter and the hosted shell to get account preselection, lock
+actions, idle and status integration. The niri session exports
+`HALMASUIT_DISPLAY` and `HALMASUIT_SYSTEM_LOCK=1`. Standalone DMS keeps
+its nested locker. Fast user switching is optional.
+
+Halmasuit listens for logind lock and sleep requests. Sleep delay depends
+on logind granting the inhibitor and allowing time for presentation.
+Forced sleep can bypass that delay. The output layout is fixed at startup.
+A missing flip or untracked active CRTC prevents acknowledgment.
 
 **Another user.** Press Ctrl+Alt+F12 to return to the greeter with your
 login still running. This takes the place of the VT12 shortcut when

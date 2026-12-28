@@ -29,10 +29,12 @@ let
   brokerPeerUid =
     if cfg.enable || cfg.fromInitrd.enable then cfg.compositorUid else cfg.greeterUid;
 
-  fastUserSwitchingEnv = lib.optionalAttrs cfg.fastUserSwitching {
+  loginEnv = lib.optionalAttrs cfg.systemLock {
+    HALMASUIT_SYSTEM_LOCK = "1";
+  } // lib.optionalAttrs cfg.fastUserSwitching {
     HALMASUIT_FAST_USER_SWITCHING = "1";
   };
-  rendererSwitchingEnv = fastUserSwitchingEnv // lib.optionalAttrs cfg.multipleDesktops {
+  rendererSwitchingEnv = loginEnv // lib.optionalAttrs cfg.multipleDesktops {
     HALMASUIT_MULTIPLE_DESKTOPS = "1";
   };
 
@@ -47,6 +49,17 @@ let
   niriSessionVars = "WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE NIRI_SOCKET";
   niriExecutable = lib.getExe' cfg.niriSession.package "niri";
 
+  wallpaperClient = "${cfg.package}/bin/halmasuit-wallpaper";
+  wallpaperLauncher = pkgs.writeShellScriptBin "halmasuit-wallpaper" ''
+    unset WAYLAND_DEBUG
+    exec ${wallpaperClient} "$@"
+  '';
+  extraNiriReady = pkgs.writeShellScript "halmasuit-extra-niri-ready" ''
+    ${wallpaperLauncher}/bin/halmasuit-wallpaper &
+    if (( $# )); then exec "$@"; fi
+    wait
+  '';
+
   # Spawned by niri at startup (`niri -- <cmd>`), so it carries niri's
   # WAYLAND_DISPLAY and NIRI_SOCKET. niri runs it in a scope of its
   # own, outside the unit's cgroup, where systemd would drop an
@@ -56,6 +69,7 @@ let
     ${pkgs.systemd}/bin/systemctl --user import-environment ${niriSessionVars}
     ${pkgs.dbus}/bin/dbus-update-activation-environment ${niriSessionVars}
     ${pkgs.coreutils}/bin/touch "${niriSessionReadyMarker}"
+    exec ${wallpaperLauncher}/bin/halmasuit-wallpaper
   '';
 
   # The unit's ExecStartPost: holds the unit in "activating" until the
@@ -96,14 +110,12 @@ let
     # inherits it from the user manager, which is how niri finds
     # halmasuit.
     dbus-update-activation-environment --systemd --all
-    ${lib.optionalString cfg.multipleDesktops ''
-      # Save the upstream in the manager before niri replaces WAYLAND_DISPLAY.
-      # Keep it out of the separate D-Bus activation env, which has no unset.
-      systemctl --user set-environment "HALMASUIT_DISPLAY=$WAYLAND_DISPLAY" || exit 1
-    ''}
+    # Preserve the upstream for wallpaper, locking and desktop switches.
+    # Keep it out of the separate D-Bus activation env, which has no unset.
+    systemctl --user set-environment "HALMASUIT_DISPLAY=$WAYLAND_DISPLAY"${lib.optionalString cfg.systemLock " HALMASUIT_SYSTEM_LOCK=1"} || exit 1
     systemctl --user --wait start halmasuit-niri.service
     systemctl --user start --job-mode=replace-irreversibly niri-shutdown.target
-    systemctl --user unset-environment ${niriSessionVars}${lib.optionalString cfg.multipleDesktops " HALMASUIT_DISPLAY"}
+    systemctl --user unset-environment ${niriSessionVars} HALMASUIT_DISPLAY${lib.optionalString cfg.systemLock " HALMASUIT_SYSTEM_LOCK"}
   '';
 
   niriSessionPackage = pkgs.runCommand "halmasuit-niri-session" {
@@ -152,6 +164,14 @@ let
         exit 127
       fi
       shift
+
+      # Preserve any startup command supplied after Niri's --.
+      if [[ ''${executable##*/} == niri ]]; then
+        opts=()
+        while (( $# )) && [[ $1 != -- ]]; do opts+=("$1"); shift; done
+        if (( $# )); then shift; fi
+        set -- "''${opts[@]}" -- ${extraNiriReady} "$@"
+      fi
 
       # BindsTo would otherwise start the primary unit outside a login.
       ${pkgs.systemd}/bin/systemctl --user is-active --quiet halmasuit-niri.service
@@ -474,6 +494,11 @@ in
 
   options.services.halmasuit = {
     enable = lib.mkEnableOption "halmasuit — Linux system compositor";
+
+    systemLock = lib.mkEnableOption ''
+      login-wide locking via the supervised greeter and fresh broker PAM.
+      Use halmasuitctl lock or status inside the hosted session
+    '';
 
     fastUserSwitching = lib.mkEnableOption "switching between concurrent user sessions";
 
@@ -1612,7 +1637,7 @@ in
          WAYLAND_DISPLAY = "/run/halmasuit/wayland-0";
          GREETD_SOCK = "/run/halmasuit/greetd.sock";
          PATH = "/run/wrappers/bin:/run/current-system/sw/bin:/usr/bin:/bin";
-       } // lib.optionalAttrs (cfg.rendering.backend == "nvidia") {
+       } // loginEnv // lib.optionalAttrs (cfg.rendering.backend == "nvidia") {
          # Match the renderer's vendor and external platform discovery.
          __GLX_VENDOR_LIBRARY_NAME = "nvidia";
          __EGL_VENDOR_LIBRARY_FILENAMES =
@@ -1777,7 +1802,7 @@ in
             else "tty${toString (if cfg.homeVt == null then 1 else cfg.homeVt)}");
          # The broker sets PAM_RUSER alongside PAM_TTY for local logins.
          HALMASUIT_GREETER_NAME = lib.mkIf (cfg.enable || cfg.fromInitrd.enable) cfg.greeterUser;
-       } // fastUserSwitchingEnv // lib.optionalAttrs cfg.diagnostic.brokerTraceFrames {
+       } // loginEnv // lib.optionalAttrs cfg.diagnostic.brokerTraceFrames {
          # Epic #42 R4: env-gated broker wire-frame trace. Off by
          # default (`services.halmasuit.diagnostic.brokerTraceFrames =
          # false`). The user enables it for one diagnostic boot to
@@ -2268,13 +2293,26 @@ in
        };
      };
    })
+   (lib.mkIf cfg.systemLock {
+     assertions = [{
+       assertion = (cfg.enable || cfg.fromInitrd.enable) && cfg.greeterCommand != null;
+       message = "services.halmasuit.systemLock requires the compositor and a greeterCommand";
+     }];
+     environment.systemPackages = [
+       (pkgs.runCommand "halmasuitctl" {} ''
+         mkdir -p $out/bin
+         ln -s ${cfg.package}/bin/halmasuitctl $out/bin/
+       '')
+     ];
+   })
+
    (lib.mkIf cfg.multipleDesktops {
      environment.systemPackages = [ desktopLauncher ];
    })
 
    (lib.mkIf cfg.niriSession.enable {
      services.displayManager.sessionPackages = [ niriSessionPackage ];
-     environment.systemPackages = [ niriSessionPackage ];
+     environment.systemPackages = [ niriSessionPackage wallpaperLauncher ];
 
      # niri.service with plain `niri` in place of `niri --session`. The
      # unit finishes starting once the ready script niri spawns has
@@ -2291,6 +2329,7 @@ in
        environment = {
          # Only the hosted build consumes this, on its winit backend.
          HALMASUIT_HOSTED = "1";
+         HALMASUIT_SYSTEM_LOCK = lib.mkIf cfg.systemLock "1";
          XDG_CURRENT_DESKTOP = "niri";
          XDG_SESSION_TYPE    = "wayland";
        };

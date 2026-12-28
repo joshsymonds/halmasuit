@@ -118,6 +118,8 @@ image = { workspace = true, features = ["bmp"] }
 # sets these in halmasuit.service's env and the broker propagates them
 # into the session leader's exec env (Amendment A9 allowlist).
 xcursor.workspace = true
+wayland-client = "0.31"
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 # Wallpaper-engine config deserialization (shader uniform bindings).
 # The Nix module writes a JSON file at HALMASUIT_WALLPAPER_CONFIG; the
 # wallpaper engine deserializes it into `WallpaperConfig`. serde +

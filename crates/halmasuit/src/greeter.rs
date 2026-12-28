@@ -2,7 +2,7 @@
 //! the only renderer endpoint. Removing it releases the service lease,
 //! even if the supervisor hasn't reported its child's PID yet.
 
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -183,6 +183,20 @@ impl HalmasuitState {
     }
 
     fn watch_greeter(&mut self, stream: UnixStream, announce_foreground: bool) -> io::Result<()> {
+        if self.switching.lock.enabled {
+            // One bounded UI hint on the authenticated lease. Neither the
+            // username nor the greeter's selection authorizes a resume.
+            let user = self
+                .switching
+                .lock
+                .owner
+                .and_then(|id| self.switching.parked.get(&id))
+                .map_or("", |login| login.username.as_str());
+            let len = u8::try_from(user.len()).map_err(|_| io::ErrorKind::InvalidData)?;
+            let mut hint = vec![len];
+            hint.extend_from_slice(user.as_bytes());
+            (&stream).write_all(&hint)?;
+        }
         let token = self
             .loop_handle
             .insert_source(

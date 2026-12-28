@@ -1,12 +1,13 @@
 //! One unprivileged greeter per systemd Accept=yes connection.
 //!
 //! StandardInput=socket supplies the renderer's full-duplex lease. The
-//! only message is the child's diagnostic PID, sent once after exec.
+//! renderer may preselect a username in system lock mode. The reply
+//! is the child's diagnostic PID, sent once after exec.
 //! Exiting on either EOF or child death lets KillMode=control-group
 //! retire this instance, including descendants of a launcher script.
 
 use std::env;
-use std::io;
+use std::io::{self, Read};
 use std::os::fd::{AsFd, BorrowedFd};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -49,6 +50,11 @@ fn main() -> io::Result<()> {
         .ok_or_else(|| io::Error::other("missing or invalid HALMASUIT_COMPOSITOR_UID"))?;
     authorize(lease, compositor)?;
     fcntl(lease, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))?;
+    let hint = if env::var("HALMASUIT_SYSTEM_LOCK").as_deref() == Ok("1") {
+        read_hint(stdin.lock())?
+    } else {
+        String::new()
+    };
     // The renderer can go away while systemd is starting this instance.
     if lease_ended(
         &mut [PollFd::new(lease, PollFlags::POLLIN)],
@@ -60,9 +66,23 @@ fn main() -> io::Result<()> {
     SigSet::empty().thread_set_mask()?;
 
     let mut command = greeter_command(uid, |key| env::var(key).ok())?;
+    if !hint.is_empty() {
+        command.env("HALMASUIT_LOCK_USER", hint);
+        if env::var("HALMASUIT_FAST_USER_SWITCHING").as_deref() == Ok("1") {
+            command.env("HALMASUIT_FAST_USER_SWITCHING", "1");
+        }
+    }
     let mut child = command.spawn()?;
     announce(lease, child.id())?;
     supervise(lease, &mut child)
+}
+
+fn read_hint(mut input: impl Read) -> io::Result<String> {
+    let mut len = [0];
+    input.read_exact(&mut len)?;
+    let mut bytes = vec![0; usize::from(len[0])];
+    input.read_exact(&mut bytes)?;
+    String::from_utf8(bytes).map_err(|_| io::ErrorKind::InvalidData.into())
 }
 
 fn authorize(lease: BorrowedFd<'_>, compositor: u32) -> io::Result<()> {
@@ -125,7 +145,7 @@ fn announce(lease: BorrowedFd<'_>, pid: u32) -> io::Result<()> {
     Ok(())
 }
 
-// The renderer sends no data. EOF, socket errors and unexpected input
+// After the optional hint the renderer sends no data. EOF, socket errors and unexpected input
 // on the lease (always first) all end the instance.
 fn lease_ended(watched: &mut [PollFd<'_>], timeout: PollTimeout) -> io::Result<bool> {
     loop {

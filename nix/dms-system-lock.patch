@@ -1,0 +1,304 @@
+--- a/Modules/Lock/Lock.qml
++++ b/Modules/Lock/Lock.qml
+@@ -13,4 +13,66 @@
+     readonly property var log: Log.scoped("Lock")
+
++    readonly property bool hosted: SessionService.hostedLock
++    property string hostStatus: ""
++    readonly property bool secure: hosted ? hostStatus === "locked" : sessionLock.secure
++
++    // The request can finish after the user has already returned. Only
++    // the watch stream drives secure state, including after a shell restart.
++    Process {
++        id: hostRequest
++        command: ["halmasuitctl", "lock"]
++        onExited: exitCode => {
++            if (exitCode === 0 || root.secure)
++                return;
++            root.log.warn("Halmasuit lock not confirmed");
++            root.lockPowerOffArmed = false;
++            IdleService.lockPowerOffRequested = false;
++            IdleService.dismissFadeToLock();
++            SessionService.cancelPendingSleep();
++        }
++    }
++
++    Process {
++        id: hostWatcher
++        command: ["halmasuitctl", "watch"]
++        running: root.hosted
++        stdout: SplitParser {
++            onRead: line => root.hostStatus = line.trim()
++        }
++        onExited: {
++            root.hostStatus = "";
++            hostRetry.restart();
++        }
++    }
++
++    Timer {
++        id: hostRetry
++        interval: 1000
++        onTriggered: hostWatcher.running = root.hosted
++    }
++
++    onHostStatusChanged: {
++        // Watch loss invalidates confirmation, but only an explicit
++        // return from the greeter should wake outputs or cancel a fade.
++        IdleService.isSessionLockSecure = hostStatus === "locked";
++        if (hostStatus === "")
++            return;
++        const wasParked = IdleService.isShellLocked;
++        IdleService.isShellLocked = hostStatus !== "unlocked";
++        if (hostStatus === "locked") {
++            SessionService.onSessionLockSecured();
++            IdleService.dismissFadeToLock();
++            if (lockPowerOffArmed && powerOffOnLock)
++                beginPowerOff();
++            lockPowerOffArmed = false;
++        } else if (hostStatus === "unlocked" && wasParked) {
++            SessionService.cancelPendingSleep();
++            lockPowerOffArmed = false;
++            cancelPowerOffFade();
++            if (IdleService.monitorsOff)
++                IdleService.requestMonitorOn();
++        }
++    }
++
+     property string sharedPasswordBuffer: ""
+     property bool inputRevealed: false
+@@ -79,5 +141,5 @@
+     Component.onCompleted: {
+         IdleService.lockComponent = this;
+-        IdleService.isSessionLockSecure = sessionLock.secure;
++        IdleService.isSessionLockSecure = root.secure;
+         if (SettingsData.lockAtStartup && !freshGreeterLogin()) {
+             lock();
+@@ -117,4 +179,7 @@
+
+     function handleLoginctlCustomLock(): bool {
++        // The compositor follows this login's Lock signal itself.
++        if (hosted)
++            return true;
+         if (!(SettingsData.customPowerActionLock?.length > 0))
+             return false;
+@@ -158,4 +223,13 @@
+
+     function lock() {
++        if (hosted) {
++            if (!secure) {
++                lockPowerOffArmed = powerOffOnLock;
++                hostRequest.running = true;
++            } else {
++                IdleService.dismissFadeToLock();
++            }
++            return;
++        }
+         if (SettingsData.customPowerActionLock?.length > 0) {
+             spawnCustomLocker();
+@@ -181,5 +255,5 @@
+     function lockAndOutputsOff() {
+         IdleService.lockPowerOffRequested = true;
+-        if (sessionLock.secure) {
++        if (root.secure) {
+             beginPowerOff();
+             return;
+@@ -290,5 +364,5 @@
+         id: sessionLock
+
+-        locked: shouldLock && !lockRetryPending
++        locked: !root.hosted && shouldLock && !lockRetryPending
+
+         WlSessionLockSurface {
+@@ -425,15 +499,15 @@
+
+         function isLocked(): bool {
+-            return sessionLock.secure;
++            return root.secure;
+         }
+
+         function status(): string {
+             return JSON.stringify({
+-                shouldLock: root.shouldLock,
+-                sessionLockLocked: sessionLock.locked,
+-                sessionLockSecure: sessionLock.secure,
++                shouldLock: root.hosted ? root.secure || root.hostStatus === "pending" : root.shouldLock,
++                sessionLockLocked: root.hosted ? root.secure : sessionLock.locked,
++                sessionLockSecure: root.secure,
+                 lockRetryAttempts: root.lockRetryAttempts,
+                 lockInitiatedLocally: root.lockInitiatedLocally,
+-                pendingLock: root.pendingLock,
++                pendingLock: root.hosted ? root.hostStatus === "pending" : root.pendingLock,
+                 loginctlLocked: SessionService.locked,
+                 loginctlActive: SessionService.active
+--- a/Services/SessionService.qml
++++ b/Services/SessionService.qml
+@@ -59,4 +59,5 @@
+     property var pendingSleepFn: null
+
++    readonly property bool hostedLock: Quickshell.env("HALMASUIT_SYSTEM_LOCK") === "1" && !!Quickshell.env("HALMASUIT_DISPLAY")
+     readonly property string socketPath: Quickshell.env("DMS_SOCKET")
+
+@@ -82,8 +83,14 @@
+     Timer {
+         id: lockBeforeSleepFallback
+-        // Custom lockers never set WlSessionLock.secure.
+-        interval: 2000
++        // Give the host the full sleep request window to confirm presentation.
++        // Only a standalone custom locker can fall back to sleeping on timeout.
++        interval: root.hostedLock ? sleepRequestTimeout.interval : 2000
+         repeat: false
+-        onTriggered: root.flushPendingSleep()
++        onTriggered: {
++            if (root.hostedLock)
++                root.cancelPendingSleep();
++            else
++                root.flushPendingSleep();
++        }
+     }
+
+@@ -1002,5 +1009,5 @@
+             return;
+         DMSService.sendRequest("loginctl.setLockBeforeSuspend", {
+-            enabled: SettingsData.lockBeforeSuspend
++            enabled: !root.hostedLock && SettingsData.lockBeforeSuspend
+         }, response => {
+             if (response.error) {
+@@ -1018,5 +1025,6 @@
+             return;
+         DMSService.sendRequest("loginctl.setSleepInhibitorEnabled", {
+-            enabled: SettingsData.loginctlLockIntegration && SettingsData.lockBeforeSuspend
++            // Halmasuit holds its own inhibitor. No nested lockerReady will arrive.
++            enabled: !root.hostedLock && SettingsData.loginctlLockIntegration && SettingsData.lockBeforeSuspend
+         }, response => {
+             if (response.error) {
+--- a/Modules/Greetd/GreeterContent.qml
++++ b/Modules/Greetd/GreeterContent.qml
+@@ -1,4 +1,3 @@
+ import QtQuick
+-import QtQuick.Effects
+ import QtQuick.Layouts
+ import Qt.labs.folderlistmodel
+@@ -83,11 +82,14 @@
+     }
+     readonly property string authDisplayMessage: authFeedbackMessage || authSuccessMessage || externalAuthStatusMessage
+-    readonly property bool autoLoginAvailable: GreetdSettings.rememberLastUser && GreetdSettings.rememberLastSession
++    readonly property string lockUser: Quickshell.env("HALMASUIT_LOCK_USER") || ""
++    readonly property bool canSwitch: Quickshell.env("HALMASUIT_FAST_USER_SWITCHING") === "1"
++    readonly property bool switchLink: !!lockUser && canSwitch && GreeterState.showPasswordInput && !GreeterState.unlocking
++    readonly property bool autoLoginAvailable: !lockUser && GreetdSettings.rememberLastUser && GreetdSettings.rememberLastSession
+     readonly property bool multipleUsersAvailable: GreeterUsersService.loaded && GreeterUsersService.users.length > 1
+     // Single-user systems get the picker too when auto-login is available, so the
+     // auto-login toggle lives inside the dropdown instead of floating on its own.
+-    readonly property bool pickerAvailable: multipleUsersAvailable || (GreeterUsersService.loaded && GreeterUsersService.users.length === 1 && autoLoginAvailable)
++    readonly property bool pickerAvailable: lockUser ? canSwitch : multipleUsersAvailable || (GreeterUsersService.loaded && GreeterUsersService.users.length === 1 && autoLoginAvailable)
+     readonly property bool showUserPicker: pickerAvailable && !GreeterState.showPasswordInput && !manualUsernameEntry
+-    readonly property bool showAccountSwitchLink: pickerAvailable && manualUsernameEntry && !GreeterState.showPasswordInput && !GreeterState.unlocking
++    readonly property bool showAccountSwitchLink: switchLink || pickerAvailable && manualUsernameEntry && !GreeterState.showPasswordInput && !GreeterState.unlocking
+     readonly property int userPickerMaxHeight: Math.min(400, Math.max(120, height * 0.35))
+     property bool userListOpen: false
+@@ -183,5 +185,5 @@
+     FileView {
+         id: greetdPamWatcher
+-        path: "/etc/pam.d/greetd"
++        path: "/etc/pam.d/halmasuit"
+         printErrors: false
+         onLoaded: {
+@@ -338,4 +340,9 @@
+         if (root.skipAutoSelectUser)
+             return;
++        if (root.lockUser) {
++            if (!GreeterState.showPasswordInput && !GreeterState.username)
++                selectUser(root.lockUser, true);
++            return;
++        }
+         if (!GreetdSettings.settingsLoaded || !GreetdSettings.rememberLastUser)
+             return;
+@@ -605,65 +612,5 @@
+     }
+
+-    Rectangle {
+-        anchors.fill: parent
+-        color: SettingsData.effectiveWallpaperBackgroundColor
+-    }
+-
+-    readonly property bool hasCustomWallpaper: SettingsData.lockScreenWallpaperPath !== ""
+-    readonly property string wallpaperSource: {
+-        if (hasCustomWallpaper)
+-            return encodeFileUrl(SettingsData.lockScreenWallpaperPath);
+-        var w = SessionData.getMonitorWallpaper(screenName);
+-        return (w && !w.startsWith("#")) ? encodeFileUrl(w) : "";
+-    }
+-    readonly property string wallpaperFillModeName: {
+-        if (SettingsData.lockScreenWallpaperFillMode !== "")
+-            return SettingsData.lockScreenWallpaperFillMode;
+-        return hasCustomWallpaper ? "Fill" : SessionData.getMonitorWallpaperFillMode(screenName);
+-    }
+-
+-    DBackdrop {
+-        anchors.fill: parent
+-        screenName: root.screenName
+-        blur: Theme.lockScreenBlur
+-        blurMax: Theme.lockScreenBlurMax
+-        visible: root.wallpaperSource === "" || wallpaperBackground.status === Image.Error
+-    }
+-
+-    Image {
+-        id: wallpaperBackground
+-
+-        anchors.fill: parent
+-        source: root.wallpaperSource
+-        fillMode: Theme.getFillMode(root.wallpaperFillModeName)
+-        smooth: true
+-        asynchronous: false
+-        cache: true
+-        visible: source !== "" && !GreetdSettings.greeterTransparentBackground
+-        layer.enabled: true
+-
+-        layer.effect: MultiEffect {
+-            autoPaddingEnabled: false
+-            blurEnabled: true
+-            blur: 0.8
+-            blurMax: 32
+-            blurMultiplier: 1
+-        }
+-
+-        Behavior on opacity {
+-            NumberAnimation {
+-                duration: Theme.mediumDuration
+-                easing.type: Theme.standardEasing
+-            }
+-        }
+-    }
+-
+-    Rectangle {
+-        anchors.fill: parent
+-        color: "black"
+-        opacity: 0.4
+-        visible: !GreetdSettings.greeterTransparentBackground
+-    }
+-
++    // Halmasuit supplies the background on every output.
+     SystemClock {
+         id: systemClock
+@@ -838,4 +785,6 @@
+                             ringColor: Theme.avatarRingColor
+                             imageSource: {
++                                if (root.lockUser)
++                                    return "";
+                                 const displayUser = GreeterState.username || root.pickerThemeUsername;
+                                 if (displayUser) {
+@@ -1040,5 +989,5 @@
+
+                         anchors.horizontalCenter: parent.horizontalCenter
+-                        text: I18n.tr("Back to user list", "greeter link to return from manual username entry to user picker")
++                        text: root.switchLink ? I18n.tr("Switch User") : I18n.tr("Back to user list", "greeter link to return from manual username entry to user picker")
+                         color: Theme.primary
+                         font.pixelSize: Theme.fontSizeSmall
+@@ -1052,5 +1001,5 @@
+                         hoverEnabled: true
+                         cursorShape: Qt.PointingHandCursor
+-                        onClicked: root.returnToUserListFromManualEntry()
++                        onClicked: root.switchLink ? root.returnToUserPicker() : root.returnToUserListFromManualEntry()
+                     }
+                 }

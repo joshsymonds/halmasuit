@@ -60,6 +60,7 @@ use crate::wallpaper::{
     wallpaper_slot,
 };
 
+mod feed;
 mod presentation;
 mod scanout_copy;
 mod takeover;
@@ -243,6 +244,7 @@ impl Redraw {
 /// VM test matrix, single-monitor laptops) degrades to a Vec of one,
 /// byte-identical to the prior single-output behavior.
 struct OutputSurface {
+    feed: feed::Feed,
     /// Logical output. Cloned into `HalmasuitState.outputs` (Arc bump)
     /// so the layer-shell / frame-callback / global-advertisement paths
     /// share the same underlying output (LayerMap is keyed by the
@@ -1079,6 +1081,7 @@ where
 
         outputs.push(output.clone());
         output_surfaces.push(OutputSurface {
+            feed: feed::Feed::default(),
             output,
             crtc: crtc_handle,
             scanout,
@@ -1602,7 +1605,13 @@ impl DrmBackend {
                 && (cfg!(feature = "frame_audit")
                     || self.outputs[0].dissolve.is_some()
                     || self.outputs[0].camera_sync.is_some());
+            let surface = self
+                .outputs
+                .iter_mut()
+                .find(|s| &s.output == output)
+                .expect("configured output");
             let occluded = !keep_stack
+                && !surface.feed.requested
                 && self.shutdown_flips.is_none()
                 && wallpaper_occluded(osize.to_physical(1), elements);
             if let Some(element) = self.wallpaper.render_element(
@@ -1611,6 +1620,12 @@ impl DrmBackend {
                 self.desktop_size,
                 occluded,
             )? {
+                let element = surface.feed.sample(
+                    &mut self.renderer,
+                    output,
+                    element,
+                    self.wallpaper.wants_continuous_render(),
+                );
                 // Keep clients (including the LUKS prompt) above the dissolve.
                 // The wallpaper itself remains the final, full-screen layer.
                 if primary && let Some(dissolve) = &self.outputs[0].dissolve {
@@ -1642,7 +1657,63 @@ impl DrmBackend {
         self.wallpaper.set_phase(phase);
     }
 
+    /// Discard pending exports before replacing the login scene.
+    pub fn retire_wallpaper_feed(&mut self) {
+        for head in &mut self.outputs {
+            head.feed = feed::Feed::default();
+        }
+    }
+
+    /// All desktop surfaces and layers have already been retired. Never
+    /// carry a dissolve or an undamaged head across the lock boundary.
+    pub fn begin_lock(&mut self) {
+        self.discard_presentations();
+        for head in &mut self.outputs {
+            head.dissolve = None;
+            head.presentation.begin_lock();
+        }
+        self.retry_lock();
+    }
+
+    pub fn retry_lock(&mut self) {
+        for head in &mut self.outputs {
+            if !head.presentation.lock_presented() {
+                match &mut head.scanout {
+                    Scanout::Compositor(c) => c.reset_buffer_ages(),
+                    Scanout::CpuCopy(c) => c.invalidate_age(),
+                }
+            }
+        }
+    }
+
+    pub fn lock_presented(&self) -> bool {
+        let Some(first) = self.outputs.first() else {
+            return false;
+        };
+        if !self.outputs.iter().all(|h| h.presentation.lock_presented()) {
+            return false;
+        }
+        // The backend has a fixed layout. Before acknowledging, also
+        // reject untracked active CRTCs (e.g. a skipped connector).
+        let device = first.scanout.device_fd();
+        device.resource_handles().is_ok_and(|resources| {
+            resources.crtcs().iter().all(|&crtc| {
+                self.outputs.iter().any(|head| head.crtc == crtc)
+                    || device
+                        .get_crtc(crtc)
+                        .is_ok_and(|info| info.mode().is_none())
+            })
+        })
+    }
+
+    pub fn end_lock(&mut self) {
+        for head in &mut self.outputs {
+            head.presentation.end_lock();
+        }
+    }
+
     pub fn begin_shutdown(&mut self) {
+        self.retire_wallpaper_feed();
         self.set_wallpaper_phase(crate::wallpaper::Phase::Shutdown);
         self.discard_presentations();
         self.outputs[0].dissolve = None;

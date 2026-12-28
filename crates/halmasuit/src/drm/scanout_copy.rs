@@ -425,6 +425,10 @@ impl CopyScanout {
         })
     }
 
+    pub(super) const fn invalidate_age(&mut self) {
+        self.rendered = false;
+    }
+
     /// The scan-out device this output flips on.
     pub fn device_fd(&self) -> &DrmDeviceFd {
         self.surface.device_fd()

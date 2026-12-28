@@ -1668,6 +1668,19 @@
           halmasuit-session                   = self.packages.x86_64-linux.halmasuit-session;
           halmasuit-layer-shell-test-client = self.packages.x86_64-linux.halmasuit-layer-shell-test-client;
         };
+        halmasuit-system-lock = import ./tests/halmasuit-system-lock.nix {
+          system = "x86_64-linux";
+          inherit nixpkgs;
+          inherit (self.packages.x86_64-linux) halmasuit-session halmasuit-layer-shell-test-client halmasuit-vm-client;
+          halmasuit = self.packages.x86_64-linux.halmasuit-debug;
+        };
+        halmasuit-fast-switch-lock = import ./tests/halmasuit-fast-switch.nix {
+          systemLock = true;
+          system = "x86_64-linux";
+          inherit nixpkgs;
+          inherit (self.packages.x86_64-linux) halmasuit-session halmasuit-layer-shell-test-client halmasuit-vm-client;
+          halmasuit = self.packages.x86_64-linux.halmasuit-debug;
+        };
         halmasuit-fast-switch = import ./tests/halmasuit-fast-switch.nix {
           system = "x86_64-linux";
           inherit nixpkgs;

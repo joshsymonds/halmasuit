@@ -7,6 +7,7 @@
   halmasuit-session,
   halmasuit-layer-shell-test-client,
   halmasuit-vm-client,
+  systemLock ? false,
 }:
 
 let
@@ -27,7 +28,7 @@ let
   '';
 in
 pkgs.testers.runNixOSTest {
-  name = "halmasuit-fast-switch";
+  name = "halmasuit-fast-switch" + pkgs.lib.optionalString systemLock "-lock";
   skipTypeCheck = true;
 
   nodes.machine = { ... }: {
@@ -39,6 +40,7 @@ pkgs.testers.runNixOSTest {
     services.halmasuit = {
       enable = true;
       fastUserSwitching = true;
+      inherit systemLock;
       package = halmasuit;
       session.package = halmasuit-session;
       wallpaper = { type = "image"; source = ./fixtures/wallpaper.png; };
@@ -207,6 +209,11 @@ pkgs.testers.runNixOSTest {
         machine.send_key("ctrl-alt-f12")
         wait_keyboard(user, "leave")
         pid = greeter(opened, 0)
+        if ${if systemLock then "True" else "False"}:
+            machine.succeed(
+                f"grep -azx HALMASUIT_LOCK_USER={user} /proc/{pid}/environ >/dev/null",
+                f"grep -azx HALMASUIT_FAST_USER_SWITCHING=1 /proc/{pid}/environ >/dev/null",
+            )
         assert identity(user) == desktop
         return pid
 
@@ -239,6 +246,15 @@ pkgs.testers.runNixOSTest {
         assert identity("test") == first
         check_keys("test", ["enter", 30, "leave"])
         check_keys("alice", ["enter", 48])
+
+    if ${if systemLock then "True" else "False"}:
+        with subtest("Locking a parked login leaves the other user in control"):
+            machine.succeed(
+                f"runuser -u test -- env HALMASUIT_DISPLAY={first.display} halmasuitctl lock | grep -x locked",
+                f"runuser -u alice -- env HALMASUIT_DISPLAY={second.display} halmasuitctl status | grep -x unlocked",
+            )
+            machine.fail(f"runuser -u test -- env HALMASUIT_DISPLAY={second.display} halmasuitctl lock")
+            assert_window(second)
 
     with subtest("A wrong password leaves both desktops parked"):
         pid = park("alice", second, opened=2)

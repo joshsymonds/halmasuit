@@ -458,6 +458,7 @@ pub struct BrokerEpisode {
     /// entries with the same key.
     session_env: Vec<String>,
     parked: Vec<(u32, usize)>,
+    unlock_uid: Option<u32>,
     relay: Option<BrokerRelay>,
     conn: Connection,
     /// Amendment A5.6: the poll-only leader pidfd the broker attached
@@ -507,12 +508,19 @@ impl BrokerEpisode {
             service,
             session_env,
             parked: Vec::new(),
+            unlock_uid: None,
             relay: None,
             conn,
             leader_pidfd: None,
             pending_challenges: VecDeque::new(),
             greetd_ready_for_challenge: false,
         }
+    }
+
+    /// In single-login mode enforce the broker-resolved identity before
+    /// greetd can even observe Success (including a buffered StartSession).
+    pub const fn set_unlock_uid(&mut self, uid: u32) {
+        self.unlock_uid = Some(uid);
     }
 
     /// Snapshot parked logins as (UID, original connection ID) at the
@@ -613,6 +621,17 @@ impl BrokerEpisode {
             self.fail_closed(&mut out);
             return out;
         }
+        let frame = match frame {
+            BrokerToCompositor::Success { uid, .. }
+                if self.unlock_uid.is_some_and(|expected| expected != uid) =>
+            {
+                let _ = self.chan.send(&CompositorToBroker::Cancel);
+                BrokerToCompositor::Failure {
+                    reason: "wrong login".into(),
+                }
+            }
+            other => other,
+        };
         let ev = self.relay.as_mut().unwrap().on_broker_frame(frame);
         match ev {
             Ok(RelayEvent::Pam(step)) => {
@@ -1033,6 +1052,28 @@ mod tests {
             CompositorToBroker::BeginAuth { username, .. } if username == hint
         ));
         (ep, broker)
+    }
+
+    #[test]
+    fn system_lock_rejects_different_pam_identity_before_buffered_start() {
+        let (mut ep, broker) = parked_attempt("test", &start("/bin/desktop"));
+        ep.set_unlock_uid(1000);
+        broker_send(
+            &broker,
+            &BrokerToCompositor::Success {
+                username: "alice".into(),
+                uid: 1001,
+                gid: 1001,
+            },
+        );
+        let out = ep.on_broker_readable();
+        assert_eq!(out.resumed, None);
+        assert_eq!(out.spawned, None);
+        assert!(matches!(
+            greeter_responses(&out.greeter_reply).first(),
+            Some(Response::Error { .. })
+        ));
+        assert_eq!(broker_recv(&broker), CompositorToBroker::Cancel);
     }
 
     #[test]

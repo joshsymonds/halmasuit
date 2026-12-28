@@ -1,6 +1,6 @@
 --- a/hosts/gnomon/lab-halmasuit.nix
 +++ b/hosts/gnomon/lab-halmasuit.nix
-@@ -49,25 +49,51 @@
+@@ -49,25 +49,53 @@
    halmasuit-production = {
 -    imports = [common];
 +    imports = [
@@ -19,9 +19,11 @@
 +        services.halmasuit.niriSession.package = lib.mkForce hosted;
 +        services.halmasuit.multipleDesktops = true;
 +        services.halmasuit.fastUserSwitching = true;
++        services.halmasuit.systemLock = true;
 +        environment.systemPackages = [ pkgs.sway ];
 +        # Provide a way back from an empty Sway desktop on this Niri host.
 +        environment.etc."sway/config".text = ''
++          exec halmasuit-wallpaper
 +          bindsym Mod4+F11 exec halmasuit-desktop next
 +          bindsym Mod4+Return exec kitty
 +          bindsym Mod4+Shift+q kill

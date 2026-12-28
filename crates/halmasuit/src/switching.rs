@@ -16,6 +16,7 @@ pub struct Switching {
     pub parked: HashMap<usize, ActiveSession>,
     pub multiple_desktops: bool,
     pub fast_users: bool,
+    pub lock: crate::system_lock::SystemLock,
 }
 
 impl Switching {
@@ -39,15 +40,17 @@ impl Switching {
 
     pub fn configured() -> Self {
         let enabled = |name| std::env::var_os(name).is_some_and(|v| v == "1");
-        Self {
+        let mut switching = Self {
             multiple_desktops: enabled("HALMASUIT_MULTIPLE_DESKTOPS"),
             fast_users: enabled("HALMASUIT_FAST_USER_SWITCHING"),
             ..Self::default()
-        }
+        };
+        switching.lock.enabled = enabled("HALMASUIT_SYSTEM_LOCK");
+        switching
     }
 }
 
-fn mapped(root: &ToplevelSurface) -> bool {
+pub fn mapped(root: &ToplevelSurface) -> bool {
     root.alive()
         && with_renderer_surface_state(root.wl_surface(), |state| {
             state
@@ -73,11 +76,12 @@ pub fn activate(root: &ToplevelSurface, active: bool) {
 
 impl HalmasuitState {
     pub(super) fn park_login(&mut self) {
-        if !self.switching.fast_users
+        if !(self.switching.fast_users || self.switching.lock.enabled)
             || self.shutting_down
             || self.should_exit
             || !matches!(self.session, SessionState::Visible(_))
-            || !self.foreground_toplevel.as_ref().is_some_and(mapped)
+            || (!self.switching.lock.enabled
+                && !self.foreground_toplevel.as_ref().is_some_and(mapped))
         {
             return;
         }
@@ -88,6 +92,9 @@ impl HalmasuitState {
         if let Some(root) = &active.pending {
             activate(root, false);
         }
+        if self.switching.lock.enabled {
+            self.switching.lock.begin(active.connection);
+        }
         tracing::info!(login = active.connection, "session parked");
         self.switching.parked.insert(active.connection, active);
         self.apply_swap_action(SwapAction::Revert);
@@ -96,7 +103,11 @@ impl HalmasuitState {
     /// The id comes only from a fresh authenticated episode. Retain the
     /// original gate (both keys already arrived), never a stale screenshot.
     pub(super) fn resume_login(&mut self, id: usize) {
-        if self.shutting_down || self.should_exit || self.session.is_some() {
+        if self.shutting_down
+            || self.should_exit
+            || self.session.is_some()
+            || self.switching.lock.pending()
+        {
             return;
         }
         if !self.switching.restore(&mut self.session, id) {
@@ -114,6 +125,15 @@ impl HalmasuitState {
     pub(super) fn forget_parked(&mut self, id: usize) {
         if self.switching.parked.remove(&id).is_some() {
             self.revoke_login_clients(id);
+            if self.switching.lock.owner == Some(id) {
+                self.switching.lock.end();
+                // The locked desktop logged out. Drop its identity hint
+                // and give the seat a normal login screen.
+                if self.session.is_none() && !self.shutting_down && !self.should_exit {
+                    self.retire_greeter();
+                    self.apply_swap_action(SwapAction::Revert);
+                }
+            }
         }
     }
 

@@ -255,6 +255,8 @@ test-vm jobs="" *only:
         halmasuit-greeter-popup
         halmasuit-session-handover
         halmasuit-fast-switch
+        halmasuit-fast-switch-lock
+        halmasuit-system-lock
         visual-halmasuit-clear
         visual-halmasuit-layer
         visual-halmasuit-splash

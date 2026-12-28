@@ -1,0 +1,162 @@
+# One PAM login, two independently connected desktops, two DRM heads.
+# Exercise outer locking without enabling concurrent logins.
+{
+  system,
+  nixpkgs,
+  halmasuit,
+  halmasuit-session,
+  halmasuit-layer-shell-test-client,
+  halmasuit-vm-client,
+}:
+let
+  pkgs = import nixpkgs { inherit system; };
+  desktop = pkgs.writeShellScript "lock-desktop" ''
+    set -eu
+    export WAYLAND_DEBUG=client
+    ${pkgs.wev}/bin/wev > /dev/null 2> "$HOME/first.wire" &
+    primary=$!
+    printf '%s %s %s %s\n' "$$" "$primary" "$WAYLAND_DISPLAY" "$XDG_SESSION_ID" >> "$HOME/login"
+    wait "$primary" || test "$?" -eq 143
+  '';
+in
+pkgs.testers.runNixOSTest {
+  name = "halmasuit-system-lock";
+  skipTypeCheck = true;
+  nodes.machine = {
+    imports = [ ../nix/module.nix ./lib/test-user.nix ];
+    services.halmasuit = {
+      enable = true;
+      multipleDesktops = true;
+      systemLock = true;
+      package = halmasuit;
+      session.package = halmasuit-session;
+      wallpaper = { type = "image"; source = ./fixtures/wallpaper.png; };
+      greeterCommand = "${pkgs.writeShellScript "lock-greeter" ''
+        export HALMASUIT_TESTCLIENT_KEYBOARD=1
+        export HALMASUIT_TESTCLIENT_LAYER=top
+        export HALMASUIT_TESTCLIENT_TAG=$$
+        exec ${halmasuit-layer-shell-test-client}/bin/halmasuit-layer-shell-test-client
+      ''}";
+    };
+    users.users.test.group = "test";
+    users.groups.test.gid = 1000;
+    users.users.alice = { isNormalUser = true; uid = 1001; group = "alice"; password = "other"; };
+    users.groups.alice.gid = 1001;
+    environment.systemPackages = [ halmasuit-vm-client pkgs.wev ];
+    boot.kernelParams = [ "video=Virtual-2:1024x768@60e" ];
+    virtualisation = {
+      memorySize = 2048;
+      cores = 2;
+      qemu.options = [ "-vga none" "-device virtio-gpu-pci,max_outputs=2" "-device virtio-keyboard-pci" ];
+    };
+  };
+
+  testScript = ''
+    import re
+    import sys
+    sys.path.insert(0, "${./lib}")
+    import visual
+
+    def authenticate(user="test", password="test", reject=False):
+        rc, error = machine.execute(
+            "runuser -u halmasuit-greeter -- halmasuit-vm-client full-auth "
+            f"/run/halmasuit/greetd.sock {user} --password-file /run/{password}.pw "
+            "--cmd ${desktop} --timeout 30 2>&1 >/dev/null"
+        )
+        if reject:
+            assert rc == 2 and "auth_failed:" in error, (rc, error)
+        else:
+            assert rc == 0, (rc, error)
+
+    def wait_for(marker, count=1):
+        machine.wait_until_succeeds(
+            f"test $(journalctl -b -u halmasuit -o cat | grep -cF '{marker}') -ge {count}", timeout=45
+        )
+
+    def keyboard(which, event, count=1):
+        machine.wait_until_succeeds(
+            f"test $(grep -Ec 'wl_keyboard[@#][0-9]+[.]{event}' /home/test/{which}.wire) -ge {count}",
+            timeout=30,
+        )
+
+    def greeter(count):
+        wait_for("greeter_spawned", count)
+        pid = [e["pid"] for e in visual.introspect_events(machine) if e["event"] == "greeter_spawned"][-1]
+        machine.wait_until_succeeds(
+            f"journalctl -b -o cat | grep -F 'layer-shell-test-client[{pid}]: keyboard enter'", timeout=30
+        )
+        machine.succeed(f"grep -azx HALMASUIT_LOCK_USER=test /proc/{pid}/environ >/dev/null")
+        return pid
+
+    machine.start()
+    machine.wait_for_unit("multi-user.target")
+    wait_for("greeter_spawned")
+    compositor = machine.succeed("systemctl show -P MainPID halmasuit")
+    for pw in ("test", "other"):
+        machine.succeed(f"printf %s {pw} | install -m600 -o halmasuit-greeter /dev/stdin /run/{pw}.pw")
+    authenticate()
+    keyboard("first", "enter")
+    identity = machine.succeed("cat /home/test/login")
+    leader, primary, display, sid = identity.split()
+    assert re.fullmatch(r"/run/halmasuit/session-[0-9a-f]{32}", display), display
+    hosted = f"runuser -u test -- env HALMASUIT_DISPLAY={display} "
+    ctl = hosted + "halmasuitctl "
+    switch = hosted + "halmasuit-desktop next"
+
+    with subtest("Select the second desktop and stop both clients before locking"):
+        machine.succeed(
+            hosted + f"WAYLAND_DISPLAY={display} WAYLAND_DEBUG=client sh -c "
+            + "'echo $$ > /home/test/second.pid; exec wev 2>/home/test/second.wire' >/dev/null 2>&1 &"
+        )
+        wait_for("additional desktop ready")
+        secondary = machine.succeed("cat /home/test/second.pid").strip()
+        machine.fail(f"runuser -u alice -- env HALMASUIT_DISPLAY={display} halmasuitctl lock")
+        machine.succeed(ctl + "status | grep -x unlocked", switch)
+        keyboard("second", "enter")
+        machine.succeed(f"kill -STOP {primary} {secondary}", ctl + "lock | grep -x locked")
+        wait_for("system lock presented")
+        machine.succeed("""journalctl -b -u halmasuit -o cat | grep 'system lock presented' | grep -F '"outputs":2'""")
+        machine.succeed(f"kill -CONT {primary} {secondary}")
+        keyboard("second", "leave")
+        pid = greeter(2)
+
+    with subtest("UI crash, logind unlock and failed attempts keep both clients parked"):
+        machine.succeed(f"kill -KILL {pid}")
+        pid = greeter(3)
+        machine.succeed(f"loginctl unlock-session {sid}")
+        machine.fail(switch, ctl + "unlock")
+        authenticate(password="other", reject=True)
+        authenticate(user="alice", password="other", reject=True)
+        machine.succeed(ctl + "status | grep -x locked")
+        machine.send_key("g")
+        machine.wait_until_succeeds(
+            f"journalctl -b -o cat | grep -F 'layer-shell-test-client[{pid}]: key press keysym=0x67'"
+        )
+        machine.fail("grep -E 'wl_keyboard.*[.]key[(]' /home/test/*.wire")
+
+    with subtest("Fresh PAM returns to the same second desktop"):
+        authenticate()
+        keyboard("second", "enter", 2)
+        machine.succeed(ctl + "status | grep -x unlocked")
+        machine.send_key("b")
+        keyboard("second", "key[(].*, 48, 0[)]")
+        machine.succeed(switch)
+        keyboard("first", "enter", 2)
+
+    with subtest("A logind lock targets the original login and still requires PAM"):
+        machine.succeed(f"loginctl lock-session {sid}")
+        greeter(4)
+        machine.succeed(ctl + "status | grep -x locked")
+        machine.fail(switch)
+        authenticate()
+        keyboard("first", "enter", 3)
+        machine.succeed(ctl + "status | grep -x unlocked", f"kill -0 {leader} {primary} {secondary}")
+        assert machine.succeed("cat /home/test/login") == identity
+        assert machine.succeed("systemctl show -P MainPID halmasuit") == compositor
+        events = visual.introspect_events(machine)
+        for key in ("session_opened", "session_client_first_frame"):
+            assert sum(e["event"] == key for e in events) == 1, key
+        assert [e["to"] for e in events if e["event"] == "foreground_changed"] == ["greeter", "session"] * 3
+        visual.assert_no_flash_stream(machine)
+  '';
+}

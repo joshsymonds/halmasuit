@@ -17,11 +17,10 @@ uniform float uLoginTime;
 
 void mainImage(out vec4 fragColor, in vec2 fragCoord) {
     vec2 uv = fragCoord.xy / iResolution.xy;
-    // Secondary signal that the time uniform is wired (mirrors the
-    // other shader fixture's 60s sine).
-    float hue = 0.5 + 0.25 * sin(iTime * 6.2831 / 60.0);
+    // Blue continues changing after the login event sets green.
+    float hue = 0.5 + 0.25 * sin(iTime * 6.2831 / 8.0);
     // Gate the green channel on whether login has fired yet.
     float lit = uLoginTime >= 0.0 ? 1.0 : 0.0;
-    vec3 col = vec3(uv.x, mix(hue, 1.0, lit), 1.0 - uv.x);
+    vec3 col = vec3(uv.x, mix(hue, 1.0, lit), hue);
     fragColor = vec4(col, 1.0);
 }

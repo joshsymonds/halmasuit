@@ -260,12 +260,13 @@ Transitions:
   are present. An initial bufferless commit, a cursor buffer or a surface
   withdrawn before the broker reply cannot activate the session. Keyboard
   and pointer focus follow the swap.
-- **`SESSION ↔ LOCKED`** — On the current desktop, DMS speaks
-  [ext-session-lock-v1](https://wayland.app/protocols/ext-session-lock-v1)
-  to **niri**. Niri remains Halmasuit's foreground client throughout.
-  DMS handles PAM reauthentication and requests `unlock_and_destroy`.
-  A Halmasuit-owned lock is a future design. An inner `locked` event
-  alone cannot certify the physical scanout of the outer compositor.
+- **`SESSION ↔ LOCKED`** — By default DMS locks its nested compositor
+  using [ext-session-lock-v1](https://wayland.app/protocols/ext-session-lock-v1).
+  With `systemLock`, Halmasuit parks the login, clears seat state and
+  layers, and queues the system background on every output. Each CRTC
+  must complete a matching protected frame before acknowledgment or
+  greeter activation. The greeter can restart without restoring input
+  to the desktop. Only fresh broker authentication can resume it.
 - **`SESSION → GREETER`** — The first session-end, leader-exit or primary desktop
   destruction event reverts the swap. The wallpaper stays visible
   while systemd starts the next greeter. A late notification from the
@@ -276,6 +277,23 @@ Transitions:
   cannot trigger another greeter. A plain service stop is separate. It
   sends `xdg_toplevel.close` and waits for the client connection to end
   or the two-second grace period to expire. The client may ignore close.
+
+**Hosted wallpaper**
+
+The per-login `.wallpaper` socket accepts the login UID. Halmasuit checks
+the inner display socket's SO_PEERCRED against the visible desktop on
+each pull. The engine alone supplies the full-output texture. The feed
+never receives a scene, cursor, diagnostic or transition texture. One
+pending pixel transfer per output can complete behind an EGL fence.
+The client copies sealed XBGR pixels into disposable XRGB layer buffers.
+
+Optional still-image producers serve clients over a login-specific
+abstract socket with UID checks at both ends. The producer has no
+connection to the host renderer. Only the authenticated desktop can
+display this layer. A system lock must exclude the entire desktop and
+its saved transitions immediately, and gate `dispatch_wallpaper` from
+lock acquisition until authenticated return. An inner lock alone has
+no visible state on the outer protocol.
 
 **Optional desktop and user switching**
 
@@ -295,8 +313,13 @@ keep their existing Wayland connections.
   primary ends the whole login.
 - Desktop selection belongs in an unlocked compositor binding. The
   nested lock protocol is local to that desktop. Processes sharing a
-  UID are in the same trust domain. To protect all of a user's desktops
-  together, switch to the system greeter.
+  UID are in the same trust domain.
+- With `systemLock`, the per-login `.lock` and `.status` sockets check
+  the same UID and login generation as `.next`. The latter is unavailable
+  while parked. A username hint on the supervisor lease lets DankGreeter
+  preselect the original user. Without fast switching, the renderer
+  rejects a different PAM UID and the broker refuses any second
+  `StartSession` while the original session is open.
 - With `fastUserSwitching`, Ctrl+Alt+F12 parks the visible login. Its
   session stays open while the seat shows the greeter. The broker can
   authenticate a different user without evicting the original PAM owner.
@@ -376,8 +399,8 @@ logic and UI are unchanged or pluggable.
 
 This pattern is what keeps halmasuit thin. If LUKS prompts need to look
 nice during boot, the contract is "speak the systemd password-agent
-protocol," not "patch halmasuit." If a new lock screen wants to ship,
-it's an `ext-session-lock-v1` client, not a halmasuit fork. Halmasuit's
+protocol," not "patch halmasuit." A nested locker uses
+`ext-session-lock-v1`. The system locker reuses the greeter. Halmasuit's
 surface stays bounded to the three things only it can do: own the
 display, host `wl_clients`, manage phase transitions.
 
@@ -393,24 +416,22 @@ halmasuit (or a plug-in `wl_client`) adopts to absorb it.
 | **Greeter** | greetd JSON-over-Unix-socket ([spec](https://man.sr.ht/~kennylevinsen/greetd/protocol.md)) | `halmasuit-greetd` crate (in-process server) | Any greetd-compatible greeter binary: DankGreeter, regreet, tuigreet, gtkgreet, agreety |
 | **LUKS / dm-verity / password prompts during boot** | systemd password-agent protocol ([spec](https://systemd.io/PASSWORD_AGENTS/)) — `/run/systemd/ask-password/ask.*` periodic scan and connected datagram replies | `halmasuit-luks` is a `wl_client` running during `INITRAMFS_SPLASH`; acts as a password agent | Replaceable by any other `wl_client` that implements the agent protocol |
 | **fsck progress + repair prompts** | systemd-fsckd progress protocol over `/run/systemd/fsck.progress` | `halmasuit-fsck` is a `wl_client` that renders progress overlays + Y/N prompts | Replaceable by any other `wl_client` speaking the same socket |
-| **Lock screen** | `ext-session-lock-v1` on niri's Wayland display | niri owns the lock and DMS authenticates the user | DMS in the handover VM |
+| **Lock screen** | Either nested `ext-session-lock-v1` or per-login lock request and greetd | Optional system locking protects all desktops and reuses broker PAM | DMS on niri or supervised DankGreeter |
 | **Emergency / rescue UI** | `emergency.target` invokes a unit; today that unit is `sulogin` on a console | `halmasuit-emergency` is a `wl_client` that does PAM-as-root and execs a graphical terminal | Replaceable by any other `wl_client` registered for emergency.target |
 | **Fast user switching** | Ctrl+Alt+F12 and the PAM greeter | Halmasuit retains each login and switches its foreground after reauthentication | Integration with logind ActivateSession and a graphical account picker remains open |
 | **First-boot setup** | `systemd-firstboot` and related | Optional `halmasuit-firstboot` `wl_client`; low priority | Plug-in |
 | **Polkit authentication prompts mid-session** | `org.freedesktop.PolicyKit1.AuthenticationAgent` D-Bus | **Not a wrap point.** Polkit auth agents already work as ordinary `wl_client`s of niri during `SESSION` phase. Halmasuit needs no special integration. | — |
 
-The greeter wrap point is the only one where the adapter lives **inside**
-halmasuit's process — because the greetd state machine needs to drive
-halmasuit's foreground-client lifecycle (terminate greeter, exec niri)
-and call PAM in halmasuit's address space. Every other adapter lives in
-its own `wl_client` process.
+The compositor's greetd state machine relays authentication and drives
+the foreground transition. Only the privileged session broker performs
+PAM authentication and starts the session.
 
 **What halmasuit does NOT reimplement:**
 - LUKS keyslot verification (`cryptsetup` / kernel dm-crypt do it)
 - fsck repair decisions (`e2fsck` / `xfs_repair` / etc. do them)
 - Polkit authorization logic (`polkitd` does it)
 - logind's session management (logind does it)
-- PAM authentication (PAM does it; for the greeter wrap, libpam runs in the privileged out-of-process `halmasuit-session` broker — never in the compositor's address space — and the compositor only relays the conversation; emergency and lock-screen adapters call PAM in their own process)
+- PAM authentication (the same broker handles login and system unlock)
 
 Halmasuit absorbs only the *frontend* of each — the surface through which
 the user interacts. The backend stays where it lives.
@@ -868,10 +889,10 @@ Inbound consumption (halmasuit-as-client):
 
 - `org.freedesktop.login1.Seat.TakeDevice` / `ReleaseDevice` — DRM and
   input FDs delegated by logind.
-- `org.freedesktop.login1.Manager.PrepareForSleep` signal — suspend
-  preparation hook.
-- `org.freedesktop.login1.Manager.Inhibit` — block sleep during
-  critical compositor operations.
+- With system locking, `org.freedesktop.login1.Session.Lock` for the
+  configured PAM service, Wayland session type and visible UID requests
+  parking. `Manager.PrepareForSleep` requests the same transition with
+  a best-effort delay inhibitor until scanout confirmation.
 
 Outbound service (halmasuit-as-server):
 
@@ -887,10 +908,8 @@ Outbound service (halmasuit-as-server):
   every reported window PID is `SO_PEERCRED`-attested, never
   client-asserted. The `halmasuit` CLI (see IPC layer) is the
   first-class consumer.
-- **Planned (v2+): mutating control** — `Lock()`, `Unlock()`,
-  `RestartInnerWM()` behind polkit (`Lock` for anyone; the rest
-  `wheel`/interactive auth). Not yet implemented; lands with the
-  lock-screen + inner-WM-restart milestones.
+- System locking leaves this interface read-only. The login owns its
+  lock and status sockets. Only the authenticated greeter path can resume.
 
 D-Bus libraries: `zbus` (6.x), async, native Rust, no glib dependency.
 
@@ -907,12 +926,10 @@ separate control socket:
 - `halmasuit windows` — the nested-surface list (pid, app_id, title)
 - `halmasuit logs [-f]` — the compositor's journal
 
-**Planned (v2+): a mutating local control plane** — JSON-RPC 2.0 over a
-`wheel`-owned Unix socket at `/run/halmasuit/control.sock`, fronted by
-`halmasuit msg <command>` (modelled on `niri msg`), for `lock` /
-`unlock` / `restart-wm` / `recovery`. Deferred until the corresponding
-mutating `Compositor1` methods (above) land; the observability subset
-stays available over D-Bus regardless.
+With `systemLock`, `halmasuitctl lock` connects once to the login's
+`.lock` socket and waits using `.status`. Either socket replies with one
+byte (0 unlocked, 1 pending, 2 locked). `status` queries once and `watch`
+reports changes. No control socket accepts an unlock request.
 
 ---
 
@@ -1041,7 +1058,7 @@ Attackers, in order of likelihood:
 | 7 | Credential material lingers in halmasuit memory after auth | Owned response and transport buffers are wiped on release. PAM owns successful C replies. This does not guarantee erasure of copies internal to parsers, input libraries or PAM modules. |
 | 8 | DRM master takeover by another process | The kernel enforces single-master-per-DRM-node: once halmasuit calls `DRM_IOCTL_SET_MASTER`, any other process's `SET_MASTER` returns `EACCES` until halmasuit closes the fd or calls `DROP_MASTER`. logind, if it tries to broker the device for another caller post-boot, will be denied the same way. Halmasuit takes master directly (no logind brokerage) — confirmed by [`RESEARCH.md`](RESEARCH.md). |
 | 9 | Unauthorized D-Bus diagnostics | Compositor1 is read-only. Public ListWindows retains attested PIDs and returns empty metadata strings. Only root may call the separate debug destination. |
-| 10 | Lock-screen bypass | The deployed lock relies on niri and its trusted locker. A future outer lock would need to cover every output before signalling `locked`, isolate input and stay locked on locker disconnect. The protocol provides no proof of PAM success to Halmasuit. |
+| 10 | Lock-screen bypass | The default nested locker protects one desktop. Optional system locking parks every desktop of the login. Logind can request locking. Its Unlock signal has no authority to resume a parked login. |
 | 11 | Compromised halmasuit asks the broker to start a session as uid 0 / a system uid / `(uid_t)-1` | **UID floor**: the broker independently re-derives identity from PAM (`pam_get_user` → pwent) and refuses any `uid`/`gid < UID_MIN` (typically 1000), rejecting `(uid_t)-1`/negative/overflow (CVE-2019-14287 class) and a pwent (uid,gid,user) mismatch — *before* the group/uid drop. It never trusts a compositor-asserted "PAM succeeded for uid N" (`SO_PEERCRED` authenticates the peer, never authorizes the action). Worst case bounded to a session as a legitimate non-system user. **This is the load-bearing security property of the privilege split** — without it, the split is theater. |
 | 12 | Renderer sends signals to another account | The renderer has zero capabilities. Closing its lease releases the corresponding greeter service. PID 1 owns cgroup cleanup. |
 
@@ -1562,10 +1579,8 @@ These are explicit "we know this needs deciding, just not yet":
    `org.halmasuit.Compositor1` surface is read-only observability** —
    `GetPhase`, `GetUptime`, `GetFrameCounter`, `ListWindows`,
    `GetBrokerStatus` (no mutating/state-injection methods; pinned
-   read-only by an introspection-XML unit test). The mutating methods
-   (`Lock`/`Unlock`/`RestartInnerWM`, polkit-gated) remain deferred to
-   the v2+ lock-screen / inner-WM-restart milestones — see the "D-Bus
-   integration" + "Recovery and diagnostic surfaces" sections.
+   read-only by an introspection-XML unit test). See the IPC section for login-scoped
+   lock requests.
 7. **`halmasuit-luks` UI form.** During `INITRAMFS_SPLASH` the screen
    shows the splash; when cryptsetup needs a passphrase, do we
    (a) replace the splash with `halmasuit-luks` as foreground, or

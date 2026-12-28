@@ -117,6 +117,8 @@ pkgs.testers.runNixOSTest {
 
       services.halmasuit = {
         enable           = true;
+        systemLock       = true;
+        fastUserSwitching = true;
         package          = halmasuit;
         session.package  = halmasuit-session;
         greeterUid       = 999;
@@ -148,6 +150,7 @@ pkgs.testers.runNixOSTest {
         uid          = 1001;
         group        = "alice";
         password     = "testpassword";
+        packages     = [ pkgs.quickshell dmsShell ];
       };
       users.groups.alice.gid = 1001;
 
@@ -181,8 +184,12 @@ pkgs.testers.runNixOSTest {
     };
 
   testScript = ''
+    import base64
+    import io
     import os
     import sys
+    import time
+    from PIL import Image
 
     sys.path.insert(0, "${./lib}")
     os.environ["PATH"] = "${ssimulacra2-cli}/bin:" + os.environ.get("PATH", "")
@@ -351,6 +358,63 @@ pkgs.testers.runNixOSTest {
         f"DMS keystrokes → broker → real pam_u2f (fall-through) → "
         f"pam_unix (session_opened)"
     )
+
+    with subtest("Hosted DMS requests a system lock and fresh PAM resumes niri"):
+        alice = (
+            "${pkgs.util-linux}/bin/setpriv --reuid=alice --regid=alice --init-groups "
+            "env HOME=/home/alice USER=alice LOGNAME=alice XDG_RUNTIME_DIR=/run/user/1001 "
+            "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1001/bus"
+        )
+        manager = f"{alice} systemctl --user"
+        machine.wait_until_succeeds(manager + " is-active halmasuit-niri.service")
+        niri_pid = manager + " show -P MainPID halmasuit-niri.service"
+        original = machine.succeed(niri_pid)
+        run = f"{alice} systemd-run --user --quiet --collect"
+        machine.succeed(
+            f"{run} --setenv=QT_QUICK_BACKEND=software --setenv=QS_DISABLE_CRASH_HANDLER=1 "
+            "${dmsShell}/bin/dms run --session"
+        )
+        lock = f"{run} --pipe --wait ${dmsShell}/bin/dms ipc call lock "
+        machine.wait_until_succeeds(lock + "isLocked | grep -x false", timeout=60)
+        # Leave the provider alive. Locking must retire its pixels on the
+        # actual output, and resuming the same login must bring them back.
+        marker = (91, 239, 172)
+        png = io.BytesIO()
+        Image.new("RGB", (16, 16), marker).save(png, format="PNG")
+        payload = base64.b64encode(png.getvalue()).decode()
+        machine.succeed(f"echo {payload} | base64 -d >/tmp/login.png")
+        machine.succeed(f"{run} --unit=login-wallpaper /run/current-system/sw/bin/halmasuit-wallpaper --provide /tmp/login.png")
+
+        def login_pixels(label):
+            with Image.open(visual.capture(machine, label)) as frame:
+                sample = frame.convert("RGB").resize((64, 48), Image.Resampling.NEAREST)
+                return sum(max(abs(a-b) for a, b in zip(rgb, marker)) <= 2 for rgb in sample.getdata())
+
+        def wait_login_pixels(label):
+            for attempt in range(12):
+                if login_pixels(f"{label}-{attempt}") > 768:
+                    return
+                time.sleep(0.5)
+            raise AssertionError(f"login wallpaper missing at {label}")
+
+        wait_login_pixels("before-lock")
+        machine.succeed(lock + "lock")
+        machine.wait_until_succeeds(lock + "isLocked | grep -x true", timeout=30)
+        machine.wait_until_succeeds(
+            "test $(journalctl -b -u halmasuit-session.service -o cat | "
+            "grep -cF 'wire_trace dir=recv frame=BeginAuth') -ge 3", timeout=60
+        )
+        assert fg_events() == ["greeter", "session", "greeter"], fg_events()
+        visual.wait_greeter_settled(machine)
+        assert login_pixels("protected") == 0, "login wallpaper still visible after lock"
+        machine.send_chars("testpassword")
+        machine.send_key("ret")
+        machine.wait_until_succeeds(lock + "isLocked | grep -x false", timeout=30)
+        assert fg_events() == ["greeter", "session"] * 2, fg_events()
+        wait_login_pixels("resumed")
+        assert machine.succeed(niri_pid) == original
+        assert machine.succeed("systemctl show -P MainPID halmasuit").strip() == halmasuit_pid
+        assert sum(e["event"] == "session_opened" for e in visual.introspect_events(machine)) == 1
 
     # No-flash invariant over the entire arc (existing assertion).
     visual.assert_no_flash_stream(machine)

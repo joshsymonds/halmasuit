@@ -54,11 +54,11 @@
 //! and is the SOLE reaper. An auth attempt can be cancelled or
 //! superseded until the broker forwards `StartSession`. From then
 //! on the worker owns PAM through teardown, even if the relay
-//! disconnects. With HALMASUIT_FAST_USER_SWITCHING=1, SessionOpened
+//! disconnects. For system locking or fast switching, SessionOpened
 //! transfers that worker and its registrations out of the auth slot.
 //! Fresh authentication for the same UID is permitted for resume, but
-//! a second StartSession for it is refused. The compositor neither
-//! spawns nor reaps the worker (Epic-R9's
+//! only fast switching permits StartSession for a different UID.
+//! The compositor neither spawns nor reaps the worker (Epic-R9's
 //! superseded "extend the compositor SIGCHLD reaper" clause is N/A —
 //! `halmasuit-pam` is deleted; Amendments A4/A5). No second
 //! SIGCHLD/`waitid(P_PIDFD)` reaper exists (R9 anti-pattern); reaping
@@ -346,7 +346,7 @@ impl Relay {
         &mut self,
         worker: &InFlight,
         compositor: &SeqpacketChannel,
-        uid_busy: bool,
+        start_denied: bool,
     ) -> Result<RelayStep, BrokerError> {
         let expect_start = match self.phase {
             RelayPhase::AwaitGreeterConvResponse => false,
@@ -360,7 +360,7 @@ impl Relay {
         match (&frame, expect_start) {
             (CompositorToBroker::ConvResponse { .. }, false)
             | (CompositorToBroker::StartSession { .. }, true) => {
-                if expect_start && uid_busy {
+                if expect_start && start_denied {
                     compositor.send(&BrokerToCompositor::Failure {
                         reason: "session already active".into(),
                     })?;
@@ -449,6 +449,26 @@ struct Pending {
 /// Drop the oldest pending connection when the queue reaches this cap.
 const MAX_PENDING: usize = 8;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LoginPolicy {
+    Exclusive,
+    Reauthenticate,
+    FastSwitch,
+}
+
+impl LoginPolicy {
+    fn configured() -> Self {
+        let enabled = |name| std::env::var(name).as_deref() == Ok("1");
+        if enabled("HALMASUIT_FAST_USER_SWITCHING") {
+            Self::FastSwitch
+        } else if enabled("HALMASUIT_SYSTEM_LOCK") {
+            Self::Reauthenticate
+        } else {
+            Self::Exclusive
+        }
+    }
+}
+
 /// Broker event-loop state (Amendment A2.1): ONE loop multiplexing the
 /// systemd listener, the in-flight worker, the compositor relay, and an
 /// idle-exit timer. `slot` is the R5 global single slot; a new
@@ -460,7 +480,7 @@ struct BrokerLoop {
     pam_service: String,
     listener_fd: RawFd,
     active: Option<Active>,
-    fast_user_switching: bool,
+    policy: LoginPolicy,
     opened: Vec<Opened>,
     /// Admitted connections whose first frame has not arrived yet,
     /// oldest first. See [`Pending`].
@@ -544,7 +564,7 @@ impl BrokerLoop {
             pam_service,
             listener_fd,
             active: None,
-            fast_user_switching: false,
+            policy: LoginPolicy::Exclusive,
             opened: Vec::new(),
             pending: VecDeque::new(),
             next_id: 0,
@@ -686,15 +706,14 @@ impl BrokerLoop {
         let Some(mut active) = self.active.take() else {
             return;
         };
-        let uid_busy = self
-            .opened
-            .iter()
-            .any(|s| Some(s.uid) == active.relay.authenticated_uid);
-        if let Some(reap) = active.step(&self.loop_handle, worker, worker_side, uid_busy) {
+        let start_denied = self.opened.iter().any(|s| {
+            self.policy != LoginPolicy::FastSwitch || Some(s.uid) == active.relay.authenticated_uid
+        });
+        if let Some(reap) = active.step(&self.loop_handle, worker, worker_side, start_denied) {
             active.unregister(&self.loop_handle);
             reap.finish(&mut self.slot);
             self.arm_idle_if_quiet();
-        } else if self.fast_user_switching
+        } else if self.policy != LoginPolicy::Exclusive
             && active.relay.phase == RelayPhase::SessionRunning
             && let Some(uid) = active.relay.authenticated_uid
             && let Some(worker) = self.slot.take_started()
@@ -729,7 +748,7 @@ impl Active {
         handle: &calloop::LoopHandle<'_, BrokerLoop>,
         worker: &InFlight,
         worker_side: bool,
-        uid_busy: bool,
+        start_denied: bool,
     ) -> Option<Reap> {
         let Some((compositor, _)) = &self.compositor else {
             return if worker_side {
@@ -742,7 +761,7 @@ impl Active {
             self.relay.on_worker_readable(worker, compositor)
         } else {
             self.relay
-                .on_compositor_readable(worker, compositor, uid_busy)
+                .on_compositor_readable(worker, compositor, start_denied)
         };
         match res {
             Ok(RelayStep::Continue) => None,
@@ -1002,8 +1021,13 @@ pub fn run_broker(listener_fd: RawFd, relay_peer_uid: u32) -> io::Result<()> {
                 "missing or invalid HALMASUIT_PAM_SERVICE",
             )
         })?;
-    let switching = std::env::var("HALMASUIT_FAST_USER_SWITCHING").as_deref() == Ok("1");
-    run_broker_loop(listener_fd, relay_peer_uid, service, IDLE_EXIT, switching)
+    run_broker_loop(
+        listener_fd,
+        relay_peer_uid,
+        service,
+        IDLE_EXIT,
+        LoginPolicy::configured(),
+    )
 }
 
 /// Inject the broker service and idle window so tests leave the
@@ -1013,7 +1037,7 @@ fn run_broker_loop(
     relay_peer_uid: u32,
     pam_service: String,
     idle_exit: Duration,
-    fast_user_switching: bool,
+    policy: LoginPolicy,
 ) -> io::Result<()> {
     let mut event_loop: EventLoop<'static, BrokerLoop> =
         EventLoop::try_new().map_err(io::Error::other)?;
@@ -1073,7 +1097,7 @@ fn run_broker_loop(
         loop_signal,
     );
 
-    bl.fast_user_switching = fast_user_switching;
+    bl.policy = policy;
     let result = loop {
         if let Err(e) = event_loop.dispatch(Some(Duration::from_secs(1)), &mut bl) {
             break Err(io::Error::other(e));
@@ -1570,7 +1594,7 @@ mod tests {
             event_loop.handle(),
             event_loop.get_signal(),
         );
-        bl.fast_user_switching = true;
+        bl.policy = LoginPolicy::FastSwitch;
         (event_loop, bl)
     }
 
@@ -1663,6 +1687,37 @@ mod tests {
             BrokerToCompositor::SessionOpened
         );
         (relay, pid)
+    }
+
+    #[test]
+    fn system_lock_fresh_auth_cannot_open_a_second_login() {
+        let (mut events, mut bl) = switching_broker();
+        bl.policy = LoginPolicy::Reauthenticate;
+        let (original, first) = open_scripted(&mut events, &mut bl, 1000);
+        let (other, attempt) = begin_scripted(&mut bl, 1001);
+        start(&other);
+        dispatch(&mut events, &mut bl);
+        assert!(
+            bl.slot.current().is_none(),
+            "second StartSession was forwarded"
+        );
+        assert!(matches!(
+            other.recv::<BrokerToCompositor>(),
+            Ok(BrokerToCompositor::Failure { .. })
+        ));
+        assert_reaped(attempt);
+        let (resume, fresh) = begin_scripted(&mut bl, 1000);
+        resume.send(&CompositorToBroker::Cancel).unwrap();
+        dispatch(&mut events, &mut bl);
+        assert_reaped(fresh);
+        assert_eq!(bl.opened.len(), 1);
+        bl.opened[0].worker.finish_input();
+        dispatch(&mut events, &mut bl);
+        assert!(matches!(
+            original.recv::<BrokerToCompositor>(),
+            Ok(BrokerToCompositor::SessionEnded { .. })
+        ));
+        assert_reaped(first);
     }
 
     #[test]
@@ -2068,7 +2123,13 @@ mod tests {
         let uid = nix::unistd::geteuid().as_raw();
         let listener_fd = listener.into_raw_fd();
         let broker = thread::spawn(move || {
-            run_broker_loop(listener_fd, uid, TEST_SERVICE.into(), Duration::ZERO, false)
+            run_broker_loop(
+                listener_fd,
+                uid,
+                TEST_SERVICE.into(),
+                Duration::ZERO,
+                LoginPolicy::Exclusive,
+            )
         });
 
         // Exercise a deterministic reply even when the test runs as an

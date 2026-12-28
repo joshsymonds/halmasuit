@@ -6,8 +6,8 @@
 # greeter→session login (same auth driver as login-flash); when the
 # session opens, halmasuit's wallpaper-event consumer writes the login
 # timestamp into uLoginTime and emits a `wallpaper_uniform_applied`
-# marker. Pixels are unobservable under virtio-gpu-pci, so the gate keys
-# off that journald marker (the marker exists for exactly this reason).
+# marker. Also check the gradient and animation in the inner Sway
+# renderer with grim. No QEMU screenshots enter either assertion.
 #
 # This complements the drm::centered_origin / shader::apply_event unit
 # tests with a real-boot, real-ShaderBackend, real-emit() assertion.
@@ -21,6 +21,20 @@
 
 let
   pkgs = import nixpkgs { inherit system; };
+
+  swayConfig = pkgs.writeText "wallpaper-sway.conf" ''
+    xwayland disable
+    exec ${halmasuit}/bin/halmasuit-wallpaper
+    exec echo "$WAYLAND_DISPLAY" > "$XDG_RUNTIME_DIR/inner-display"
+  '';
+  # Keep the original idle session leader. Start a real nested desktop
+  # on the same broker-provided endpoint before handing off to sleep.
+  desktop = pkgs.writeShellScript "wallpaper-desktop" ''
+    export HALMASUIT_DISPLAY="$WAYLAND_DISPLAY"
+    export WLR_BACKENDS=wayland WLR_RENDERER=pixman
+    ${pkgs.sway}/bin/sway --config ${swayConfig} &
+    exec ${pkgs.coreutils}/bin/sleep infinity
+  '';
 
   # Auth driver: drives halmasuit's greetd wire to a session for user
   # `test`, then idles (identical contract to login-flash).
@@ -73,7 +87,7 @@ let
 
     send({
         "type": "start_session",
-        "cmd": ["${pkgs.coreutils}/bin/sleep", "infinity"],
+        "cmd": ["${desktop}"],
         "env": [],
     })
     r = recv()
@@ -96,6 +110,7 @@ pkgs.testers.runNixOSTest {
   # sys.path.insert; the driver's static type checker can't resolve that
   # (same as visual-foreground / the phase-b cells).
   skipTypeCheck = true;
+  extraPythonPackages = ps: [ ps.pillow ];
 
   nodes.machine =
     { config, lib, pkgs, ... }:
@@ -148,6 +163,7 @@ pkgs.testers.runNixOSTest {
       users.groups.test.gid  = 1000;
 
       virtualisation = {
+        vlans = [ ];
         memorySize = 2048;
         cores      = 2;
         diskSize   = 4096;
@@ -160,6 +176,8 @@ pkgs.testers.runNixOSTest {
 
   testScript = ''
     import sys
+    import time
+    from PIL import Image
 
     sys.path.insert(0, "${./lib}")
     import visual
@@ -214,5 +232,28 @@ pkgs.testers.runNixOSTest {
         "PASS: reactive wallpaper wrote uLoginTime on halmasuit.session.opened "
         f"({len(applied)} marker(s))"
     )
+
+    runtime = "/run/user/1000"
+    machine.wait_until_succeeds(f"test -s {runtime}/inner-display", timeout=60)
+    samples = set()
+    for attempt in range(12):
+        name = f"inner-{attempt}.png"
+        machine.succeed(
+            "${pkgs.util-linux}/bin/setpriv --reuid=test --regid=test --init-groups "
+            f"env XDG_RUNTIME_DIR={runtime} WAYLAND_DISPLAY=$(cat {runtime}/inner-display) "
+            f"${pkgs.grim}/bin/grim {runtime}/{name}"
+        )
+        machine.copy_from_vm(f"{runtime}/{name}")
+        with Image.open(machine.out_dir / name) as image:
+            image = image.convert("RGB")
+            left, right = [image.getpixel((image.width*i//4, image.height//2)) for i in (1, 3)]
+            print("Inner wallpaper", left, right)
+            if abs(left[0]-64) < 4 and abs(right[0]-191) < 4 and left[1] == right[1] == 255:
+                samples.add(left[2])
+        if len(samples) >= 3:
+            break
+        time.sleep(0.5)
+    assert len(samples) >= 3, f"no animated, post-login wallpaper inside Sway: {samples}"
+
   '';
 }

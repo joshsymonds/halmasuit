@@ -160,7 +160,14 @@ impl<T> Flips<T> {
     }
 }
 
+enum Coverage {
+    Inactive,
+    Waiting(u64),
+    Presented,
+}
+
 pub(super) struct Presentation {
+    coverage: Coverage,
     flips: Flips<SurfacePresentationFeedback>,
     refresh: Refresh,
 }
@@ -174,7 +181,37 @@ impl Presentation {
                 deferred: None,
             },
             refresh: refresh(millihz),
+            coverage: Coverage::Inactive,
         }
+    }
+
+    // Called after withdrawing the entire outgoing scene. Every frame
+    // queued from this cookie until end_lock contains only trusted pixels.
+    pub(super) const fn begin_lock(&mut self) {
+        self.coverage = Coverage::Waiting(self.next_cookie());
+    }
+
+    pub(super) const fn end_lock(&mut self) {
+        self.coverage = Coverage::Inactive;
+    }
+
+    pub(super) const fn lock_presented(&self) -> bool {
+        matches!(self.coverage, Coverage::Presented)
+    }
+
+    fn finish_flip(
+        &mut self,
+        result: &std::io::Result<Option<u64>>,
+    ) -> Option<Frame<SurfacePresentationFeedback>> {
+        let frame = self.flips.completed(result)?;
+        // Only a matched scanout cookie proves coverage. Errors can
+        // retire feedback without proving which buffer actually flipped.
+        if let (Coverage::Waiting(first), Ok(Some(cookie))) = (&self.coverage, result)
+            && cookie.wrapping_sub(*first) < (1 << 63)
+        {
+            self.coverage = Coverage::Presented;
+        }
+        Some(frame)
     }
 
     /// Leave at least three quarters of the mode period for composition.
@@ -204,6 +241,9 @@ impl Presentation {
 
     pub(super) fn discard(&mut self) {
         self.flips.discard();
+        if matches!(self.coverage, Coverage::Waiting(_)) {
+            self.begin_lock();
+        }
     }
 
     /// A failed in-place draw can invalidate the deferred CPU-copy
@@ -220,7 +260,7 @@ impl Presentation {
         result: &std::io::Result<Option<u64>>,
         meta: Option<DrmEventMetadata>,
     ) {
-        let Some(frame) = self.flips.completed(result) else {
+        let Some(frame) = self.finish_flip(result) else {
             return;
         };
         if frame.is_empty() {
@@ -281,6 +321,35 @@ mod tests {
             .completed(&Ok(Some(cookie)))?
             .into_iter()
             .find_map(|(request, _)| request.take())
+    }
+
+    #[test]
+    fn system_lock_needs_a_matching_protected_completion_on_every_head() {
+        let mut heads = [Presentation::new(60_000), Presentation::new(120_000)];
+        for head in &mut heads {
+            head.flips.queued(vec![]); // desktop
+            head.begin_lock();
+            head.flips.queued(vec![]); // protected but superseded
+            head.flips.queued(vec![]);
+            head.finish_flip(&Ok(Some(0)));
+            assert!(!head.lock_presented());
+        }
+        heads[0].finish_flip(&Ok(Some(2)));
+        assert!(heads[0].lock_presented());
+        assert!(!heads.iter().all(Presentation::lock_presented));
+        heads[1].finish_flip(&Ok(Some(1))); // wrong cookie
+        assert!(!heads[1].lock_presented());
+        heads[1].flips.queued(vec![]);
+        heads[1].finish_flip(&Err(std::io::Error::other("lost")));
+        assert!(!heads[1].lock_presented());
+        heads[1].flips.queued(vec![]);
+        heads[1].finish_flip(&Ok(Some(4)));
+        assert!(heads.iter().all(Presentation::lock_presented));
+        heads[0].begin_lock();
+        heads[0].flips.queued(vec![]);
+        heads[0].discard();
+        heads[0].finish_flip(&Ok(Some(3)));
+        assert!(!heads.iter().all(Presentation::lock_presented));
     }
 
     #[test]

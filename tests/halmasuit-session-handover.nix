@@ -106,9 +106,20 @@ let
     os.execl("${halmasuit-toplevel-test-client}/bin/halmasuit-toplevel-test-client", "probe")
   '';
 
+  rejectGreeter = pkgs.writeScript "wallpaper-peer-check" ''
+    #!${pkgs.python3}/bin/python3
+    import socket
+    import sys
+    with socket.socket(socket.AF_UNIX) as peer:
+        peer.settimeout(5)
+        peer.connect(sys.argv[1] + ".wallpaper")
+        assert peer.recv(1) == b"", "greeter admitted to a login's feed"
+  '';
+
   swayConfig = pkgs.writeText "handover-sway.conf" ''
     xwayland disable
     default_border none
+    exec halmasuit-wallpaper
     exec ${desktopProbe} sway SWAYSOCK 22aaff
     bindsym --no-repeat F8 exec ${pkgs.writeShellScript "record-sway-input" ''
       echo "$SWAYSOCK" >> "$HOME/handover"
@@ -243,6 +254,8 @@ pkgs.testers.runNixOSTest {
       boot.kernelParams = [ "video=Virtual-2:1024x768@60e" ];
       boot.kernelModules = [ "uinput" ];
       virtualisation = {
+        # This guest uses only local sockets. Avoid the VDE transport.
+        vlans = [ ];
         # Model a fresh @home. A late mount hides the directory that
         # NixOS creates for alice during user activation.
         fileSystems."/home" = {
@@ -262,6 +275,8 @@ pkgs.testers.runNixOSTest {
     };
 
   testScript = ''
+    import base64
+    import io
     import json
     import re
     import shlex
@@ -501,7 +516,7 @@ pkgs.testers.runNixOSTest {
         machine.send_key("q")
         wait_for_event("session_ended", attempt)
         wait_for_event("greeter_spawned", attempt + 1)
-        machine.succeed(f"test ! -e {upstream}", "test -S /run/halmasuit/wayland-0")
+        machine.succeed(f"test ! -e {upstream}", f"test ! -e {upstream}.wallpaper", "test -S /run/halmasuit/wayland-0")
         machine.wait_until_fails(f"loginctl show-session {session}", timeout=30)
 
     def check_desktops(primary, writes):
@@ -618,6 +633,75 @@ pkgs.testers.runNixOSTest {
 
     visual.wait_scene_settled(machine)
     visual.capture(machine, "desktop")
+    # An outer screenshot would also pass with a transparent desktop.
+    # Compare the same points through Niri's own renderer.
+    msg = niri_msg(first_socket)
+    machine.succeed(f"runuser -u halmasuit-greeter -- ${rejectGreeter} {first_display}")
+    machine.wait_until_succeeds(f"test $({msg} layers | grep -c halmasuit-wallpaper) -eq 2")
+    machine.succeed(f"{msg} action focus-monitor Virtual-1")
+
+
+    def edge_pixels(frame):
+        # DMS may open its release notes in the middle of either screen.
+        # Compare both outer strips including the asymmetric lower artwork.
+        w, h = frame.size
+        strips = Image.new("RGB", (16, 16))
+        for i, x in enumerate((0, w - w//6)):
+            region = frame.crop((x, 0, x + w//6, h)).convert("RGB")
+            strips.paste(region.resize((8, 16), Image.Resampling.NEAREST), (8*i, 0))
+        return strips
+
+    def inner(name):
+        path = f"{runtime}/{name}.png"
+        machine.succeed(f"{msg} action screenshot-screen --path {path}")
+        machine.wait_until_succeeds(f"tail -c8 {path} | head -c4 | grep -q IEND")
+        machine.copy_from_vm(path)
+        with Image.open(machine.out_dir / f"{name}.png") as frame:
+            return edge_pixels(frame)
+
+    def matches(first, second):
+        return sum(max(abs(a-b) for a, b in zip(x, y)) <= 2
+                   for x, y in zip(first.getdata(), second.getdata()))
+
+    with Image.open(visual.capture(machine, "system", "wallpaper-only")) as frame:
+        system = edge_pixels(frame)
+    count = matches(inner("inner"), system)
+    assert count >= 200, f"Niri's own scene lacks system wallpaper ({count}/256)"
+
+    # The host audit only exposes Virtual-1. Compute the second crop
+    # independently from the single source spanning both physical modes.
+    machine.succeed(f"{msg} action focus-monitor Virtual-2")
+    with Image.open("${./fixtures/wallpaper.png}") as fixture:
+        width = left["mode_w"] + right["mode_w"]
+        size = (width, max(left["mode_h"], right["mode_h"]))
+        desktop = fixture.resize(size, Image.Resampling.BILINEAR)
+        crop = desktop.crop((right["x"], 0, width, right["mode_h"]))
+        count = matches(inner("inner-right"), edge_pixels(crop))
+        assert count >= 200, f"incorrect second wallpaper viewport ({count}/256)"
+    machine.succeed(f"{msg} action focus-monitor Virtual-1")
+
+    # A user source can replace the layer without replacing the host.
+    # SIGKILL exercises loss without a cleanup request from the provider.
+    stamp = Image.new("RGB", (16, 16), (91, 239, 172))
+    png = io.BytesIO()
+    stamp.save(png, format="PNG")
+    payload = base64.b64encode(png.getvalue()).decode()
+    machine.succeed(f"echo {payload} | base64 -d >/tmp/user.png")
+    machine.succeed(f"{run} --unit=wallpaper-source /run/current-system/sw/bin/halmasuit-wallpaper --provide /tmp/user.png")
+
+    def await_pixels(label, expected):
+        for attempt in range(12):
+            if matches(inner(f"{label}-{attempt}"), expected) >= 200:
+                return
+            time.sleep(0.5)
+        raise AssertionError(f"no {label} pixels in the inner scene")
+
+    await_pixels("delegated", stamp)
+    with Image.open(visual.capture(machine, "still-system", "wallpaper-only")) as frame:
+        assert matches(edge_pixels(frame), system) == 256
+    machine.succeed(f"{manager} kill -s KILL wallpaper-source.service")
+    await_pixels("restored", system)
+
     lock = (
         f"{run} --pipe --wait "
         "${dms-hosted}/bin/dms ipc call lock "

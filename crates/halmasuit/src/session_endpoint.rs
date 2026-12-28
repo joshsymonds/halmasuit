@@ -41,9 +41,10 @@ impl Drop for BoundPath {
 /// through the last frame. The calloop source owns the listening fd.
 pub struct SessionEndpoint {
     path: BoundPath,
+    pub wallpaper: Option<crate::wallpaper_feed::Listener>,
     handle: LoopHandle<'static, HalmasuitState>,
     token: RegistrationToken,
-    switch: Option<(RegistrationToken, BoundPath)>,
+    controls: Vec<(RegistrationToken, BoundPath)>,
 }
 
 impl SessionEndpoint {
@@ -84,18 +85,41 @@ impl SessionEndpoint {
                 },
             )
             .map_err(io::Error::other)?;
+        let wallpaper = crate::wallpaper_feed::Listener::bind(&path.0)
+            .inspect_err(|error| tracing::warn!(%error,"login wallpaper feed disabled"))
+            .ok();
         Ok(Self {
+            wallpaper,
             path,
             handle: handle.clone(),
             token,
-            switch: None,
+            controls: Vec::new(),
         })
     }
 
     /// Separate from the Wayland listener. A connect asks for precisely
     /// one switch. Never read user input, trust a PID or wait for a reply.
     pub fn enable_switch(&mut self, connection: usize) -> io::Result<()> {
-        let path = self.path.0.with_extension("next");
+        self.control("next", move |state, uid| {
+            Some(u8::from(state.next_desktop(connection, uid)))
+        })
+    }
+
+    pub fn enable_lock(&mut self, connection: usize) -> io::Result<()> {
+        for (extension, request) in [("lock", true), ("status", false)] {
+            self.control(extension, move |state, uid| {
+                state.lock_control(connection, uid, request)
+            })?;
+        }
+        Ok(())
+    }
+
+    fn control(
+        &mut self,
+        extension: &str,
+        action: impl Fn(&mut HalmasuitState, u32) -> Option<u8> + 'static,
+    ) -> io::Result<()> {
+        let path = self.path.0.with_extension(extension);
         let socket = UnixListener::bind(&path)?;
         let path = BoundPath(path);
         socket.set_nonblocking(true)?;
@@ -108,15 +132,15 @@ impl SessionEndpoint {
                     if let Ok((mut stream, _)) = listener.accept()
                         && stream.set_nonblocking(true).is_ok()
                         && let Ok(peer) = peer_credentials(&stream)
+                        && let Some(reply) = action(state, peer.uid)
                     {
-                        let switched = state.next_desktop(connection, peer.uid);
-                        let _ = stream.write(&[u8::from(switched)]);
+                        let _ = stream.write(&[reply]);
                     }
                     Ok(PostAction::Continue)
                 },
             )
             .map_err(io::Error::other)?;
-        self.switch = Some((token, path));
+        self.controls.push((token, path));
         Ok(())
     }
 
@@ -128,7 +152,7 @@ impl SessionEndpoint {
 impl Drop for SessionEndpoint {
     fn drop(&mut self) {
         self.handle.remove(self.token);
-        if let Some((token, _)) = self.switch.take() {
+        for (token, _) in self.controls.drain(..) {
             self.handle.remove(token);
         }
     }
@@ -235,10 +259,16 @@ mod tests {
 
         let second = dir.path().join(fresh_name().unwrap());
         let mut endpoint = SessionEndpoint::bind_at(&handle, 2, second.clone()).unwrap();
+        let wallpaper = second.with_extension("wallpaper");
+        UnixStream::connect(&wallpaper).expect("login wallpaper feed must be reachable");
         let control = second.with_extension("next");
         assert!(!control.exists());
         endpoint.enable_switch(2).unwrap();
-        let switch_token = endpoint.switch.as_ref().unwrap().0;
+        let switch_token = endpoint.controls[0].0;
+        endpoint.enable_lock(2).unwrap();
+        for name in ["lock", "status"] {
+            assert!(UnixStream::connect(second.with_extension(name)).is_ok());
+        }
         assert!(UnixStream::connect(&control).is_ok());
         let second_token = endpoint.token;
         crate::record_session_started(2, &spawn, Some(endpoint), &mut slot);
@@ -250,6 +280,9 @@ mod tests {
         active.swap.session_first_frame();
         let mut ended = slot.take_gate_for(2).unwrap();
         assert!(!second.exists());
+        assert!(!second.with_extension("lock").exists());
+        assert!(!second.with_extension("status").exists());
+        assert!(!wallpaper.exists());
         assert!(!control.exists());
         assert!(matches!(
             handle.update(&switch_token),

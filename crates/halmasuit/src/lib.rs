@@ -7,3 +7,4 @@ pub mod seat_fds;
 pub mod seat_input;
 pub mod task_caps;
 pub mod vt_switch;
+pub mod wallpaper_wire;

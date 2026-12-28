@@ -58,8 +58,10 @@ mod session_env;
 mod swap_gate;
 mod switch_focus;
 mod switching;
+mod system_lock;
 use halmasuit::task_caps;
 mod wallpaper;
+mod wallpaper_feed;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -350,6 +352,7 @@ struct HalmasuitState {
     journal_tx: Option<calloop::channel::Sender<String>>,
     /// The controlling VT and its saved kernel keyboard mode.
     vt: Option<vt_switch::VtController>,
+    vt_released: bool,
     /// Epic #71 R3.3: state shared with the Compositor1 DBus server
     /// thread. Holds the startup `Instant` (for `GetUptime`) and
     /// an `Arc<AtomicU64>` frame counter (R3.x will wire the
@@ -840,6 +843,7 @@ impl HalmasuitState {
             tracing::warn!("VT relsig with no home VT fd; ignoring");
             return;
         };
+        self.vt_released = true;
         if let Some(backend) = self.drm_backend.as_mut()
             && let Err(e) = backend.pause()
         {
@@ -867,10 +871,11 @@ impl HalmasuitState {
         if let Err(e) = vt.mute() {
             tracing::error!(error = %e, "could not mute VT keyboard on acquire");
         }
-        if let Some(backend) = self.drm_backend.as_ref()
-            && let Err(e) = backend.resume()
-        {
-            tracing::warn!(error = %e, "DRM resume on VT acqsig failed");
+        if let Some(backend) = self.drm_backend.as_ref() {
+            match backend.resume() {
+                Ok(()) => self.vt_released = false,
+                Err(e) => tracing::warn!(error = %e, "DRM resume on VT acqsig failed"),
+            }
         }
         match vt_switch::vt_reldisp(vt.as_fd(), vt_switch::VT_RELDISP_ACKACQ) {
             Ok(()) => tracing::info!("VT_ACQSIG_HANDLED: DRM resumed + VT_RELDISP(ackacq)"),
@@ -1296,12 +1301,20 @@ impl HalmasuitState {
                 let Some(session) = self.session.promote() else {
                     return;
                 };
+                self.switching.lock.end();
+                if let Some(backend) = &mut self.drm_backend {
+                    backend.end_lock();
+                }
                 self.foreground_toplevel = session.pending.take();
                 if let Some(root) = &self.foreground_toplevel {
                     session.desktops.register(root.clone());
                     switching::activate(root, true);
                 }
                 self.retire_greeter();
+                if self.switching.lock.sleeping {
+                    self.park_login();
+                    return;
+                }
                 emit(&Event::ForegroundChanged {
                     to: self.session.foreground(),
                 });
@@ -1318,6 +1331,9 @@ impl HalmasuitState {
                 self.set_keyboard_focus(focus);
             }
             swap_gate::SwapAction::Revert => {
+                if let Some(backend) = &mut self.drm_backend {
+                    backend.retire_wallpaper_feed();
+                }
                 self.clear_scene_input();
                 emit(&Event::ForegroundChanged {
                     to: self.session.foreground(),
@@ -1332,7 +1348,9 @@ impl HalmasuitState {
                 // respawned greeter's episode.
                 self.greeter_swap = swap_gate::GreeterSwapGate::new();
                 // Revert already announced the foreground change.
-                if let Err(e) = self.spawn_greeter(false) {
+                if !self.switching.lock.pending()
+                    && let Err(e) = self.spawn_greeter(false)
+                {
                     tracing::error!(error = %e, "could not request a greeter after logout");
                 }
             }
@@ -1340,6 +1358,11 @@ impl HalmasuitState {
         self.show_greeter_wallpaper();
         self.switch_layers();
         self.revoke_stale_clients(action);
+        if self.switching.lock.pending()
+            && let Some(backend) = &mut self.drm_backend
+        {
+            backend.begin_lock();
+        }
         // Re-composite now so the swap/revert is visible this frame and
         // never via a stale/black intermediate (the no-flash invariant
         // this project exists for). On revert we composite with no
@@ -2168,6 +2191,11 @@ impl SeatHandler for HalmasuitState {
         // xcursor theme on the next scene_elements call when the icon
         // name changes; Hidden / Surface variants short-circuit
         // there.
+        if let CursorImageStatus::Surface(surface) = &image
+            && !self.active_surface(surface)
+        {
+            return;
+        }
         self.cursor_status = image.clone();
         if let Some(backend) = self.drm_backend.as_mut() {
             backend.set_cursor_status(image);
@@ -2744,6 +2772,8 @@ fn begin_episode(id: usize, state: &mut HalmasuitState) -> io::Result<&mut Broke
     if state.shutting_down
         || state.should_exit
         || state.session.is_some()
+        || state.switching.lock.pending()
+        || state.switching.lock.sleeping
         || state.connections.iter().any(|(id, cs)| {
             cs.resume_after_reply.is_some()
                 || (cs.spawned && !cs.terminate && !state.switching.parked.contains_key(id))
@@ -2756,6 +2786,9 @@ fn begin_episode(id: usize, state: &mut HalmasuitState) -> io::Result<&mut Broke
     if state.switching.multiple_desktops {
         endpoint.enable_switch(id)?;
     }
+    if state.switching.lock.enabled {
+        endpoint.enable_lock(id)?;
+    }
     let Some(cs) = state.connections.get_mut(&id) else {
         return Err(io::ErrorKind::NotConnected.into());
     };
@@ -2765,6 +2798,16 @@ fn begin_episode(id: usize, state: &mut HalmasuitState) -> io::Result<&mut Broke
         endpoint.session_env(),
         cs.idle.take().ok_or(io::ErrorKind::NotConnected)?,
     );
+    if !state.switching.fast_users
+        && let Some(owner) = state.switching.lock.owner
+    {
+        let login = state
+            .switching
+            .parked
+            .get(&owner)
+            .ok_or(io::ErrorKind::NotConnected)?;
+        episode.set_unlock_uid(login.uid);
+    }
     episode.set_parked(
         state
             .switching
@@ -2919,8 +2962,10 @@ fn handle_broker_ready(id: usize, readiness: calloop::Readiness, state: &mut Hal
     let out = episode.on_broker_readable();
     let key1_session_opened = out.session_opened;
     let session_ended = out.session_ended;
-    let lost_login =
-        out.terminate && session_ended.is_none() && cs.spawned && state.switching.fast_users;
+    let lost_login = out.terminate
+        && session_ended.is_none()
+        && cs.spawned
+        && (state.switching.fast_users || state.switching.lock.enabled);
     apply_episode_outcome(id, out, state);
 
     // Amendment A5 two-key gate: key 1 (`SessionOpened`) and the
@@ -3154,6 +3199,7 @@ impl SessionState {
 struct ActiveSession {
     connection: usize,
     uid: u32,
+    username: String,
     /// Dropping this login deregisters its listener and unlinks the socket.
     endpoint: Option<SessionEndpoint>,
     swap: swap_gate::SwapGate,
@@ -3195,6 +3241,7 @@ fn record_session_started(
     *session = SessionState::Starting(ActiveSession {
         connection: id,
         uid: spawn.uid,
+        username: spawn.username.clone(),
         endpoint,
         swap: swap_gate::SwapGate::new(),
         desktops: desktops::Desktops::new(),
@@ -3255,6 +3302,7 @@ fn run_post_pivot_setup(state: &mut HalmasuitState, compositor_uid: Option<u32>)
     // Subscribe once the rootfs bus replaces the initrd bus.
     spawn_bus_servers(state);
     spawn_prepare_for_shutdown_watcher(&state.loop_handle);
+    state.watch_system_lock();
 
     if !step_errors.is_empty() {
         tracing::error!(
@@ -5065,6 +5113,7 @@ fn main() -> io::Result<()> {
         _presentation_state: presentation_state,
         cursor_status: CursorImageStatus::default_named(),
         frame_pending: false,
+        vt_released: false,
         desktop,
         _viewporter_state: viewporter_state,
         _fractional_scale_state: fractional_scale_state,
@@ -5300,6 +5349,7 @@ fn main() -> io::Result<()> {
         }
         spawn_bus_servers(&state);
         spawn_prepare_for_shutdown_watcher(&loop_handle);
+        state.watch_system_lock();
     }
 
     // Disk unlock can take arbitrarily long. Check the shared marker
@@ -5360,9 +5410,11 @@ fn main() -> io::Result<()> {
             event_loop
                 .dispatch(Some(timeout), &mut state)
                 .map_err(io::Error::other)?;
+            state.advance_lock();
             if state.overlay == Some(Overlay::Kernel) {
                 state.refresh_kernel_log(false);
             }
+            state.dispatch_wallpaper();
             state.repaint();
             state
                 .display_handle
@@ -5425,11 +5477,32 @@ mod tests {
         ActiveSession {
             connection,
             uid: 1001,
+            username: String::new(),
             endpoint: None,
             swap: swap_gate::SwapGate::new(),
             desktops: desktops::Desktops::new(),
             pending: None,
         }
+    }
+
+    #[test]
+    fn wallpaper_requires_both_keys_and_the_visible_generation() {
+        let mut seat = SessionState::Starting(login(7));
+        let peer = ClientState::accepted(1001, 10, false, seat.as_ref());
+        let previous = ClientState::accepted(1001, 11, false, Some(&login(6)));
+        let greeter = ClientState::accepted(1001, 12, false, None);
+        seat.as_mut().unwrap().swap.session_opened();
+        assert!(seat.wallpaper_login(&peer).is_none());
+        seat.as_mut().unwrap().swap.session_first_frame();
+        assert!(seat.wallpaper_login(&peer).is_none());
+        seat.promote().unwrap();
+        assert!(seat.wallpaper_login(&peer).is_some());
+        assert!(seat.wallpaper_login(&previous).is_none());
+        assert!(seat.wallpaper_login(&greeter).is_none());
+        seat.as_mut().unwrap().uid = 1002;
+        assert!(seat.wallpaper_login(&peer).is_none());
+        seat = SessionState::Greeter;
+        assert!(seat.wallpaper_login(&peer).is_none());
     }
 
     #[test]

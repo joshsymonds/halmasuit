@@ -9,6 +9,7 @@ pkgs.runCommand "dms-hosted" {
   cp -r ${dmsShell}/share/quickshell/dms "$out/share/quickshell/"
   chmod -R u+w "$out"
   cd "$out/share/quickshell/dms"
+  patch --fuzz=0 -p1 < ${./dms-system-lock.patch}
   # DMS already gives its first screen keyboard focus. Keep one login
   # panel there, leaving the other outputs to Halmasuit's wallpaper.
   substituteInPlace Modules/Greetd/GreeterSurface.qml \
@@ -24,14 +25,23 @@ pkgs.runCommand "dms-hosted" {
           active: !entrypoint.runGreeter' 'id: wallpaperLoader
           active: false'
 
-  # The setting on its own leaves both the base colour and DBackdrop.
-  substituteInPlace Modules/Greetd/GreeterContent.qml \
-    --replace-fail 'path: "/etc/pam.d/greetd"' 'path: "/etc/pam.d/halmasuit"' \
-    --replace-fail 'color: SettingsData.effectiveWallpaperBackgroundColor' 'color: "transparent"' \
-    --replace-fail 'visible: root.wallpaperSource === "" || wallpaperBackground.status === Image.Error' 'visible: false' \
-    --replace-fail 'source: root.wallpaperSource' 'source: ""' \
-    --replace-fail 'visible: !GreetdSettings.greeterTransparentBackground' 'visible: false'
-  substituteInPlace Modules/Lock/LockScreenContent.qml \
-    --replace-fail 'LockScreenBackground {' 'LockScreenBackground {
-        visible: false'
+  # A bar can request Hexrain independently. Gate both the effect
+  # loader and its FrameAnimation while preserving other bar modes.
+  substituteInPlace Widgets/ChromeShader.qml \
+    --replace-fail 'bool hasShader: shaderSource.toString() !== ""' \
+                   'bool hasShader: mode !== "hexrain" && shaderSource.toString() !== ""'
+
+  # Nested locking still needs an Item for widget placement. Hiding
+  # the upstream background leaves its loaders and wallpaper clock live.
+  # Newer DMS also sets sessionSurface on this item.
+  cat > Modules/Lock/LockScreenBackground.qml <<'QML'
+  import QtQuick
+
+  Item {
+      property string screenName: ""
+      property bool sessionSurface: false
+      readonly property bool ready: true
+      readonly property string renderKey: ""
+  }
+  QML
 ''
