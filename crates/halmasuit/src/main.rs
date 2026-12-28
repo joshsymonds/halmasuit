@@ -513,10 +513,11 @@ struct PendingLayer {
 }
 
 impl HalmasuitState {
-    // Wait for a mapped greeter. The disk prompt is still part of boot.
+    // Only the wallpaper moves early. The greeter may still commit while
+    // an authenticated session is starting. Do not reverse that turn.
     fn show_greeter_wallpaper(&mut self) {
         if !self.in_initramfs
-            && self.session.foreground() == Foreground::Greeter
+            && matches!(self.session, SessionState::Greeter)
             && let Some(backend) = &mut self.drm_backend
         {
             backend.set_wallpaper_phase(wallpaper::Phase::Locked);
@@ -832,6 +833,15 @@ impl HalmasuitState {
         }
     }
 
+    fn check_vt_keyboard(&mut self, checkpoint: &str) {
+        if !self.vt_released
+            && let Some(vt) = &mut self.vt
+            && let Err(error) = vt.mute(checkpoint)
+        {
+            tracing::warn!(%error, checkpoint, "could not secure home VT keyboard");
+        }
+    }
+
     /// Epic #71 R-honest.7: handle the kernel's VT relsig —
     /// "release your VT, someone's switching away". Per the systemd
     /// #21388 ordering, drop DRM master FIRST, then `VT_RELDISP` with
@@ -868,7 +878,7 @@ impl HalmasuitState {
             tracing::warn!("VT acqsig with no home VT fd; ignoring");
             return;
         };
-        if let Err(e) = vt.mute() {
+        if let Err(e) = vt.mute("acquire") {
             tracing::error!(error = %e, "could not mute VT keyboard on acquire");
         }
         if let Some(backend) = self.drm_backend.as_ref() {
@@ -1291,6 +1301,7 @@ impl HalmasuitState {
                 // Keep both peers while arming. Once disarmed, the
                 // greeter may already have exited on greetd success.
                 if self.session.is_none() {
+                    self.show_greeter_wallpaper();
                     self.revoke_stale_clients(action);
                     self.recover_greeter();
                 }
@@ -1304,6 +1315,7 @@ impl HalmasuitState {
                 self.switching.lock.end();
                 if let Some(backend) = &mut self.drm_backend {
                     backend.end_lock();
+                    backend.mark_desktop_swap();
                 }
                 self.foreground_toplevel = session.pending.take();
                 if let Some(root) = &self.foreground_toplevel {
@@ -2978,6 +2990,13 @@ fn handle_broker_ready(id: usize, readiness: calloop::Readiness, state: &mut Hal
         && let Some(session) = state.session.as_mut().filter(|s| s.connection == id)
     {
         emit(&Event::SessionOpened);
+        // Start the system animation while the desktop starts. No desktop
+        // pixels, input, or login-local wallpaper pass the two-key gate early.
+        if !state.switching.lock.sleeping
+            && let Some(backend) = &mut state.drm_backend
+        {
+            backend.set_wallpaper_phase(wallpaper::Phase::Desktop);
+        }
         let a = session.swap.session_opened();
         state.apply_swap_action(a);
         // A5.6: arm the poll-only leader-pidfd liveness backstop the
@@ -3261,6 +3280,8 @@ fn run_post_pivot_setup(state: &mut HalmasuitState, compositor_uid: Option<u32>)
     )?;
     emit_phase(Phase::RootfsReady);
     state.in_initramfs = false;
+    state.check_vt_keyboard("rootfs");
+    state.show_greeter_wallpaper();
     if let Some(backend) = state.drm_backend.as_mut() {
         backend.set_in_initramfs(false);
     }
@@ -4896,6 +4917,13 @@ fn main() -> io::Result<()> {
                 );
             }
             match sig {
+                // Console VINTR can race a VT reset. A signal already pending
+                // at repair is still a terminal interrupt. Keep explicit
+                // kill -INT and systemd SIGTERM on the normal stop path.
+                Signal::SIGINT if state.vt.is_some() && event.code() == libc::SI_KERNEL => {
+                    tracing::warn!("ignoring kernel SIGINT on compositor VT");
+                    state.check_vt_keyboard("kernel-sigint");
+                }
                 Signal::SIGCHLD => reap_zombie_children(),
                 // The controlling tty can hang up even during bootstrap.
                 Signal::SIGHUP => {
@@ -5014,6 +5042,7 @@ fn main() -> io::Result<()> {
             Timer::from_duration(Duration::from_secs(1)),
             |_deadline, (), state: &mut HalmasuitState| {
                 state.popups.cleanup();
+                state.check_vt_keyboard("maintenance");
                 TimeoutAction::ToDuration(Duration::from_secs(1))
             },
         )
@@ -5344,6 +5373,7 @@ fn main() -> io::Result<()> {
     }
 
     if !in_initramfs {
+        state.show_greeter_wallpaper();
         if let Err(e) = state.spawn_greeter(true) {
             tracing::error!(error = %e, "could not request initial greeter");
         }
@@ -5356,6 +5386,7 @@ fn main() -> io::Result<()> {
     // once per tick while input and page flips continue on this loop.
     if in_initramfs {
         let interval = Duration::from_secs(1);
+        let mut boot_ending = false;
         loop_handle
             .insert_source(
                 Timer::from_duration(interval),
@@ -5363,6 +5394,17 @@ fn main() -> io::Result<()> {
                     // The outer dispatch loop recovers from panics. Never
                     // resume dispatch after a partial pivot or failed audit.
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        // The early marker is cosmetic. Missing it falls
+                        // back to rootfs setup and cannot block boot.
+                        if !boot_ending
+                            && std::path::Path::new("/run/halmasuit-boot-ending").is_file()
+                        {
+                            boot_ending = true;
+                            tracing::info!("boot ending, targeting locked wallpaper");
+                            if let Some(backend) = &mut state.drm_backend {
+                                backend.set_wallpaper_phase(wallpaper::Phase::Locked);
+                            }
+                        }
                         if !context::seat_ready()? {
                             return Ok(TimeoutAction::ToDuration(interval));
                         }

@@ -968,6 +968,20 @@ bootstrap alongside the DRM device and made the controlling TTY. The
 renderer registers its signal sources before arming `VT_PROCESS`.
 The broker has **no VT role**.
 
+The terminal foreground process group and Wayland keyboard focus are
+independent. Graphics mode does not disable the kernel keyboard or the
+terminal's interrupt character. While driving the home VT, Halmasuit sets
+`K_OFF` and disables `ISIG` and echo on that numbered terminal. It checks
+again at the rootfs handoff, on acquire and during the existing one-second
+maintenance tick. A reset is logged with the observed mode and checkpoint.
+The saved console settings survive repairs and are restored on release.
+
+A kernel-generated `SIGINT` can already be pending when a reset is repaired.
+With a VT controller, Halmasuit logs this signal and keeps running. Explicit
+process signals such as `kill -INT` and service stops still work. The
+`vt-cooperative-switch` VM forces the race with a real console Ctrl+C,
+then checks mode restoration through two switches and a service stop.
+
 `Ctrl+Alt+F<n>` is a local `VT_ACTIVATE(n)` on that fd; the kernel sends
 the cooperative **relsig** to halmasuit, which drops DRM master and
 `VT_RELDISP`-releases so the target (a getty — the recovery console)

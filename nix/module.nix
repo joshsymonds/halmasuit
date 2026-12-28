@@ -2043,6 +2043,20 @@ in
        };
      };
 
+     # The disk prompt is done. Start turning the wallpaper while rootfs
+     # and the greeter start. This file has no bearing on seat readiness.
+     boot.initrd.systemd.services.halmasuit-boot-ending = {
+       description = "Announce the end of early boot to Halmasuit";
+       wantedBy = [ "initrd-switch-root.target" ];
+       after = [ "initrd-cleanup.service" "initrd-fs.target" ];
+       before = [ "initrd-switch-root.service" ];
+       unitConfig.DefaultDependencies = false;
+       serviceConfig = {
+         Type = "oneshot";
+         ExecStart = "${pkgs.coreutils}/bin/touch /run/halmasuit-boot-ending";
+       };
+     };
+
      # Only the initrd pulls the Phase B unit into the boot transaction.
      boot.initrd.systemd.services.halmasuit = {
        description = "halmasuit (Phase B: initramfs survival)";

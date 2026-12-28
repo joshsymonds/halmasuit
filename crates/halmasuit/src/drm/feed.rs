@@ -16,7 +16,7 @@ use smithay::backend::renderer::{Bind, ExportMem, Frame, Offscreen, Renderer};
 use smithay::output::Output;
 use smithay::utils::{Rectangle, Transform};
 
-use super::{DrmBackend, SceneElement, xrgb_le_to_color32f};
+use super::{DrmBackend, SceneElement, timing, xrgb_le_to_color32f};
 use crate::HALMASUIT_BRAND_CLEAR;
 
 #[derive(Default)]
@@ -34,12 +34,18 @@ impl Feed {
         output: &Output,
         source: SceneElement,
         animated: bool,
+        timing: Option<&mut timing::Timing>,
     ) -> SceneElement {
         if !std::mem::take(&mut self.requested) {
             return source;
         }
         self.last = Some(Instant::now());
-        match render(renderer, output, &source) {
+        let timer = timing.map(|t| (t, timing::now_us()));
+        let result = render(renderer, output, &source);
+        if let Some((timing, start)) = timer {
+            timing.sampled(start);
+        }
+        match result {
             Ok((texture, mapping, fence)) => {
                 self.pending = Some((mapping, fence, if animated { FRAME } else { STATIC }));
                 let buffer =
@@ -136,7 +142,12 @@ impl DrmBackend {
         let surface = &mut self.outputs[head];
         let feed = &mut surface.feed;
         if feed.image.is_some() || feed.pending.is_some() {
-            return feed.ready(&mut self.renderer);
+            let timer = surface.cadence.as_mut().map(|t| (t, timing::now_us()));
+            let result = feed.ready(&mut self.renderer);
+            if let Some((timing, start)) = timer {
+                timing.ready(start);
+            }
+            return result;
         }
         // Bound readback bandwidth even if a client ignores frame callbacks.
         if feed
@@ -163,7 +174,13 @@ impl DrmBackend {
             else {
                 return Err(io::ErrorKind::NotFound.into());
             };
-            feed.sample(&mut self.renderer, &surface.output, element, false);
+            feed.sample(
+                &mut self.renderer,
+                &surface.output,
+                element,
+                false,
+                surface.cadence.as_deref_mut(),
+            );
         }
         Ok(None)
     }

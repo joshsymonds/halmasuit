@@ -182,6 +182,11 @@ pkgs.testers.runNixOSTest {
         snapshot=machine.succeed("cat /run/halmasuit-scanout.status"),
     )
 
+    # The animation can lead the greeter, but cannot make the seat ready.
+    boot_log = journal("-u halmasuit")
+    assert boot_log.index("boot ending, targeting locked wallpaper") < boot_log.index("rootfs_ready")
+    machine.succeed("test -f /run/halmasuit-boot-ending")
+
     # ── 1. stage-1 enumeration ──────────────────────────────────────
     enumerated = [
         json.loads(line)["fields"]["device_count"]

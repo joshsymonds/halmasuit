@@ -167,3 +167,27 @@ The transition samples spread 120 pairs over each interval. Boot to lock
 starts at scene time 5.25 s and spans three seconds. Unlock starts at
 11.25 s. The regular `just profile-wallpaper` command measures the steady
 desktop only. These offscreen timings exclude scanout and session content.
+
+## Diagnosing a hitch on the hosted desktop
+
+The desktop trial enables `HALMASUIT_LAB_FLIP_TIMING`. Read the
+`halmasuit::drm` events in the compositor journal for each connector.
+The `flip cadence` event covers a one-second window. The extra fields
+describe its longest interval. The `desktop flip gap` event describes
+the interval crossing foreground promotion, even when a different gap
+was longer. The timestamps use the monotonic flip clock.
+
+Compare `gap_start_us`, `desktop_us`, `scene_start_us`, `queued_us`,
+`submitted_us` and `gap_end_us` in that order, accounting for a deferred
+frame that was already queued. `prev_dispatch_us` measures how late the
+previous flip reached the loop. `scene_us` includes wallpaper sampling.
+`render_sync_us` includes drawing and synchronization before queueing.
+Feed costs can overlap these intervals and include work on superseded
+frames. Do not sum them. Missing fields indicate unavailable measurements.
+
+The initrd announces the end of boot at switch-root. This lets the
+wallpaper turn while the rootfs starts. At login, `session_opened` can
+start the turn before `session_client_first_frame`. Only the wallpaper
+moves early. Foreground promotion still requires both events. On resume
+the parked desktop may already be ready, so a turn can continue after
+the desktop becomes interactive.

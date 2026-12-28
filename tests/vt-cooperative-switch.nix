@@ -89,6 +89,7 @@ pkgs.testers.runNixOSTest {
       # Pin a non-default mode so a hardcoded Unicode reset fails.
       systemd.services.halmasuit.preStart = ''
         ${pkgs.kbd}/bin/kbd_mode -C /dev/tty8 -a
+        ${pkgs.coreutils}/bin/stty -F /dev/tty8 isig echo
       '';
 
       virtualisation = {
@@ -132,6 +133,39 @@ pkgs.testers.runNixOSTest {
     wait_keyboard(8, "Disabled")
     print("halmasuit owns tty8 (VT_PROCESS) and it is the foreground VT")
 
+    def check_terminal(muted):
+        flags = machine.succeed("stty -F /dev/tty8 -a").replace(";", " ").split()
+        for flag in ("isig", "echo"):
+            assert ("-" + flag if muted else flag) in flags, flags
+
+    check_terminal(True)
+    # A console reset can re-enable translation without a VT switch.
+    # Freeze the controller so Ctrl+C races ahead of any periodic check.
+    pid = machine.succeed("systemctl show -P MainPID halmasuit").strip()
+    machine.succeed(f"kill -STOP {pid}")
+    try:
+        machine.succeed("kbd_mode -C /dev/tty8 -f -u", "stty -F /dev/tty8 isig")
+        wait_keyboard(8, "Unicode")
+        machine.send_key("ctrl-c")
+        machine.wait_until_succeeds(
+            f"grep -Eq '^ShdPnd:[[:space:]]*[0-9a-f]*[2367abef]$' /proc/{pid}/status",
+            timeout=5,
+        )
+    finally:
+        machine.succeed(f"kill -CONT {pid}")
+    machine.wait_until_succeeds(
+        "journalctl -b -u halmasuit -o cat | grep -F 'stop signal received' | grep SIGINT",
+        timeout=5,
+    )
+    machine.succeed(f"test $(systemctl show -P MainPID halmasuit) = {pid}")
+    wait_keyboard(8, "Disabled")
+    machine.succeed("journalctl -b -u halmasuit -o cat | grep -F 'VT keyboard mode changed'")
+    check_terminal(True)
+    # Drift with no key or signal must also be repaired while we own the VT.
+    machine.succeed("kbd_mode -C /dev/tty8 -f -u")
+    wait_keyboard(8, "Disabled")
+    machine.succeed(f"test $(systemctl show -P MainPID halmasuit) = {pid}")
+
     # ── 1. Chord-driven switch AWAY to tty2 → relsig → RELEASE ──
     # halmasuit is foreground (tty8) so the chord reaches its libinput.
     # VT_ACTIVATE(2) → kernel relsig(tty8) → halmasuit drops DRM master
@@ -147,6 +181,7 @@ pkgs.testers.runNixOSTest {
         '[ "$(cat /sys/class/tty/tty0/active)" = tty2 ]', timeout=30
     )
     wait_keyboard(8, "ASCII")
+    check_terminal(False)
     wait_keyboard(2, "Unicode")
     print("relsig handled: DRM paused + VT_RELDISP(release) → switched to tty2 (getty)")
 
@@ -175,6 +210,7 @@ pkgs.testers.runNixOSTest {
         '[ "$(cat /sys/class/tty/tty0/active)" = tty3 ]', timeout=30
     )
     wait_keyboard(8, "ASCII")
+    check_terminal(False)
     # The next acquire must save the current mode afresh.
     machine.succeed("kbd_mode -C /dev/tty8 -u")
     machine.succeed("timeout 15 chvt 8 || true")
@@ -186,6 +222,7 @@ pkgs.testers.runNixOSTest {
 
     machine.succeed("systemctl stop halmasuit.service")
     wait_keyboard(8, "Unicode")
+    check_terminal(False)
 
     print("=" * 70)
     print("PASS: home-VT cooperative loop — halmasuit owns tty8, a chord")

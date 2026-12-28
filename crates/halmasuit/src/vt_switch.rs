@@ -42,6 +42,7 @@ use std::os::unix::fs::OpenOptionsExt as _;
 use std::process::Command;
 
 use nix::sys::signal::{SigSet, Signal};
+use nix::sys::termios::{LocalFlags, SetArg, tcgetattr, tcsetattr};
 
 /// Map a keysym to a VT switch target VT number, if the keysym is one
 /// of the `XF86Switch_VT_N` cooperative-switching keysyms xkb
@@ -124,6 +125,7 @@ fn set_keyboard_mode(fd: BorrowedFd<'_>, mode: libc::c_int) -> io::Result<()> {
 pub struct VtController {
     fd: OwnedFd,
     saved_mode: Option<libc::c_int>,
+    saved_flags: Option<LocalFlags>,
 }
 
 impl AsFd for VtController {
@@ -139,18 +141,58 @@ impl VtController {
         keyboard_mode(self.as_fd())
     }
 
-    pub fn mute(&mut self) -> io::Result<()> {
-        // VT_ACTIVATE at startup can queue an extra acqsig. Do not
-        // overwrite the original mode with our own K_OFF.
-        if self.saved_mode.is_none() {
-            let mode = self.keyboard_mode()?;
+    // The home VT is our controlling terminal. A reset can restore keyboard
+    // translation independently of VT_PROCESS and KD_GRAPHICS. Also disarm
+    // the line discipline, so a translated shortcut cannot signal our group.
+    const CONSOLE_FLAGS: LocalFlags = LocalFlags::ISIG
+        .union(LocalFlags::ECHO)
+        .union(LocalFlags::ECHONL);
+
+    pub fn mute(&mut self, checkpoint: &str) -> io::Result<()> {
+        let mode = self.keyboard_mode()?;
+        if mode != K_OFF {
             set_keyboard_mode(self.as_fd(), K_OFF)?;
-            self.saved_mode = Some(mode);
+            if self.saved_mode.is_some() {
+                tracing::warn!(
+                    checkpoint,
+                    observed = mode,
+                    restored = K_OFF,
+                    "VT keyboard mode changed"
+                );
+            }
+        }
+        // A duplicate acquire or an external reset must not replace the
+        // original mode that belongs to the console on release.
+        self.saved_mode.get_or_insert(mode);
+        let mut attrs = tcgetattr(self.as_fd())?;
+        let flags = attrs.local_flags & Self::CONSOLE_FLAGS;
+        if !flags.is_empty() || mode != K_OFF {
+            attrs.local_flags.remove(Self::CONSOLE_FLAGS);
+            // Discard any translated bytes queued during a console reset.
+            tcsetattr(self.as_fd(), SetArg::TCSAFLUSH, &attrs)?;
+            if self.saved_flags.is_some() && !flags.is_empty() {
+                tracing::warn!(checkpoint, ?flags, "VT terminal flags changed");
+            }
+        }
+        self.saved_flags.get_or_insert(flags);
+        Ok(())
+    }
+
+    fn restore_flags(&mut self) -> io::Result<()> {
+        if let Some(flags) = self.saved_flags {
+            let mut attrs = tcgetattr(self.as_fd())?;
+            attrs.local_flags.remove(Self::CONSOLE_FLAGS);
+            attrs.local_flags.insert(flags);
+            tcsetattr(self.as_fd(), SetArg::TCSAFLUSH, &attrs)?;
+            self.saved_flags = None;
         }
         Ok(())
     }
 
     pub fn restore(&mut self) {
+        if let Err(error) = self.restore_flags() {
+            tracing::warn!(%error, "could not restore VT terminal flags");
+        }
         if let Some(mode) = self.saved_mode {
             match set_keyboard_mode(self.as_fd(), mode) {
                 Ok(()) => self.saved_mode = None,
@@ -296,7 +338,7 @@ impl HomeVt {
         }
         let vt = home.unwrap_or(1);
         let mut controller = arm_controller(fd)?;
-        if let Err(e) = controller.mute() {
+        if let Err(e) = controller.mute("startup") {
             tracing::error!(vt, error = %e, "could not mute VT keyboard at startup");
         }
         if let Some(target) = home
@@ -323,6 +365,7 @@ fn arm_controller(fd: OwnedFd) -> io::Result<VtController> {
     Ok(VtController {
         fd,
         saved_mode: inherited_mute.then_some(K_UNICODE),
+        saved_flags: None,
     })
 }
 
@@ -652,6 +695,7 @@ mod tests {
         let controller = VtController {
             fd: socket.into(),
             saved_mode: None,
+            saved_flags: None,
         };
         let error = controller.keyboard_mode().expect_err("socket is not a VT");
         assert_eq!(error.raw_os_error(), Some(libc::ENOTTY));

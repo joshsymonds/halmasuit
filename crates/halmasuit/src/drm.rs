@@ -64,6 +64,7 @@ mod feed;
 mod presentation;
 mod scanout_copy;
 mod takeover;
+mod timing;
 
 /// The transient GL clear color, as the RGB bytes of an `#0a0014`
 /// pixel: `red=0x0A, green=0x00, blue=0x14`. Under epic amendment
@@ -263,7 +264,7 @@ struct OutputSurface {
     /// cancels it for this output before the first buffer reaches DRM.
     dissolve: Option<Dissolve>,
     camera_sync: Option<CameraSync>,
-    cadence: Option<FlipWindow>,
+    cadence: Option<Box<timing::Timing>>,
     /// frame_audit only: the seq the render-node split's deferred frame
     /// carries when its flip completes.
     #[cfg(feature = "frame_audit")]
@@ -1093,7 +1094,7 @@ where
                 pulse_enabled: camera_sync,
                 ..CameraSync::default()
             }),
-            cadence: flip_timing.then(FlipWindow::default),
+            cadence: flip_timing.then(Box::default),
             #[cfg(feature = "frame_audit")]
             seqs: scanout_copy::SeqBook::default(),
         });
@@ -1625,6 +1626,7 @@ impl DrmBackend {
                     output,
                     element,
                     self.wallpaper.wants_continuous_render(),
+                    surface.cadence.as_deref_mut(),
                 );
                 // Keep clients (including the LUKS prompt) above the dissolve.
                 // The wallpaper itself remains the final, full-screen layer.
@@ -1655,6 +1657,15 @@ impl DrmBackend {
 
     pub fn set_wallpaper_phase(&mut self, phase: crate::wallpaper::Phase) {
         self.wallpaper.set_phase(phase);
+    }
+
+    pub fn mark_desktop_swap(&mut self) {
+        if self.outputs[0].cadence.is_some() {
+            let desktop_us = timing::now_us();
+            for timing in self.outputs.iter_mut().filter_map(|o| o.cadence.as_mut()) {
+                timing.desktop_us = Some(desktop_us);
+            }
+        }
     }
 
     /// Discard pending exports before replacing the login scene.
@@ -1813,8 +1824,8 @@ impl DrmBackend {
     ) {
         self.commits.commit(surface, self.outputs.len());
         if self.outputs[0].cadence.is_some() {
-            for window in self.outputs.iter_mut().filter_map(|o| o.cadence.as_mut()) {
-                window.commits += 1;
+            for timing in self.outputs.iter_mut().filter_map(|o| o.cadence.as_mut()) {
+                timing.window.commits += 1;
             }
         }
         if self.shutdown_flips.is_some() {
@@ -1967,6 +1978,9 @@ impl DrmBackend {
         foreground: Option<&smithay::reexports::wayland_server::protocol::wl_surface::WlSurface>,
         clear_color: [u8; 4],
     ) -> io::Result<Option<Vec<SceneElement>>> {
+        if let Some(timing) = &mut self.outputs[i].cadence {
+            timing.scene();
+        }
         let (mut elements, marked) = self.scene_elements(output, foreground)?;
         let queued = render_one_output(
             &mut self.outputs[i],
@@ -2300,16 +2314,22 @@ impl DrmBackend {
             return Ok(None);
         };
         let surface = &mut self.outputs[i];
+        if let Some(timing) = &mut surface.cadence {
+            timing.dispatch();
+        }
         let completed = match &mut surface.scanout {
             Scanout::Compositor(compositor) => compositor
                 .frame_submitted()
                 .map_err(|e| io::Error::other(format!("frame_submitted: {e}"))),
             Scanout::CpuCopy(copy) => copy.frame_submitted(&mut self.renderer),
         };
+        if let Some(timing) = &mut surface.cadence {
+            timing.completed(&completed);
+        }
         surface
             .presentation
             .completed(&surface.output, &completed, meta);
-        if let Some(window) = &mut surface.cadence {
+        if let Some(timing) = &mut surface.cadence {
             // The vblank still acknowledges the old frame if submitting
             // the deferred one failed. Never credit that failed successor.
             let acknowledged = match &completed {
@@ -2321,12 +2341,7 @@ impl DrmBackend {
             };
             if acknowledged {
                 let timestamp = flip_timestamp(meta);
-                if let Some(sample) = window.observe(timestamp) {
-                    tracing::info!(connector = %surface.output.name(), start_us = sample.start_us,
-                        flip_us = sample.flip_us, intervals = sample.intervals,
-                        commits = sample.commits, renders = sample.renders, replaced = sample.replaced,
-                        max_gap_us = sample.max_gap_us, "flip cadence");
-                }
+                timing.observe(&surface.output, timestamp);
                 if let Some(sync) = &mut surface.camera_sync
                     && sync.completed(&surface.output, i == 0, timestamp)
                 {
@@ -2465,8 +2480,8 @@ fn render_one_output(
     marked: bool,
 ) -> io::Result<bool> {
     let color = xrgb_le_to_color32f(clear_color);
-    if let Some(window) = &mut surface.cadence {
-        window.renders += 1;
+    if let Some(timing) = &mut surface.cadence {
+        timing.render();
     }
     let cookie = surface.presentation.next_cookie();
     let mut synchronous_retry = false;
@@ -2502,6 +2517,9 @@ fn render_one_output(
                 continue;
             }
             let states = render_res.states;
+            if let Some(timing) = &mut surface.cadence {
+                timing.queue();
+            }
             match compositor.queue_frame(cookie) {
                 Ok(()) => break states,
                 Err(FrameError::DrmError(error))
@@ -2520,7 +2538,14 @@ fn render_one_output(
         },
         Scanout::CpuCopy(copy) => loop {
             let (result, states) = copy
-                .render(renderer, elements, color, surface.inherited_flip, cookie)
+                .render(
+                    renderer,
+                    elements,
+                    color,
+                    surface.inherited_flip,
+                    cookie,
+                    surface.cadence.as_deref_mut(),
+                )
                 .inspect_err(|_| surface.presentation.discard_deferred())?;
             match result {
                 scanout_copy::RenderResult::Unchanged => return Ok(false),
@@ -2532,10 +2557,11 @@ fn render_one_output(
             }
         },
     };
-    if let Some(window) = &mut surface.cadence
-        && surface.presentation.has_deferred()
-    {
-        window.replaced += 1;
+    if let Some(timing) = &mut surface.cadence {
+        timing.queued(cookie, surface.presentation.in_flight());
+        if surface.presentation.has_deferred() {
+            timing.window.replaced += 1;
+        }
     }
     surface.presentation.queued(commits, &states);
     if let Some(sync) = &mut surface.camera_sync {

@@ -1,0 +1,183 @@
+//! Lab only. All stamps share the kernel flip clock. Keep the two scanout
+//! slots across cadence windows, including when an immediate scene replaces
+//! a deferred one. Only a matching completion can attribute work to a flip.
+
+use smithay::output::Output;
+use smithay::utils::{Clock, Monotonic};
+
+use super::FlipWindow;
+
+pub(super) fn now_us() -> u64 {
+    Clock::<Monotonic>::new().now().as_micros()
+}
+
+#[derive(Default)]
+struct Frame {
+    cookie: u64,
+    scene_start: u64,
+    render_start: u64,
+    queue_start: u64,
+    queued: u64,
+    submitted: u64,
+    deferred_submit_us: Option<u64>,
+}
+
+// Feed pulls run outside scene construction. Accumulate wall time between
+// callback entries, including polls and work on frames later superseded.
+#[derive(Default)]
+struct Interval {
+    dispatch: u64,
+    sample_us: u64,
+    ready_us: u64,
+    // A slow pull may have delayed entry to the preceding callback itself.
+    prev_sample_us: u64,
+    prev_ready_us: u64,
+}
+
+#[derive(Default)]
+struct Gap {
+    start: u64,
+    end: u64,
+    interval: Interval,
+    dispatch: u64,
+    frame: Option<Frame>,
+}
+
+#[derive(Default)]
+pub(super) struct Timing {
+    pub(super) window: FlipWindow,
+    pub(super) desktop_us: Option<u64>,
+    interval: Interval,
+    building: Frame,
+    in_flight: Option<Frame>,
+    deferred: Option<Frame>,
+    finished: Option<Frame>,
+    dispatch: u64,
+    worst: Gap,
+}
+
+impl Timing {
+    pub(super) fn scene(&mut self) {
+        self.building = Frame {
+            scene_start: now_us(),
+            ..Frame::default()
+        };
+    }
+
+    pub(super) fn sampled(&mut self, start: u64) {
+        self.interval.sample_us += now_us().saturating_sub(start);
+    }
+
+    pub(super) fn ready(&mut self, start: u64) {
+        self.interval.ready_us += now_us().saturating_sub(start);
+    }
+
+    pub(super) fn render(&mut self) {
+        self.window.renders += 1;
+        self.building.render_start = now_us();
+    }
+
+    pub(super) fn queue(&mut self) {
+        self.building.queue_start = now_us();
+    }
+
+    pub(super) fn queued(&mut self, cookie: u64, busy: bool) {
+        let mut frame = std::mem::take(&mut self.building);
+        frame.cookie = cookie;
+        frame.queued = now_us();
+        if busy {
+            self.deferred = Some(frame);
+        } else {
+            frame.submitted = frame.queued;
+            self.in_flight = Some(frame);
+        }
+    }
+
+    pub(super) fn dispatch(&mut self) {
+        self.dispatch = now_us();
+    }
+
+    // frame_submitted can itself submit a successor. Timestamp its return
+    // before sending client feedback, and never charge queue residency to KMS.
+    pub(super) fn completed(&mut self, result: &std::io::Result<Option<u64>>) {
+        let Ok(Some(cookie)) = result else {
+            self.in_flight = None;
+            self.deferred = None;
+            self.finished = None;
+            return;
+        };
+        self.finished = self.in_flight.take().filter(|f| f.cookie == *cookie);
+        self.in_flight = self.deferred.take().map(|mut frame| {
+            frame.submitted = now_us();
+            frame.deferred_submit_us = Some(frame.submitted.saturating_sub(self.dispatch));
+            frame
+        });
+    }
+
+    pub(super) fn observe(&mut self, output: &Output, timestamp: Option<u64>) {
+        let end = timestamp.unwrap_or_default();
+        let start = self.window.flip_us;
+        let interval = std::mem::take(&mut self.interval);
+        self.interval.dispatch = self.dispatch;
+        self.interval.prev_sample_us = interval.sample_us;
+        self.interval.prev_ready_us = interval.ready_us;
+        if start == 0 || end <= start {
+            self.worst = Gap::default();
+        } else {
+            let gap = Gap {
+                start,
+                end,
+                interval,
+                dispatch: self.dispatch,
+                frame: self.finished.take(),
+            };
+            // An older flip may be dispatched after switch_layers. Compare
+            // the hint to kernel time, and retain the ordinary window maximum.
+            if let Some(desktop) = self.desktop_us.take_if(|t| *t <= end)
+                && desktop >= start
+            {
+                gap.report(output, None, Some(desktop));
+            }
+            if end - start > self.window.max_gap_us {
+                self.worst = gap;
+            }
+        }
+        if let Some(sample) = self.window.observe(timestamp) {
+            std::mem::take(&mut self.worst).report(output, Some(&sample), None);
+        }
+    }
+}
+
+impl Gap {
+    fn report(&self, output: &Output, sample: Option<&FlipWindow>, desktop_us: Option<u64>) {
+        let frame = self.frame.as_ref();
+        let message = if desktop_us.is_some() {
+            "desktop flip gap"
+        } else {
+            "flip cadence"
+        };
+        // A deferred frame can start before the previous flip was dispatched.
+        // Keep absolute stamps and omit negative deltas rather than clamping.
+        tracing::info!(target: "halmasuit::drm",
+            message, connector = %output.name(), desktop_us,
+            start_us = sample.map(|s| s.start_us), flip_us = sample.map(|s| s.flip_us),
+            intervals = sample.map(|s| s.intervals), commits = sample.map(|s| s.commits),
+            renders = sample.map(|s| s.renders), replaced = sample.map(|s| s.replaced),
+            max_gap_us = sample.map(|s| s.max_gap_us),
+            gap_start_us = self.start, gap_end_us = self.end, gap_us = self.end - self.start,
+            prev_dispatch_us = self.interval.dispatch.checked_sub(self.start),
+            dispatch_us = self.dispatch.checked_sub(self.end),
+            prev_feed_sample_us = self.interval.prev_sample_us,
+            prev_feed_ready_us = self.interval.prev_ready_us,
+            feed_sample_us = self.interval.sample_us, feed_ready_us = self.interval.ready_us,
+            scene_start_us = frame.map(|f| f.scene_start),
+            scene_us = frame.map(|f| f.render_start - f.scene_start),
+            render_sync_us = frame.map(|f| f.queue_start - f.render_start),
+            queue_us = frame.map(|f| f.queued - f.queue_start),
+            queued_us = frame.map(|f| f.queued),
+            submitted_us = frame.map(|f| f.submitted),
+            deferred_submit_us = frame.and_then(|f| f.deferred_submit_us),
+            kms_us = frame.and_then(|f| self.end.checked_sub(f.submitted)),
+        );
+    }
+}

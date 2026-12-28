@@ -447,6 +447,7 @@ impl CopyScanout {
         clear_color: Color32F,
         inherited_flip: bool,
         cookie: u64,
+        timing: Option<&mut super::timing::Timing>,
     ) -> io::Result<(RenderResult, RenderElementStates)> {
         let age = usize::from(self.rendered);
         let mut target = Bind::bind(renderer, &mut self.texture)
@@ -460,6 +461,9 @@ impl CopyScanout {
         // The target borrows the texture, which `submit` needs next.
         drop(target);
         self.rendered = true;
+        if let Some(timing) = timing {
+            timing.queue();
+        }
         let result = match self.scheduler.frame_rendered(damaged.then_some(cookie)) {
             FrameAction::Nothing => RenderResult::Unchanged,
             FrameAction::Defer => RenderResult::Queued,
