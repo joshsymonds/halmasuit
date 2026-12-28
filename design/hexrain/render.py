@@ -8,23 +8,24 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 # Stage 0 is black, 1 is blue, 2 is stone and 3 is the everyday desktop.
-# Quick routes directly from the desktop to shutdown as a live poweroff would.
+# Both cuts use 1.6 s per normal turn and 0.8 s per shutdown turn.
+# Study relocks before shutdown. Quick goes straight from desktop to off.
 CUTS = {
     "study": [
-        (0.25, 2),
-        (2.55, 3.9),
-        (5.4, 6.75),
-        (9.5, 10.7),
-        (12, 13.2),
-        (13.9, 15.75),
+        (0.25, 1.85),
+        (2.55, 4.15),
+        (5.4, 7.0),
+        (10.0, 11.6),
+        (13.95, 14.75),
+        (14.75, 15.55),
     ],
     "quick": [
-        (0, 1.05),
-        (1.05, 1.87),
-        (2.5, 3.36),
-        (5.5, 5.96),
-        (5.96, 6.42),
-        (6.42, 6.88),
+        (0, 1.6),
+        (1.6, 3.2),
+        (4.1, 5.7),
+        (7.4, 8.2),
+        (8.2, 9.0),
+        (9.0, 9.8),
     ],
 }
 

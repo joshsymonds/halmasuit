@@ -31,14 +31,21 @@ impl Motion {
     }
 
     pub(super) fn position(&self, at: Duration) -> f32 {
-        let (to, seconds): (f32, f32) = match self.target {
-            Phase::Boot => (1., 1.05),
-            Phase::Locked => (2., 0.82),
-            Phase::Desktop => (3., 0.86),
-            Phase::Shutdown => (0., 0.46),
+        let to: f32 = match self.target {
+            Phase::Boot => 1.,
+            Phase::Locked => 2.,
+            Phase::Desktop => 3.,
+            Phase::Shutdown => 0.,
+        };
+        // Keep the same turn speed even if login overtakes the greeter.
+        // Power-off gets a shorter window and never waits for animation.
+        let seconds_per_turn = if self.target == Phase::Shutdown {
+            0.8
+        } else {
+            1.6
         };
         let delta = to - self.from;
-        let duration = (delta.abs() * seconds).min(1.38);
+        let duration = delta.abs() * seconds_per_turn;
         let elapsed = at.saturating_sub(self.start).as_secs_f32();
         if elapsed >= duration {
             to
@@ -57,22 +64,23 @@ mod tests {
         let ms = Duration::from_millis;
         let mut m = Motion::default();
         assert_eq!(m.position(ms(0)), 0.);
-        assert_eq!(m.position(ms(1100)), 1.);
+        assert_eq!(m.position(ms(800)), 0.5);
+        assert_eq!(m.position(ms(1600)), 1.);
         for (at, target) in [
             (140, Phase::Locked),
             (530, Phase::Desktop),
-            (1600, Phase::Locked),
+            (3900, Phase::Locked),
         ] {
             let before = m.position(ms(at));
             m.retarget(ms(at), target);
             assert_eq!(m.position(ms(at)), before);
         }
-        assert_eq!(m.position(ms(3000)), 2.);
-        m.retarget(ms(3100), Phase::Desktop);
-        let next = m.position(ms(3500));
-        m.retarget(ms(3250), Phase::Desktop);
-        assert_eq!(m.position(ms(3500)), next);
-        assert_eq!(m.position(ms(4000)), 3.);
+        assert_eq!(m.position(ms(5800)), 2.);
+        m.retarget(ms(6000), Phase::Desktop);
+        assert_eq!(m.position(ms(6800)), 2.5);
+        m.retarget(ms(6200), Phase::Desktop);
+        assert_eq!(m.position(ms(6800)), 2.5);
+        assert_eq!(m.position(ms(7600)), 3.);
     }
 
     #[test]
@@ -80,9 +88,10 @@ mod tests {
         let ms = Duration::from_millis;
         let mut m = Motion::default();
         m.retarget(ms(0), Phase::Desktop);
-        m.retarget(ms(2000), Phase::Shutdown);
-        m.retarget(ms(2100), Phase::Locked);
-        for (at, expected) in [(2000, 3.), (2460, 2.), (2920, 1.), (3380, 0.), (5000, 0.)] {
+        assert_eq!(m.position(ms(2400)), 1.5);
+        m.retarget(ms(5000), Phase::Shutdown);
+        m.retarget(ms(5100), Phase::Locked);
+        for (at, expected) in [(5000, 3.), (5800, 2.), (6600, 1.), (7400, 0.), (9000, 0.)] {
             assert!((m.position(ms(at)) - expected).abs() < 0.0001);
         }
     }

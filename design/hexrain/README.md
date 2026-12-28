@@ -15,8 +15,11 @@ their own internal locks unless they also provide an appearance cue.
 
 The stage coordinate runs from 0 (black) through 1 (blue) and 2 (graphite)
 to 3 (desktop). Each unit turns the tiles 180 degrees. The cell pass sets
-the tile orientation and bounds. The final pass shades the face hit by
-each ray, with light coming through the space between tiles.
+the tile orientation and bounds. A stable hash of each tile’s canvas position
+picks its start time and symmetry axis. A normal flip lasts 1.6 seconds,
+with starts spread across the first 62% and each turn taking the remaining
+38% (608 ms). Shutdown uses half those durations. The final pass shades the
+face hit by each ray, with light coming through the space between tiles.
 
 ## Offline preview
 
@@ -36,6 +39,6 @@ python3 -m http.server --bind 127.0.0.1 --directory target/hexrain-study 8080
 
 The still arguments are head geometry, head count, scene time in milliseconds
 and optional stage (defaults to 3). The two videos use the same shaders.
-Study stretches the turns for inspection. Fast shows the nominal animation
-durations with simulated events. Actual monitor resync and power loss can
-hide part of the first and last turns.
+Both use the production turn speeds with simulated events. Default relocks
+before power-off. Direct shuts down from the desktop. Actual monitor resync
+and power loss can hide part of the first and last turns.

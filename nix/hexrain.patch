@@ -8,40 +8,83 @@
      float iTime;
      float cellSize;
      float heightClock;     // ∫ heightDriftSpeed dt (SunField.advance)
-@@ -111,12 +112,19 @@
+@@ -111,12 +112,14 @@
      return lean * 0.70710678 * ubuf.tiltMax;
  }
 
 -// Flip-wave phase of the cell at `center` (0 → 1 over flipDuration once
 -// the wave reaches it; hex steps from the origin delay the start).
-+// A half-turn for each material change. Even stages show the underside.
-+// Reverse the same path on relock or power-off, including halfway through
-+// a turn. Offset adjacent rows slightly so the rims remain distinguishable.
- float cellFlipPhase(vec2 center, float pitchY) {
+-float cellFlipPhase(vec2 center, float pitchY) {
 -    float steps = distance(center, vec2(ubuf.flipOriginX, ubuf.flipOriginY)) / max(pitchY, 1.0);
 -    return clamp((ubuf.iTime - ubuf.flipStartTime - steps * ubuf.flipPropDelay)
 -                 / max(ubuf.flipDuration, 0.001), 0.0, 1.0);
++// Use the same canvas-space key in the pose and neighbour passes.
++// Start times are scattered across the field, independent of time, output
++// and travel direction. A reversal therefore retraces the same rotation.
++float cellFlipPhase(vec2 center) {
 +    if (ubuf.hsStage >= 3.0) return 0.0;
-+    vec2 mid = 0.5 * ubuf.iResolution.xy;
-+    float ring = length(center - mid) / length(mid);
-+    float row = floor(center.y / pitchY + 0.5);
-+    float r = clamp(0.94 * ring + 0.06 * mod(row, 2.0), 0.0, 1.0);
-+    bool outward = ubuf.hsStage < 1.0 || ubuf.hsStage >= 2.0;
-+    float delay = 0.64 * (outward ? r : 1.0 - r);
-+    float p = clamp((fract(ubuf.hsStage) - delay) / 0.36, 0.0, 1.0);
-+    return outward ? 1.0 - p : p;
++    float start = 0.62 * hash(center * 0.017 + vec2(17.0, 53.0));
++    float p = clamp((fract(ubuf.hsStage) - start) / 0.38, 0.0, 1.0);
++    return floor(ubuf.hsStage) == 1.0 ? p : 1.0 - p;
  }
 
  vec4 axisAngle(vec3 axis, float angle) {
-@@ -139,7 +147,7 @@
- // itself that no longer lines up with its neighbours; about a symmetry
- // line it lands exactly on its own outline.
+@@ -132,17 +135,10 @@
+     return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v);
+ }
+
+-// Flip axis: in-plane, roughly perpendicular to the direction from the
+-// wave origin so scales tip over away from it like dominoes, snapped to
+-// the nearest of the hexagon's symmetry lines (every 30°). A half-turn
+-// about any other line mirrors the hexagon into a rotated copy of
+-// itself that no longer lines up with its neighbours; about a symmetry
+-// line it lands exactly on its own outline.
++// Each slab turns around one of its own symmetry axes. A half-turn
++// lands on the original footprint whichever direction the tile faces.
  vec2 flipAxis(vec2 center) {
 -    vec2 out_ = center - vec2(ubuf.flipOriginX, ubuf.flipOriginY);
-+    vec2 out_ = center - 0.5 * ubuf.iResolution.xy;
-     if (length(out_) < 0.001) return vec2(1.0, 0.0);
-     float stride = PI3 * 0.5;
-     float angle = floor(atan(out_.x, -out_.y) / stride + 0.5) * stride;
+-    if (length(out_) < 0.001) return vec2(1.0, 0.0);
+-    float stride = PI3 * 0.5;
+-    float angle = floor(atan(out_.x, -out_.y) / stride + 0.5) * stride;
++    float angle = floor(6.0 * hash(center * 0.013 + vec2(41.0, 23.0))) * PI3 * 0.5;
+     return vec2(cos(angle), sin(angle));
+ }
+
+@@ -190,8 +186,8 @@
+ }
+
+ // Orientation of the scale centred at `center`: its flip, then its tilt.
+-vec4 scaleOrientation(vec2 center, float pitchY) {
+-    float flip = 3.14159265 * smoothstep(0.0, 1.0, cellFlipPhase(center, pitchY));
++vec4 scaleOrientation(vec2 center) {
++    float flip = 3.14159265 * smoothstep(0.0, 1.0, cellFlipPhase(center));
+     vec2 tilt = scaleTilt(center);
+     float lean = length(tilt);
+     vec4 qTilt = lean > 1e-5 ? axisAngle(vec3(-tilt.y, tilt.x, 0.0) / lean, lean)
+@@ -208,7 +204,7 @@
+ // shared edge, plus half a px for rounding.
+ float neighbourReach(vec2 center, float k, float pitchX, float pitchY, float i) {
+     vec2 c = neighbourCenter(center, k, pitchX, pitchY, i);
+-    vec4 q = scaleOrientation(c, pitchY);
++    vec4 q = scaleOrientation(c);
+     vec3 lift = vec3(c, heightPx(c));
+     float seamWidth = max(0.1, ubuf.hexBevel * i * 0.04);
+     float corner = (i - seamWidth + 0.75) * 1.1547005;   // inradius / cos 30°
+@@ -303,12 +299,12 @@
+         return;
+     }
+     if (j > 8.5) {
+-        float flip = 3.14159265 * smoothstep(0.0, 1.0, cellFlipPhase(cellCenter, pitchY));
++        float flip = 3.14159265 * smoothstep(0.0, 1.0, cellFlipPhase(cellCenter));
+         fragColor = vec4(heightPx(cellCenter), flip, flipAxis(cellCenter));
+         return;
+     }
+     if (j > 7.5) {
+-        fragColor = scaleOrientation(cellCenter, pitchY);
++        fragColor = scaleOrientation(cellCenter);
+         return;
+     }
+     // j 6, 7: signed height differences to the neighbours (and j 7 the
 --- a/chrome_hexrain.frag
 +++ b/chrome_hexrain.frag
 @@ -26,6 +26,7 @@
@@ -99,7 +142,7 @@
      return color;
  }
 
-@@ -588,11 +620,18 @@
+@@ -588,11 +620,19 @@
      vec4 d03, d45;
      cellDeltas(cell, d03, d45);
      float opening = edgeOpening(d03, d45, local, halfT);
@@ -116,14 +159,15 @@
 +        float lum = dot(light, vec3(0.25, 0.60, 0.15));
 +        vec3 base = ubuf.hsStage < 2.0 ? ice * (0.14 + lum) : light;
 +        vec3 back = ubuf.hsStage < 1.0 ? vec3(0.0) : vec3(min(lum, 0.30));
-+        // The revealed light source is behind the geometry. Keep a
-+        // minimum radiance even on the dark side of the moving sun field.
-+        return mix(base, back, smoothstep(0.0, 3.14159265, angle))
-+             + spill * (ice * 0.56 + light * 0.46);
++        // Keep the backlight visible on the dark side of the field without
++        // washing out tiles already resting on their new face.
++        vec3 radiance = mix(base, back, smoothstep(0.0, 3.14159265, angle));
++        vec3 exposed = ice * 0.38 + light * 0.76 / (1.0 + light);
++        return mix(radiance, exposed, spill);
      }
      return underlayer(ro, rd, opening);
  }
-@@ -667,7 +706,9 @@
+@@ -667,7 +707,9 @@
      if (mainCoverage >= 1.0)
          return color;
      if (otherCoverage > 0.0)
@@ -134,7 +178,7 @@
      float gap = 1.0 - coverage - behindCoverage;
      if (gap > 0.0)
          color += gapGlow(px, cellIdx, local, ro, rd, pitchY, halfT) * gap;
-@@ -678,7 +719,9 @@
+@@ -678,7 +720,9 @@
      // Map this window's [0,1] quad coords into the virtual canvas. For
      // single-monitor surfaces windowGeom.xy = 0 and windowGeom.zw =
      // iResolution.xy, so this reduces to the original formula.
@@ -145,7 +189,7 @@
      float i = max(1.0, ubuf.cellSize);
 
      // ── Hex tiling ─────────────────────────────────────────────────
-@@ -784,6 +827,13 @@
+@@ -784,6 +828,13 @@
 
      // ── Mix 2D and 3D looks ────────────────────────────────────────
      vec3 finalColor = mix(finalColor2D, color3D, ubuf.modeAmount);
