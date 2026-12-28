@@ -1,6 +1,6 @@
 --- a/hosts/gnomon/lab-halmasuit.nix
 +++ b/hosts/gnomon/lab-halmasuit.nix
-@@ -49,25 +49,53 @@
+@@ -49,25 +49,56 @@
    halmasuit-production = {
 -    imports = [common];
 +    imports = [
@@ -18,8 +18,11 @@
 +      in {
 +        services.halmasuit.niriSession.package = lib.mkForce hosted;
 +        services.halmasuit.multipleDesktops = true;
-+        services.halmasuit.fastUserSwitching = true;
++        # One login on seat0 so logind manages device access for this trial.
++        services.halmasuit.fastUserSwitching = false;
 +        services.halmasuit.systemLock = true;
++        # Preserve the desktop trial's session lifetime across the change of seat policy.
++        systemd.services.halmasuit-session.serviceConfig.RuntimeMaxSec = lib.mkForce "infinity";
 +        environment.systemPackages = [ pkgs.sway ];
 +        # Provide a way back from an empty Sway desktop on this Niri host.
 +        environment.etc."sway/config".text = ''

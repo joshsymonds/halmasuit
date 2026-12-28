@@ -366,6 +366,35 @@ keep their existing Wayland connections.
   logind seat activation or per-seat device access for the selected user.
   With fast switching disabled the ordinary seat0 registration remains.
 
+**Seat devices on one VT**
+
+In single-login mode the broker sets `PAM_TTY` to the home terminal
+(`tty1` by default) and accepts `XDG_SEAT=seat0` and the VT number
+before `pam_open_session`. The active UID gets the host's normal
+[`uaccess` policy](https://www.freedesktop.org/software/systemd/man/latest/sd-login.html),
+including [tagged sound devices and cameras](https://github.com/systemd/systemd/blob/v262/rules.d/70-uaccess.rules.in#L26-L32).
+Access extends to processes sharing that UID. Registration can precede the first
+desktop frame. A system lock protects the display and input while the
+login stays active. Audio playback and capture can continue.
+
+Fast switching uses `PAM_TTY=halmasuit` and filters both seat variables
+so pam_systemd cannot infer the physical seat from the terminal.
+On a VT-backed seat, logind [rejects a second ordinary login on an
+occupied VT](https://github.com/systemd/systemd/blob/v262/src/login/logind-dbus.c#L874-L884)
+and [activates sessions by switching VTs](https://github.com/systemd/systemd/blob/v262/src/login/logind-session.c#L682-L700).
+Neither PAM registration nor `ActivateSession` can follow Halmasuit's
+choice of nested desktop on that VT.
+
+A future multi-user design would need a separately reviewed authority
+to mediate devices. It would bind the PAM-resolved UID to a live login
+generation, wait for `SessionOpened` and the first nonempty frame on
+first entry and require fresh same-UID authentication on return.
+It would need to stop the previous user's access before handing off
+and fail closed on stale requests or disconnects. Removing a device
+ACL restricts future opens. It cannot revoke an already open ALSA
+descriptor. Sensitive streams would need enforceable revocation or a
+trusted proxy that retains the device.
+
 Two invariants hold across every transition:
 
 1. **DRM master is never released.** Held continuously from

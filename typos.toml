@@ -10,6 +10,8 @@ extend-ignore-identifiers-re = ["^PNGs$", "^OTPs$"]
 [default.extend-words]
 # Project-specific allow list grows here when typos misfires.
 halmasuit = "halmasuit"
+# QEMU uses this abbreviation for High Definition Audio device names.
+hda = "hda"
 # /proc/<pid>/status capability-set field names (CapInh = inheritable).
 # typos thinks "Inh" should be "In".
 Inh = "Inh"

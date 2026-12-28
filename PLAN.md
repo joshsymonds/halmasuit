@@ -28,9 +28,24 @@ The handover VM passed the Niri → Niri → Sway → Niri round trip. It
 checks pixels, keyboard delivery, the original window ID and PID, focus
 after the second Niri quits, and Sway teardown on primary logout.
 The two-user VM checks fresh PAM authentication, a failed return, retained
-windows and independent logouts. Both features are opt-in. Before enabling
-fast switching on a daily driver, check seat-dependent device permissions,
-audio and session policy with the seatless logind registrations.
+windows and independent logouts. Both features are opt-in.
+
+Gnomon's `--desktop` trial uses one login at a time. With fast user
+switching enabled, seat0 was empty, the login had `TTY=halmasuit` and
+no VT, and the user lacked access to the sound devices. Only virtual
+sinks appeared. The trial keeps system lock and multiple desktops.
+Log out before changing users. Retain the trial's existing unlimited
+broker runtime so changing the seat policy does not end a working
+desktop after 12 hours. Worker timeouts and idle exit still apply.
+
+The system-lock VM played a short PipeWire stream to an emulated Intel
+sound card before lock and after unlock. Only the active account could
+open the card, including while locked. Logout prevented new opens.
+The handover VM delivered one press and release for every code from
+`BTN_LEFT` through `BTN_TASK` to a client inside hosted Niri.
+On Gnomon, check the active login with `loginctl seat-status seat0`,
+physical sinks with `wpctl status`, playback after unlock and the
+mouse's Back and Forward buttons in a browser.
 
 ## Daily desktop and gaming performance
 

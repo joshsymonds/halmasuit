@@ -43,11 +43,19 @@ pkgs.testers.runNixOSTest {
     users.users.alice = { isNormalUser = true; uid = 1001; group = "alice"; password = "other"; };
     users.groups.alice.gid = 1001;
     environment.systemPackages = [ halmasuit-vm-client pkgs.wev ];
+    services.pipewire = {
+      enable = true;
+      audio.enable = true;
+      pulse.enable = true;
+    };
     boot.kernelParams = [ "video=Virtual-2:1024x768@60e" ];
     virtualisation = {
       memorySize = 2048;
       cores = 2;
-      qemu.options = [ "-vga none" "-device virtio-gpu-pci,max_outputs=2" "-device virtio-keyboard-pci" ];
+      qemu.options = [
+        "-vga none" "-device virtio-gpu-pci,max_outputs=2" "-device virtio-keyboard-pci"
+        "-audiodev none,id=sound" "-device ich9-intel-hda" "-device hda-duplex,audiodev=sound"
+      ];
     };
   };
 
@@ -79,6 +87,23 @@ pkgs.testers.runNixOSTest {
             timeout=30,
         )
 
+    # Exercise an actual ALSA open without creating another PAM session.
+    def open_sound(user):
+        return f"setpriv --reuid={user} --regid={user} --init-groups sh -c 'exec 3<>/dev/snd/controlC0'"
+
+    def assert_seat_login(sid):
+        # This VM uses the default tty1. Check the desktop's PAM session
+        # directly since a seatless session can also report Active=yes.
+        assert re.fullmatch(r"[a-zA-Z0-9]+", sid), sid
+        info = machine.succeed(
+            f"loginctl show-session {sid} -p Name -p Class -p Type -p Seat -p VTNr -p TTY -p Active"
+        )
+        assert set(info.splitlines()) == {
+            "Name=test", "Class=user", "Type=wayland", "Seat=seat0", "VTNr=1", "TTY=tty1", "Active=yes"
+        }, info
+        machine.succeed(open_sound("test"))
+        machine.fail(open_sound("alice"))
+
     def greeter(count):
         wait_for("greeter_spawned", count)
         pid = [e["pid"] for e in visual.introspect_events(machine) if e["event"] == "greeter_spawned"][-1]
@@ -91,6 +116,8 @@ pkgs.testers.runNixOSTest {
     machine.start()
     machine.wait_for_unit("multi-user.target")
     wait_for("greeter_spawned")
+    machine.wait_until_succeeds("test -c /dev/snd/controlC0")
+    machine.fail(open_sound("test"))
     compositor = machine.succeed("systemctl show -P MainPID halmasuit")
     for pw in ("test", "other"):
         machine.succeed(f"printf %s {pw} | install -m600 -o halmasuit-greeter /dev/stdin /run/{pw}.pw")
@@ -98,10 +125,22 @@ pkgs.testers.runNixOSTest {
     keyboard("first", "enter")
     identity = machine.succeed("cat /home/test/login")
     leader, primary, display, sid = identity.split()
+    assert_seat_login(sid)
     assert re.fullmatch(r"/run/halmasuit/session-[0-9a-f]{32}", display), display
     hosted = f"runuser -u test -- env HALMASUIT_DISPLAY={display} "
     ctl = hosted + "halmasuitctl "
     switch = hosted + "halmasuit-desktop next"
+
+    def check_playback():
+        user = "setpriv --reuid=test --regid=test --init-groups env HOME=/home/test XDG_RUNTIME_DIR=/run/user/1000"
+        machine.wait_until_succeeds(
+            f"{user} ${pkgs.wireplumber}/bin/wpctl inspect @DEFAULT_AUDIO_SINK@ | grep -F 'alsa_output.'",
+            timeout=30,
+        )
+        machine.succeed(f"head -c 19200 /dev/zero | timeout 10 {user} ${pkgs.pipewire}/bin/pw-play --raw -")
+
+    with subtest("PipeWire plays to the emulated sound card as the logged-in user"):
+        check_playback()
 
     with subtest("Select the second desktop and stop both clients before locking"):
         machine.succeed(
@@ -119,6 +158,7 @@ pkgs.testers.runNixOSTest {
         machine.succeed(f"kill -CONT {primary} {secondary}")
         keyboard("second", "leave")
         pid = greeter(2)
+        assert_seat_login(sid)
 
     with subtest("UI crash, logind unlock and failed attempts keep both clients parked"):
         machine.succeed(f"kill -KILL {pid}")
@@ -152,11 +192,18 @@ pkgs.testers.runNixOSTest {
         keyboard("first", "enter", 3)
         machine.succeed(ctl + "status | grep -x unlocked", f"kill -0 {leader} {primary} {secondary}")
         assert machine.succeed("cat /home/test/login") == identity
+        assert_seat_login(sid)
+        check_playback()
         assert machine.succeed("systemctl show -P MainPID halmasuit") == compositor
         events = visual.introspect_events(machine)
         for key in ("session_opened", "session_client_first_frame"):
             assert sum(e["event"] == key for e in events) == 1, key
         assert [e["to"] for e in events if e["event"] == "foreground_changed"] == ["greeter", "session"] * 3
         visual.assert_no_flash_stream(machine)
+
+    with subtest("Logout removes permission for new sound device opens"):
+        machine.succeed(f"kill -TERM {primary}")
+        machine.wait_until_succeeds("! " + open_sound("test"), timeout=30)
+        machine.succeed("test -c /dev/snd/controlC0")
   '';
 }
