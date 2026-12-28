@@ -3,6 +3,8 @@
 //! scene element. Only the private SHM staging texture can serve both.
 
 mod dma;
+#[cfg(feature = "preview")]
+pub mod preview;
 
 use std::fs::File;
 use std::io;
@@ -11,8 +13,8 @@ use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
 use halmasuit::wallpaper_wire::{self as wire, FRAME, STATIC};
-use smithay::backend::allocator::Fourcc;
 use smithay::backend::allocator::dmabuf::Dmabuf;
+use smithay::backend::allocator::{Buffer, Fourcc};
 use smithay::backend::egl::fence::EGLFence;
 use smithay::backend::renderer::element::texture::{TextureBuffer, TextureRenderElement};
 use smithay::backend::renderer::element::{Element, Kind, RenderElement};
@@ -36,6 +38,7 @@ pub(super) struct Feed {
     pub(super) requested: bool,
     owner: Weak<Subscription>,
     pool: dma::Pool<Dmabuf>,
+    prepared: Option<dma::Preparation<Dmabuf>>,
     target: Option<Dmabuf>,
     pending: Option<(Pixels, EGLFence, u8)>,
     image: Option<File>,
@@ -157,6 +160,7 @@ impl Feed {
             Pixels::Dma(buffer) => {
                 let lease = peer.next_lease()?;
                 let plane = wire::Plane {
+                    modifier: u64::from(buffer.format().modifier),
                     stride: buffer.strides().next().unwrap(),
                     lease,
                     still: kind == STATIC,
@@ -206,8 +210,12 @@ fn draw(
     frame
         .clear(xrgb_le_to_color32f(HALMASUIT_BRAND_CLEAR), &[area])
         .map_err(io::Error::other)?;
+    // Match the scene renderer's coverage. Hexrain declares the entire
+    // target opaque, even when its intermediate texture has fractional
+    // alpha. Blending it again here would tint the desktop with the clear.
+    let opaque = source.opaque_regions(1.0.into());
     source
-        .draw(&mut frame, source.src(), area, &[area], &[], None)
+        .draw(&mut frame, source.src(), area, &[area], &opaque, None)
         .map_err(io::Error::other)?;
     frame.finish().map_err(io::Error::other)
 }
@@ -215,6 +223,57 @@ fn draw(
 const PERIOD: Duration = Duration::from_millis(33);
 
 impl DrmBackend {
+    /// Prepare private export targets in parallel with the desktop starting.
+    /// No listener or client handles are involved. Dropping the feed cancels
+    /// delivery, and a slow or failed allocation never holds up the swap.
+    pub(crate) fn prepare_wallpaper_targets(&mut self) {
+        if !self.wallpaper.has_backend() {
+            return;
+        }
+        let layouts = dma::layouts(&self.renderer);
+        if layouts.is_empty() {
+            return;
+        }
+        let jobs: Vec<_> = self
+            .outputs
+            .iter_mut()
+            .map(|head| {
+                let size = crate::desktop::viewport(&head.output).size;
+                let (prepared, tx) = dma::Preparation::new();
+                head.feed.prepared = Some(prepared);
+                ([size.w, size.h], tx)
+            })
+            .collect();
+        let mut allocator = self.wallpaper_allocator.clone();
+        let result = std::thread::Builder::new()
+            .name("wallpaper-gbm".into())
+            .spawn(move || {
+                for _ in 0..wire::SLOTS {
+                    for (size, tx) in &jobs {
+                        let Ok(buffer) = dma::allocate(&mut allocator, *size, &layouts) else {
+                            return;
+                        };
+                        if tx.send(buffer).is_err() {
+                            return;
+                        }
+                    }
+                }
+            });
+        if let Err(error) = result {
+            tracing::debug!(%error, "wallpaper allocation deferred to first pull");
+        }
+    }
+
+    pub(crate) fn prime_wallpaper_target(&mut self) {
+        for surface in &mut self.outputs {
+            if let Some(prepared) = &mut surface.feed.prepared
+                && prepared.prime(&mut self.renderer)
+            {
+                break;
+            }
+        }
+    }
+
     /// Only a pending foreground pull needs a deadline. Once a transfer is
     /// queued its GL fence has no calloop fd; check readiness without waiting.
     pub(crate) fn next_pull(&self, head: usize) -> Instant {
@@ -253,7 +312,7 @@ impl DrmBackend {
         &mut self,
         peer: &Rc<Subscription>,
         socket: &UnixStream,
-        mut dma: bool,
+        mut modifiers: &[u64],
     ) -> io::Result<bool> {
         let surface = &mut self.outputs[peer.head];
         let feed = &mut surface.feed;
@@ -273,12 +332,14 @@ impl DrmBackend {
                 // Fence query failed. Discard this allocation and retry the
                 // same pull through a fresh private SHM staging texture.
                 feed.pending = None;
-                dma = false;
+                modifiers = &[];
             } else {
                 return result;
             }
         }
-        if !dma && let Some(image) = &feed.image {
+        if modifiers.is_empty()
+            && let Some(image) = &feed.image
+        {
             wire::send(socket, &[STATIC], image)?;
             return Ok(true);
         }
@@ -287,27 +348,30 @@ impl DrmBackend {
             return Ok(false);
         }
         let viewport = crate::desktop::viewport(&surface.output);
-        if dma {
-            feed.target = feed
-                .pool
-                .acquire(
-                    peer,
-                    &self.renderer,
-                    &mut self.wallpaper_allocator,
-                    [viewport.size.w, viewport.size.h],
-                )
-                .inspect_err(|error| {
-                    tracing::debug!(%error, "wallpaper DMA unavailable, using SHM");
-                })
-                .ok();
+        if modifiers.is_empty() {
+            feed.prepared = None;
+        } else {
+            feed.target = match feed.pool.acquire(
+                peer,
+                modifiers,
+                &mut feed.prepared,
+                &self.renderer,
+                &mut self.wallpaper_allocator,
+                [viewport.size.w, viewport.size.h],
+            ) {
+                Ok(target) => Some(target),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+                Err(error) => {
+                    tracing::info!(%error, head = peer.head, "wallpaper DMA unavailable, using SHM");
+                    None
+                }
+            };
         }
         feed.owner = Rc::downgrade(peer);
         feed.requested = true;
-        if self.wallpaper.wants_continuous_render() {
-            // An opaque desktop can leave no flip or deadline to wake us.
-            // Schedule only this head, through the normal in-flight gate.
-            surface.redraw.dirty = true;
-        } else {
+        // Scheduled rendering consumes the pull independently of scene
+        // damage. An opaque desktop can export without a scanout.
+        if !self.wallpaper.wants_continuous_render() {
             // Static scanout may be idle indefinitely. Sample its existing
             // texture once without scheduling a repaint.
             let Some(element) = self.wallpaper.render_element(

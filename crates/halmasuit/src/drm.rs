@@ -60,8 +60,9 @@ use crate::wallpaper::{
     wallpaper_slot,
 };
 
-mod feed;
+pub mod feed;
 mod presentation;
+mod redraw;
 mod render_sync;
 mod scanout_copy;
 mod takeover;
@@ -190,6 +191,14 @@ pub enum Repaint {
     Immediate,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Work {
+    Idle,
+    Submit,
+    Scene,
+    Export,
+}
+
 /// One request per head, checked before scene construction. A dirty
 /// scene takes priority over an animation deadline. The scanout cookie
 /// queue is the authority on whether a flip is still outstanding.
@@ -204,6 +213,22 @@ struct Redraw {
 }
 
 impl Redraw {
+    fn work(&self, timing: Repaint, busy: bool, prepared: bool, pull: bool, now: Instant) -> Work {
+        if prepared && matches!(timing, Repaint::Scheduled) {
+            Work::Submit
+        } else if self.ready(timing, busy, now) {
+            Work::Scene
+        } else if pull && self.covered {
+            // The feed has its own target. An occupied scanout slot
+            // needn't hold up a pull or lose damage waiting for the flip.
+            Work::Export
+        } else if pull && !busy {
+            Work::Scene
+        } else {
+            Work::Idle
+        }
+    }
+
     fn deadline(&self, busy: bool, now: Instant) -> Option<Instant> {
         let due = if self.dirty { now } else { self.animation? };
         // A flip usually wakes us first. A past deadline must not spin
@@ -283,6 +308,7 @@ struct OutputSurface {
     prepared: Option<PreparedFrame>,
     presentation: presentation::Presentation,
     redraw: Redraw,
+    desktop_damage: redraw::DesktopDamage,
     /// True until the first flip on an unchanged atomic display completes.
     inherited_flip: bool,
     /// Only the primary can inherit the firmware picture. A modeset
@@ -1118,6 +1144,7 @@ where
             prepared: None,
             presentation: presentation::Presentation::new(output_mode.refresh),
             redraw: Redraw::default(),
+            desktop_damage: redraw::DesktopDamage::default(),
             inherited_flip,
             dissolve: None,
             camera_sync: flip_timing.then_some(CameraSync {
@@ -1620,6 +1647,31 @@ impl DrmBackend {
         Ok((elements, marked))
     }
 
+    /// The feed can only see the engine element. Share sample accounting
+    /// with exports that do not need a host scene at all.
+    fn wallpaper_element(&mut self, i: usize, occluded: bool) -> io::Result<Option<SceneElement>> {
+        let surface = &mut self.outputs[i];
+        let Some(element) = self.wallpaper.render_element(
+            &mut self.renderer,
+            crate::desktop::viewport(&surface.output),
+            self.desktop_size,
+            occluded,
+        )?
+        else {
+            return Ok(None);
+        };
+        if let Some(timing) = &mut surface.cadence {
+            timing.wallpaper(&element, surface.feed.requested);
+        }
+        Ok(Some(surface.feed.sample(
+            &mut self.renderer,
+            &surface.output,
+            element,
+            self.wallpaper.wants_continuous_render(),
+            surface.cadence.as_deref_mut(),
+        )))
+    }
+
     fn append_wallpaper(
         &mut self,
         output: &Output,
@@ -1635,35 +1687,22 @@ impl DrmBackend {
             let primary = output == &self.outputs[0].output;
             let transition = primary
                 && (self.outputs[0].dissolve.is_some() || self.outputs[0].camera_sync.is_some());
-            let surface = self
+            let i = self
                 .outputs
-                .iter_mut()
-                .find(|s| &s.output == output)
+                .iter()
+                .position(|s| &s.output == output)
                 .expect("configured output");
+            let surface = &mut self.outputs[i];
             surface.redraw.covered = !transition
                 && self.shutdown_flips.is_none()
                 && wallpaper_occluded(osize.to_physical(1), elements);
-            // A pull or an audit needs pixels for this scene only. Neither
-            // is evidence that the wallpaper will be visible on the next flip.
-            let occluded = surface.redraw.covered
-                && !surface.feed.requested
-                && !(primary && cfg!(feature = "frame_audit"));
-            if let Some(element) = self.wallpaper.render_element(
-                &mut self.renderer,
-                viewport,
-                self.desktop_size,
-                occluded,
-            )? {
-                if let Some(timing) = &mut surface.cadence {
-                    timing.wallpaper(&element, surface.feed.requested);
-                }
-                let element = surface.feed.sample(
-                    &mut self.renderer,
-                    output,
-                    element,
-                    self.wallpaper.wants_continuous_render(),
-                    surface.cadence.as_deref_mut(),
-                );
+            // A newly opaque scene can go straight to scanout. Leave its
+            // pull for the same offscreen pass as an already covered head.
+            let occluded = surface.redraw.covered && !(primary && cfg!(feature = "frame_audit"));
+            if occluded && surface.feed.requested {
+                return Ok(false);
+            }
+            if let Some(element) = self.wallpaper_element(i, occluded)? {
                 // Keep clients (including the LUKS prompt) above the dissolve.
                 // The wallpaper itself remains the final, full-screen layer.
                 if primary && let Some(dissolve) = &self.outputs[0].dissolve {
@@ -1873,15 +1912,13 @@ impl DrmBackend {
         local: Option<usize>,
     ) {
         let heads = local.map_or(0..self.outputs.len(), |i| i..i + 1);
-        self.commits.commit(surface, heads.clone());
+        let callbacks = self.commits.commit(surface, heads.clone());
         if let Some(i) = local {
             self.outputs[i].redraw.dirty = true;
         }
-        if self.outputs[0].cadence.is_some() {
-            for timing in self.outputs[heads]
-                .iter_mut()
-                .filter_map(|o| o.cadence.as_mut())
-            {
+        for head in &mut self.outputs[heads] {
+            head.desktop_damage.callbacks |= callbacks;
+            if let Some(timing) = &mut head.cadence {
                 timing.window.commits += 1;
             }
         }
@@ -1893,6 +1930,7 @@ impl DrmBackend {
     pub fn discard_presentations(&mut self) {
         self.commits.clear();
         for surface in &mut self.outputs {
+            surface.desktop_damage = redraw::DesktopDamage::default();
             if surface.cancel_prepared().is_some() {
                 surface.redraw.dirty = true;
             }
@@ -1974,6 +2012,7 @@ impl DrmBackend {
         let mut any = false;
         let now = Instant::now();
         let mut sample = None;
+        let mut exports = Vec::new();
         // Frame-audit needs the PRIMARY output's element set after the
         // loop; capture it (only built under the feature gate).
         #[cfg(feature = "frame_audit")]
@@ -1981,50 +2020,37 @@ impl DrmBackend {
 
         for i in 0..self.outputs.len() {
             let surface = &mut self.outputs[i];
-            let submitting = surface.prepared.is_some() && matches!(timing, Repaint::Scheduled);
-            if !submitting
-                && !surface
-                    .redraw
-                    .ready(timing, surface.presentation.in_flight(), now)
-            {
-                continue;
-            }
-            let output = surface.output.clone();
-            let result = if submitting {
-                // New commits stay dirty until this frame flips. Polling
-                // must never consume a repaint or sample another commit.
-                surface.submit_prepared()
-            } else {
-                // Keep unchanged commits alive through a replacement snapshot.
-                let _replaced = surface.cancel_prepared();
-                // Only newly drawn scenes advance the animation clock.
-                let next_sample = *sample.get_or_insert_with(|| self.wallpaper.begin_frame());
-                if surface.feed.requested {
-                    surface.feed.next_sample = next_sample;
+            let work = surface.redraw.work(
+                timing,
+                surface.presentation.in_flight(),
+                surface.prepared.is_some(),
+                surface.feed.requested,
+                now,
+            );
+            let result = match work {
+                Work::Idle => continue,
+                Work::Export => {
+                    exports.push(i);
+                    continue;
                 }
-                let result = self.render_output(i, &output, foreground, clear_color, timing);
-                let surface = &mut self.outputs[i];
-                let deadline = if result.is_err() {
-                    // A failed scene cannot establish coverage. Keep the
-                    // existing stall backstop eligible for an animated head.
-                    surface.redraw.covered = false;
-                    None
-                } else if surface.dissolve.is_some() {
-                    None
-                } else {
-                    next_sample
-                };
-                surface
-                    .redraw
-                    .rendered(Instant::now(), surface.presentation.in_flight(), deadline);
-                self.commits.finish_repaint(i);
-                result
+                // Polling must never consume damage or sample another commit.
+                Work::Submit => surface.submit_prepared(),
+                Work::Scene => {
+                    let next = *sample.get_or_insert_with(|| self.wallpaper.begin_frame());
+                    let drawn = self.draw_scene(i, foreground, clear_color, timing, next);
+                    let head = &self.outputs[i];
+                    if head.feed.requested && head.redraw.covered {
+                        exports.push(i);
+                    }
+                    drawn
+                }
             };
             match result {
                 Ok(Some(elements)) => {
                     any = true;
                     #[cfg(feature = "frame_audit")]
                     {
+                        let output = self.outputs[i].output.clone();
                         self.record_queued(i, &output, &elements, clear_color);
                         if i == 0 {
                             primary_audit = Some((output, elements));
@@ -2035,8 +2061,19 @@ impl DrmBackend {
                 }
                 Ok(None) => {}
                 Err(e) => {
+                    self.outputs[i].desktop_damage = redraw::DesktopDamage::default();
                     error.get_or_insert(e);
                 }
+            }
+        }
+
+        // Give ready scanouts priority over offscreen work. Both passes
+        // share the same timeline, even on a dispatch with only pulls.
+        for i in exports {
+            self.outputs[i].feed.next_sample =
+                *sample.get_or_insert_with(|| self.wallpaper.begin_frame());
+            if let Err(e) = self.wallpaper_element(i, false) {
+                error.get_or_insert(e);
             }
         }
 
@@ -2067,6 +2104,40 @@ impl DrmBackend {
         error.map_or(Ok(any), Err)
     }
 
+    fn draw_scene(
+        &mut self,
+        i: usize,
+        foreground: Option<&smithay::reexports::wayland_server::protocol::wl_surface::WlSurface>,
+        clear_color: [u8; 4],
+        timing: Repaint,
+        next_sample: Option<Instant>,
+    ) -> io::Result<Option<Vec<SceneElement>>> {
+        let surface = &mut self.outputs[i];
+        // Keep unchanged commits alive through a replacement snapshot.
+        let _replaced = surface.cancel_prepared();
+        if surface.feed.requested {
+            surface.feed.next_sample = next_sample;
+        }
+        let output = surface.output.clone();
+        let result = self.render_output(i, &output, foreground, clear_color, timing, next_sample);
+        let surface = &mut self.outputs[i];
+        let deadline = if result.is_err() {
+            // A failed scene cannot establish coverage. Keep the
+            // existing stall backstop eligible for an animated head.
+            surface.redraw.covered = false;
+            None
+        } else if surface.dissolve.is_some() {
+            None
+        } else {
+            next_sample
+        };
+        surface
+            .redraw
+            .rendered(Instant::now(), surface.presentation.in_flight(), deadline);
+        self.commits.finish_repaint(i);
+        result
+    }
+
     fn render_output(
         &mut self,
         i: usize,
@@ -2074,13 +2145,32 @@ impl DrmBackend {
         foreground: Option<&smithay::reexports::wayland_server::protocol::wl_surface::WlSurface>,
         clear_color: [u8; 4],
         repaint: Repaint,
+        next_sample: Option<Instant>,
     ) -> io::Result<Option<Vec<SceneElement>>> {
         if let Some(timing) = &mut self.outputs[i].cadence {
             timing.scene();
         }
         let (mut elements, marked) = self.scene_elements(output, foreground)?;
+        let surface = &mut self.outputs[i];
+        // Only the settled desktop supplies a reusable sample deadline.
+        // A transition, lock or recovery must take the normal presenter
+        // path, even if its pixels match the last desktop scene.
+        if next_sample.is_some()
+            && foreground.is_some()
+            && matches!(repaint, Repaint::Scheduled)
+            && surface.presentation.can_coalesce()
+            && surface.dissolve.is_none()
+            && surface.camera_sync.is_none()
+        {
+            let size = crate::desktop::viewport(output).size.to_physical(1);
+            if !surface.desktop_damage.needs_frame(size, &elements) {
+                return Ok(None);
+            }
+        } else {
+            surface.desktop_damage = redraw::DesktopDamage::default();
+        }
         let queued = render_one_output(
-            &mut self.outputs[i],
+            surface,
             &self.commits,
             &mut self.renderer,
             &mut elements,
@@ -2420,9 +2510,12 @@ impl DrmBackend {
         if let Some(timing) = &mut surface.cadence {
             timing.completed(&completed);
         }
-        surface
+        if !surface
             .presentation
-            .completed(&surface.output, &completed, meta);
+            .completed(&surface.output, &completed, meta)
+        {
+            surface.desktop_damage = redraw::DesktopDamage::default();
+        }
         if let Some(timing) = &mut surface.cadence {
             // The vblank still acknowledges the old frame if submitting
             // the deferred one failed. Never credit that failed successor.
@@ -2684,6 +2777,35 @@ impl OutputSurface {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn covered_pulls_export_without_a_flip_and_leave_client_damage_pending() {
+        let now = Instant::now();
+        let mut head = Redraw {
+            covered: true,
+            last_activity: Some(now),
+            ..Redraw::default()
+        };
+        let pull = |head: &Redraw, busy| head.work(Repaint::Scheduled, busy, false, true, now);
+        assert_eq!(pull(&head, false), Work::Export);
+        assert_eq!(pull(&head, true), Work::Export);
+        assert_eq!(head.deadline(false, now), None);
+        head.dirty = true;
+        assert_eq!(pull(&head, true), Work::Export);
+        assert_eq!(pull(&head, false), Work::Scene);
+        assert_eq!(
+            head.work(Repaint::Scheduled, false, true, true, now),
+            Work::Submit
+        );
+        assert_eq!(
+            head.work(Repaint::Immediate, true, true, true, now),
+            Work::Scene
+        );
+        head.dirty = false;
+        head.covered = false;
+        assert_eq!(pull(&head, false), Work::Scene);
+        assert_eq!(pull(&head, true), Work::Idle);
+    }
 
     #[test]
     fn commits_and_animation_share_one_slot_per_head() {

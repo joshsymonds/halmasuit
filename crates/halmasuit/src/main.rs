@@ -2700,6 +2700,20 @@ fn apply_episode_outcome(id: usize, out: EpisodeOutcome, state: &mut HalmasuitSt
         record_session_started(id, spawn, cs.endpoint.take(), &mut state.session);
     }
     if out.spawned.is_some() || out.resumed.is_some() {
+        // Start private allocation before either the new session's swap
+        // keys or the parked login's final greeter reply are complete.
+        let login = out.resumed.map_or_else(
+            || state.session.as_ref(),
+            |parked| state.switching.parked.get(&parked),
+        );
+        if login
+            .and_then(|s| s.endpoint.as_ref())
+            .is_some_and(|e| e.wallpaper.is_some())
+            && !state.switching.lock.sleeping
+            && let Some(backend) = &mut state.drm_backend
+        {
+            backend.prepare_wallpaper_targets();
+        }
         let others: Vec<_> = state
             .connections
             .iter()
@@ -5497,6 +5511,13 @@ fn main() -> io::Result<()> {
                 .display_handle
                 .flush_clients()
                 .map_err(io::Error::other)?;
+            if matches!(state.session, SessionState::Starting(_))
+                && !state.vt_released
+                && !state.shutting_down
+                && let Some(backend) = &mut state.drm_backend
+            {
+                backend.prime_wallpaper_target();
+            }
             pull = state.dispatch_wallpaper();
             state.repaint();
             state

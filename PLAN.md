@@ -119,13 +119,28 @@ The different pacing prevents a native versus hosted speed comparison.
 This test does not exercise physical scanout, gaming or a GPU wallpaper
 provider.
 
-For the next attended hardware trial, check the same two 1440p heads at
-120 Hz. Compare the settled desktop, an opaque full-screen window and a
-return to desktop using [the cadence counters](tests/hw/wallpaper-profile.md).
-Check both the interval crossing login and the following windows. On
-`dfbe5a9` the crossing itself was 8.3 ms and the 183 ms gap started about
-25 ms later. Record GPU utilization and power alongside the wallpaper
-client's read and write byte counts to distinguish DMA-BUF from SHM.
+### Gnomon wallpaper handoff, 2026-12-28
+
+On the `ce92b2c` trial with the `7266c6b` greeter timer, both 120 Hz
+outputs flipped normally across the foreground change. DP-2 then went
+100 ms between flips, with 63 ms in wallpaper export, and DP-3 went
+151 ms. The helper read and wrote 884.736 MB/s each at 30 Hz per head.
+The NVIDIA driver advertised linear XRGB8888 for external textures only.
+The previous linear-only contract therefore forced a CPU copy.
+
+The new offscreen test passed on Gnomon's RTX 5070 Ti with modifier
+`0x0300000000e08014` and stride 10240. Both 2560×1440 views matched
+the visible RGB reference at stage 2.5 and 3 of the installed Hexrain
+scene. A separate Wayland import on the running hosted Niri returned a
+buffer for the same layout, without creating a surface. Neither test
+measures interactive performance. See [the hardware recipe](tests/hw/wallpaper-profile.md).
+
+Next, run the matched host and wallpaper helper together. Check fresh
+login and parked-session unlock separately, including the first two
+seconds after promotion. Verify preallocation, persistent DMA transfers,
+steady-state power and flips per head for a visible desktop, an opaque
+full-screen client and return to desktop. Compare standalone Niri with
+the same workload. The earlier standalone 15% was one device sample.
 
 For the T4, apply `tests/hw/ec2-hosted.patch` in a temporary checkout
 of nix-config (tested from `3905c3ee`). Pass that checkout to

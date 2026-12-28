@@ -203,3 +203,31 @@ window, including readiness checks. These are CPU wall times. Use GPU
 counters separately. An idle head that stops flipping will not emit another
 complete window until it resumes. A long interval across deliberate idle
 is not a measure of interactive latency.
+
+## Check DMA-BUF pixels without a modeset
+
+Run the existing preview on a GPU render node as a normal user. For
+example, from the development shell run
+
+```sh
+HALMASUIT_PREVIEW_RENDER_NODE=/dev/dri/renderD128 \
+  just preview --wallpaper-dma tests/fixtures/wallpaper-shader-motion.glsl \
+    /tmp/roundtrip.png 2560x1440 2 1111
+```
+
+A Hexrain scene directory works in place of the shader. Append the
+optional stage after the time (2.5 for mid-unlock, 3 for the desktop).
+The preview renders both views, exports each through the wallpaper feed,
+sends the descriptor over a local socket, recreates the image from its
+plane metadata and compares every RGB byte with the original. It also
+checks that XRGB imports are opaque. The reference uses the same clear
+color and opaque regions as scanout. This check fails on SHM fallback. It uses one renderer to test both directions.
+The visible Niri session still needs a separate test of its advertised
+modifiers, import and release behavior, login timing and power use.
+
+In the live journal, look for `wallpaper DMA target` with the selected
+modifier and `preallocated` flag. Confirm steady-state transfers by
+sampling the wallpaper helper's `/proc/PID/io` character counters over
+the same interval as the cadence counters. A SHM feed at 30 Hz on two
+2560×1440 heads reads and writes 884,736,000 bytes per second each.
+These counters describe logical I/O, independent of disk activity.

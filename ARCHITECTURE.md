@@ -291,7 +291,17 @@ the inner display socket's SO_PEERCRED against the visible desktop on
 each pull. The engine alone supplies the full-output texture. The feed
 never receives a scene, cursor, diagnostic or transition texture.
 
-When both ends support linear XRGB8888, the host draws the wallpaper
+When a login with a wallpaper listener starts or resumes, a short-lived
+worker prepares private GBM targets while the desktop starts. The render
+thread can import one per dispatch before the swap. Neither the swap nor
+input waits for the worker. The two-key gate still controls all delivery.
+
+The client offers explicit XRGB8888 modifiers advertised by the inner
+compositor. The host intersects them with its EGL renderable formats,
+including tiled layouts. It verifies the actual modifier and plane layout
+before using a prepared target or allocating a compatible one. The reply
+carries the selected modifier so the client can verify it and pass it on
+to Wayland. Both ends deploy together. The host draws the wallpaper
 into a separate single-plane DMA-BUF. It waits for the export fence
 without blocking the event loop and sends the descriptor to that
 subscription only. The host never samples these writable exports.
@@ -302,6 +312,10 @@ back to sealed XBGR pixels copied into disposable XRGB layer buffers.
 
 Settled desktop Hexrain shares a 30 Hz timeline across the outputs.
 A covered head only needs a new wallpaper sample for an actual pull.
+It can export that sample offscreen while a flip is in flight. When a
+desktop update is also ready, scene construction handles both requests.
+The host checks settled desktop damage per output and preserves pending
+frame callbacks and presentation feedback even without pixel changes.
 Client damage, pointer motion and active turns can still run at the
 display rate. Each hosted Niri head tracks scene damage separately
 from the repairs required for its particular EGL back buffer.

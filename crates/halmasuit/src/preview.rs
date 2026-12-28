@@ -118,6 +118,7 @@ fn preview_renderer() -> io::Result<GlesRenderer> {
 // Draw a fixed instant through the same texture/composition path used by DRM.
 // Keep the heads alive together so cross-output texture reuse is observable.
 fn still(
+    dma: bool,
     path: &Path,
     out: &Path,
     args: impl Iterator<Item = std::ffi::OsString>,
@@ -145,7 +146,12 @@ fn still(
     let size = Size::from((dim(w)?, dim(h)?));
     let canvas = Size::from((dim(width)?, size.h));
     let output = output(size);
-    let mut renderer = preview_renderer()?;
+    let (mut renderer, mut probe) = if dma {
+        let (renderer, probe) = crate::drm::feed::preview::Probe::open()?;
+        (renderer, Some(probe))
+    } else {
+        (preview_renderer()?, None)
+    };
     let mut scene = Scene::load(&mut renderer, path)?;
     match (&mut scene, extra) {
         (_, []) => {}
@@ -164,7 +170,31 @@ fn still(
         .collect::<io::Result<Vec<_>>>()?;
     let mut image = image::RgbaImage::new(width, h);
     for (head, element) in (0..count).zip(elements) {
-        let (bytes, _, _) = read_frame_rgba(&mut renderer, &output, &[element], Color32F::BLACK)?;
+        let clear = if dma {
+            crate::drm::xrgb_le_to_color32f(crate::HALMASUIT_BRAND_CLEAR)
+        } else {
+            Color32F::BLACK
+        };
+        let (mut bytes, _, _) = read_frame_rgba(
+            &mut renderer,
+            &output,
+            std::slice::from_ref(&element),
+            clear,
+        )?;
+        if let Some(probe) = &mut probe {
+            let pixels = probe.transfer(&mut renderer, &output, element)?;
+            // The reference is a scanout image. XRGB has no alpha
+            // channel, and its importer must return fully opaque pixels.
+            for pixel in bytes.as_chunks_mut::<4>().0 {
+                pixel[3] = 255;
+            }
+            if let Some(idx) = bytes.iter().zip(&pixels).position(|(a, b)| a != b) {
+                return Err(io::Error::other(format!(
+                    "DMA mismatch on head {head} at byte {idx}: expected {}, got {}",
+                    bytes[idx], pixels[idx],
+                )));
+            }
+        }
         let tile = image::RgbaImage::from_raw(w, h, bytes)
             .ok_or_else(|| io::Error::other("invalid RGBA layout"))?;
         image::imageops::replace(&mut image, &tile, i64::from(head) * i64::from(w), 0);
@@ -188,8 +218,9 @@ pub fn run() -> io::Result<()> {
         return profile::run(&wallpaper, args);
     }
     let out = path()?;
-    if run == Path::new("--wallpaper") {
-        return still(&wallpaper, &out, args);
+    let dma = run == Path::new("--wallpaper-dma");
+    if dma || run == Path::new("--wallpaper") {
+        return still(dma, &wallpaper, &out, args);
     }
     let mut args = args.peekable();
     let root = run.join("firmware");

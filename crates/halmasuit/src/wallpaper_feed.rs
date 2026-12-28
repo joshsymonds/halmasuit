@@ -133,7 +133,12 @@ struct Peer {
     socket: UnixStream,
     accepted: Instant,
     target: Option<Rc<Subscription>>,
-    request: Option<u8>,
+    request: Option<Request>,
+}
+
+enum Request {
+    Frame(wire::Modifiers),
+    Visible,
 }
 
 impl Peer {
@@ -175,15 +180,21 @@ impl Peer {
             for _ in 0..=wire::SLOTS {
                 let mut byte = [0];
                 self.socket.read_exact(&mut byte)?;
-                if byte[0] != RELEASE {
-                    self.request = Some(byte[0]);
-                    break;
-                }
-                let mut lease = [0; 8];
-                self.socket
-                    .read_exact(&mut lease)
-                    .map_err(|_| io::ErrorKind::InvalidData)?;
-                backend.release_wallpaper(target, u64::from_le_bytes(lease));
+                self.request = Some(match byte[0] {
+                    RELEASE => {
+                        let mut lease = [0; 8];
+                        self.socket
+                            .read_exact(&mut lease)
+                            .map_err(|_| io::ErrorKind::InvalidData)?;
+                        backend.release_wallpaper(target, u64::from_le_bytes(lease));
+                        continue;
+                    }
+                    FRAME => Request::Frame(wire::Modifiers::default()),
+                    DMA => Request::Frame(wire::Modifiers::receive(&self.socket)?),
+                    VISIBLE => Request::Visible,
+                    _ => return Err(io::ErrorKind::InvalidData.into()),
+                });
+                break;
             }
         }
         if target.pid != foreground {
@@ -194,14 +205,14 @@ impl Peer {
             }
             return Ok(());
         }
-        match self.request {
-            Some(request @ (FRAME | DMA)) => {
-                if !backend.pull_wallpaper(target, &self.socket, request == DMA)? {
+        match &self.request {
+            Some(Request::Frame(modifiers)) => {
+                if !backend.pull_wallpaper(target, &self.socket, modifiers.as_slice())? {
                     return Ok(());
                 }
             }
-            Some(VISIBLE) => self.socket.write_all(&[VISIBLE])?,
-            _ => return Err(io::ErrorKind::InvalidData.into()),
+            Some(Request::Visible) => self.socket.write_all(&[VISIBLE])?,
+            None => return Err(io::ErrorKind::InvalidData.into()),
         }
         self.request = None;
         Ok(())

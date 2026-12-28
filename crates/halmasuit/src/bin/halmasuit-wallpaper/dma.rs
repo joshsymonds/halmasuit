@@ -15,8 +15,25 @@ use super::State;
 pub type Params = params::ZwpLinuxBufferParamsV1;
 pub type Factory = dma::ZwpLinuxDmabufV1;
 
-fn supports(format: u32, hi: u32, lo: u32) -> bool {
-    format == wire::FORMAT as u32 && (hi, lo) == (0, 0)
+#[derive(Clone)]
+pub struct Offers {
+    pub factory: Factory,
+    pub modifiers: wire::Modifiers,
+}
+
+impl Offers {
+    pub fn new(factory: Factory) -> Self {
+        Self {
+            factory,
+            modifiers: wire::Modifiers::default(),
+        }
+    }
+}
+
+fn offer(modifiers: &mut wire::Modifiers, format: u32, hi: u32, lo: u32) {
+    if format == wire::FORMAT as u32 {
+        modifiers.insert((u64::from(hi) << 32) | u64::from(lo));
+    }
 }
 
 impl Dispatch<Factory, ()> for State {
@@ -33,9 +50,10 @@ impl Dispatch<Factory, ()> for State {
             modifier_hi,
             modifier_lo,
         } = event
-            && supports(format, modifier_hi, modifier_lo)
+            && let Some(offers) = &mut state.dma
+            && offers.factory == *factory
         {
-            state.dma = Some(factory.clone());
+            offer(&mut offers.modifiers, format, modifier_hi, modifier_lo);
         }
     }
 }
@@ -49,7 +67,9 @@ pub fn import(
     qh: &QueueHandle<State>,
 ) -> Params {
     let params = factory.create_params(qh, (index, plane));
-    params.add(fd.as_fd(), 0, 0, plane.stride, 0, 0);
+    let hi = u32::try_from(plane.modifier >> 32).unwrap();
+    let lo = u32::try_from(plane.modifier & 0xffff_ffff).unwrap();
+    params.add(fd.as_fd(), 0, 0, plane.stride, hi, lo);
     // Async create lets the previous frame remain mapped if import fails.
     params.create(w, h, wire::FORMAT as u32, params::Flags::empty());
     params
@@ -87,25 +107,64 @@ impl Dispatch<params::ZwpLinuxBufferParamsV1, (usize, wire::Plane)> for State {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+
     use super::*;
 
+    const TILED: u64 = 0x0300_0000_00e0_8014;
+
     #[test]
-    fn only_explicit_linear_xrgb_is_compatible() {
+    fn explicit_xrgb_includes_nvidia_block_linear() {
         let xrgb = u32::from_le_bytes(*b"XR24");
-        assert!(supports(xrgb, 0, 0));
-        assert!(!supports(xrgb, 0x00ff_ffff, u32::MAX));
-        assert!(!supports(xrgb, 1, 0));
-        assert!(!supports(xrgb, 0, 1));
-        assert!(!supports(u32::from_le_bytes(*b"XB24"), 0, 0));
+        let mut offers = wire::Modifiers::default();
+        offer(&mut offers, xrgb, 0x00ff_ffff, u32::MAX);
+        offer(&mut offers, u32::from_le_bytes(*b"XB24"), 0, 0);
+        assert_eq!(offers, wire::Modifiers::default());
+        offer(&mut offers, xrgb, 0, 0);
+        offer(&mut offers, xrgb, 0x0300_0000, 0x00e0_8014);
+        offer(&mut offers, xrgb, 0, 0);
+        assert_eq!(offers.as_slice(), [0, TILED]);
     }
 
-    // Real client queues and fd handoff. The local Wayland peer only
-    // supplies events, so neither a server process nor a GPU is required.
+    fn with_offers(factory: &Factory, connection: &Connection, qh: &QueueHandle<State>) -> State {
+        let mut state = State {
+            dma: Some(Offers::new(factory.clone())),
+            ..State::default()
+        };
+        for (modifier_hi, modifier_lo) in [(0, 0), (0x0300_0000, 0x00e0_8014)] {
+            let event = dma::Event::Modifier {
+                format: wire::FORMAT as u32,
+                modifier_hi,
+                modifier_lo,
+            };
+            State::event(&mut state, factory, event, &(), connection, qh);
+        }
+        state
+    }
+
+    // Inspect the actual params.add request, including both modifier words.
+    fn check_add(server: &mut UnixStream, params_id: u32) {
+        server.set_nonblocking(true).unwrap();
+        loop {
+            let mut header = [0; 8];
+            server.read_exact(&mut header).unwrap();
+            let id = u32::from_ne_bytes(header[..4].try_into().unwrap());
+            let message = u32::from_ne_bytes(header[4..].try_into().unwrap());
+            let mut args = vec![0; usize::try_from(message >> 16).unwrap() - 8];
+            server.read_exact(&mut args).unwrap();
+            if id == params_id {
+                assert_eq!(message & 0xffff, u32::from(params::REQ_ADD_OPCODE));
+                let expected = [0, 0, 4, 0x0300_0000, 0x00e0_8014].map(u32::to_ne_bytes);
+                assert_eq!(args, expected.as_flattened());
+                return;
+            }
+        }
+    }
+
+    // Real client queues and fd handoff with a local Wayland peer.
     #[test]
     fn asynchronous_import_releases_only_on_failure_or_buffer_release() {
-        use std::io::{Read, Write};
-        use std::os::unix::net::UnixStream;
-
         use wayland_client::Proxy;
         use wayland_client::protocol::{wl_compositor, wl_shm};
 
@@ -118,24 +177,29 @@ mod tests {
             let compositor: wl_compositor::WlCompositor = registry.bind(1, 4, &qh, ());
             let shm: wl_shm::WlShm = registry.bind(2, 1, &qh, ());
             let factory = registry.bind(3, 3, &qh, ());
+            let mut state = with_offers(&factory, &connection, &qh);
             let (mut host, socket) = UnixStream::pair().unwrap();
             host.set_nonblocking(true).unwrap();
             socket.set_nonblocking(true).unwrap();
-            let mut state = State::default();
             let mut head = super::super::Head::new(
                 compositor.create_surface(&qh, ()),
                 socket,
                 [1, 1],
-                Some(factory),
+                state.dma.clone(),
             );
             head.ready = true;
             head.advance(&shm, &qh, 0, b"").unwrap();
             let mut request = [0];
             host.read_exact(&mut request).unwrap();
             assert_eq!(request, [wire::DMA]);
+            assert_eq!(
+                wire::Modifiers::receive(&host).unwrap().as_slice(),
+                [0, TILED]
+            );
             let plane = wire::Plane {
                 stride: 4,
                 lease: 42,
+                modifier: TILED,
                 still: true,
             };
             wire::send(&host, &plane.encode(), &wire::immutable(&[0; 4]).unwrap()).unwrap();
@@ -145,6 +209,7 @@ mod tests {
             let id = head.importing.as_ref().unwrap().id().protocol_id();
             state.heads.push(head);
             queue.flush().unwrap();
+            check_add(&mut server, id);
 
             let buffer_id: u32 = 0xff00_0000;
             let opcode = if success {

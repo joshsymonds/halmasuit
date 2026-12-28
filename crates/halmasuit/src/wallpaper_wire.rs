@@ -4,15 +4,16 @@
 //! The host replies with its width, height (little-endian i32) and one
 //! byte indicating whether another head follows. Subsequently each
 //! FRAME pull gets one byte and an immutable, tightly packed XBGR8888 file.
-//! DMA offers exactly one additional layout: explicit LINEAR XRGB8888,
-//! plane 0 at offset 0, same extent. A DMA pull may also get a FRAME or
-//! STATIC reply. The DMA reply is D, F/S, stride (u32), lease (u64)
-//! and one fd. RELEASE + lease returns that frame. Integers are LE.
-//! Send each small fd packet in one sendmsg. A short or malformed
-//! packet closes only this subscription.
+//! A DMA pull is D, count (u8), then that many distinct explicit XRGB8888
+//! modifiers (u64). The host may reply with FRAME or STATIC instead.
+//! A DMA reply is D, F/S, stride (u32), lease (u64), modifier (u64)
+//! and one fd for plane 0 at offset 0, same extent. RELEASE + lease
+//! returns that frame. Integers are LE. Send each small request in one
+//! write and each fd packet in one sendmsg. A short or malformed packet
+//! closes only this subscription.
 
 use std::fs::File;
-use std::io::{self, IoSlice, IoSliceMut, Write};
+use std::io::{self, IoSlice, IoSliceMut, Read, Write};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixStream;
@@ -35,12 +36,81 @@ pub const RELEASE: u8 = b'R';
 pub const FORMAT: smithay::backend::allocator::Fourcc =
     smithay::backend::allocator::Fourcc::Xrgb8888;
 pub const SLOTS: usize = 2;
-const PLANE_LEN: usize = 14;
+const PLANE_LEN: usize = 22;
+const MAX_MODIFIERS: u8 = 64;
+const MODIFIER_BYTES: usize = MAX_MODIFIERS as usize * 8;
+
+fn explicit(modifier: u64) -> bool {
+    modifier != u64::from(smithay::backend::allocator::Modifier::Invalid) && modifier != u64::MAX
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Modifiers(Vec<u64>);
+
+impl Modifiers {
+    pub fn insert(&mut self, modifier: u64) -> bool {
+        if self.0.len() >= usize::from(MAX_MODIFIERS)
+            || !explicit(modifier)
+            || self.0.contains(&modifier)
+        {
+            return false;
+        }
+        self.0.push(modifier);
+        true
+    }
+
+    pub fn as_slice(&self) -> &[u64] {
+        &self.0
+    }
+
+    pub fn send_pull(&self, mut socket: &UnixStream) -> io::Result<()> {
+        if self.0.is_empty() {
+            return socket.write_all(&[FRAME]);
+        }
+        let mut packet = [0; 2 + MODIFIER_BYTES];
+        packet[0] = DMA;
+        packet[1] = u8::try_from(self.0.len()).map_err(io::Error::other)?;
+        for (dst, modifier) in packet[2..].as_chunks_mut::<8>().0.iter_mut().zip(&self.0) {
+            *dst = modifier.to_le_bytes();
+        }
+        let bytes = &packet[..2 + self.0.len() * 8];
+        if socket.write(bytes)? != bytes.len() {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        Ok(())
+    }
+
+    /// The caller consumed D. A short body (including WouldBlock) must
+    /// close the subscription so a suffix cannot become a new opcode.
+    pub fn receive(mut socket: &UnixStream) -> io::Result<Self> {
+        let mut count = [0];
+        socket
+            .read_exact(&mut count)
+            .map_err(|_| io::ErrorKind::InvalidData)?;
+        if !(1..=MAX_MODIFIERS).contains(&count[0]) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let n = usize::from(count[0]);
+        let mut bytes = [0; MODIFIER_BYTES];
+        let body = &mut bytes[..n * 8];
+        socket
+            .read_exact(body)
+            .map_err(|_| io::ErrorKind::InvalidData)?;
+        let mut modifiers = Self(Vec::with_capacity(n));
+        for &raw in body.as_chunks::<8>().0 {
+            if !modifiers.insert(u64::from_le_bytes(raw)) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+        }
+        Ok(modifiers)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Plane {
     pub stride: u32,
     pub lease: u64,
+    pub modifier: u64,
     pub still: bool,
 }
 
@@ -50,7 +120,8 @@ impl Plane {
         packet[0] = DMA;
         packet[1] = if self.still { STATIC } else { FRAME };
         packet[2..6].copy_from_slice(&self.stride.to_le_bytes());
-        packet[6..].copy_from_slice(&self.lease.to_le_bytes());
+        packet[6..14].copy_from_slice(&self.lease.to_le_bytes());
+        packet[14..].copy_from_slice(&self.modifier.to_le_bytes());
         packet
     }
 }
@@ -73,7 +144,7 @@ pub fn valid_plane([w, h]: [i32; 2], stride: u32, bytes: u64) -> bool {
 pub fn receive_frame(
     stream: &UnixStream,
     size: [i32; 2],
-    request: u8,
+    modifiers: &[u64],
 ) -> io::Result<(File, Frame)> {
     // One outstanding pull. Leave room to detect oversized responses.
     let mut packet = [0; PLANE_LEN + 1];
@@ -81,15 +152,21 @@ pub fn receive_frame(
     let file = File::from(fd);
     let info = match &packet[..n] {
         [kind @ (FRAME | STATIC)] if valid(&file, size[0], size[1]) => Frame::Shm(*kind == STATIC),
-        [DMA, kind @ (FRAME | STATIC), ..] if request == DMA && n == PLANE_LEN => {
+        [DMA, kind @ (FRAME | STATIC), ..] if n == PLANE_LEN => {
             let stride = u32::from_le_bytes(packet[2..6].try_into().unwrap());
-            let lease = u64::from_le_bytes(packet[6..n].try_into().unwrap());
-            if lease == 0 || !valid_plane(size, stride, file.metadata()?.len()) {
+            let lease = u64::from_le_bytes(packet[6..14].try_into().unwrap());
+            let modifier = u64::from_le_bytes(packet[14..n].try_into().unwrap());
+            if lease == 0
+                || !explicit(modifier)
+                || !modifiers.contains(&modifier)
+                || !valid_plane(size, stride, file.metadata()?.len())
+            {
                 return Err(io::ErrorKind::InvalidData.into());
             }
             Frame::Dma(Plane {
                 stride,
                 lease,
+                modifier,
                 still: *kind == STATIC,
             })
         }
@@ -210,30 +287,88 @@ mod tests {
     }
 
     #[test]
-    fn dma_and_legacy_shm_replies_are_distinct_and_bounded() {
+    fn dma_pull_is_bounded_and_preserves_explicit_modifiers() {
+        let (tx, mut rx) = UnixStream::pair().unwrap();
+        rx.set_nonblocking(true).unwrap();
+        let mut offers = Modifiers::default();
+        assert!(!offers.insert(0x00ff_ffff_ffff_ffff));
+        let mut tag = [0];
+        offers.send_pull(&tx).unwrap();
+        rx.read_exact(&mut tag).unwrap();
+        assert_eq!(tag, [FRAME]);
+        assert!(offers.insert(0x0300_0000_00e0_8014));
+        assert!(!offers.insert(0x0300_0000_00e0_8014));
+        for value in 0..MAX_MODIFIERS - 1 {
+            assert!(offers.insert(u64::from(value)));
+        }
+        assert!(!offers.insert(1000));
+        offers.send_pull(&tx).unwrap();
+        rx.read_exact(&mut tag).unwrap();
+        assert_eq!(tag, [DMA]);
+        assert_eq!(Modifiers::receive(&rx).unwrap(), offers);
+    }
+
+    #[test]
+    fn malformed_dma_pull_cannot_be_reinterpreted_as_another_request() {
+        for body in [
+            vec![],
+            vec![0],
+            vec![MAX_MODIFIERS + 1],
+            vec![1, FRAME],
+            [vec![1], 0x00ff_ffff_ffff_ffff_u64.to_le_bytes().to_vec()].concat(),
+            [vec![2], vec![0; 16]].concat(),
+        ] {
+            let (mut tx, rx) = UnixStream::pair().unwrap();
+            rx.set_nonblocking(true).unwrap();
+            tx.write_all(&body).unwrap();
+            assert_eq!(
+                Modifiers::receive(&rx).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+    }
+
+    #[test]
+    fn dma_and_shm_replies_are_distinct_and_bounded() {
         let (tx, rx) = UnixStream::pair().unwrap();
         let frame = immutable(&[0; 16]).unwrap();
         let plane = Plane {
             stride: 8,
             lease: 42,
+            modifier: 0x0300_0000_00e0_8014,
             still: true,
         };
+        let offered = &[0, plane.modifier];
         send(&tx, &plane.encode(), &frame).unwrap();
-        let (_, info) = receive_frame(&rx, [2, 2], DMA).unwrap();
+        let (_, info) = receive_frame(&rx, [2, 2], offered).unwrap();
         assert_eq!(info, Frame::Dma(plane));
         send(&tx, &[FRAME], &frame).unwrap();
         assert_eq!(
-            receive_frame(&rx, [2, 2], DMA).unwrap().1,
+            receive_frame(&rx, [2, 2], offered).unwrap().1,
             Frame::Shm(false)
         );
-        send(&tx, &plane.encode(), &frame).unwrap();
-        assert!(receive_frame(&rx, [2, 2], FRAME).is_err());
+        for modifiers in [&[][..], &[0]] {
+            send(&tx, &plane.encode(), &frame).unwrap();
+            assert!(receive_frame(&rx, [2, 2], modifiers).is_err());
+        }
+        let implicit = Plane {
+            modifier: 0x00ff_ffff_ffff_ffff,
+            ..plane
+        };
+        send(&tx, &implicit.encode(), &frame).unwrap();
+        assert!(receive_frame(&rx, [2, 2], &[implicit.modifier]).is_err());
         let mut oversized = plane.encode().to_vec();
         oversized.push(0);
         let stale = Plane { lease: 0, ..plane }.encode();
-        for bytes in [&oversized[..], &stale, &[DMA], &[STATIC, 0]] {
+        for bytes in [
+            &oversized[..],
+            &stale,
+            &plane.encode()[..14],
+            &[DMA],
+            &[STATIC, 0],
+        ] {
             send(&tx, bytes, &frame).unwrap();
-            assert!(receive_frame(&rx, [2, 2], DMA).is_err());
+            assert!(receive_frame(&rx, [2, 2], offered).is_err());
         }
     }
 }

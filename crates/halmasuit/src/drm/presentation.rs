@@ -14,7 +14,7 @@ use smithay::output::Output;
 use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::Kind;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Clock, Monotonic};
-use smithay::wayland::compositor::with_states;
+use smithay::wayland::compositor::{SurfaceAttributes, with_states};
 use smithay::wayland::presentation::{PresentationFeedbackCachedState, Refresh};
 
 /// Smithay discards unanswered callbacks on drop. Share only between
@@ -62,19 +62,26 @@ pub(super) struct Commits(HashMap<Id, Commit<SurfacePresentationFeedback>>);
 impl Commits {
     /// Called on application of cached state, including synchronized children,
     /// before any swap or repaint can consume the new buffers.
-    pub(super) fn commit(&mut self, surface: &WlSurface, heads: Range<usize>) {
+    /// Return whether an otherwise unchanged scene needs a callback.
+    pub(super) fn commit(&mut self, surface: &WlSurface, heads: Range<usize>) -> bool {
         with_states(surface, |states| {
-            if !states.cached_state.has::<PresentationFeedbackCachedState>() {
-                return;
-            }
-            let id = Id::from(surface);
-            if let Some(feedback) = SurfacePresentationFeedback::from_states(states, Kind::empty())
-            {
-                self.0.insert(id, Commit::new(feedback, heads));
-            } else {
+            if states.cached_state.has::<PresentationFeedbackCachedState>() {
+                let id = Id::from(surface);
+                if let Some(feedback) =
+                    SurfacePresentationFeedback::from_states(states, Kind::empty())
+                {
+                    self.0.insert(id, Commit::new(feedback, heads));
+                    return true;
+                }
                 self.0.remove(&id);
             }
-        });
+            !states
+                .cached_state
+                .get::<SurfaceAttributes>()
+                .current()
+                .frame_callbacks
+                .is_empty()
+        })
     }
 
     // Capture before returning to dispatch. A second commit on the same
@@ -207,6 +214,10 @@ impl Presentation {
         matches!(self.coverage, Coverage::Presented)
     }
 
+    pub(super) const fn can_coalesce(&self) -> bool {
+        matches!(self.coverage, Coverage::Inactive) && !self.in_flight()
+    }
+
     fn finish_flip(
         &mut self,
         result: &std::io::Result<Option<u64>>,
@@ -262,17 +273,20 @@ impl Presentation {
         }
     }
 
+    /// Return true only when the last draw can remain the reference
+    /// scene. Even if feedback survived a failed deferred submission,
+    /// that successor never reached scanout.
     pub(super) fn completed(
         &mut self,
         output: &Output,
         result: &std::io::Result<Option<u64>>,
         meta: Option<DrmEventMetadata>,
-    ) {
+    ) -> bool {
         let Some(frame) = self.finish_flip(result) else {
-            return;
+            return false;
         };
         if frame.is_empty() {
-            return;
+            return result.is_ok();
         }
         let (time, seq, flags) = timing(meta, || Clock::<Monotonic>::new().now().into());
         for (feedback, kind) in frame {
@@ -287,6 +301,7 @@ impl Presentation {
                 );
             }
         }
+        result.is_ok()
     }
 }
 
@@ -358,6 +373,24 @@ mod tests {
         heads[0].discard();
         heads[0].finish_flip(&Ok(Some(3)));
         assert!(!heads.iter().all(Presentation::lock_presented));
+    }
+
+    #[test]
+    fn desktop_coalescing_excludes_busy_and_protected_heads() {
+        let mut head = Presentation::new(120_000);
+        assert!(head.can_coalesce());
+        head.queued(vec![]);
+        assert!(!head.can_coalesce());
+        head.finish_flip(&Ok(Some(0)));
+        assert!(head.can_coalesce());
+        head.begin_lock();
+        assert!(!head.can_coalesce());
+        head.queued(vec![]);
+        head.finish_flip(&Ok(Some(1)));
+        assert!(head.lock_presented());
+        assert!(!head.can_coalesce());
+        head.end_lock();
+        assert!(head.can_coalesce());
     }
 
     #[test]

@@ -12,7 +12,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use halmasuit::wallpaper_wire::{self as wire, DMA, FRAME, RELEASE, VISIBLE};
+use halmasuit::wallpaper_wire::{self as wire, FRAME, RELEASE, VISIBLE};
 use nix::poll::{PollFd, PollFlags, poll};
 use smithay::reexports::rustix::fs::{MemfdFlags, memfd_create};
 use wayland_client::protocol::{
@@ -30,7 +30,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 struct State {
     compositor: Option<wl_compositor::WlCompositor>,
     shell: Option<shell::ZwlrLayerShellV1>,
-    dma: Option<dma::Factory>,
+    dma: Option<dma::Offers>,
     shm: Option<wl_shm::WlShm>,
     outputs: Vec<Output>,
     heads: Vec<Head>,
@@ -42,17 +42,23 @@ struct Output {
     x: i32,
 }
 
+#[derive(Clone, Copy)]
+enum Pull {
+    Frame,
+    Visible,
+}
+
 struct Head {
     surface: wl_surface::WlSurface,
     socket: UnixStream,
     size: [i32; 2],
     // A configure or a frame callback grants at most one pull.
     ready: bool,
-    dma: Option<dma::Factory>,
+    dma: Option<dma::Offers>,
     importing: Option<dma::Params>,
     outstanding: Vec<(wl_buffer::WlBuffer, Option<u64>)>,
     releases: Vec<u64>,
-    pending: Option<u8>,
+    pending: Option<Pull>,
     still: bool,
     provider: Option<provider::Source>,
     check: Option<Instant>,
@@ -144,6 +150,8 @@ impl State {
                 role.set_keyboard_interactivity(layer::KeyboardInteractivity::None);
                 surface.commit();
                 socket.set_nonblocking(true)?;
+                // Snapshot the v3 offers. Late events cannot expand the
+                // set accepted in a reply to an outstanding pull.
                 self.heads
                     .push(Head::new(surface, socket, [w, h], self.dma.clone()));
                 // Sway can still be negotiating its initial mode. Use
@@ -166,7 +174,7 @@ impl Head {
         surface: wl_surface::WlSurface,
         socket: UnixStream,
         size: [i32; 2],
-        dma: Option<dma::Factory>,
+        dma: Option<dma::Offers>,
     ) -> Self {
         Self {
             surface,
@@ -220,33 +228,37 @@ impl Head {
                         }
                         self.provider = None;
                     } else if source.has_frame() {
-                        self.pull(VISIBLE)?;
+                        self.pull(Pull::Visible)?;
                         return Ok(());
                     }
                 }
             }
             if !self.still {
-                self.pull(if self.dma.is_some() { DMA } else { FRAME })?;
+                self.pull(Pull::Frame)?;
             }
         }
         Ok(())
     }
 
-    fn pull(&mut self, request: u8) -> io::Result<()> {
-        self.socket.write_all(&[request])?;
+    fn pull(&mut self, request: Pull) -> io::Result<()> {
+        match (request, &self.dma) {
+            (Pull::Visible, _) => self.socket.write_all(&[VISIBLE])?,
+            (Pull::Frame, Some(dma)) => dma.modifiers.send_pull(&self.socket)?,
+            (Pull::Frame, None) => self.socket.write_all(&[FRAME])?,
+        }
         self.pending = Some(request);
         Ok(())
     }
 
     fn reply(
         &mut self,
-        request: u8,
+        request: Pull,
         shm: &wl_shm::WlShm,
         qh: &QueueHandle<State>,
         index: usize,
     ) -> io::Result<()> {
         let mut code = [0];
-        let (file, still) = if request == VISIBLE {
+        let (file, still) = if matches!(request, Pull::Visible) {
             self.socket.read_exact(&mut code)?;
             if code != [VISIBLE] {
                 return Err(io::ErrorKind::InvalidData.into());
@@ -261,11 +273,22 @@ impl Head {
             source.mapped = true;
             (frame, true)
         } else {
-            let (file, frame) = wire::receive_frame(&self.socket, self.size, request)?;
+            let modifiers = self
+                .dma
+                .as_ref()
+                .map_or(&[][..], |dma| dma.modifiers.as_slice());
+            let (file, frame) = wire::receive_frame(&self.socket, self.size, modifiers)?;
             match frame {
                 wire::Frame::Dma(plane) => {
-                    let factory = self.dma.as_ref().ok_or(io::ErrorKind::InvalidData)?;
-                    self.importing = Some(dma::import(factory, &file, plane, self.size, index, qh));
+                    let dma = self.dma.as_ref().ok_or(io::ErrorKind::InvalidData)?;
+                    self.importing = Some(dma::import(
+                        &dma.factory,
+                        &file,
+                        plane,
+                        self.size,
+                        index,
+                        qh,
+                    ));
                     return Ok(());
                 }
                 wire::Frame::Shm(still) => {
@@ -343,8 +366,8 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
                 "wl_compositor" if version >= 4 => {
                     state.compositor = Some(registry.bind(name, 4, qh, ()));
                 }
-                "zwp_linux_dmabuf_v1" if version >= 3 => {
-                    registry.bind::<dma::Factory, _, _>(name, 3, qh, ());
+                "zwp_linux_dmabuf_v1" if version >= 3 && state.dma.is_none() => {
+                    state.dma = Some(dma::Offers::new(registry.bind(name, 3, qh, ())));
                 }
                 "wl_shm" => state.shm = Some(registry.bind(name, 1, qh, ())),
                 "zwlr_layer_shell_v1" => state.shell = Some(registry.bind(name, 1, qh, ())),

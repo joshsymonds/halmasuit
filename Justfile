@@ -90,7 +90,7 @@ preview run shader out *args:
     #!/usr/bin/env bash
     set -euo pipefail
     export LD_LIBRARY_PATH="$(pkg-config --variable=libdir egl)${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-    export LIBGL_ALWAYS_SOFTWARE=1
+    if [[ "$1" != --wallpaper-dma ]]; then export LIBGL_ALWAYS_SOFTWARE=1; fi
     exec cargo run --quiet -p halmasuit --bin halmasuit --features preview -- --preview "$@"
 
 # Reuse the caller's pinned DMS revision, as in the Gnomon lab image.
