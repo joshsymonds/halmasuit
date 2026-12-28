@@ -85,6 +85,13 @@ impl Desktop {
         }
     }
 
+    /// A warp must land inside both the desktop surface and a real
+    /// monitor. Never clamp a client request onto a different target.
+    pub fn accepts_warp(&self, pos: Point<f64, Logical>, size: Size<i32, Logical>) -> bool {
+        Rectangle::from_size(size).to_f64().contains(pos)
+            && self.areas.iter().any(|area| area.to_f64().contains(pos))
+    }
+
     /// Keep the pointer inside the panel under its x coordinate, including
     /// when crossing from a tall display onto a shorter neighbour.
     pub fn clamp(&self, pos: Point<f64, Logical>) -> Point<f64, Logical> {
@@ -117,6 +124,20 @@ mod tests {
             desktop.head_index(Rectangle::new(right.loc, (800, 600).into())),
             None
         );
+    }
+
+    #[test]
+    fn warps_require_surface_and_output_coverage() {
+        let desktop = Desktop::from_areas(vec![
+            Rectangle::new((0, 0).into(), (2560, 1440).into()),
+            Rectangle::new((2560, 0).into(), (1920, 1080).into()),
+        ]);
+        assert!(desktop.accepts_warp((2560., 0.).into(), desktop.size));
+        assert!(desktop.accepts_warp((4479.75, 1079.5).into(), desktop.size));
+        assert!(!desktop.accepts_warp((2560., 1.).into(), (2560, 1440).into()));
+        for pos in [(-1., 0.), (0., -1.), (2560., 1080.), (4480., 0.)] {
+            assert!(!desktop.accepts_warp(pos.into(), desktop.size));
+        }
     }
 
     #[test]

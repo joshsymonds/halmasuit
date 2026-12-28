@@ -842,6 +842,14 @@ compositor's display. Both displays have their own seats and outputs.
   resolves feedback once. One output skipping it leaves the others eligible.
   The [wallpaper profiler](tests/hw/wallpaper-profile.md) isolates shader
   cost from the number of renders submitted per flip.
+- [`wp_pointer_warp_v1`](https://wayland.app/protocols/pointer-warp-v1)
+  keeps focus-driven cursor movement in sync with the physical seat.
+  Hosted Niri sends programmatic moves in desktop coordinates. Halmasuit
+  accepts them only from the focused foreground desktop root with the
+  current pointer-enter serial and a target inside both the mapped surface
+  and a monitor. Relative motion then starts at the new position. Absolute
+  tablet input still supplies its own coordinates. Niri consumes incoming
+  pointer motion without sending another warp.
 - `ext-session-lock-v1` is provided by the nested compositor today.
   Support on the outer display remains planned.
 - `wp_viewporter`, `wp_fractional_scale_v1` (modern display support)

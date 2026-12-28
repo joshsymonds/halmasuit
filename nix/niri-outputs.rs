@@ -25,8 +25,10 @@ use wayland_client::protocol::{
     wl_callback, wl_compositor::WlCompositor, wl_region::WlRegion, wl_registry::WlRegistry,
     wl_subcompositor::WlSubcompositor, wl_subsurface::WlSubsurface, wl_surface::WlSurface,
 };
-use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, Proxy, QueueHandle};
+use wayland_client::protocol::{wl_pointer, wl_seat};
+use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
 use wayland_egl::WlEglSurface;
+use wayland_protocols::wp::pointer_warp::v1::client::wp_pointer_warp_v1::WpPointerWarpV1;
 use wayland_protocols::wp::presentation_time::client::{wp_presentation, wp_presentation_feedback};
 
 use crate::niri::{Hosted, Niri, RedrawState};
@@ -56,6 +58,7 @@ pub(super) struct Host {
     queue: EventQueue<Events>,
     events: Events,
     presentation: Option<wp_presentation::WpPresentation>,
+    warp: Option<WpPointerWarpV1>,
     mapped: bool,
     locked_title: bool,
     waker: Option<Waker>,
@@ -85,6 +88,13 @@ impl Host {
         let compositor: WlCompositor = globals.bind(&qh, 1..=5, ())?;
         let sub: WlSubcompositor = globals.bind(&qh, 1..=1, ())?;
         let presentation = globals.bind(&qh, 1..=2, ()).ok();
+        // Winit only exposes cursor position hints for locked pointers.
+        // Observe enter/leave on the same seat and parent while Winit
+        // remains the sole source of motion and buttons for Niri.
+        let warp = globals.bind(&qh, 1..=1, ()).ok();
+        if warp.is_some() {
+            let _: wl_seat::WlSeat = globals.bind(&qh, 3..=7, parent.clone())?;
+        }
         let empty = compositor.create_region(&qh, ());
         // Winit seeds its list from the registry and can also append the
         // same outputs on initial new_output callbacks. Deduplicate by
@@ -173,11 +183,22 @@ impl Host {
                 queue,
                 events: Events::default(),
                 presentation,
+                warp,
                 mapped: false,
                 locked_title: false,
             },
             heads,
         ))
+    }
+
+    pub fn warp_pointer(&self, x: f64, y: f64) {
+        if let (Some(warp), Some(pointer), Some((surface, serial))) =
+            (&self.warp, &self.events.pointer, &self.events.enter)
+        {
+            warp.warp_pointer(surface, pointer, x, y, *serial);
+            // This is Winit's connection. Its normal pump retries on EAGAIN.
+            let _ = self.queue.flush();
+        }
     }
 
     // Mirror the confirmed lock on the shared root, once per change.
@@ -306,6 +327,8 @@ struct OutputFeedback {
 
 #[derive(Default)]
 struct Events {
+    pointer: Option<wl_pointer::WlPointer>,
+    enter: Option<(WlSurface, u32)>,
     ready: Vec<Output>,
     presented: Vec<(Output, Duration)>,
     clock_id: Option<u32>,
@@ -317,6 +340,49 @@ delegate_noop!(Events: ignore WlSubcompositor);
 delegate_noop!(Events: ignore WlRegion);
 delegate_noop!(Events: ignore WlSurface);
 delegate_noop!(Events: ignore WlSubsurface);
+delegate_noop!(Events: ignore WpPointerWarpV1);
+
+impl Dispatch<wl_seat::WlSeat, WlSurface> for Events {
+    fn event(
+        state: &mut Self,
+        seat: &wl_seat::WlSeat,
+        event: wl_seat::Event,
+        parent: &WlSurface,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_seat::Event::Capabilities { capabilities: WEnum::Value(caps) } = event {
+            if caps.contains(wl_seat::Capability::Pointer) {
+                state.pointer.get_or_insert_with(|| seat.get_pointer(qh, parent.clone()));
+            } else if let Some(pointer) = state.pointer.take() {
+                state.enter = None;
+                pointer.release();
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_pointer::WlPointer, WlSurface> for Events {
+    fn event(
+        state: &mut Self,
+        pointer: &wl_pointer::WlPointer,
+        event: wl_pointer::Event,
+        parent: &WlSurface,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if state.pointer.as_ref() != Some(pointer) {
+            return;
+        }
+        match event {
+            wl_pointer::Event::Enter { surface, serial, .. } => {
+                state.enter = (&surface == parent).then_some((surface, serial));
+            }
+            wl_pointer::Event::Leave { .. } => state.enter = None,
+            _ => (),
+        }
+    }
+}
 
 impl Dispatch<WlRegistry, GlobalListContents> for Events {
     fn event(

@@ -932,24 +932,8 @@ impl HalmasuitState {
         let Some(pointer) = self.seat.get_pointer() else {
             return;
         };
-        let serial = SERIAL_COUNTER.next_serial();
-        let delta = evt.delta();
-        let location = self.desktop.clamp(pointer.current_location() + delta);
-        let focus = self.pointer_focus(location);
-        pointer.motion(
-            self,
-            focus,
-            &MotionEvent {
-                location,
-                serial,
-                time: evt.time(),
-            },
-        );
-        pointer.frame(self);
-        // R8b-render: feed the cursor render position.
-        if let Some(backend) = self.drm_backend.as_mut() {
-            backend.set_pointer_location(location);
-        }
+        let location = self.desktop.clamp(pointer.current_location() + evt.delta());
+        self.move_pointer(&pointer, location, evt.time());
     }
 
     fn on_pointer_absolute_motion<E: AbsolutePositionEvent<LibinputInputBackend>>(
@@ -962,6 +946,17 @@ impl HalmasuitState {
         let location = self
             .desktop
             .clamp(evt.position_transformed(self.desktop.size));
+        self.move_pointer(&pointer, location, evt.time());
+    }
+
+    // Physical movement and accepted client warps update the same seat
+    // location. The next relative delta must start from that position.
+    fn move_pointer(
+        &mut self,
+        pointer: &smithay::input::pointer::PointerHandle<Self>,
+        location: smithay::utils::Point<f64, smithay::utils::Logical>,
+        time: smithay::backend::input::InputTime,
+    ) {
         let focus = self.pointer_focus(location);
         pointer.motion(
             self,
@@ -969,11 +964,10 @@ impl HalmasuitState {
             &MotionEvent {
                 location,
                 serial: SERIAL_COUNTER.next_serial(),
-                time: evt.time(),
+                time,
             },
         );
         pointer.frame(self);
-        // R8b-render: feed the cursor render position.
         if let Some(backend) = self.drm_backend.as_mut() {
             backend.set_pointer_location(location);
         }
@@ -2222,6 +2216,48 @@ impl smithay::wayland::fractional_scale::FractionalScaleHandler for HalmasuitSta
 impl smithay::input::tablet::TabletSeatHandler for HalmasuitState {
     type ToolFocus = WlSurface;
 }
+impl smithay::wayland::pointer_warp::PointerWarpHandler for HalmasuitState {
+    fn warp_pointer(
+        &mut self,
+        surface: WlSurface,
+        resource: smithay::reexports::wayland_server::protocol::wl_pointer::WlPointer,
+        pos: smithay::utils::Point<f64, smithay::utils::Logical>,
+        serial: smithay::utils::Serial,
+    ) {
+        use smithay::backend::renderer::utils::with_renderer_surface_state;
+        use smithay::input::pointer::PointerHandle;
+        let Some(pointer) = self.seat.get_pointer() else {
+            return;
+        };
+        // Only the current desktop root spans the seat at (0, 0). The
+        // enter serial becomes stale even when switching back to that
+        // same desktop after a leave. Never grant a parked root a warp.
+        if self.shutting_down
+            || self.should_exit
+            || self.session.foreground() != Foreground::Session
+            || !self.active_surface(&surface)
+            || self
+                .foreground_toplevel
+                .as_ref()
+                .map(ToplevelSurface::wl_surface)
+                != Some(&surface)
+            || PointerHandle::from_resource(&resource).as_ref() != Some(&pointer)
+            || pointer.current_focus().as_ref() != Some(&surface)
+            || pointer.last_enter() != Some(serial)
+        {
+            return;
+        }
+        let Some(size) =
+            with_renderer_surface_state(&surface, |state| state.surface_size()).flatten()
+        else {
+            return;
+        };
+        if self.desktop.accepts_warp(pos, size) {
+            self.move_pointer(&pointer, pos, smithay::backend::input::InputTime::now());
+        }
+    }
+}
+
 impl smithay::wayland::pointer_constraints::PointerConstraintsHandler for HalmasuitState {}
 impl smithay::wayland::text_input::TextInputActivation for HalmasuitState {}
 
@@ -4674,6 +4710,8 @@ fn main() -> io::Result<()> {
     let cursor_shape_state = smithay::wayland::cursor_shape::CursorShapeManagerState::new::<
         HalmasuitState,
     >(&display_handle);
+
+    smithay::wayland::pointer_warp::PointerWarpManager::new::<HalmasuitState>(&display_handle);
 
     // DRM timestamps and the fallback clock share this absolute epoch.
     let presentation_state = smithay::wayland::presentation::PresentationState::new::<HalmasuitState>(

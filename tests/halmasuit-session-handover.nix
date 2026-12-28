@@ -112,6 +112,8 @@ let
   # Minimal system niri config: no autostart, no animations.
   niriConfig = ''
     input {
+        focus-follows-mouse
+        warp-mouse-to-focus
         keyboard {
             xkb {
             }
@@ -566,6 +568,34 @@ pkgs.testers.runNixOSTest {
 
     first_session, first_socket, first_display = login(1)
     check_foreground(["greeter", "session"])
+
+    def check_pointer_warp(msg):
+        pointer = "${pkgs.python3}/bin/python3 -I ${./lib/uinput_pointer.py}"
+        width = left["mode_w"] + right["mode_w"]
+        height = max(left["mode_h"], right["mode_h"])
+        seam = right["x"]
+        machine.succeed(f"{pointer} {width} {height} {seam // 2} {left['mode_h'] // 2} move")
+
+        def focused():
+            return json.loads(machine.succeed(f"{msg} -j focused-output"))["name"]
+
+        def motions():
+            return re.findall(r"wl_pointer[@#]\d+\.motion\(\d+, ([\d.]+),", wire("niri"))
+
+        assert focused() == left["connector"] and float(motions()[-1]) < seam
+        for head in (right, left):
+            name = head["connector"]
+            machine.succeed(f"{msg} action focus-monitor {name}")
+            assert focused() == name
+            before = len(motions())
+            machine.succeed(f"{pointer} relative 5 0")
+            xs = motions()
+            assert len(xs) > before, "relative movement did not reach Niri"
+            after = focused()
+            print(f"Mouse nudge after focus {name}: parent x={xs[-1]}, seam={seam}, focus={after}")
+            assert after == name and head["x"] <= float(xs[-1]) < head["x"] + head["mode_w"]
+
+    check_pointer_warp(niri_msg(first_socket))
 
     visual.wait_scene_settled(machine)
     visual.capture(machine, "desktop")
