@@ -82,6 +82,7 @@ let
 in
 pkgs.testers.runNixOSTest {
   name = "halmasuit-live-signin";
+  extraPythonPackages = ps: [ ps.pillow ];
 
   skipTypeCheck = true;
 
