@@ -30,6 +30,8 @@
 #     and maps its layer surfaces in the nested niri;
 #   - keyboard input reaches niri and its child can write to the
 #     mounted home as alice;
+#   - a nested client receives each mouse button code once per press
+#     and release, including both pairs of navigation buttons;
 #   - DMS locks niri through ext-session-lock, consumes the keyboard
 #     during authentication, then returns it to the same desktop.
 #     The wallpaper cue stays locked until the successful unlock.
@@ -629,7 +631,25 @@ pkgs.testers.runNixOSTest {
             print(f"Mouse nudge after focus {name}: parent x={xs[-1]}, seam={seam}, focus={after}")
             assert after == name and head["x"] <= float(xs[-1]) < head["x"] + head["mode_w"]
 
+    def check_pointer_buttons():
+        # The user manager has Niri's inner display. Cover its active
+        # output and wait for focus before clicking in place.
+        log = f"{runtime}/pointer-buttons"
+        machine.succeed(
+            f"{run} --unit=pointer-buttons --property=StandardError=truncate:{log} "
+            "--setenv=HALMASUIT_TESTCLIENT_LAYER=overlay "
+            "${halmasuit-layer-shell-test-client}/bin/halmasuit-layer-shell-test-client"
+        )
+        machine.wait_until_succeeds(f"grep -qF 'pointer enter layer' {log}", timeout=30)
+        machine.succeed("${pkgs.python3}/bin/python3 -I ${./lib/uinput_pointer.py} buttons")
+        machine.wait_until_succeeds(f"grep -qF 'pointer release layer button=279 ' {log}", timeout=30)
+        machine.succeed(f"{manager} stop pointer-buttons.service")
+        events = re.findall(r"pointer (press|release) layer button=(\d+)", machine.succeed(f"cat {log}"))
+        expected = [(state, str(code)) for code in range(0x110, 0x118) for state in ("press", "release")]
+        assert events == expected, (events, expected)
+
     check_pointer_warp(niri_msg(first_socket))
+    check_pointer_buttons()
 
     visual.wait_scene_settled(machine)
     visual.capture(machine, "desktop")

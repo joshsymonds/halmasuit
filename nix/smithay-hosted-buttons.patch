@@ -1,0 +1,169 @@
+--- a/src/backend/winit/input.rs
++++ b/src/backend/winit/input.rs
+@@ -168,13 +168,20 @@
+     }
+ }
+
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
++pub(crate) enum MouseButtonMapping {
++    HostedWayland,
++    X11,
++    Default,
++}
++
+ /// Winit-Backend internal event wrapping `winit`'s types into a [`PointerButtonEvent`]
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+ pub struct WinitMouseInputEvent {
+     pub(crate) time: InputTime,
+     pub(crate) button: WinitMouseButton,
+     pub(crate) state: ElementState,
+-    pub(crate) is_x11: bool,
++    pub(crate) mapping: MouseButtonMapping,
+ }
+
+ impl Event<WinitInput> for WinitMouseInputEvent {
+@@ -189,6 +196,12 @@
+
+ impl PointerButtonEvent<WinitInput> for WinitMouseInputEvent {
+     fn button_code(&self) -> u32 {
++        // winit-wayland 0.31.0-beta.3 subtracts BTN_MOUSE from codes in
++        // [BTN_MOUSE, BTN_JOYSTICK). Undo that before button() derives
++        // binding names and Niri tracks pressed buttons by raw code.
++        if self.mapping == MouseButtonMapping::HostedWayland {
++            return 0x110 + self.button as u32;
++        }
+         match self.button {
+             WinitMouseButton::Left => 0x110,
+             WinitMouseButton::Right => 0x111,
+@@ -196,7 +209,7 @@
+             WinitMouseButton::Forward => 0x115,
+             WinitMouseButton::Back => 0x116,
+             _ => {
+-                if self.is_x11 {
++                if self.mapping == MouseButtonMapping::X11 {
+                     input::xorg_mouse_to_libinput(self.button as u32 + 1)
+                 } else {
+                     self.button as u32 + 1
+@@ -555,3 +568,62 @@
+
+     type SpecialEvent = UnusedEvent;
+ }
++
++#[cfg(test)]
++mod mouse_button_tests {
++    use super::*;
++    use crate::backend::input::MouseButton;
++
++    #[test]
++    fn hosted_wayland_round_trip() {
++        for code in 0x110_u32..0x120 {
++            let button = WinitMouseButton::try_from_u8(u8::try_from(code - 0x110).unwrap()).unwrap();
++            for (state, expected) in [
++                (ElementState::Pressed, ButtonState::Pressed),
++                (ElementState::Released, ButtonState::Released),
++            ] {
++                let event = WinitMouseInputEvent {
++                    time: InputTime::from_millis(1),
++                    button,
++                    state,
++                    mapping: MouseButtonMapping::HostedWayland,
++                };
++                assert_eq!(event.button_code(), code, "{button:?} {state:?}");
++                let binding = match code {
++                    0x110 => Some(MouseButton::Left),
++                    0x111 => Some(MouseButton::Right),
++                    0x112 => Some(MouseButton::Middle),
++                    0x113 | 0x116 => Some(MouseButton::Back),
++                    0x114 | 0x115 => Some(MouseButton::Forward),
++                    _ => None,
++                };
++                assert_eq!(event.button(), binding);
++                assert_eq!(event.state(), expected);
++            }
++        }
++    }
++
++    #[test]
++    fn non_hosted_mappings_are_unchanged() {
++        for (button, nested, x11) in [
++            (WinitMouseButton::Left, 0x110, 0x110),
++            (WinitMouseButton::Back, 0x116, 0x116),
++            (WinitMouseButton::Forward, 0x115, 0x115),
++            (WinitMouseButton::Button8, 8, 0x113),
++            (WinitMouseButton::Button9, 9, 0x114),
++        ] {
++            let event = WinitMouseInputEvent {
++                time: InputTime::from_millis(1),
++                button,
++                state: ElementState::Pressed,
++                mapping: MouseButtonMapping::Default,
++            };
++            assert_eq!(event.button_code(), nested);
++            let event = WinitMouseInputEvent {
++                mapping: MouseButtonMapping::X11,
++                ..event
++            };
++            assert_eq!(event.button_code(), x11);
++        }
++    }
++}
+--- a/src/backend/winit/mod.rs
++++ b/src/backend/winit/mod.rs
+@@ -125,7 +125,7 @@
+         // Will be initialized after window creation
+         window: None,
+         window_create_error: None,
+-        is_x11: false,
++        mouse_buttons: MouseButtonMapping::Default,
+     };
+     let mut initial_events = Vec::new();
+     while window_event_loop_inner.window.is_none() {
+@@ -142,11 +142,6 @@
+     }
+     let window = window_event_loop_inner.window.clone().unwrap();
+
+-    window_event_loop_inner.is_x11 = matches!(
+-        window.window_handle().map(|handle| handle.as_raw()),
+-        Ok(RawWindowHandle::Xlib(_))
+-    );
+-
+     span.record("window", window.id().into_raw());
+     debug!("Window created");
+
+@@ -393,7 +388,7 @@
+     window: Option<Arc<dyn WinitWindow>>,
+     window_create_error: Option<Error>,
+     key_counter: u32,
+-    is_x11: bool,
++    mouse_buttons: MouseButtonMapping,
+     scale_factor: f64,
+     pinch_gesture_state: PinchGestureState,
+ }
+@@ -510,7 +505,17 @@
+     fn can_create_surfaces(&mut self, event_loop: &dyn ActiveEventLoop) {
+         if self.inner.window.is_none() {
+             match event_loop.create_window(self.inner.window_attributes.clone()) {
+-                Ok(window) => self.inner.window = Some(Arc::from(window)),
++                Ok(window) => {
++                    // The first pump can already deliver button events.
++                    self.inner.mouse_buttons = match window.window_handle().map(|handle| handle.as_raw()) {
++                        Ok(RawWindowHandle::Xlib(_)) => MouseButtonMapping::X11,
++                        Ok(RawWindowHandle::Wayland(_)) if std::env::var_os("HALMASUIT_HOSTED").is_some() => {
++                            MouseButtonMapping::HostedWayland
++                        }
++                        _ => MouseButtonMapping::Default,
++                    };
++                    self.inner.window = Some(Arc::from(window));
++                }
+                 Err(err) => self.inner.window_create_error = Some(err.into()),
+             }
+
+@@ -632,7 +637,7 @@
+                                 time: self.timestamp(),
+                                 button,
+                                 state,
+-                                is_x11: self.inner.is_x11,
++                                mapping: self.inner.mouse_buttons,
+                             },
+                         };
+                         (self.callback)(WinitEvent::Input(event));

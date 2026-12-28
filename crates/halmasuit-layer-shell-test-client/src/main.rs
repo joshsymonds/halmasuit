@@ -19,8 +19,8 @@
 // HALMASUIT_TESTCLIENT_TAG names the instance in every log line so a
 // test can run two clients side by side. HALMASUIT_TESTCLIENT_POPUP=1
 // opens one magenta xdg_popup on the layer surface after its first
-// paint, the way DMS's greeter opens a dropdown's list; pointer enter
-// and button presses are logged with the surface (layer or popup)
+// paint, the way DMS's greeter opens a dropdown's list. Pointer enter
+// and button events are logged with the surface (layer or popup)
 // they land on.
 
 #![deny(unsafe_code)]
@@ -573,6 +573,10 @@ impl PointerHandler for State {
                 PointerEventKind::Press { button, .. } => log_line(
                     &self.log_prefix,
                     format_args!("pointer press {target} button={button} at {x:.0},{y:.0}"),
+                ),
+                PointerEventKind::Release { button, .. } => log_line(
+                    &self.log_prefix,
+                    format_args!("pointer release {target} button={button} at {x:.0},{y:.0}"),
                 ),
                 _ => {}
             }

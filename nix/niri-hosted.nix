@@ -22,5 +22,9 @@ niri.overrideAttrs (old:
     postPatch = (old.postPatch or "") + ''
       cp ${pkgs.writeText "Cargo.lock" lockFileContents} Cargo.lock
       cp ${./niri-outputs.rs} src/backend/hosted.rs
+      # Only this package's writable vendor copy. Recheck the button
+      # numbering in wayland_button_to_winit when updating Winit.
+      test -d "$cargoDepsCopy/winit-wayland-0.31.0-beta.3"
+      patch -d "$cargoDepsCopy/smithay-0.7.0" -p1 --fuzz=0 < ${./smithay-hosted-buttons.patch}
     '';
   })

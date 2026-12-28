@@ -5,6 +5,7 @@ button.
 
 Usage: uinput_pointer.py OUTPUT_W OUTPUT_H X Y [click|move]
        uinput_pointer.py relative DX DY
+       uinput_pointer.py buttons  (click BTN_LEFT through BTN_TASK in place)
 
 Waits up to 30 seconds for halmasuit to hold the device's event node (its
 input hotplug adds it) before moving; exits 1 if it never does. Prints one
@@ -20,6 +21,7 @@ EV_SYN, EV_KEY, EV_REL, EV_ABS = 0, 1, 2, 3
 REL_X, REL_Y = 0, 1
 SYN_REPORT = 0
 BTN_LEFT, BTN_RIGHT, BTN_MIDDLE = 0x110, 0x111, 0x112
+BTN_TASK = 0x117
 ABS_X, ABS_Y = 0, 1
 ABS_MAX = 32767
 UI_SET_EVBIT = 0x40045564
@@ -60,10 +62,12 @@ def halmasuit_holds(node):
 
 
 def main():
-    relative = sys.argv[1] == "relative"
+    clicks = sys.argv[1] == "buttons"
+    relative = clicks or sys.argv[1] == "relative"
+    buttons = range(BTN_LEFT, BTN_TASK + 1) if clicks else (BTN_LEFT, BTN_RIGHT, BTN_MIDDLE)
     fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
     fcntl.ioctl(fd, UI_SET_EVBIT, EV_KEY)
-    for b in (BTN_LEFT, BTN_RIGHT, BTN_MIDDLE):
+    for b in buttons:
         fcntl.ioctl(fd, UI_SET_KEYBIT, b)
     if relative:
         fcntl.ioctl(fd, UI_SET_EVBIT, EV_REL)
@@ -99,9 +103,15 @@ def main():
             sys.exit(1)
         time.sleep(0.5)
         if relative:
-            emit(fd, EV_REL, REL_X, int(sys.argv[2]))
-            emit(fd, EV_REL, REL_Y, int(sys.argv[3]))
-            syn(fd)
+            if clicks:
+                for button in buttons:
+                    for value in (1, 0):
+                        emit(fd, EV_KEY, button, value)
+                        syn(fd)
+            else:
+                emit(fd, EV_REL, REL_X, int(sys.argv[2]))
+                emit(fd, EV_REL, REL_Y, int(sys.argv[3]))
+                syn(fd)
             time.sleep(0.2)
             return
         out_w, out_h, x, y = (int(a) for a in sys.argv[1:5])
