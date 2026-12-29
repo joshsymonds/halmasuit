@@ -1232,6 +1232,15 @@
           halmasuit         = self.packages.x86_64-linux.halmasuit;
           halmasuit-session = self.packages.x86_64-linux.halmasuit-session;
         };
+        # Run both observability gates in one boot, with the overlay first.
+        halmasuit-observability = import ./tests/halmasuit-observability.nix {
+          system = "x86_64-linux";
+          inherit nixpkgs;
+          halmasuit         = self.packages.x86_64-linux.halmasuit;
+          halmasuit-session = self.packages.x86_64-linux.halmasuit-session;
+          halmasuit-toplevel-test-client =
+            self.packages.x86_64-linux.halmasuit-toplevel-test-client;
+        };
         # Epic #71 R-honest.7: real-compositor cooperative VT-switch
         # round-trip. Chord switch → retain fd → relsig/acqsig
         # VT_RELDISP handshake across a tty1→tty2→tty1→tty2 cycle.
