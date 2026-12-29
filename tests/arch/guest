@@ -1,0 +1,169 @@
+#!/usr/bin/env bash
+# Runs inside the Arch cloud image only.
+set -euo pipefail
+[[ $PWD == /run/arch-test && -b /dev/disk/by-id/virtio-hs-input ]]
+[[ $(systemd-detect-virt) == kvm ]]
+grep -Fxq ID=arch /etc/os-release
+uname -a
+df -h /
+cat > /etc/pacman.d/mirrorlist << 'MIRROR'
+Server = https://geo.mirror.pkgbuild.com/$repo/os/$arch
+Server = https://mirror.rackspace.com/archlinux/$repo/os/$arch
+MIRROR
+
+pac() {
+    pacman --noconfirm --noprogressbar "$@"
+}
+
+install_artifacts() {
+    local pkg
+    for pkg in "$@"; do
+        tar xf "/dev/disk/by-id/virtio-hs-$pkg"
+    done
+    pac -U ./*.pkg.tar.zst
+}
+
+builder() {
+    runuser -u builder -- env "SOURCE_DATE_EPOCH=$epoch" "$@"
+}
+
+build() {
+    local pkg=$1 epoch
+    epoch=$(cat SOURCE_DATE_EPOCH)
+    if [[ $pkg == halmasuit-system ]]; then
+        install_artifacts halmasuit niri-hosted dms-hosted
+    fi
+    pac -S --needed base-devel
+    useradd -m builder
+    cp -r "$pkg" /home/builder/build
+    cd /home/builder/build
+    chown -R builder:builder .
+    builder makepkg --printsrcinfo > /run/srcinfo
+    mapfile -t deps < <(awk '$1 ~ /^(make|check)?depends$/ {print $3}' /run/srcinfo)
+    if ! pacman -T "${deps[@]}" > /run/missing; then
+        mapfile -t missing < /run/missing
+        pac -S --needed "${missing[@]}"
+    fi
+    builder makepkg --noconfirm --check
+    pacman -Qip ./*.pkg.tar.zst
+    mkdir /run/export
+    cp ./*.pkg.tar.zst /run/export/
+    if [[ $pkg == halmasuit ]]; then
+        cd src/halmasuit
+        builder cargo build --frozen --release -p halmasuit-vm-client
+        builder cargo build --frozen --release -p halmasuit --bin halmasuit --features frame_audit
+        cp target/release/halmasuit-vm-client /run/export/
+        cp target/release/halmasuit /run/export/halmasuit-audit
+    fi
+    tar cf /dev/disk/by-id/virtio-hs-output -C /run/export .
+}
+
+packages=(halmasuit niri-hosted dms-hosted halmasuit-system)
+phase=$(cat phase)
+case $phase in
+    install-test | install-early)
+        pac -S --needed binutils
+        cp /boot/grub/grub.cfg /root/grub.cfg
+        systemctl get-default > /root/default-target
+        sha256sum /boot/initramfs-linux.img /boot/grub/grub.cfg > /root/stock.sha256
+        install_artifacts "${packages[@]}"
+        pacman -Qk "${packages[@]}"
+        pacman -Qql "${packages[@]}" > /run/installed
+        while read -r file; do
+            [[ ! -u $file ]] || {
+                echo "setuid: $file"
+                exit 1
+            }
+        done < /run/installed
+        sha256sum -c /root/stock.sha256
+        [[ ! -L /etc/systemd/system/display-manager.service ]]
+        [[ $(systemctl is-enabled halmasuit.service) == disabled ]]
+        [[ $(systemctl is-active halmasuit.service) == inactive ]]
+        if [[ $phase == install-early ]]; then
+            printf 'MODULES+=(virtio_gpu)\n' > /etc/mkinitcpio.conf.d/gpu.conf
+            mkinitcpio -k /boot/vmlinuz-linux -A halmasuit -g /boot/initramfs-halmasuit.img
+            mkdir /root/early
+            (cd /root/early && lsinitcpio -x /boot/initramfs-halmasuit.img)
+            bash verify-installed /root/early
+            sha256sum -c /root/stock.sha256
+            sed -i 's/initramfs-linux\.img/initramfs-halmasuit.img/g' /boot/grub/grub.cfg
+            grep -F initramfs-halmasuit.img /boot/grub/grub.cfg
+        else
+            bash verify-installed
+        fi
+        install -Dm755 halmasuit-vm-client /usr/local/bin/halmasuit-vm-client
+        install -Dm755 halmasuit-audit /usr/local/lib/halmasuit-audit
+        python - << 'PY'
+import json, subprocess
+user = json.load(open("user.json"))
+uid = str(user["uid"])
+subprocess.run(["groupadd", "-g", uid, "test"], check=True)
+subprocess.run(["useradd", "-m", "-u", uid, "-g", uid, "-s", "/bin/bash", "test"], check=True)
+subprocess.run(["chpasswd"], input="test:" + user["password"] + "\n", text=True, check=True)
+PY
+        mkdir -p /etc/systemd/system/halmasuit.service.d
+        printf '[Service]\nEnvironment=LIBGL_ALWAYS_SOFTWARE=1\n' > /etc/systemd/system/halmasuit.service.d/software.conf
+        systemctl mask getty@tty1.service autovt@tty1.service
+        systemctl enable halmasuit.service
+        systemctl set-default graphical.target
+        ;;
+    production | audit | guarded | early)
+        trap 'journalctl -b -u "halmasuit*" --no-pager -n 100; journalctl -b -p err --no-pager -n 40' ERR
+        systemctl is-active graphical.target
+        for unit in halmasuit.service halmasuit-{greeter,input,session}.socket; do
+            systemctl is-active "$unit"
+        done
+        [[ $(stat -c '%U:%a' /run/halmasuit-session.sock) == halmasuit-compositor:600 ]]
+        if [[ $phase == early ]]; then
+            grep -wF 'halmasuit.early=1' /proc/cmdline
+            cmp /run/halmasuit-{early-ids,ids}
+        else
+            [[ ! -e /run/halmasuit-early-ids ]]
+        fi
+        timeout 180 python -u login.py
+        if [[ $phase == production ]]; then
+            # Use the packaged service and bootstrap. Only the renderer in
+            # this unit's mount namespace changes for the frame audit.
+            printf '[Service]\nBindReadOnlyPaths=/usr/local/lib/halmasuit-audit:/usr/bin/halmasuit\n' > /etc/systemd/system/halmasuit.service.d/audit.conf
+        elif [[ $phase == guarded ]]; then
+            sed -i '/^[[:space:]]*linux[[:space:]]/s/$/ halmasuit.early=1/' /boot/grub/grub.cfg
+            grep -F 'halmasuit.early=1' /boot/grub/grub.cfg
+        else
+            # Boot the original kernel and initramfs into the recovery target.
+            sed '/^[[:space:]]*linux[[:space:]]/s/$/ systemd.unit=multi-user.target/' /root/grub.cfg > /boot/grub/grub.cfg
+        fi
+        ;;
+    remove)
+        grep -wF systemd.unit=multi-user.target /proc/cmdline
+        [[ ! -e /run/halmasuit-early-ids ]]
+        [[ $(systemctl is-active halmasuit.service) == inactive ]]
+        systemctl disable halmasuit.service
+        systemctl unmask getty@tty1.service autovt@tty1.service
+        systemctl set-default "$(cat /root/default-target)"
+        mv /root/grub.cfg /boot/grub/grub.cfg
+        rm -f /boot/initramfs-halmasuit.img /etc/mkinitcpio.conf.d/gpu.conf
+        rm -f /etc/systemd/system/halmasuit.service.d/{audit,software}.conf
+        rm /usr/local/bin/halmasuit-vm-client /usr/local/lib/halmasuit-audit
+        pac -R "${packages[@]}"
+        ;;
+    rollback)
+        sha256sum -c /root/stock.sha256
+        [[ $(systemctl get-default) == "$(cat /root/default-target)" ]]
+        systemctl is-active getty@tty1.service
+        [[ ! -L /etc/systemd/system/display-manager.service ]]
+        for pkg in "${packages[@]}"; do
+            if pacman -Q "$pkg" 2> /dev/null; then exit 1; fi
+        done
+        [[ ! -e /etc/pam.d/halmasuit && ! -S /run/halmasuit-session.sock ]]
+        [[ $(systemctl show -p LoadState --value halmasuit.service) == not-found ]]
+        ;;
+    build-*) build "${phase#build-}" ;;
+    prepare)
+        lsblk
+        [[ $(findmnt -nb -o SIZE /) -gt 30000000000 ]]
+        pac -Syu
+        ;;
+    *) exit 2 ;;
+esac
+
+echo

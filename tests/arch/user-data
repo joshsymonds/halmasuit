@@ -1,0 +1,19 @@
+#cloud-config
+users: []
+# QEMU supplies a UTC RTC. SLIRP may have no NTP route.
+bootcmd:
+  - [systemctl, --no-block, stop, systemd-time-wait-sync.service]
+ssh_pwauth: false
+write_files:
+  - path: /var/lib/cloud/scripts/per-boot/halmasuit
+    permissions: '0755'
+    content: |
+      #!/bin/bash
+      set -eu
+      trap 'systemctl --no-block poweroff' EXIT
+      exec >/dev/ttyS1 2>&1
+      mkdir /run/arch-test
+      cd /run/arch-test
+      tar xf /dev/disk/by-id/virtio-hs-input
+      bash guest
+      echo; echo "ARCH PASS $(cat phase)"
