@@ -33,6 +33,7 @@
 }:
 
 let
+  inputs = import ./phase-b-inputs.nix { inherit pkgs; };
   pkgs = import nixpkgs {
     inherit system;
     config.allowUnfree = true;
@@ -63,7 +64,7 @@ pkgs.testers.runNixOSTest {
   testScript = ''
     import sys
 
-    sys.path.insert(0, "${./lib}")
+    sys.path.insert(0, "${inputs.scripts}")
     import phase_b_testscript as boot
 
     PASSPHRASE = "luks-test-unlock-secret"
