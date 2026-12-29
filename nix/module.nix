@@ -500,7 +500,15 @@ in
       Use halmasuitctl lock or status inside the hosted session
     '';
 
-    fastUserSwitching = lib.mkEnableOption "switching between concurrent user sessions";
+    fastUserSwitching = lib.mkEnableOption ''
+      switching between concurrent user sessions.
+
+      **Device isolation is not guaranteed.** Halmasuit switches the visible
+      desktop and input focus. Concurrent logins have no logind seat or VT,
+      so the selected user may lack access to physical devices. Applications
+      in a parked login may keep using audio devices or cameras they already
+      opened. Leave this disabled if users need device isolation. Multiple
+      desktops within one login do not require this option'';
 
     multipleDesktops = lib.mkEnableOption ''
       multiple nested desktops in one login. Use `halmasuit-desktop run COMMAND [ARGS...]`

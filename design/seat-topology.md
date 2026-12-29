@@ -19,6 +19,31 @@ and descriptor transfers](seat-playback-lab.md#privileged-boundary-for-independe
 Only the control arm inserts the VM's `pam_env` seat assignment. Neither adds
 a polkit rule, group grant to a user, capability or PAM consumer.
 
+## P9 Device access across user switches
+
+**Open · Medium · Privilege and session audit at `dff6b38`.** In production,
+`fastUserSwitching` parks the desktop and redirects input. Concurrent
+logins [have no logind seat or VT](../tests/halmasuit-fast-switch.nix).
+Selecting a desktop neither grants that user physical device access nor
+guarantees that the parked user's existing audio or camera streams stop.
+The audit did not demonstrate access to another UID's Wayland session.
+See “Seat devices on one VT” in [the architecture guide](../ARCHITECTURE.md).
+
+The [playback VMs](seat-playback-lab.md#recovery-validation) check audio
+handoff on emulated hardware. The [camera VM](device-classes.md#two-login-camera-check)
+checks withdrawal using synthetic frames and a test consent mechanism.
+Enabling fast switching installs neither provider. Single-login tests on
+seat0 and standalone physical device probes cannot establish isolation
+between concurrent logins.
+
+Keep P9 open until production device mediation has been independently
+reviewed and verified across user handoff. For each supported device class,
+demonstrate that the outgoing login loses access, including through open
+handles and queued data, before the next login gets access. Cover stalled
+clients, provider loss and device reconnect. If cutoff cannot be confirmed,
+keep the device unavailable. Apply the [cutoff and recovery criteria](device-classes.md#cutoff-and-recovery)
+to playback and capture separately.
+
 ## Evidence and support boundary
 
 The [earlier VM series](seat-handoff.md) used the normal sound ACLs.

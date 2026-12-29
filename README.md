@@ -107,9 +107,13 @@ in as yourself to return to the same windows. If you locked the nested
 desktop first, its lock remains in place. Parked applications can keep
 running and playing audio. Save work before logging out or powering off.
 
-Fast switching currently registers each login with logind without a
-seat or VT. Halmasuit owns the physical seat. Device permissions and
-desktop services that depend on an active seat may behave differently.
+**Device privacy when switching users.** Concurrent logins have no logind
+seat or VT. The new user may lack access to sound or camera devices, while
+an application in the parked login may continue recording through a device
+it already opened. Leave `fastUserSwitching` off if you need device isolation
+between users. You can still use `multipleDesktops` and `systemLock`.
+The [playback and camera experiments](design/seat-topology.md#p9-device-access-across-user-switches)
+are confined to the lab.
 
 ## Architecture
 
