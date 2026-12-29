@@ -48,10 +48,62 @@ enum Pull {
     Visible,
 }
 
-struct Head {
-    surface: wl_surface::WlSurface,
-    socket: UnixStream,
+// Layer namespaces are immutable. Mirror the system feed for Niri's
+// capture passes, but put a user-selected still on an ordinary background
+// layer. Never change layers until the replacement has a buffer to show.
+struct Placement {
+    compositor: wl_compositor::WlCompositor,
+    shell: shell::ZwlrLayerShellV1,
+    output: wl_output::WlOutput,
+    left: i32,
     size: [i32; 2],
+    mirror: bool,
+}
+
+struct Background {
+    surface: wl_surface::WlSurface,
+    role: layer::ZwlrLayerSurfaceV1,
+    mirror: bool,
+}
+
+impl Placement {
+    fn create(&self, qh: &QueueHandle<State>, index: usize, mirror: bool) -> Background {
+        let surface = self.compositor.create_surface(qh, ());
+        let region = self.compositor.create_region(qh, ());
+        surface.set_input_region(Some(&region));
+        region.destroy();
+        let namespace = if mirror {
+            "halmasuit-wallpaper-mirror"
+        } else {
+            "halmasuit-wallpaper"
+        };
+        let role = self.shell.get_layer_surface(
+            &surface,
+            Some(&self.output),
+            shell::Layer::Background,
+            namespace.into(),
+            qh,
+            index,
+        );
+        role.set_anchor(layer::Anchor::Top | layer::Anchor::Left);
+        role.set_size(self.size[0].unsigned_abs(), self.size[1].unsigned_abs());
+        role.set_margin(0, 0, 0, self.left);
+        role.set_exclusive_zone(-1);
+        role.set_keyboard_interactivity(layer::KeyboardInteractivity::None);
+        surface.commit();
+        Background {
+            surface,
+            role,
+            mirror,
+        }
+    }
+}
+
+struct Head {
+    placement: Placement,
+    background: Background,
+    replacement: Option<(Background, wl_buffer::WlBuffer, Option<u64>)>,
+    socket: UnixStream,
     // A configure or a frame callback grants at most one pull.
     ready: bool,
     dma: Option<dma::Offers>,
@@ -131,29 +183,21 @@ impl State {
                 let mut more = [0];
                 socket.read_exact(&mut more)?;
                 wire::length(w, h).ok_or("invalid wallpaper extent")?;
-                let surface = compositor.create_surface(qh, ());
-                let region = compositor.create_region(qh, ());
-                surface.set_input_region(Some(&region));
-                region.destroy();
-                let role = shell.get_layer_surface(
-                    &surface,
-                    Some(&output.proxy),
-                    shell::Layer::Background,
-                    "halmasuit-wallpaper".into(),
-                    qh,
-                    self.heads.len(),
-                );
-                role.set_anchor(layer::Anchor::Top | layer::Anchor::Left);
-                role.set_size(w.unsigned_abs(), h.unsigned_abs());
-                role.set_margin(0, 0, 0, left);
-                role.set_exclusive_zone(-1);
-                role.set_keyboard_interactivity(layer::KeyboardInteractivity::None);
-                surface.commit();
+                let placement = Placement {
+                    compositor: compositor.clone(),
+                    shell: shell.clone(),
+                    output: output.proxy.clone(),
+                    left,
+                    size: [w, h],
+                    mirror: std::env::var_os("HALMASUIT_HOSTED").is_some()
+                        && std::env::var_os("HALMASUIT_SYSTEM_LOCK").is_some(),
+                };
+                let background = placement.create(qh, self.heads.len(), placement.mirror);
                 socket.set_nonblocking(true)?;
                 // Snapshot the v3 offers. Late events cannot expand the
                 // set accepted in a reply to an outstanding pull.
                 self.heads
-                    .push(Head::new(surface, socket, [w, h], self.dma.clone()));
+                    .push(Head::new(placement, background, socket, self.dma.clone()));
                 // Sway can still be negotiating its initial mode. Use
                 // the host layout even if the first wl_output.mode is small.
                 if self.outputs.len() != 1 || more == [0] {
@@ -171,15 +215,16 @@ impl State {
 
 impl Head {
     const fn new(
-        surface: wl_surface::WlSurface,
+        placement: Placement,
+        background: Background,
         socket: UnixStream,
-        size: [i32; 2],
         dma: Option<dma::Offers>,
     ) -> Self {
         Self {
-            surface,
+            placement,
+            background,
+            replacement: None,
             socket,
-            size,
             dma,
             ready: false,
             importing: None,
@@ -215,11 +260,15 @@ impl Head {
             message[1..].copy_from_slice(&lease.to_le_bytes());
             self.socket.write_all(&message)?;
         }
-        if self.ready && self.importing.is_none() && self.outstanding.len() < wire::SLOTS {
+        if self.ready
+            && self.replacement.is_none()
+            && self.importing.is_none()
+            && self.outstanding.len() < wire::SLOTS
+        {
             if self.check.is_some_and(|time| time <= Instant::now()) {
                 self.check = Some(Instant::now() + Duration::from_millis(500));
                 if self.provider.is_none() {
-                    self.provider = provider::Source::connect(name, self.size).ok();
+                    self.provider = provider::Source::connect(name, self.placement.size).ok();
                 }
                 if let Some(source) = &self.provider {
                     if source.disconnected() {
@@ -266,7 +315,7 @@ impl Head {
             let Some(source) = self.provider.as_mut() else {
                 return Ok(());
             };
-            let Ok(frame) = source.frame(self.size) else {
+            let Ok(frame) = source.frame(self.placement.size) else {
                 self.provider = None;
                 return Ok(());
             };
@@ -277,7 +326,7 @@ impl Head {
                 .dma
                 .as_ref()
                 .map_or(&[][..], |dma| dma.modifiers.as_slice());
-            let (file, frame) = wire::receive_frame(&self.socket, self.size, modifiers)?;
+            let (file, frame) = wire::receive_frame(&self.socket, self.placement.size, modifiers)?;
             match frame {
                 wire::Frame::Dma(plane) => {
                     let dma = self.dma.as_ref().ok_or(io::ErrorKind::InvalidData)?;
@@ -285,7 +334,7 @@ impl Head {
                         &dma.factory,
                         &file,
                         plane,
-                        self.size,
+                        self.placement.size,
                         index,
                         qh,
                     ));
@@ -310,16 +359,34 @@ impl Head {
         qh: &QueueHandle<State>,
         index: usize,
     ) {
-        let [w, h] = self.size;
-        self.surface.attach(Some(&buffer), 0, 0);
-        self.surface.damage_buffer(0, 0, w, h);
-        self.surface.frame(qh, index);
-        self.surface.commit();
+        self.still = still;
+        self.ready = false;
+        let mirror = self.placement.mirror && !self.provider.as_ref().is_some_and(|p| p.mapped);
+        if self.background.mirror == mirror {
+            self.attach(buffer, lease, qh, index);
+        } else {
+            let next = self.placement.create(qh, index, mirror);
+            self.replacement = Some((next, buffer, lease));
+        }
+    }
+
+    fn attach(
+        &mut self,
+        buffer: wl_buffer::WlBuffer,
+        lease: Option<u64>,
+        qh: &QueueHandle<State>,
+        index: usize,
+    ) {
+        let [w, h] = self.placement.size;
+        let surface = &self.background.surface;
+        surface.attach(Some(&buffer), 0, 0);
+        surface.damage_buffer(0, 0, w, h);
+        surface.frame(qh, (index, surface.clone()));
+        surface.commit();
         self.outstanding.push((buffer, lease));
         // Wait for this desktop's first authorized frame before
         // contacting a user producer.
         self.check.get_or_insert_with(Instant::now);
-        self.still = still;
         self.ready = false;
     }
 
@@ -329,7 +396,7 @@ impl Head {
         shm: &wl_shm::WlShm,
         qh: &QueueHandle<State>,
     ) -> io::Result<wl_buffer::WlBuffer> {
-        let [w, h] = self.size;
+        let [w, h] = self.placement.size;
         let len = wire::length(w, h).ok_or(io::ErrorKind::InvalidInput)?;
         // Inner compositors can require a writable MAP_SHARED wl_shm pool.
         // Never give them the sealed export. XRGB is mandatory on wl_shm.
@@ -403,12 +470,27 @@ impl Dispatch<layer::ZwlrLayerSurfaceV1, usize> for State {
         event: layer::Event,
         index: &usize,
         _: &Connection,
-        _: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
     ) {
+        let head = &mut state.heads[*index];
+        let replacing = head
+            .replacement
+            .as_ref()
+            .is_some_and(|(next, _, _)| next.role == *role);
+        if !replacing && head.background.role != *role {
+            return;
+        }
         match event {
             layer::Event::Configure { serial, .. } => {
                 role.ack_configure(serial);
-                state.heads[*index].ready = true;
+                if replacing && let Some((next, buffer, lease)) = head.replacement.take() {
+                    let old = std::mem::replace(&mut head.background, next);
+                    head.attach(buffer, lease, qh, *index);
+                    old.role.destroy();
+                    old.surface.destroy();
+                } else {
+                    head.ready = true;
+                }
             }
             layer::Event::Closed => state.closed = true,
             _ => {}
@@ -416,16 +498,19 @@ impl Dispatch<layer::ZwlrLayerSurfaceV1, usize> for State {
     }
 }
 
-impl Dispatch<wl_callback::WlCallback, usize> for State {
+impl Dispatch<wl_callback::WlCallback, (usize, wl_surface::WlSurface)> for State {
     fn event(
         state: &mut Self,
         _: &wl_callback::WlCallback,
         _: wl_callback::Event,
-        index: &usize,
+        (index, surface): &(usize, wl_surface::WlSurface),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        state.heads[*index].ready = true;
+        let head = &mut state.heads[*index];
+        if head.background.surface == *surface {
+            head.ready = true;
+        }
     }
 }
 

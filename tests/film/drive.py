@@ -14,6 +14,7 @@ import visual
 def run(machine, volume):
     minute = timedelta(minutes=1)
     out = Path(os.environ["FILM_DIR"])
+    mode = os.environ.get("FILM_MODE", "login")
 
     def mark(name):
         with (out / "marks.jsonl").open("a") as log:
@@ -26,6 +27,9 @@ def run(machine, volume):
         timeout=timedelta(seconds=90),
     )
     mark("prompt")
+    if mode == "boot":
+        (out / "record").touch()
+        time.sleep(1)
     machine.send_chars("luks-test-unlock-secret", delay=timedelta(milliseconds=90))
     machine.send_key("ret")
     mark("unlock")
@@ -47,7 +51,8 @@ def run(machine, volume):
 
     # Real-time lead-in while Quickshell creates the input controls.
     mark("greeter")
-    (out / "record").touch()
+    if mode == "login":
+        (out / "record").touch()
     time.sleep(3)
     for field in ("username", "password"):
         mark(field)
@@ -74,9 +79,10 @@ def run(machine, volume):
     machine.wait_until_succeeds(invoke + "dms ipc call lock isLocked | grep -x false", timeout=minute)
     mark("desktop")
     time.sleep(4)
-    (out / "record").unlink()
-    mark("end")
-    if not (out / "frames.tsv").stat().st_size:
+    if mode == "login":
+        (out / "record").unlink()
+        mark("end")
+    if mode != "unlock" and not (out / "frames.tsv").stat().st_size:
         raise RuntimeError("No display updates, check listener.log")
     (out / "flips.jsonl").write_text(machine.succeed(
         journal + " | grep -E 'flip cadence|desktop flip gap'"
@@ -91,3 +97,39 @@ def run(machine, volume):
     assert boot.check_renderer_start(
         machine, from_initrd=True, interactive=True, frame_audit=False, timeout=minute
     ) == renderer
+    if mode == "login":
+        return
+
+    ctl = invoke + "halmasuitctl "
+    mark("lock")
+    machine.succeed(ctl + "lock | grep -x locked")
+    machine.wait_until_succeeds(journal + " | grep -F 'system lock presented'", timeout=minute)
+    # The screen is secure before the new greeter accepts keystrokes.
+    # Wait for its first buffered overlay, as in the continuity test.
+    machine.wait_until_succeeds(
+        journal + """ | awk '/greeter_spawned/ {n++} n==2 && /layer-shell commit/ &&
+            /"role":"overlay"/ && /"has_buffer":true/ && /"foreground":"Greeter"/ {print}' | grep .""",
+        timeout=minute,
+    )
+    if mode == "unlock":
+        (out / "record").touch()
+    mark("locked")
+    time.sleep(3)
+    machine.send_chars("test", delay=timedelta(milliseconds=180))
+    mark("reauthenticate")
+    machine.send_key("ret")
+    machine.wait_until_succeeds(journal + " | grep -F 'resuming session'", timeout=minute)
+    machine.wait_until_succeeds(ctl + "status | grep -x unlocked", timeout=minute)
+    mark("resumed")
+    time.sleep(3)
+    assert boot.check_renderer_start(
+        machine, from_initrd=True, interactive=True, frame_audit=False, timeout=minute
+    ) == renderer
+    (out / "through-resume.jsonl").write_text(machine.succeed(
+        journal + " | grep -E 'flip cadence|desktop flip gap'"
+    ))
+    if mode == "boot":
+        mark("shutdown")
+        machine.shutdown()
+    mark("end")
+    (out / "record").unlink()

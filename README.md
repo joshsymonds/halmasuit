@@ -39,6 +39,11 @@ requires fresh authentication to resume it. `halmasuitctl status` reports
 <details>
 <summary>Wallpaper, extra desktops and user switching</summary>
 
+With system lock enabled, hosted Niri lets the live system wallpaper show
+through its desktop. It keeps a copy for screenshots, screencasts and blur.
+This avoids showing a pre-lock wallpaper when the desktop resumes.
+[Record the transition](tests/film/) in a disposable VM.
+
 Hosted Niri starts `halmasuit-wallpaper` on the background layer. Run
 `halmasuit-wallpaper --provide /path/to/image.png` to share a still
 across this login's desktops. Stop the provider to restore the system

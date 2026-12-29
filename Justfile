@@ -237,6 +237,7 @@ test:
     bash packaging/arch/check
     PYTHONPATH=tests/lib python3 -B tests/arch/test_login.py
     python3 -B -m unittest discover -s tools/backdrops
+    python3 -B -m unittest discover -s tests/film
     cargo nextest run --workspace --all-features --no-fail-fast --no-tests=pass
 
 # Run selected headless gates from the same list and with the same

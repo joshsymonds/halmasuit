@@ -381,6 +381,26 @@ pkgs.testers.runNixOSTest {
         )
         lock = f"{run} --pipe --wait ${dmsShell}/bin/dms ipc call lock "
         machine.wait_until_succeeds(lock + "isLocked | grep -x false", timeout=60)
+        # Hosted Niri must keep the live host visible through its output
+        # while still drawing the system copy into its own screenshots.
+        msg = f"{run} --pipe --wait ${niri-hosted}/bin/niri msg"
+        mirror = msg + " layers | grep -F halmasuit-wallpaper-mirror"
+        machine.wait_until_succeeds(mirror, timeout=30)
+        shot = "/run/user/1001/mirror.png"
+        machine.succeed(f"{msg} action screenshot-screen --path {shot}")
+        machine.wait_until_succeeds(f"tail -c8 {shot} | head -c4 | grep -q IEND")
+        machine.copy_from_vm(shot)
+
+        def edges(path):
+            with Image.open(path) as frame:
+                sample = frame.convert("RGB").resize((64, 48), Image.Resampling.NEAREST)
+                return [sample.getpixel((x, y)) for x in (3, 5, 58, 60) for y in range(8, 44)]
+
+        inside = edges(machine.out_dir / "mirror.png")
+        system = edges(visual.capture(machine, "host-mirror", "wallpaper-only"))
+        matches = sum(max(abs(a - b) for a, b in zip(x, y)) <= 2 for x, y in zip(inside, system))
+        assert matches >= 110, f"host wallpaper missing from Niri screenshot ({matches}/144)"
+
         # Leave the provider alive. Locking must retire its pixels on the
         # actual output, and resuming the same login must bring them back.
         marker = (91, 239, 172)
@@ -417,6 +437,9 @@ pkgs.testers.runNixOSTest {
         machine.wait_until_succeeds(lock + "isLocked | grep -x false", timeout=30)
         assert fg_events() == ["greeter", "session"] * 2, fg_events()
         wait_login_pixels("resumed")
+        machine.succeed(f"{manager} stop login-wallpaper.service")
+        machine.wait_until_succeeds(mirror, timeout=30)
+        assert login_pixels("provider-retired") == 0, "custom wallpaper survived provider exit"
         assert machine.succeed(niri_pid) == original
         assert machine.succeed("systemctl show -P MainPID halmasuit").strip() == halmasuit_pid
         assert sum(e["event"] == "session_opened" for e in visual.introspect_events(machine)) == 1

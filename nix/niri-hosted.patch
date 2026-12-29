@@ -592,7 +592,13 @@
              // Draw the solid color background.
              push(
                  SolidColorRenderElement::from_buffer(
-@@ -4830,7 +4881,9 @@
+@@ -4762,4 +4813,5 @@
+                 self.render_layer_normal(
+                     ctx.r(),
++                    hosted,
+                     $ns,
+                     &layer_map,
+@@ -4830,7 +4882,9 @@
 
              // We don't expect more than one workspace when render_above_top_layer().
              if let Some((ws, _geo)) = mon.workspaces_with_render_geo().next() {
@@ -603,7 +609,7 @@
              }
          } else {
              push_popups_from_layer!(Layer::Top);
-@@ -4875,7 +4928,9 @@
+@@ -4875,7 +4929,9 @@
                  push_normal_from_layer!(Layer::Bottom, ns, xray_pos, process!(geo));
                  push_normal_from_layer!(Layer::Background, ns, xray_pos, process!(geo));
 
@@ -614,7 +620,7 @@
              }
          }
 
-@@ -4885,7 +4940,9 @@
+@@ -4885,7 +4941,9 @@
          push_popups_from_layer!(Layer::Background, true);
          push_normal_from_layer!(Layer::Background, true);
 
@@ -625,3 +631,35 @@
      }
 
      pub fn fill_xray_elements(&self, mut ctx: RenderCtx<GlesRenderer>, output: &Output) {
+@@ -4917,4 +4975,5 @@
+             self.render_layer_normal(
+                 ctx.r(),
++                false,
+                 None,
+                 &layer_map,
+@@ -4934,4 +4993,5 @@
+             self.render_layer_normal(
+                 ctx.r(),
++                false,
+                 None,
+                 &layer_map,
+@@ -4998,4 +5058,5 @@
+         &self,
+         mut ctx: RenderCtx<R>,
++        hosted_output: bool,
+         ns: Option<usize>,
+         layer_map: &LayerMap,
+@@ -5011,4 +5072,13 @@
+             let loc = geo.loc.to_f64();
+             let xray_pos = xray_pos.offset(loc);
++            // A parked output can be shown again before its first new
++            // wallpaper commit. Keep the host's live pixels visible through
++            // this surface. Captures and blur inputs still need the copy.
++            if hosted_output
++                && layer == Layer::Background
++                && mapped.surface().namespace() == "halmasuit-wallpaper-mirror"
++            {
++                continue;
++            }
+             mapped.render_normal(ctx.r(), ns, loc, xray_pos, push);
+         }

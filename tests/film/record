@@ -1,7 +1,14 @@
 #!/usr/bin/env bash
-# Usage from the repository root: tests/film/record /dev/shm/new-empty-take
+# Usage from the repository root: tests/film/record [--boot|--unlock] /dev/shm/new-empty-take
 set -euo pipefail
+umask 077
 ulimit -c 0
+export FILM_MODE=login
+if [[ ${1-} == --boot || ${1-} == --unlock ]]; then
+    export FILM_MODE=${1#--}
+    shift
+fi
+[[ $# == 1 ]] || { echo 'Usage: tests/film/record [--boot|--unlock] NEW_DIRECTORY' >&2; exit 2; }
 mkdir -m 700 -- "${1:?supply a fresh scratch directory}"
 export FILM_DIR
 FILM_DIR=$(realpath -- "$1")
@@ -21,3 +28,6 @@ trap - EXIT
 RUN
 tools/python/bin/python "$here/encode.py" . >report.json
 cat report.json
+if [[ "$FILM_MODE" != login ]]; then
+    tools/python/bin/python -B "$here/unlock.py" .
+fi

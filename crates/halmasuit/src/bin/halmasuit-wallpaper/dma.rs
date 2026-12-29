@@ -181,12 +181,16 @@ mod tests {
             let (mut host, socket) = UnixStream::pair().unwrap();
             host.set_nonblocking(true).unwrap();
             socket.set_nonblocking(true).unwrap();
-            let mut head = super::super::Head::new(
-                compositor.create_surface(&qh, ()),
-                socket,
-                [1, 1],
-                state.dma.clone(),
-            );
+            let placement = super::super::Placement {
+                compositor,
+                shell: registry.bind(4, 1, &qh, ()),
+                output: registry.bind(5, 1, &qh, 0),
+                left: 0,
+                size: [1, 1],
+                mirror: true,
+            };
+            let layer = placement.create(&qh, 0, placement.mirror);
+            let mut head = super::super::Head::new(placement, layer, socket, state.dma.clone());
             head.ready = true;
             head.advance(&shm, &qh, 0, b"").unwrap();
             let mut request = [0];
