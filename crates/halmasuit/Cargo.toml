@@ -32,6 +32,8 @@ seat-lab = []
 frame_audit = ["dep:png"]
 # Developer CLI only. Neither installed compositor enables it.
 preview = ["frame_audit"]
+# Public creator tools. Independent of frame auditing and the seat.
+backdrop = ["dep:smithay-client-toolkit"]
 
 [dependencies]
 wayland-scanner.workspace = true
@@ -121,6 +123,7 @@ image = { workspace = true, features = ["bmp"] }
 # into the session leader's exec env (Amendment A9 allowlist).
 xcursor.workspace = true
 wayland-client = "0.31"
+smithay-client-toolkit = { version = "0.20", optional = true }
 wayland-protocols = { version = "0.32", features = ["client"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 # Wallpaper-engine config deserialization (shader uniform bindings).

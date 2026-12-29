@@ -29,6 +29,8 @@
 // synthesized 1280×800@60 Hz placeholder stands in. See
 // ARCHITECTURE.md for the full design and roadmap.
 
+#[cfg(feature = "backdrop")]
+mod backdrop;
 mod broker_relay;
 mod broker_session;
 mod console_font;
@@ -58,6 +60,8 @@ mod recorder;
 mod refresh;
 mod session_endpoint;
 mod session_env;
+#[cfg(any(feature = "preview", feature = "backdrop"))]
+mod studio_gl;
 mod swap_gate;
 mod switch_focus;
 mod switching;
@@ -4487,7 +4491,21 @@ fn handle_drm_event(
               meaningfully helping reviewers"
 )]
 fn main() -> io::Result<()> {
-    // SAFETY: first operation after exec. No other code owns seat fds.
+    // A creator command never adopts bootstrap descriptors or starts the server.
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("backdrop")) {
+        #[cfg(feature = "backdrop")]
+        {
+            if let Err(error) = backdrop::run() {
+                eprintln!("halmasuit backdrop: {error}");
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
+        #[cfg(not(feature = "backdrop"))]
+        return Err(io::Error::other("this build lacks the backdrop feature"));
+    }
+
+    // SAFETY: first operation on the server path. No other code owns seat fds.
     #[expect(
         unsafe_code,
         reason = "exclusive adoption of the bootstrap manifest at process entry"

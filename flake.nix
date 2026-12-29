@@ -342,6 +342,13 @@
             };
           };
 
+          # Keep desktop authoring dependencies out of the initramfs.
+          halmasuit-backdrop = self.packages.${system}.halmasuit.overrideAttrs (old: {
+            pname = "halmasuit-backdrop";
+            cargoBuildFlags = old.cargoBuildFlags ++ [ "--bin" "halmasuit" "--features" "backdrop" ];
+            meta = old.meta // { description = "Preview and author Halmasuit shader backdrops"; };
+          });
+
           # halmasuit-debug — halmasuit built with the `frame_audit`
           # Cargo feature: per-frame GPU readback + `analyze()` +
           # `Event::FrameRendered` emission (and, next task, the
@@ -815,6 +822,12 @@
         packages = self.packages.${system};
       });
 
+      lib.loadBackdrop = import ./nix/backdrop.nix;
+      lib.backdrops = {
+        aurora = self.lib.loadBackdrop ./backdrops/aurora;
+        horizon = self.lib.loadBackdrop ./backdrops/horizon;
+      };
+
       # Use the caller's pinned DMS source. Only the generated GLES shaders
       # and scene data enter the initrd, never Qt or its compilation tools.
       lib.mkHexrain = { pkgs ? nixpkgs.legacyPackages.x86_64-linux, dmsSource }:
@@ -1012,6 +1025,7 @@
           labModule = self.nixosModules.gnomon-lab;
         };
         wallpaper-config = import ./tests/wallpaper-config.nix {
+          inherit (self.lib) backdrops;
           system = "x86_64-linux";
           inherit nixpkgs;
         };

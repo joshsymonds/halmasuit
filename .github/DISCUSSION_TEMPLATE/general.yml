@@ -1,0 +1,24 @@
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Share a hardware report here, or use the last field for general discussion.
+        For installation help, use [Q&A](https://github.com/joshsymonds/halmasuit/discussions/categories/q-a).
+        [Report security problems privately](https://github.com/joshsymonds/halmasuit/security/advisories/new).
+  - type: input
+    attributes:
+      label: System and revision
+      description: Distribution, kernel, Halmasuit revision and whether you started in the initramfs.
+  - type: input
+    attributes:
+      label: Graphics
+      description: GPU, driver, monitor connections, resolutions and refresh rates.
+  - type: textarea
+    attributes:
+      label: What did you observe?
+      description: |
+        For hardware reports, tell us what worked from boot to shutdown. For any blanking or hitch,
+        describe exactly when it happened and on which screen. Mention your backdrop and desktop.
+        Leave out credentials, disk identifiers, account names and private images or logs.
+    validations:
+      required: true
