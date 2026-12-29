@@ -708,3 +708,17 @@
                  surface.send_frame(
                      output,
                      frame_callback_time,
+--- a/src/layout/monitor.rs
++++ b/src/layout/monitor.rs
+@@ -1957,7 +1957,10 @@
+             // destination workspace's coordinate space while visually still near the
+             // source, so a working-area crop would cut them off; they keep the
+             // uncropped `crop_bounds`.
+-            let scrolling_crop_bounds = if cull {
++            // A fullscreen window above the top layer also covers the bar's
++            // exclusive zone. Older Niri revisions clip that strip out of
++            // both the window and its opaque fullscreen backdrop.
++            let scrolling_crop_bounds = if cull && !self.render_above_top_layer() {
+                 compute_scrolling_crop_bounds(
+                     self.working_area,
+                     scale,

@@ -416,9 +416,9 @@ pkgs.testers.runNixOSTest {
         assert moved["id"] == window_id, moved
         size = [right["mode_w"], right["mode_h"]]
         assert moved["layout"]["window_size"] != size, moved
-        # Niri's default opaque fullscreen backdrop covers this output
-        # even though the test client uses ARGB. The wallpaper on the
-        # other head must keep receiving callbacks throughout.
+        # Keep the ARGB client. Niri's opaque fullscreen backdrop must
+        # extend through the DMS bar's exclusive zone on this output.
+        # The other head must keep receiving wallpaper callbacks.
         marker = "hosted wallpaper hidden="
         previous = wire("niri").count(marker)
         machine.succeed(f"{msg} action fullscreen-window --id {window_id}")
@@ -433,7 +433,7 @@ pkgs.testers.runNixOSTest {
         # Virtio has no adaptive sync. Prove that the host answered both
         # heads and that a visible fullscreen hint cannot invent support.
         machine.wait_until_succeeds(
-            f"test $(grep -cF '{marker}' {runtime}/niri.wire) -gt {previous}"
+            f"test $(grep -cF '{marker}' {runtime}/niri.wire) -gt {previous}", timeout=30
         )
         trace = wire("niri")
         assert trace.split(marker)[-1].splitlines()[0] == "true output=Virtual-2"
@@ -444,7 +444,7 @@ pkgs.testers.runNixOSTest {
         machine.succeed(f"{msg} action close-window --id {window_id}")
         wait_for_event("halmasuit.fullscreen.left", 1, timeout=10)
         machine.wait_until_succeeds(
-            f"test $(grep -cF '{marker}' {runtime}/niri.wire) -ge {previous + 2}"
+            f"test $(grep -cF '{marker}' {runtime}/niri.wire) -ge {previous + 2}", timeout=30
         )
         changes = [line.splitlines()[0] for line in wire("niri").split(marker)[previous + 1:]]
         assert changes == ["true output=Virtual-2", "false output=Virtual-2"], changes
