@@ -65,7 +65,7 @@ authentication or locking. **Flag any change to the privileged
 broker and all compositor threads unprivileged. See the
 [threat model](ARCHITECTURE.md#security-analysis).
 
-[Hardware Reports](https://github.com/joshsymonds/halmasuit/discussions/categories/hardware-reports)
+[Hardware Reports](https://github.com/joshsymonds/halmasuit/discussions/categories/general)
 are useful even when everything works. Include the locked revision,
 kernel, GPU and driver, monitor connections, modes, backend and which
 stages you tried. The [install guide](design/getting-started.md#troubleshooting)

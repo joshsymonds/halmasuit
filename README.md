@@ -76,7 +76,7 @@ before enabling it. Reboot to enter or leave this configuration.
 Use GitHub Discussions for [Q&A](https://github.com/joshsymonds/halmasuit/discussions/categories/q-a),
 [Show and tell](https://github.com/joshsymonds/halmasuit/discussions/categories/show-and-tell),
 [Ideas](https://github.com/joshsymonds/halmasuit/discussions/categories/ideas)
-and [Hardware Reports](https://github.com/joshsymonds/halmasuit/discussions/categories/hardware-reports).
+and [Hardware Reports](https://github.com/joshsymonds/halmasuit/discussions/categories/general).
 [Report a reproducible bug](https://github.com/joshsymonds/halmasuit/issues/new/choose)
 or [report a vulnerability privately](SECURITY.md).
 

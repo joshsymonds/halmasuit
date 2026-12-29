@@ -208,7 +208,7 @@ The broker is socket activated and exits when idle.
    configuration. Reboot and verify ordinary unlock and sign-in before
    removing any generations.
 
-Share results in [Hardware Reports](https://github.com/joshsymonds/halmasuit/discussions/categories/hardware-reports).
+Share results in [Hardware Reports](https://github.com/joshsymonds/halmasuit/discussions/categories/general).
 Include the locked Halmasuit revision, kernel, GPU, driver, backend,
 connector layout and the last working stage. Redact account names,
 hostnames, serials and private paths. Use [private reporting](../SECURITY.md)
