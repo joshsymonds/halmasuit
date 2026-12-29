@@ -752,7 +752,11 @@
 
       # Use the caller's pinned DMS source. Only the generated GLES shaders
       # and scene data enter the initrd, never Qt or its compilation tools.
-      lib.mkHexrain = { pkgs ? nixpkgs.legacyPackages.x86_64-linux, dmsSource }:
+      lib.mkHexrain = {
+        pkgs ? nixpkgs.legacyPackages.x86_64-linux,
+        dmsSource,
+        nativeTurns ? false,
+      }:
         pkgs.runCommand "halmasuit-hexrain" {
           nativeBuildInputs = [ (pkgs.lib.getBin pkgs.qt6.qtshadertools) ];
           dontWrapQtApps = true;
@@ -761,7 +765,11 @@
           chmod -R u+w shaders
           patch -d shaders -p1 --fuzz=0 < ${./nix/hexrain-unlock.patch}
           patch -d shaders -p1 --fuzz=0 < ${./nix/hexrain-scatter.patch}
-          patch -d shaders -p1 --fuzz=0 < ${./nix/hexrain-turn.patch}
+          # The unscaled color program uses native pixel centers and full
+          # shading on both faces. Both variants retain shared scatter.
+          ${pkgs.lib.optionalString (!nativeTurns) ''
+            patch -d shaders -p1 --fuzz=0 < ${./nix/hexrain-turn.patch}
+          ''}
           bash shaders/compile-hexrain halmasuit "$out"
         '';
 
