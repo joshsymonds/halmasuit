@@ -21,12 +21,8 @@ a polkit rule, group grant to a user, capability or PAM consumer.
 
 ## P9 Device access across user switches
 
-**Closed 2026-12-28 at the owner's request · Documented limitation.**
-The privilege and session audit at `dff6b38` rated P9 Medium. The
-[installer option](../nix/module.nix) warns about the risk and defaults
-to off. Closing P9 leaves the production behavior unchanged.
-
-In production, `fastUserSwitching` parks the desktop and redirects input. Concurrent
+**Open · Medium · Privilege and session audit at `dff6b38`.** In production,
+`fastUserSwitching` parks the desktop and redirects input. Concurrent
 logins [have no logind seat or VT](../tests/halmasuit-fast-switch.nix).
 Selecting a desktop neither grants that user physical device access nor
 guarantees that the parked user's existing audio or camera streams stop.
@@ -40,8 +36,8 @@ Enabling fast switching installs neither provider. Single-login tests on
 seat0 and standalone physical device probes cannot establish isolation
 between concurrent logins.
 
-Before claiming per-user device isolation, independently review production
-mediation and verify cutoff across user handoff. For each supported device class,
+Keep P9 open until production device mediation has been independently
+reviewed and verified across user handoff. For each supported device class,
 demonstrate that the outgoing login loses access, including through open
 handles and queued data, before the next login gets access. Cover stalled
 clients, provider loss and device reconnect. If cutoff cannot be confirmed,
