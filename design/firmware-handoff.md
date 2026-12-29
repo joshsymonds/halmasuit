@@ -122,6 +122,50 @@ identify letters. Any dark interval breaks visible continuity. Only a
 completed inherited flip establishes takeover without modeset permission.
 Use a DP analyzer to establish actual timing and uninterrupted sync.
 
+### Running the survival probe
+
+The [lab module](../nix/lab/gop/default.nix) targets the systemd 262
+x64 stub used by nix-config `7ed6733a`. Its `system.build.uki` uses
+the generated ukify configuration with `boot.uki.settings.UKI.Stub`.
+Only `--gop` applies [the extra import](../tests/lib/gnomon-gop.patch)
+after the camera handoff patch. It leaves the installed loader, signing,
+return timer, default generation and regular `--handoff` image alone.
+
+* `just lab-gop-test` runs the sampler against synthetic EFI services.
+  It checks the 800×600 fixture, reserved bytes, overlapping logo and band,
+  malformed data, ambiguous outputs, first and last row errors and erasure.
+* `just lab-gop-ovmf` boots one test-only UKI using Phase B's OVMF and
+  virtio GPU under TCG. A separate [painter](../tests/hw/gop/paint.h)
+  supplies a private ACPI tree, draws the fixture at entry and adds only
+  a footer before the second read. The tiny initrd runs the lab reporter
+  and checks both records via serial. This exercises GOP and initrd delivery.
+  It cannot establish what the board or boot manager leaves on screen.
+
+For a **separately authorized physical run**, the coordinator can use
+`just lab-run halmasuit-production --gop` from the integrated revision.
+This signs and boots the one-shot, with camera sync on and CRC off.
+The runner omits the BGRT bitmap for this measurement, so the ordinary
+bitmap placement summary will say unknown. Read the two `halmasuit-gop`
+lines in the handoff report alongside the film. The greeter cadence
+verdict remains independent of these observations.
+
+The [sampler](../nix/lab/gop/sample.h) reads the console GOP only, up to
+4096×2160, with one 16 KiB row and a 64 KiB EFI map. It requires a
+unique displayed, unrotated BGRT in the ACPI 2+ XSDT and an uncompressed
+24- or 32-bit BMP with a 40-byte DIB header, at most 5 MiB and 1,048,576
+pixels. Each stage reports its own read duration in microseconds. Zero
+means unavailable or below resolution, including the virtualized clock.
+The generated `/.extra/halmasuit-gop` holds two 20-byte records, mode
+0400. The initrd service reports each once.
+
+Treat missing records or `skip=1` as unknown. Otherwise `match=1` means
+exact RGB equality throughout the logo rectangle. Independently, `band=1`
+means at least one nonblack RGB pixel outside that rectangle in the bottom
+eighth (rows 672–767 at 1024×768). A cursor or menu can also cause this.
+If the letters survive at entry only, any later capture must move to
+entry. If already absent there despite a confirmed footer in the film,
+investigate the loader. Neither observation establishes uninterrupted DP.
+
 ## Test the physical handoff separately
 
 Trace the first point where NVIDIA can either import the firmware head

@@ -1206,6 +1206,12 @@ def handoff_report(timeline: Timeline, entries: list[JournalEntry]) -> list[str]
     size = f"{mode['width']}x{mode['height']}" if mode and mode["width"] and mode["height"] else None
     placement = "{width}x{height} at ({xoffset}, {yoffset})".format(**logo) if logo else "unknown"
     lines = ["Handoff (kernel monotonic microseconds)", f"firmware {size or 'unknown'}  BGRT {placement}"]
+    for entry in entries:
+        if entry.unit == "halmasuit-gop.service" and entry.message and re.fullmatch(
+            r"halmasuit-gop stage=(entry|initrd) width=[0-9]+ height=[0-9]+ elapsed_us=[0-9]+ "
+            r"match=[01] band=[01] skip=[01]", entry.message
+        ):
+            lines.append(entry.message)
     lines.extend(handoff_traces(entries, size))
     markers = [e for e in timeline["events"] if e["kind"] == "handoff" and e["mono_us"] is not None]
     if not any(e["source"] == "kernel" for e in markers):

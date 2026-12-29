@@ -1,0 +1,10 @@
+--- a/hosts/gnomon/lab-halmasuit.nix
++++ b/hosts/gnomon/lab-halmasuit.nix
+@@ -49,6 +49,6 @@
+   halmasuit-production = {
+-    imports = [common];
++    imports = [common inputs.halmasuit.nixosModules.gop-survival];
+     services.halmasuit.package = inputs.halmasuit.packages.x86_64-linux.halmasuit;
+     services.halmasuit.wallpaper = lib.mkForce {
+       type = "hexrain";
+       source = inputs.halmasuit.lib.mkHexrain {

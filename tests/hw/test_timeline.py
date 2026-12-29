@@ -1490,6 +1490,15 @@ class AttendedLoginTest(unittest.TestCase):
 
 
 class HandoffTest(unittest.TestCase):
+    def test_gop_report_only_accepts_metadata_from_the_initrd_unit(self):
+        message = "halmasuit-gop stage=entry width=800 height=600 elapsed_us=300 match=1 band=0 skip=0"
+        out = self.report(attended_files(extra=[
+            journal_line(message, unit="halmasuit-gop.service", mono=100),
+            journal_line(message, unit="other.service", mono=101),
+            journal_line(message + " extra", unit="halmasuit-gop.service", mono=102),
+        ]))
+        self.assertEqual(out.count(message), 1)
+
     def test_greeter_cadence_uses_complete_windows_on_each_output_without_crc(self):
         def trace(name, detail, mono, **values):
             fields = {"message": detail, "connector": name, **values}

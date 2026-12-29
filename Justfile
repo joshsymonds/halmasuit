@@ -62,6 +62,13 @@ vis-selftest:
 lab-run +experiments:
     python3 -B tests/hw/lab.py {{experiments}}
 
+# Synthetic GOP survival checks. The VM uses TCG and one test-only UKI.
+lab-gop-test:
+    nix build --impure --no-link --builders "" -j 1 --cores 2 -L -f tests/hw/gop native
+
+lab-gop-ovmf:
+    nix build --impure --no-link --builders "" -j 1 --cores 2 -L -f tests/hw/gop ovmf
+
 # Offline only. Compile the pinned NVKMS predicates before and after lab patches.
 [positional-arguments]
 lab-nvidia-replay source="/nix/store/cxd077nd2p5bj0sani78s07kd2dh5s3s-source":

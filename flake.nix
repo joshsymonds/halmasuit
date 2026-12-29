@@ -822,6 +822,7 @@
       # Gnomon lab rescue settings (watchdog, deadlines, panic reboot, WoL).
       # Gated on halmasuit.lab.enable; checked by checks.gnomon-lab-eval.
       nixosModules.gnomon-lab = ./nix/lab/module.nix;
+      nixosModules.gop-survival = ./nix/lab/gop;
 
       # Lab experiments: each composes nixosModules.gnomon-lab on top of a
       # host and sets halmasuit.lab.enable. Checked by checks.gnomon-lab-eval.

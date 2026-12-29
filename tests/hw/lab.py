@@ -11,6 +11,8 @@ With --handoff the evaluation and build both run on gnomon using temporary
 archives of local halmasuit HEAD and gnomon's nix-config HEAD. This adds the
 NVIDIA traces, camera pulse and completed flip timing to halmasuit-production
 for one greeter hold with the CRC sampler disabled.
+With --gop the same hold measures firmware logo and footer survival at
+two points in the UKI stub. The runner omits the BGRT bitmap in this mode.
 Leave the greeter untouched while filming. The runner handles the return.
 For a real session, log out first and use `just lab-run halmasuit-production --desktop`.
 This builds from the same archives with flip timing, hosted niri and DMS, and
@@ -540,7 +542,7 @@ class Lab:
         self.emit = emit
 
     def run_experiment(
-        self, name: str, attended: bool = False, *, handoff: bool = False, desktop: bool = False
+        self, name: str, attended: bool = False, *, handoff: bool = False, desktop: bool = False, gop: bool = False
     ) -> None:
         plan = EXPERIMENTS[name]
         run = RunLog(self.state_root, self.clock.stamp(), name, self.emit)
@@ -551,8 +553,8 @@ class Lab:
             listener = self.layer.netconsole(self.netconsole_port, netconsole.record)
             head = self._head_rev()
             run.say(f"experiment {name} from halmasuit {head}")
-            if handoff or desktop:
-                toplevel, uki = self._build_handoff(run, head, desktop)
+            if handoff or desktop or gop:
+                toplevel, uki = self._build_handoff(run, head, desktop, gop)
             else:
                 toplevel = self._build(name, "toplevel", head)
                 uki = self._build(name, "uki", head)
@@ -608,7 +610,7 @@ class Lab:
                     run.say(f"leaving the desktop running, boot snapshot in {run.directory}")
                     run.say("PASS")
                     return
-                self._collect_firmware(run)
+                self._collect_firmware(run, include_bitmap=not gop)
                 if plan.hold:
                     hold_reason = self._hold()
                     if hold_reason is not None:
@@ -669,12 +671,14 @@ class Lab:
             "git rev-parse HEAD",
         ).strip()
 
-    def _build_handoff(self, run: RunLog, head: str, desktop: bool) -> tuple[str, str]:
+    def _build_handoff(self, run: RunLog, head: str, desktop: bool, gop: bool) -> tuple[str, str]:
         command = ["bash", str(self.repo_root / "tests/hw/build-handoff.sh"), str(self.repo_root), head]
         if desktop:
             patch = self.layer.local(["git", "-C", str(self.repo_root), "show", f"{head}:tests/lib/desktop.patch"])
             (run.directory / "desktop.patch").write_text(_ok(patch, "read desktop patch"), encoding="utf-8")
             command.append("--desktop")
+        elif gop:
+            command.append("--gop")
         paths = _ok(self.layer.local(command), "Gnomon handoff build").splitlines()
         if desktop:
             if not paths or not re.fullmatch("[0-9a-f]{40}", paths[0]):
@@ -683,7 +687,7 @@ class Lab:
         if len(paths) != 2 or any(not p.startswith("/nix/store/") for p in paths):
             raise LabError(f"expected handoff toplevel and UKI, got {paths!r}")
         toplevel, uki = paths
-        mode = "desktop" if desktop else "camera handoff"
+        mode = "desktop" if desktop else "GOP survival" if gop else "camera handoff"
         run.say(f"{mode} build: {toplevel} {uki}")
         return toplevel, uki
 
@@ -1208,9 +1212,11 @@ class Lab:
         records = _journal_records(_ok(result, "read the lab boot journal's newest entry"))
         return _monotonic_us(records[-1]) if records else None
 
-    def _collect_firmware(self, run: RunLog) -> None:
+    def _collect_firmware(self, run: RunLog, *, include_bitmap: bool = True) -> None:
         """Copy each firmware file byte for byte; one that gnomon cannot give is noted and skipped."""
         for remote in FIRMWARE_FILES:
+            if not include_bitmap and remote == "/sys/firmware/acpi/bgrt/image":
+                continue
             result = self.layer.remote(["sudo", "-n", "base64", "-w0", remote])
             if result.returncode != 0:
                 detail = result.stderr.strip() or "no output"
@@ -1293,6 +1299,10 @@ def main(
     parser.add_argument("experiments", nargs="+", metavar="EXPERIMENT", choices=sorted(EXPERIMENTS))
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument(
+        "--gop", action="store_true",
+        help="run the camera handoff with a measurement-only UKI stub and omit the BGRT bitmap",
+    )
+    modes.add_argument(
         "--handoff", action="store_true",
         help="build halmasuit-production on Gnomon with NVIDIA tracing, camera sync and flip timing without CRC sampling",
     )
@@ -1339,6 +1349,8 @@ def main(
         help="user whose pam_unix authentication failure must appear in the lab boot journal for the probe to pass",
     )
     options = parser.parse_args(argv)
+    if options.gop and options.experiments != ["halmasuit-production"]:
+        parser.error("--gop requires just halmasuit-production")
     if options.handoff and options.experiments != ["halmasuit-production"]:
         parser.error("--handoff requires just halmasuit-production")
     if options.desktop and options.experiments != ["halmasuit-production"]:
@@ -1359,7 +1371,9 @@ def main(
     )
     for name in options.experiments:
         try:
-            runner.run_experiment(name, attended=options.attended, handoff=options.handoff, desktop=options.desktop)
+            runner.run_experiment(
+                name, attended=options.attended, handoff=options.handoff, desktop=options.desktop, gop=options.gop
+            )
         except LabError as err:
             print(f"lab-run: {name} failed: {err}; queue stopped", file=sys.stderr)
             return 1

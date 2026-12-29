@@ -3,11 +3,12 @@
 # the runner can test its exact signed commit before publishing it.
 set -euo pipefail
 case ${3-} in
-    '') desktop=0 ;;
-    --desktop) desktop=1 ;;
-    *) echo "expected --desktop or no mode" >&2; exit 2 ;;
+    '') mode=camera ;;
+    --desktop) mode=desktop ;;
+    --gop) mode=gop ;;
+    *) echo "expected --desktop, --gop or no mode" >&2; exit 2 ;;
 esac
-git -C "$1" archive "$2" | ssh -o BatchMode=yes -o ConnectTimeout=10 gnomon "desktop=$desktop" '
+git -C "$1" archive "$2" | ssh -o BatchMode=yes -o ConnectTimeout=10 gnomon "mode=$mode" '
     set -euo pipefail
     tmp=$(mktemp -d)
     trap "rm -rf -- \"$tmp\"" EXIT
@@ -18,7 +19,9 @@ git -C "$1" archive "$2" | ssh -o BatchMode=yes -o ConnectTimeout=10 gnomon "des
     cd "$tmp/host"
     git apply "$tmp/source/tests/lib/gnomon-handoff.patch"
     extra=()
-    if [[ $desktop == 1 ]]; then
+    if [[ $mode == gop ]]; then
+        git apply "$tmp/source/tests/lib/gnomon-gop.patch"
+    elif [[ $mode == desktop ]]; then
         git apply "$tmp/source/tests/lib/desktop.patch"
         extra+=(.#labSystems.gnomon.halmasuit-production.config.services.halmasuit.niriSession.package)
         # The desktop runner records the host revision alongside the two store paths.
@@ -27,7 +30,7 @@ git -C "$1" archive "$2" | ssh -o BatchMode=yes -o ConnectTimeout=10 gnomon "des
     nix build --no-link --print-out-paths --override-input halmasuit "path:$tmp/source" \
         .#labSystems.gnomon.halmasuit-production.config.system.build.toplevel \
         .#labSystems.gnomon.halmasuit-production.config.system.build.uki "${extra[@]}" > "$tmp/paths"
-    if [[ $desktop == 1 ]]; then
+    if [[ $mode == desktop ]]; then
         # Resolve includes relative to the live config on the host. Private
         # fragments must stay out of store paths and remote build logs.
         hosted=$(sed -n "3p" "$tmp/paths")

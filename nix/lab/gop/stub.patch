@@ -1,0 +1,51 @@
+--- a/src/boot/efi.h
++++ b/src/boot/efi.h
+@@ -266,7 +266,8 @@
+         EFI_STATUS (EFIAPI *FreePages)(
+                         EFI_PHYSICAL_ADDRESS Memory,
+                         size_t Pages);
+-        void *GetMemoryMap;
++        EFI_STATUS (EFIAPI *GetMemoryMap)(
++                        size_t *Size, void *Map, size_t *Key, size_t *DescriptorSize, uint32_t *Version);
+         EFI_STATUS (EFIAPI *AllocatePool)(
+                         EFI_MEMORY_TYPE PoolType,
+                         size_t Size,
+--- a/src/boot/stub.c
++++ b/src/boot/stub.c
+@@ -31,6 +31,7 @@
+ #include "util.h"
+ #include "version.h"
+ #include "vmm.h"
++#include "gop/probe.h"
+
+ /* The list of initrds we combine into one, in the order we want to merge them */
+ enum {
+@@ -48,6 +49,7 @@
+         INITRD_OSREL,
+         INITRD_PROFILE,
+         INITRD_BOOT_SECRET,
++        INITRD_GOP,
+         _INITRD_MAX,
+ };
+
+@@ -1204,6 +1206,9 @@
+         unsigned profile = 0;
+         EFI_STATUS err;
+
++        GopSample samples[GOP_STAGES];
++        gop_sample(&samples[GOP_ENTRY], GOP_ENTRY);
++
+         log_set_max_level_from_smbios();
+
+         err = BS->HandleProtocol(image, MAKE_GUID_PTR(EFI_LOADED_IMAGE_PROTOCOL), (void **) &loaded_image);
+@@ -1263,6 +1268,10 @@
+         /* First load the base device tree, then fix it up using addons - global first, then per-UKI. */
+         install_embedded_devicetree(loaded_image, sections, &dt_state);
+         install_addon_devicetrees(&dt_state, dt_addons, n_dt_addons, &parameters_measured);
++
++        gop_sample(&samples[GOP_INITRD], GOP_INITRD);
++        (void) pack_cpio_literal(samples, sizeof(samples), &cpio_target_meta_secret,
++                                 u"halmasuit-gop", NULL, initrds + INITRD_GOP, NULL);
+
+         /* Generate & find all initrds */
+         acquire_previous_initrd(initrds);
