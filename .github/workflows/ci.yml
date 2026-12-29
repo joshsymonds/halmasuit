@@ -55,20 +55,9 @@ jobs:
       - name: Lint + unit gate
         run: nix develop --command just check
 
-      # Full VM gate — the SAME `just test-vm` the local gate runs, so
-      # CI and local never drift. It builds every check sequentially
-      # (set -euo pipefail; aborts on the first failure):
-      # smoke-boot, halmasuit-vm, run-pam-auth, session-r5r6,
-      # session-onehandle (the epic flagship), login-flash (the GREEN
-      # hard gate — proves PID + frame continuity across the real
-      # broker-launched greeter→session transition; a FAIL means the
-      # flash regressed, the thing this project exists to prevent),
-      # halmasuit-input, and the visual-* gates incl. visual-revert /
-      # visual-pidfd-revert. login-flash runs as an ordinary
-      # pass/fail check here — the old `continue-on-error` /
-      # `expected-fail`-as-success inversion is GONE and must NOT
-      # return. The deleted `halmasuit-spawn` check (R10/R14/R15 — no
-      # setuid inode in the closure) is correctly absent: it is not in
-      # `just test-vm`.
+      # Use the local manifest and bounded Nix batches. Keep running after
+      # errors and fail the job if any batch or isolated timing gate fails.
+      # login-flash must pass with PID and frame continuity through a real
+      # broker-launched session. Never invert or ignore its result.
       - name: Full VM gate (just test-vm)
         run: nix develop --command just test-vm
