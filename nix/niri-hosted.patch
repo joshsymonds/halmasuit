@@ -671,13 +671,15 @@
 +            }
              mapped.render_normal(ctx.r(), ns, loc, xray_pos, push);
          }
-@@ -5550,11 +5550,24 @@
-             );
-         }
-
+@@ -5553,5 +5553,18 @@
+-        for surface in layer_map_for_output(output).layers() {
+-            surface.send_frame(
+-                output,
+-                frame_callback_time,
+-                FRAME_CALLBACK_THROTTLE,
 +        let hosted = output.user_data().get::<Hosted>();
 +        let revealed = hosted.is_some_and(|h| h.wallpaper_revealed.take());
-         for surface in layer_map_for_output(output).layers() {
++        for surface in layer_map_for_output(output).layers() {
 +            let mut throttle = FRAME_CALLBACK_THROTTLE;
 +            if hosted_wallpaper(surface) {
 +                if hosted.is_some_and(|h| h.wallpaper_hidden.get()) {
@@ -689,14 +691,10 @@
 +                    throttle = Some(Duration::ZERO);
 +                }
 +            }
-             surface.send_frame(
-                 output,
-                 frame_callback_time,
--                FRAME_CALLBACK_THROTTLE,
++            surface.send_frame(
++                output,
++                frame_callback_time,
 +                throttle,
-                 should_send,
-             );
-         }
 @@ -5622,7 +5635,12 @@
          });
 
