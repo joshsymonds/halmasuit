@@ -44,6 +44,8 @@ pkgs.testers.runNixOSTest {
     boot.initrd.systemd.storePaths = [ firmware ];
     boot.initrd.systemd.services.halmasuit.environment.HALMASUIT_FIRMWARE_CAPTURE = "${firmware}";
     # Follow the same PID through both switch-root and shutdown.
+    boot.initrd.systemd.services.halmasuit.serviceConfig.StandardOutput =
+      pkgs.lib.mkForce "file:/dev/kmsg";
     boot.initrd.systemd.services.halmasuit.environment.HALMASUIT_LIVENESS_INTERVAL_MS = "25";
     boot.kernelParams = [ "printk.devkmsg=on" ];
     imports = [

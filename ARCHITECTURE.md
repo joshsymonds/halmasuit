@@ -1009,7 +1009,7 @@ reports changes. No control socket accepts an unlock request.
 Logging and tracing via the `tracing` ecosystem:
 
 - `tracing` for span/event macros throughout the codebase
-- `tracing-subscriber` for default sink (JSON to stdout, captured by
+- `tracing-subscriber` for default sink (JSON to stderr, captured by
   systemd → journald)
 - `tracing-journald` for direct journald structured fields
 - Per-frame spans: frame_id, output_id, presentation timing
@@ -1091,8 +1091,18 @@ With `services.halmasuit.diagnostic.kernelLog` enabled, PID 1 opens
 `/dev/kmsg` read-only via `OpenFile=`. The launcher moves that descriptor
 to stdin and execs Halmasuit. The compositor checks the device and access
 mode, sets close-on-exec and uses bounded nonblocking reads. Startup
-can continue without a reader. The shutdown heartbeat keeps its separate
-write-only stdout. The broker and session receive no kernel log handle.
+can continue without a reader. The broker and session receive no kernel
+log handle.
+
+In both boot modes systemd sends renderer stdout to `/dev/null`. Shutdown
+painting needs no writable kernel log. Tracing tolerates losing the journal
+on stderr. Production loses the single shutdown-entry marker in dmesg
+and has no periodic heartbeat. Only the shutdown and recording VM fixtures
+route stdout directly to `/dev/kmsg` to observe the same PID and frame
+counts after journald exits and the shutdown pivot completes. They sample
+every 25 ms and disable kernel write throttling. This grants unrestricted
+log writes for the life of the renderer in those guests. The timer cadence
+cannot limit a compromised process.
 
 `Ctrl+Alt+K` toggles a read-only panel over the scene. It follows kernel
 records while visible and ignores userspace writes. The panel keeps the

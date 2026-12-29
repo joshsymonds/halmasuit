@@ -3914,57 +3914,28 @@ fn graceful_shutdown(state: &mut HalmasuitState, reason: ShutdownReason) {
     // so the inhibitor simply drops with `state` at process exit.
     drop(state.shutdown_inhibitor.take());
 
-    // R2.2 liveness signal: write one kmsg line on entry so that
-    // tests which deliver SIGTERM directly (visual-shutdown-tear-down
-    // sends `kill -TERM`, not the SurviveFinalKillSignal-blocked
-    // shutdown spree) can observe the transition immediately. The
-    // periodic liveness cadence is driven by the always-on
-    // `HALMASUIT_LIVENESS_INTERVAL_MS` timer registered at startup —
-    // that one fires regardless of whether the SIGTERM signal handler
-    // ran, which is what's needed under SurviveFinalKillSignal=yes
-    // where SIGTERM is never delivered.
+    // Mark entry separately from the periodic samples so the shutdown
+    // tests can identify the start of wallpaper-only rendering.
     let pid = std::process::id();
     let frames = state
         .drm_backend
         .as_ref()
         .map_or(0, drm::DrmBackend::frame_counter);
-    write_kmsg(&format!(
+    write_liveness(&format!(
         "halmasuit-shutdown-liveness pid={pid} frames={frames} init"
     ));
 }
 
-/// Best-effort write of a liveness line. The shutdown-liveness timer
-/// hits this every 250ms while halmasuit is in the post-SIGTERM
-/// wallpaper-only mode. The NixOS module pins halmasuit's stdout to
-/// `StandardOutput=journal+kmsg`, so systemd opens fd 1 against
-/// /dev/kmsg pre-exec (bypassing the compositor's `ProtectKernelLogs`
-/// seccomp filter, which only blocks the compositor from opening it
-/// itself). The inherited fd is a character-device handle owned by
-/// the kernel, so writes survive the rootfs→shutdownRamfs pivot —
-/// post-pivot lines still land on the kernel ring buffer + serial
-/// console, where the pivot-survival VM test reads them back.
-/// A stderr wrapper that silently swallows write errors. tracing_subscriber's
-/// fmt layer ultimately routes through `_eprint`, which **panics** when its
-/// write returns `Err` ("failed printing to stderr"). During shutdown,
-/// systemd-journald is killed mid-spree and halmasuit's `StandardOutput=kmsg`
-/// pipe breaks; the next `tracing::info!`/`warn!` panics, the default panic
-/// handler ALSO writes to stderr, that ALSO panics, and Rust's runtime
-/// resolves "panic while panicking" by calling `std::process::abort()` —
-/// which is exactly the SIGABRT this whole investigation was chasing. The
-/// fix is to never let a write error propagate out of the tracing writer.
-///
-/// `make_shutdown_safe_stderr` is the MakeWriter the fmt layer calls per
-/// event; `ShutdownSafeStderr` is the actual `io::Write` it returns. We
-/// take a fresh lock per event (cheap, matches what `io::stderr` does).
+/// Keep tracing best-effort when the journal stream closes mid-shutdown.
+/// Reporting a write error on the same broken stream can panic and abort
+/// the renderer while it still owns the display.
 struct ShutdownSafeStderr(std::io::StderrLock<'static>);
 
 impl io::Write for ShutdownSafeStderr {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let _ = self.0.write(buf);
         // Always claim full success so tracing's `_eprint` path never
-        // sees an `Err` and never panics. Bytes that don't reach the
-        // kernel ring buffer during shutdown are by definition not
-        // recoverable anyway.
+        // sees an `Err` and never panics.
         Ok(buf.len())
     }
     fn flush(&mut self) -> io::Result<()> {
@@ -3977,23 +3948,10 @@ fn make_shutdown_safe_stderr() -> ShutdownSafeStderr {
     ShutdownSafeStderr(io::stderr().lock())
 }
 
-/// Write a single line to the kernel ring buffer via halmasuit's
-/// stdout. The unit's `StandardOutput=file:/dev/kmsg` arranges for
-/// systemd (as PID 1, with the necessary privileges) to open
-/// `/dev/kmsg` directly and pass that fd as stdout — bypassing
-/// journald entirely. The fd survives `systemd-journald` being
-/// killed mid-shutdown, so liveness lines keep landing in dmesg
-/// through the rootfs→shutdownRamfs pivot until kernel halt.
-///
-/// Deliberately ignores write/flush errors. The same double-panic
-/// hazard documented on `ShutdownSafeStderr` would fire if these
-/// were routed through `tracing::warn!` during shutdown — stderr is
-/// the same potentially-broken pipe as stdout in dev environments
-/// without `file:/dev/kmsg`, and `_eprint`'s `failed printing to
-/// stderr` panic would abort the process. Silently dropping bytes
-/// is fine: by the time write_kmsg would fail, there's no surviving
-/// log sink to report the failure to anyway.
-fn write_kmsg(line: &str) {
+/// Production stdout goes to /dev/null. Shutdown fixtures direct it to
+/// /dev/kmsg so samples survive journald exit and the shutdown pivot.
+/// As with tracing, a missing sink must never stop painting.
+fn write_liveness(line: &str) {
     use std::io::Write as _;
     let mut stdout = std::io::stdout().lock();
     let _ = writeln!(stdout, "{line}");
@@ -5129,27 +5087,9 @@ fn main() -> io::Result<()> {
         )
         .map_err(|e| io::Error::other(format!("insert popup-cleanup timer: {e}")))?;
 
-    // Epic #47 R2.2 liveness timer.
-    //
-    // systemd-shutdown's `SurviveFinalKillSignal=yes` semantics
-    // SUPPRESS the SIGTERM that would otherwise trigger
-    // `graceful_shutdown` — protected units never see it. Without
-    // that signal halmasuit can't infer "shutdown is happening" and
-    // can't switch into a faster liveness cadence, so we keep one
-    // always-running calloop timer that writes
-    // `halmasuit-shutdown-liveness pid=N` to stdout (routed to
-    // /dev/kmsg by `StandardOutput=kmsg`). The kmsg writes survive
-    // the rootfs→shutdownRamfs pivot because /dev/kmsg is a kernel-
-    // owned character device that doesn't go away with the rootfs
-    // unmount.
-    //
-    // The cadence is gated on the `HALMASUIT_LIVENESS_INTERVAL_MS`
-    // environment variable: unset (the production default), the
-    // timer is not registered at all and there is no kmsg noise.
-    // The VM pivot-survival test sets it to a small value (25 ms,
-    // well below the ~50 ms window between post-pivot pivot-marker
-    // and kernel power-off) so it can reliably observe at least one
-    // liveness line post-pivot.
+    // Sample throughout an instrumented run, independently of signal
+    // delivery. The pivot tests use 25 ms to catch the short interval
+    // before kernel halt. Production leaves this timer disabled.
     if let Ok(interval_ms_str) = std::env::var("HALMASUIT_LIVENESS_INTERVAL_MS")
         && let Ok(interval_ms) = interval_ms_str.parse::<u64>()
         && interval_ms > 0
@@ -5171,7 +5111,7 @@ fn main() -> io::Result<()> {
                         .as_ref()
                         .map_or(0, drm::DrmBackend::frame_counter);
                     let flips = state.drm_backend.as_ref().map_or(0, drm::DrmBackend::shutdown_flips);
-                    write_kmsg(&format!(
+                    write_liveness(&format!(
                         "halmasuit-shutdown-liveness pid={pid} frames={frames} shutdown_flips={flips}"
                     ));
                     TimeoutAction::ToDuration(interval)

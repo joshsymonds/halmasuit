@@ -103,6 +103,8 @@
   ] ++ extraTmpfilesRules;
 
   systemd.services.halmasuit = {
+    # VM only. Keep the serial witness alive past journald and the pivot.
+    serviceConfig.StandardOutput = lib.mkForce "file:/dev/kmsg";
     environment.HALMASUIT_LIVENESS_INTERVAL_MS = "25";
     serviceConfig.ReadWritePaths = extraReadWritePaths;
   };
