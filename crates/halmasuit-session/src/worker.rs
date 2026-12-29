@@ -53,7 +53,7 @@ pub enum WorkerOutcome {
     /// Wire tag `worker_failure` — see [`WorkerOutcome::Success`].
     #[serde(rename = "worker_failure")]
     Failure { reason: String },
-    /// Amendment A1.1: auth + `setcred(ESTABLISH)` succeeded; the
+    /// Amendment A1.1: auth and identity checks succeeded; the
     /// handle owner is now BLOCKING for a `CompositorToBroker::
     /// StartSession` frame on the same channel (greetd sequencing: the
     /// spec is read after auth success and before `pam_open_session`).

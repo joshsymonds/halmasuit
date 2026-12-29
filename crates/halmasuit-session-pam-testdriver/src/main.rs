@@ -1,6 +1,6 @@
 //! Test-only driver for the `run-pam-auth` VM gate (Epic #1 R12 / R4).
 //!
-//! Two modes, both exercising REAL libpam (no mock, no PAM bypass):
+//! Modes exercise REAL libpam (no mock, no PAM bypass):
 //!
 //! - default `<service> <username> <password-file>` — calls the REAL
 //!   `run_pam_auth` IN-PROCESS, a sibling thread playing the greeter.
@@ -9,6 +9,9 @@
 //!   the broker PARENT, relaying the conversation over the returned
 //!   channel and reading the terminal `WorkerOutcome`, then reaping
 //!   the child.
+//!
+//! - `--disconnect` / `--fork-failure` — full session worker through
+//!   broker loss or a VM-imposed task limit after authentication.
 //!
 //! Prints `OK user=… uid=… gid=…` (PAM-resolved identity, Epic R8) on
 //! success; non-zero on any failure; a 30s watchdog guarantees it
@@ -23,7 +26,7 @@ use std::{env, fs, process, thread};
 
 use halmasuit_session::{
     AuthSlot, ParentMessage, SeqpacketChannel, SlotError, WorkerOutcome, run_pam_auth,
-    spawn_auth_worker,
+    spawn_auth_worker, spawn_session_worker,
 };
 use halmasuit_session_ipc::{BrokerToCompositor, CompositorToBroker, Secret};
 use nix::sys::signal::Signal;
@@ -41,11 +44,13 @@ fn spawn_watchdog() {
 fn main() {
     let args: Vec<String> = env::args().collect();
     let via_fork = args.iter().any(|a| a == "--via-fork");
+    let disconnect = args.iter().any(|a| a == "--disconnect");
+    let fork_failure = args.iter().any(|a| a == "--fork-failure");
     let evict_demo = args.iter().any(|a| a == "--evict-demo");
     let positional: Vec<&String> = args[1..].iter().filter(|a| !a.starts_with("--")).collect();
     if positional.len() != 3 {
         eprintln!(
-            "usage: {} <service> <username> <password-file> [--via-fork|--evict-demo]",
+            "usage: {} <service> <username> <password-file> [--via-fork|--evict-demo|--disconnect|--fork-failure]",
             args[0]
         );
         process::exit(64);
@@ -55,13 +60,75 @@ fn main() {
     let raw = fs::read_to_string(positional[2]).expect("read password file");
     let password = raw.strip_suffix('\n').unwrap_or(&raw).to_owned();
 
-    if evict_demo {
+    if disconnect || fork_failure {
+        run_session_failure(&service, &username, password, disconnect);
+    } else if evict_demo {
         run_evict_demo(&service, &username, &password);
     } else if via_fork {
         run_via_fork(&service, &username, &password);
     } else {
         run_in_process(&service, &username, password);
     }
+}
+
+/// The VM observes real pam_unix open/close events for this worker.
+fn run_session_failure(service: &str, username: &str, password: String, disconnect: bool) {
+    use nix::sys::socket::{Shutdown, shutdown};
+    use std::os::fd::{AsFd, AsRawFd};
+
+    let (worker, chan) = spawn_session_worker(service, username).expect("session worker");
+    if disconnect {
+        spawn_watchdog();
+    }
+    println!("worker={}", worker.pid);
+    assert!(matches!(
+        chan.recv::<ParentMessage>().unwrap(),
+        ParentMessage::Conv(BrokerToCompositor::ConvPrompt { .. })
+    ));
+    chan.send(&CompositorToBroker::ConvResponse {
+        response: Secret::new(password),
+    })
+    .unwrap();
+    assert!(matches!(
+        chan.recv::<ParentMessage>().unwrap(),
+        ParentMessage::Outcome(WorkerOutcome::AuthOk {
+            uid: 1000,
+            gid: 1000,
+            ..
+        })
+    ));
+
+    if disconnect {
+        // Force SessionOpened + SCM_RIGHTS to fail even if the worker
+        // runs immediately after StartSession. The VM releases the FIFO.
+        shutdown(chan.as_fd().as_raw_fd(), Shutdown::Read).unwrap();
+    } else {
+        // unix_chkpwd needs the third task during authentication.
+        // Take its place only after AuthOk, before the leader fork.
+        spawn_watchdog();
+    }
+    chan.send(&CompositorToBroker::StartSession {
+        cmd: vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "echo $$ > /tmp/session-leader; read -r line < /run/session-release".into(),
+        ],
+        env: vec![],
+    })
+    .unwrap();
+    if !disconnect {
+        let failure = chan.recv::<ParentMessage>().unwrap();
+        let error = std::io::Error::from(nix::errno::Errno::EAGAIN);
+        assert_eq!(
+            failure,
+            ParentMessage::Outcome(WorkerOutcome::Failure {
+                reason: format!("session leader: {error}"),
+            })
+        );
+    }
+    drop(chan);
+    assert!(matches!(worker.wait(), Ok(WaitStatus::Exited(_, 0))));
+    println!("worker reaped");
 }
 
 /// Epic R5 path: a real in-flight `spawn_auth_worker` (blocked in real
