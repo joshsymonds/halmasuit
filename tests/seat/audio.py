@@ -26,6 +26,7 @@ class Audio:
         self.owner = owner
         self.pending = []
         self.frames = 0
+        self.trailing_silence = 0
 
     def observe(self):
         samples = self.read()
@@ -45,6 +46,7 @@ class Audio:
         sign = POLARITY[self.owner]
         for i in range(0, len(samples), 2):
             left, right = samples[i], samples[i + 1]
+            self.trailing_silence = 0 if left or right else self.trailing_silence + 1
             # Allow only small integer rounding differences in the graph.
             assert abs(left - sign * right) <= 4, (
                 "foreign tone or broken stereo identity",
@@ -97,6 +99,8 @@ class Audio:
                 self.pending.clear()
             print("Playback owner", self.owner, "->", user, "at frame", self.frames)
             self.owner = user
+            if user is not None:
+                self.trailing_silence = 0
 
     def silence(self):
         # Only the outgoing tone is permitted during downstream drain.

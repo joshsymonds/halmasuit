@@ -370,6 +370,12 @@ def run(
             timeout=30,
         )
         quiet()
+        # Require actual zero samples at normal logout, even if QEMU
+        # then stops the WAV clock until a subsequent physical reopen.
+        print("Trailing silent stereo frames at logout", ended, audio.trailing_silence)
+        assert audio.trailing_silence >= 48, (
+            audio.trailing_silence
+        )  # one USB millisecond
 
     def reconnect(user, *, renumber=False):
         device.detach(renumber=renumber)

@@ -44,12 +44,33 @@ impl Output {
                 .as_ref()
                 .is_some_and(|s| !self.monitor.is_current(&s.token))
         {
-            self.close();
+            // Device gone. Never send the previous route's tail to a replacement.
+            self.stream = None;
         }
     }
 
     pub fn close(&mut self) {
-        self.stream = None;
+        let Some(old) = self.stream.take() else {
+            return;
+        };
+        if !old.played {
+            return;
+        }
+        let token = old.token.clone();
+        drop(old);
+        if self.monitor.refresh(&Preference::Only).is_err() || !self.monitor.is_current(&token) {
+            return;
+        }
+        let Some(silent) = Stream::open(&mut self.monitor) else {
+            eprintln!("PCM unavailable for silence");
+            return;
+        };
+        if silent.token == token && self.monitor.is_current(&token) {
+            match finish_silently(silent.pcm) {
+                Ok(frames) => eprintln!("PCM advanced {frames} silent frames"),
+                Err(error) => eprintln!("PCM silence unconfirmed: {error}"),
+            }
+        }
     }
 
     pub fn write(&mut self, block: &[u8], authorized: impl FnOnce() -> bool) {
@@ -79,6 +100,7 @@ struct Stream {
     pcm: NonNull<c_void>,
     token: Token,
     pending: Vec<u8>,
+    played: bool,
 }
 
 impl Stream {
@@ -99,6 +121,7 @@ impl Stream {
             pcm: NonNull::new(pcm)?,
             token: target.token.clone(),
             pending: Vec::with_capacity(CAPACITY),
+            played: false,
         };
         if !monitor
             .validate_open(&Preference::Only, &stream.token, stream.hardware_fd()?)
@@ -158,19 +181,103 @@ impl Stream {
                     // No frames consumed. Retry on the next authorized dispatch.
                     return 0;
                 }
+                self.played |= written > 0;
                 written
             }
         })
     }
 }
 
+// After DROP, device-side buffers may still contain the last USB
+// packets. Clock only zeros through the freshly prepared PCM. Never
+// drain the outgoing user's queue. This runs in the dedicated output
+// owner before it acknowledges cutoff, never in the renderer or broker.
+fn finish_silently(pcm: NonNull<c_void>) -> io::Result<c_ulong> {
+    // Allow up to twice the requested buffer duration for hardware rounding.
+    static QUIET: [u8; 12 * BLOCK] = [0; 12 * BLOCK];
+    let pcm = pcm.as_ptr();
+    let mut frames = 0;
+    let mut period = 0;
+    // SAFETY: freshly opened, exclusively owned PCM. Both out-parameters
+    // are writable. Bound the frame count before borrowing QUIET.
+    #[expect(unsafe_code, reason = "write only zeros to a fresh hardware PCM")]
+    unsafe {
+        checked(snd_pcm_get_params(pcm, &raw mut frames, &raw mut period))?;
+        if period == 0
+            || period > frames
+            || usize::try_from(frames).map_or(true, |n| n > QUIET.len() / FRAME)
+        {
+            return Err(io::Error::other("unexpected PCM buffer geometry"));
+        }
+        clock_silence(
+            frames,
+            |count| snd_pcm_writei(pcm, QUIET.as_ptr().cast(), count),
+            |ms| snd_pcm_wait(pcm, ms),
+        )?;
+        Ok(frames)
+    }
+}
+
+// Merely supplying one ring of zeros can leave them queued in ALSA.
+// Once two rings have been accepted at least one has advanced. Refill
+// on readiness, handling short writes without spinning on EAGAIN.
+fn clock_silence(
+    frames: c_ulong,
+    mut write: impl FnMut(c_ulong) -> c_long,
+    mut wait: impl FnMut(c_int) -> c_int,
+) -> io::Result<()> {
+    let deadline = Instant::now() + Duration::from_millis(250);
+    let mut left = frames * 2;
+    while left != 0 {
+        let count = left.min(frames);
+        let written = write(count);
+        if written != -c_long::from(libc::EAGAIN) {
+            let Ok(n) = c_ulong::try_from(written) else {
+                return Err(io::Error::other(format!("silence write {written}")));
+            };
+            if n == 0 || n > count {
+                return Err(io::Error::other("invalid silent frame count"));
+            }
+            left -= n;
+            if left == 0 {
+                break;
+            }
+        }
+        let ms = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis();
+        if ms == 0 {
+            return Err(io::Error::other(format!(
+                "timeout with {left} of {} silent frames left",
+                frames * 2
+            )));
+        }
+        let status = wait(c_int::try_from(ms).expect("at most 250 ms"));
+        checked(status)?;
+        if status == 0 {
+            return Err(io::Error::other(format!(
+                "timeout with {left} of {} silent frames left",
+                frames * 2
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn checked(status: c_int) -> io::Result<()> {
+    if status < 0 {
+        Err(io::Error::from_raw_os_error(status.saturating_neg()))
+    } else {
+        Ok(())
+    }
+}
+
 impl Drop for Stream {
     fn drop(&mut self) {
         // SAFETY: this is the unique owner of a successfully opened PCM.
-        // Always discard queued audio before close, including on revocation.
         #[expect(
             unsafe_code,
-            reason = "stop playback without draining and release the PCM"
+            reason = "discard queued client audio before releasing the PCM"
         )]
         unsafe {
             snd_pcm_drop(self.pcm.as_ptr());
@@ -230,12 +337,32 @@ unsafe extern "C" {
     fn snd_pcm_writei(pcm: *mut c_void, data: *const c_void, frames: c_ulong) -> c_long;
     fn snd_pcm_prepare(pcm: *mut c_void) -> c_int;
     fn snd_pcm_drop(pcm: *mut c_void) -> c_int;
+    fn snd_pcm_get_params(pcm: *mut c_void, buffer: *mut c_ulong, period: *mut c_ulong) -> c_int;
+    fn snd_pcm_wait(pcm: *mut c_void, timeout: c_int) -> c_int;
     fn snd_pcm_close(pcm: *mut c_void) -> c_int;
 }
 
 #[cfg(test)]
 mod tests {
     use super::{BLOCK, CAPACITY, FRAME, c_long, submit};
+
+    #[test]
+    fn silence_requires_a_whole_buffer_of_progress_even_with_short_writes() {
+        let mut results = [8, -c_long::from(libc::EAGAIN), 2, 3, 3].into_iter();
+        let mut requests = Vec::new();
+        super::clock_silence(
+            8,
+            |count| {
+                requests.push(count);
+                results.next().unwrap()
+            },
+            |_| 1,
+        )
+        .unwrap();
+        assert_eq!(requests, [8, 8, 8, 6, 3]);
+        assert!(super::clock_silence(8, |_| 8, |_| 0).is_err());
+        assert!(super::clock_silence(8, |_| 8, |_| -libc::ENODEV).is_err());
+    }
 
     #[test]
     fn short_write_keeps_whole_frames_before_new_samples() {

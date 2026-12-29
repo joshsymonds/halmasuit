@@ -164,7 +164,38 @@ device monitor in the same process. An open must match the pinned hardware
 descriptor. A rescan after configuration and a final authorization check
 precede the first write. The service requests 60 ms of ALSA buffering and
 holds up to 20 ms of incomplete writes. Under sustained backpressure it
-sheds the oldest whole frames. Withdrawal drops the queue and PCM.
+sheds the oldest whole frames. Withdrawal discards the client queue and
+drops the PCM.
+
+If the stream accepted frames, the service closes it, checks the original
+device token and reopens the same verified device for silence only. A
+missing device or changed token ends the attempt. The service writes
+zeros until ALSA accepts twice the negotiated buffer capacity. At least
+one full buffer must then have advanced. The provider handles short
+writes, waits for space within a 250 ms budget and drops any remaining
+zeros before closing. This can delay its acknowledgement. Only the
+provider waits in ALSA.
+
+An integrated seatless run before this change caught a matching-channel
+sample (-7469, -7469) at frame 1095958, the first frame after the second
+user resumed following the first user's logout. The returning user's
+signal requires opposite signs. This differs from a spectral threshold
+excursion. The recording proves a stereo mismatch at restart but cannot
+locate the queue that retained the sample. The silent tail is intended
+to advance downstream playback before the next user is admitted.
+
+The VM now also requires at least one millisecond of actual zero stereo
+frames at each normal logout before the WAV clock stops. It still checks
+the first samples after reopen and every subsequent frame. One period
+of progress was insufficient in the seatless VM, which recorded no
+trailing zeros on logout. QEMU 11.1.2's `hw/usb/dev-audio.c` configures
+a default 32-packet buffer for the emulated USB device. A single period
+can therefore advance without an observable change at the recorder.
+This does not establish where the original mismatch originated.
+
+An unplugged device, a forced provider exit or a failed restart can
+prevent the silent tail. Acknowledgement proves software cutoff and
+closure only. Validate the physical output separately.
 
 With all users parked the service sleeps on the broker socket. During a
 route, device and logind changes wake it directly. A one-second fallback

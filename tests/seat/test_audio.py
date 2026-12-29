@@ -63,6 +63,15 @@ class PlaybackTests(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "nonzero while parked"):
             audio.allow("test")
 
+    def test_silent_tail_counts_only_complete_frames_of_the_outgoing_route(self):
+        chunks = iter([[8, 8, 0, 0], [0, 0, 1, 0, 0, 0, 0, 0], [], []])
+        audio = Audio(chunks.__next__, "test")
+        audio.observe()
+        audio.allow(None)
+        assert audio.trailing_silence == 2
+        audio.allow("alice")
+        assert audio.trailing_silence == 0
+
     def test_cannot_change_owners_without_cutoff(self):
         audio = Audio(list, "alice")
         with self.assertRaisesRegex(AssertionError, "missing cutoff"):

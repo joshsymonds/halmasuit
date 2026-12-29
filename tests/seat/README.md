@@ -89,6 +89,9 @@ two fresh 200 ms windows. During the 150 ms downstream drain only the
 outgoing tone is permitted. After that, even one nonzero sample fails
 the silence check for at least 400 ms and through the parked interval.
 The WAV clock can stop. Check PCM closure and player continuity separately.
+For normal logout require at least 48 trailing all-zero stereo frames
+before the clock stops. The provider drops queued user audio first,
+then writes silence and closes before acknowledging cutoff.
 A spectral failure identifies a component and frame range. Establish
 its source before attributing it to a user. The test cannot measure
 physical scanout, acoustic tails, capture isolation or arbitrary audio.
