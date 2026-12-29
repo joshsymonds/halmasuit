@@ -1,0 +1,35 @@
+name: Bug report
+description: Report a reproducible problem in the technical preview.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This report is public. [Report suspected vulnerabilities privately](https://github.com/joshsymonds/halmasuit/security/advisories/new).
+        Omit credentials, personal identifiers, private paths and full journals.
+  - type: textarea
+    id: behavior
+    attributes:
+      label: What happened and what did you expect?
+      description: Identify the affected stage and the last one that worked.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Include the smallest relevant configuration and how often the problem occurs.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: System and revision
+      description: Include Halmasuit revision, OS, kernel, profile, rendering backend, GPU, driver and display connections where relevant.
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Redacted diagnostics
+      description: Include a short relevant journal excerpt, overlay status or last working revision.
+      render: text

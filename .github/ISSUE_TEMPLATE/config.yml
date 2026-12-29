@@ -1,0 +1,17 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a vulnerability privately
+    url: https://github.com/joshsymonds/halmasuit/security/advisories/new
+    about: Use GitHub private reporting for security or privacy concerns.
+  - name: Q&A
+    url: https://github.com/joshsymonds/halmasuit/discussions/categories/q-a
+    about: Get help with installation, configuration or troubleshooting.
+  - name: Hardware Reports
+    url: https://github.com/joshsymonds/halmasuit/discussions/categories/hardware-reports
+    about: Share what worked on your GPU, driver and display layout.
+  - name: Ideas
+    url: https://github.com/joshsymonds/halmasuit/discussions/categories/ideas
+    about: Propose a feature or a change in behavior.
+  - name: Show and tell
+    url: https://github.com/joshsymonds/halmasuit/discussions/categories/show-and-tell
+    about: Share a backdrop or desktop setup.
