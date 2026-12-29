@@ -1549,6 +1549,7 @@ impl DrmBackend {
         &mut self,
         output: &smithay::output::Output,
         foreground: Option<&smithay::reexports::wayland_server::protocol::wl_surface::WlSurface>,
+        desktop_sample: Option<Instant>,
     ) -> io::Result<(Vec<SceneElement>, bool)> {
         use smithay::backend::renderer::element::Kind;
         use smithay::backend::renderer::element::surface::render_elements_from_surface_tree;
@@ -1651,7 +1652,7 @@ impl DrmBackend {
         }
         drop(map);
 
-        let marked = self.append_wallpaper(output, &mut elements)?;
+        let marked = self.append_wallpaper(output, &mut elements, desktop_sample)?;
         // Epic #71 R3.2/R-honest.6: diagnostic overlay composites
         // above every surface (so it covers the focused app cleanly)
         // but BELOW the cursor (so the user can still see their
@@ -1686,7 +1687,7 @@ impl DrmBackend {
         {
             elements.push(SceneElement::Memory(panel));
         }
-        let marked = self.append_wallpaper(output, &mut elements)?;
+        let marked = self.append_wallpaper(output, &mut elements, None)?;
         Ok((elements, marked))
     }
 
@@ -1709,7 +1710,11 @@ impl DrmBackend {
             && surface.dissolve.is_none();
         if pass == feed::Pass::Scene {
             if paced {
-                if let Some(image) = surface.background.latest() {
+                let clock = next.filter(|_| !surface.redraw.covered);
+                if let Some(image) = surface
+                    .background
+                    .latest(clock, surface.presentation.period())
+                {
                     return Ok(Some(image));
                 }
             } else {
@@ -1717,7 +1722,7 @@ impl DrmBackend {
             }
         }
         let mut element = if pass == feed::Pass::Export
-            && let Some(image) = surface.background.export_source()
+            && let Some(image) = surface.background.export_source(next)
         {
             image
         } else if let Some(image) = self.wallpaper.render_element(
@@ -1743,7 +1748,6 @@ impl DrmBackend {
                 &mut self.renderer,
                 size,
                 &element,
-                next,
                 self.wallpaper.retained(viewport, self.desktop_size),
             ) {
                 Ok(Some(first)) => element = first,
@@ -1767,6 +1771,7 @@ impl DrmBackend {
         &mut self,
         output: &Output,
         elements: &mut Vec<SceneElement>,
+        desktop_sample: Option<Instant>,
     ) -> io::Result<bool> {
         let mut marked = false;
         if let Some(slot) = wallpaper_slot(elements.len(), self.wallpaper.has_backend()) {
@@ -1794,7 +1799,9 @@ impl DrmBackend {
                 surface.background = background::Background::default();
                 return Ok(false);
             }
-            if let Some(element) = self.wallpaper_element(i, occluded, feed::Pass::Scene, None)? {
+            if let Some(element) =
+                self.wallpaper_element(i, occluded, feed::Pass::Scene, desktop_sample)?
+            {
                 // Keep clients (including the LUKS prompt) above the dissolve.
                 // The wallpaper itself remains the final, full-screen layer.
                 if primary && let Some(dissolve) = &self.outputs[0].dissolve {
@@ -2197,8 +2204,9 @@ impl DrmBackend {
         // share the same timeline, even on a dispatch with only pulls.
         for i in exports {
             let next = *sample.get_or_insert_with(|| self.wallpaper.begin_frame());
-            if self.outputs[i].feed.requested {
-                self.outputs[i].feed.next_sample = next;
+            let head = &mut self.outputs[i];
+            if head.feed.requested {
+                head.feed.next_sample = head.background.feed_deadline(next);
             }
             if let Err(error) = self.wallpaper_element(i, false, feed::Pass::Export, next) {
                 tracing::warn!(%error, "dropped wallpaper sample");
@@ -2249,6 +2257,7 @@ impl DrmBackend {
         let output = surface.output.clone();
         let result = self.render_output(i, &output, foreground, clear_color, timing, next_sample);
         let surface = &mut self.outputs[i];
+        let next_sample = surface.background.deadline(next_sample);
         let deadline = if result.is_err() {
             // A failed scene cannot establish coverage. Keep the
             // existing stall backstop eligible for an animated head.
@@ -2285,7 +2294,9 @@ impl DrmBackend {
         if let Some(timing) = &mut self.outputs[i].cadence {
             timing.scene();
         }
-        let (mut elements, marked) = self.scene_elements(output, foreground)?;
+        let desktop_sample =
+            next_sample.filter(|_| foreground.is_some() && matches!(repaint, Repaint::Scheduled));
+        let (mut elements, marked) = self.scene_elements(output, foreground, desktop_sample)?;
         let surface = &mut self.outputs[i];
         // Only the settled desktop supplies a reusable sample deadline.
         // A transition, lock or recovery must take the normal presenter
