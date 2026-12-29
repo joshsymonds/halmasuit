@@ -91,9 +91,8 @@ use crate::broker_session::{BrokerEpisode, EpisodeOutcome, connect_broker};
 use crate::session_endpoint::{SessionEndpoint, WaylandListener};
 use halmasuit_introspect::{Event, Foreground, Phase, ShutdownReason, emit};
 use smithay::backend::input::{
-    AbsolutePositionEvent, Axis, AxisRelativeDirection, AxisSource, ButtonState,
-    Event as InputEventTrait, InputEvent, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent,
-    PointerMotionEvent,
+    AbsolutePositionEvent, Axis, AxisRelativeDirection, AxisSource, ButtonState, InputEvent,
+    KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
 };
 use smithay::backend::libinput::LibinputInputBackend;
 use smithay::desktop::layer_map_for_output;
@@ -574,97 +573,7 @@ impl HalmasuitState {
             backend.greeter_activity();
         }
         match event {
-            InputEvent::Keyboard { event } => {
-                let Some(keyboard) = self.seat.get_keyboard() else {
-                    return;
-                };
-                let serial = SERIAL_COUNTER.next_serial();
-                let time = event.time();
-                let code = event.key_code();
-                let key_state = event.state();
-                // Epic #71 system chords: intercept BEFORE forwarding
-                // to the focused client.
-                //
-                //   R2.1: Ctrl+Alt+F1..F12 → VT switch. xkb resolves
-                //         the modifier+F-key combination to a unique
-                //         XF86Switch_VT_<N> keysym so the modifier
-                //         check is structurally embedded in the keysym.
-                //   R3.1: Ctrl+Alt+Shift+Esc (Linux SAK) → toggle the
-                //         diagnostic overlay. Plain Esc resolves to
-                //         XK_Escape regardless of modifiers; we must
-                //         inspect ModifiersState explicitly.
-                //   Ctrl+Alt+K → toggle the optional live kernel log.
-                //   R3.1: bare Esc while the overlay is open → close
-                //         the overlay.
-                //
-                // System chords are HARDCODED per Epic #71's anti-
-                // patterns — never user-configurable.
-                let chord_press = matches!(key_state, smithay::backend::input::KeyState::Pressed);
-                let action: Option<ChordAction> = keyboard.input::<ChordAction, _>(
-                    self,
-                    code,
-                    key_state,
-                    serial,
-                    time,
-                    |state, mods, handle| {
-                        if !chord_press {
-                            if state.intercepted_keys.remove(&code) {
-                                return FilterResult::Intercept(ChordAction::Release);
-                            }
-                            return FilterResult::Forward;
-                        }
-                        let keysym = handle.modified_sym().raw();
-                        #[cfg(feature = "seat-lab")]
-                        if mods.ctrl
-                            && mods.alt
-                            && mods.shift
-                            && !mods.logo
-                            && let Some(action) = state.capture_shortcut(keysym)
-                        {
-                            return FilterResult::Intercept(action);
-                        }
-                        if state.kernel_log.is_some()
-                            && mods.ctrl
-                            && mods.alt
-                            && !mods.shift
-                            && !mods.logo
-                            && matches!(keysym, 0x6b | 0x4b)
-                        {
-                            return FilterResult::Intercept(ChordAction::OverlayToggle(
-                                Overlay::Kernel,
-                            ));
-                        }
-                        if state.overlay.is_some()
-                            && diagnostic::is_dismiss_key(keysym)
-                            && !mods.ctrl
-                            && !mods.alt
-                            && !mods.shift
-                            && !mods.logo
-                        {
-                            return FilterResult::Intercept(ChordAction::OverlayDismiss);
-                        }
-                        if state.shutting_down {
-                            return FilterResult::Forward; // no keyboard focus during teardown
-                        }
-                        if let Some(vt) = vt_switch::detect_vt_chord(keysym) {
-                            if vt == 12 && state.switching.fast_users && !state.in_initramfs {
-                                return FilterResult::Intercept(ChordAction::SwitchUser);
-                            }
-                            return FilterResult::Intercept(ChordAction::VtSwitch(vt));
-                        }
-                        if diagnostic::detect_overlay_chord(keysym, mods.ctrl, mods.alt, mods.shift)
-                        {
-                            return FilterResult::Intercept(ChordAction::OverlayToggle(
-                                Overlay::Diagnostics,
-                            ));
-                        }
-                        FilterResult::Forward
-                    },
-                );
-                if let Some(action) = action {
-                    self.handle_chord_action(code, action);
-                }
-            }
+            InputEvent::Keyboard { event } => self.on_keyboard_key(&event),
             _ if self.shutting_down => {}
             InputEvent::PointerMotion { event } => self.on_pointer_relative_motion(&event),
             InputEvent::PointerMotionAbsolute { event } => {
@@ -680,6 +589,95 @@ impl HalmasuitState {
             _ => {
                 // Tablet, switch — not in v1 scope. Future epics.
             }
+        }
+    }
+
+    fn on_keyboard_key<E: KeyboardKeyEvent<LibinputInputBackend>>(&mut self, event: &E) {
+        let Some(keyboard) = self.seat.get_keyboard() else {
+            return;
+        };
+        let serial = SERIAL_COUNTER.next_serial();
+        let time = event.time();
+        let code = event.key_code();
+        let key_state = event.state();
+        // Epic #71 system chords: intercept BEFORE forwarding
+        // to the focused client.
+        //
+        //   R2.1: Ctrl+Alt+F1..F12 → VT switch. xkb resolves
+        //         the modifier+F-key combination to a unique
+        //         XF86Switch_VT_<N> keysym so the modifier
+        //         check is structurally embedded in the keysym.
+        //   R3.1: Ctrl+Alt+Shift+Esc (Linux SAK) → toggle the
+        //         diagnostic overlay. Plain Esc resolves to
+        //         XK_Escape regardless of modifiers; we must
+        //         inspect ModifiersState explicitly.
+        //   Ctrl+Alt+K → toggle the optional live kernel log.
+        //   R3.1: bare Esc while the overlay is open → close
+        //         the overlay.
+        //
+        // System chords are HARDCODED per Epic #71's anti-
+        // patterns — never user-configurable.
+        let chord_press = matches!(key_state, smithay::backend::input::KeyState::Pressed);
+        let action: Option<ChordAction> = keyboard.input::<ChordAction, _>(
+            self,
+            code,
+            key_state,
+            serial,
+            time,
+            |state, mods, handle| {
+                if !chord_press {
+                    if state.intercepted_keys.remove(&code) {
+                        return FilterResult::Intercept(ChordAction::Release);
+                    }
+                    return FilterResult::Forward;
+                }
+                let keysym = handle.modified_sym().raw();
+                #[cfg(feature = "seat-lab")]
+                if mods.ctrl
+                    && mods.alt
+                    && mods.shift
+                    && !mods.logo
+                    && let Some(action) = state.capture_shortcut(keysym)
+                {
+                    return FilterResult::Intercept(action);
+                }
+                if state.kernel_log.is_some()
+                    && mods.ctrl
+                    && mods.alt
+                    && !mods.shift
+                    && !mods.logo
+                    && matches!(keysym, 0x6b | 0x4b)
+                {
+                    return FilterResult::Intercept(ChordAction::OverlayToggle(Overlay::Kernel));
+                }
+                if state.overlay.is_some()
+                    && diagnostic::is_dismiss_key(keysym)
+                    && !mods.ctrl
+                    && !mods.alt
+                    && !mods.shift
+                    && !mods.logo
+                {
+                    return FilterResult::Intercept(ChordAction::OverlayDismiss);
+                }
+                if state.shutting_down {
+                    return FilterResult::Forward; // no keyboard focus during teardown
+                }
+                if let Some(vt) = vt_switch::detect_vt_chord(keysym) {
+                    if vt == 12 && state.switching.fast_users && !state.in_initramfs {
+                        return FilterResult::Intercept(ChordAction::SwitchUser);
+                    }
+                    return FilterResult::Intercept(ChordAction::VtSwitch(vt));
+                }
+                if diagnostic::detect_overlay_chord(keysym, mods.ctrl, mods.alt, mods.shift) {
+                    return FilterResult::Intercept(ChordAction::OverlayToggle(
+                        Overlay::Diagnostics,
+                    ));
+                }
+                FilterResult::Forward
+            },
+        );
+        if let Some(action) = action {
+            self.handle_chord_action(code, action);
         }
     }
 }
