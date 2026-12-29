@@ -6,6 +6,11 @@
 #include "report.h"
 
 int main(void) {
+        static const char *const reasons[] = {
+                "ok", "enumeration", "unmarked", "ambiguous", "protocol", "mode", "dimensions",
+                "allocate", "map", "table", "bitmap", "read",
+        };
+        _Static_assert(sizeof(reasons) / sizeof(*reasons) == GOP_REASONS, "missing reason");
         GopSample samples[GOP_STAGES];
         struct stat st;
         int fd = open("/.extra/halmasuit-gop", O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
@@ -15,14 +20,16 @@ int main(void) {
         close(fd);
         for (unsigned i = 0; i < GOP_STAGES; i++) {
                 GopSample s = samples[i];
-                if (s.stage != i || (s.flags != GOP_SKIP && (s.flags & ~(GOP_MATCH | GOP_BAND))))
+                if (s.stage != i || s.reason >= GOP_REASONS || (s.flags == GOP_SKIP) != (s.reason != GOP_OK) ||
+                    (s.flags != GOP_SKIP && (s.flags & ~(GOP_MATCH | GOP_BAND))))
                         return 1;
         }
         for (unsigned i = 0; i < GOP_STAGES; i++) {
                 GopSample s = samples[i];
-                printf("halmasuit-gop stage=%s width=%u height=%u elapsed_us=%u match=%d band=%d skip=%d\n",
+                printf("halmasuit-gop stage=%s width=%u height=%u elapsed_us=%u match=%d band=%d skip=%d%s%s\n",
                        i == GOP_ENTRY ? "entry" : "initrd", s.width, s.height, s.elapsed_us,
-                       !!(s.flags & GOP_MATCH), !!(s.flags & GOP_BAND), !!(s.flags & GOP_SKIP));
+                       !!(s.flags & GOP_MATCH), !!(s.flags & GOP_BAND), !!(s.flags & GOP_SKIP),
+                       s.reason ? " reason=" : "", s.reason ? reasons[s.reason] : "");
         }
         return 0;
 }

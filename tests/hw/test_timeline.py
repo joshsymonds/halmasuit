@@ -1492,12 +1492,18 @@ class AttendedLoginTest(unittest.TestCase):
 class HandoffTest(unittest.TestCase):
     def test_gop_report_only_accepts_metadata_from_the_initrd_unit(self):
         message = "halmasuit-gop stage=entry width=800 height=600 elapsed_us=300 match=1 band=0 skip=0"
+        skipped = message.replace("match=1", "match=0").replace("skip=0", "skip=1")
+        diagnostic = skipped + " reason=ambiguous"
         out = self.report(attended_files(extra=[
             journal_line(message, unit="halmasuit-gop.service", mono=100),
+            journal_line(diagnostic, unit="halmasuit-gop.service", mono=103),
+            journal_line(skipped + " reason=other", unit="halmasuit-gop.service", mono=104),
             journal_line(message, unit="other.service", mono=101),
             journal_line(message + " extra", unit="halmasuit-gop.service", mono=102),
         ]))
         self.assertEqual(out.count(message), 1)
+        self.assertIn(diagnostic, out)
+        self.assertNotIn("reason=other", out)
 
     def test_greeter_cadence_uses_complete_windows_on_each_output_without_crc(self):
         def trace(name, detail, mono, **values):

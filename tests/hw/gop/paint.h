@@ -5,7 +5,7 @@
 /* OVMF test only. Draw the fixture once, add only the footer before the
  * second sample. Present a private ACPI tree without editing firmware tables. */
 static void fixture_sample(GopSample *sample, uint32_t stage) {
-        EFI_GRAPHICS_OUTPUT_PROTOCOL *gop = gop_console();
+        EFI_GRAPHICS_OUTPUT_PROTOCOL *gop = gop_console(&sample->reason);
         *sample = (GopSample){ .stage = stage, .flags = GOP_SKIP };
         if (!gop)
                 return;

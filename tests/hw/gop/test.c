@@ -16,6 +16,9 @@ static typeof(*((EFI_GRAPHICS_OUTPUT_PROTOCOL *)0)->Mode) mode = {
         .Info = &info, .SizeOfInfo = sizeof(info), .MaxMode = 1,
 };
 static unsigned reads, fail_at, outputs = 1;
+static bool splitter, reversed;
+static unsigned marked;
+static EFI_GUID marker = GUID_DEF(0xd3b36f2c, 0xd551, 0x11d4, 0x9a, 0x46, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d);
 static bool allocated, no_memory, protected_memory;
 
 uint64_t time_usec(void) {
@@ -39,18 +42,25 @@ static EFI_STATUS EFIAPI protocol(EFI_HANDLE handle, EFI_GUID *guid, void **ptr)
                 return EFI_UNSUPPORTED;
         if (efi_guid_equal(guid, MAKE_GUID_PTR(EFI_GRAPHICS_OUTPUT_PROTOCOL)))
                 *ptr = &console;
+        else if (efi_guid_equal(guid, &marker)) {
+                *ptr = NULL; /* A marker protocol need not have an interface. */
+                return (marked & (handle == &console ? 1 : 2)) ? EFI_SUCCESS : EFI_UNSUPPORTED;
+        } else if (handle == &console && splitter)
+                return EFI_UNSUPPORTED;
         else
-                *ptr = handle; /* Both outputs have device paths. */
+                *ptr = handle;
         return EFI_SUCCESS;
 }
 
 static EFI_STATUS EFIAPI locate(EFI_LOCATE_SEARCH_TYPE type, EFI_GUID *guid, void *key,
                                size_t *size, EFI_HANDLE *handles) {
-        CHECK(type == ByProtocol && guid && !key && *size == 2 * sizeof(EFI_HANDLE));
-        handles[0] = &console;
-        handles[1] = &info;
+        CHECK(type == ByProtocol && guid && !key && *size >= 2 * sizeof(EFI_HANDLE));
+        if (outputs > 2)
+                return EFI_BUFFER_TOO_SMALL;
+        handles[reversed] = &console;
+        handles[!reversed] = &info;
         *size = outputs * sizeof(EFI_HANDLE);
-        return outputs > 2 ? EFI_BUFFER_TOO_SMALL : EFI_SUCCESS;
+        return EFI_SUCCESS;
 }
 
 static EFI_STATUS EFIAPI memory_map(size_t *size, void *raw, size_t *key, size_t *stride, uint32_t *version) {
@@ -99,6 +109,7 @@ static void expect(unsigned flags, unsigned count) {
         GopSample s;
         gop_sample(&s, GOP_ENTRY);
         CHECK(!allocated && s.flags == flags && s.stage == GOP_ENTRY && s.elapsed_us == 1 && reads == count);
+        CHECK((flags == GOP_SKIP) == (s.reason != GOP_OK));
         if (flags != GOP_SKIP)
                 CHECK(s.width == 800 && s.height == 600);
 }
@@ -185,7 +196,25 @@ int main(void) {
         expect(GOP_SKIP, 0);
         outputs = 2;
         expect(GOP_SKIP, 0);
+        memset(screen, 0, sizeof(screen));
+        splitter = true;
+        expect(0, 225);
+        splitter = false;
+        /* No GOP on the text console. Only a unique ConOut device qualifies. */
+        ST->ConsoleOutHandle = &table;
+        marked = 2;
+        expect(0, 225);
+        reversed = true;
+        expect(0, 225);
+        marked = 3;
+        expect(GOP_SKIP, 0);
+        marked = 0;
+        expect(GOP_SKIP, 0);
         outputs = 1;
+        reversed = false;
+        marked = 1;
+        expect(0, 225);
+        ST->ConsoleOutHandle = &console;
         no_memory = true;
         expect(GOP_SKIP, 0);
         puts("GOP logo, footer, skip paths and scratch erasure passed");

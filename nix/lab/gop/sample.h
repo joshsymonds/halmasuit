@@ -80,7 +80,7 @@ static bool gop_read(EFI_GRAPHICS_OUTPUT_PROTOCOL *gop, GopPixel *row, size_t x,
 /* BMP with BITMAPINFOHEADER, BI_RGB. Bound both work and row arithmetic
  * before reading any pixels. BLT is always BGRx, regardless of GOP mode. */
 static uint32_t gop_compare(EFI_GRAPHICS_OUTPUT_PROTOCOL *gop, GopPixel *row, const GopMemoryMap *map,
-                            const uint8_t *bgrt, uint32_t width, uint32_t height) {
+                            const uint8_t *bgrt, uint32_t width, uint32_t height, uint32_t *reason) {
         uint64_t address = unaligned_read_ne64(bgrt + 40);
         const uint8_t *bmp = gop_ram(map, address, 54);
         if (!bmp || memcmp(bmp, "BM", 2) || unaligned_read_ne32(bmp + 14) != 40 ||
@@ -102,6 +102,7 @@ static uint32_t gop_compare(EFI_GRAPHICS_OUTPUT_PROTOCOL *gop, GopPixel *row, co
             !gop_ram(map, address, size))
                 return GOP_SKIP;
 
+        *reason = GOP_READ;
         bool match = true, band = false;
         for (uint32_t i = 0; i < h; i++) {
                 if (!gop_read(gop, row, x, y + i, w))

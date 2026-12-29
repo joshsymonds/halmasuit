@@ -1209,7 +1209,8 @@ def handoff_report(timeline: Timeline, entries: list[JournalEntry]) -> list[str]
     for entry in entries:
         if entry.unit == "halmasuit-gop.service" and entry.message and re.fullmatch(
             r"halmasuit-gop stage=(entry|initrd) width=[0-9]+ height=[0-9]+ elapsed_us=[0-9]+ "
-            r"match=[01] band=[01] skip=[01]", entry.message
+            r"match=[01] band=[01] skip=(?:[01]|1 reason=(?:enumeration|unmarked|ambiguous|protocol|mode|"
+            r"dimensions|allocate|map|table|bitmap|read))", entry.message
         ):
             lines.append(entry.message)
     lines.extend(handoff_traces(entries, size))

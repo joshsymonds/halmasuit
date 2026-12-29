@@ -101,7 +101,7 @@ checked dimensions and bounded row reads. Compare RGB against the displayed,
 unrotated BGRT and look for nonblack pixels in the expected prompt band
 outside it. Ignore reserved bytes and wipe scratch space.
 Pass only dimensions, sample stage,
-elapsed time and match/presence/skip flags via the stub’s
+elapsed time, match/presence/skip flags and a bounded skip reason via the stub’s
 [generated initrd](https://github.com/systemd/systemd/blob/v259/src/boot/stub.c#L1164-L1186).
 Report those fields once from the initrd. No screenshots, hashes, EFI
 variable writes or console output from the probe.
@@ -155,8 +155,15 @@ unique displayed, unrotated BGRT in the ACPI 2+ XSDT and an uncompressed
 24- or 32-bit BMP with a 40-byte DIB header, at most 5 MiB and 1,048,576
 pixels. Each stage reports its own read duration in microseconds. Zero
 means unavailable or below resolution, including the virtualized clock.
-The generated `/.extra/halmasuit-gop` holds two 20-byte records, mode
+The generated `/.extra/halmasuit-gop` holds two 24-byte records, mode
 0400. The initrd service reports each once.
+
+The text console may have no GOP. In addition to a single console GOP
+and the EDK II splitter with one backing device, accept a unique GOP
+marked [ConOut](https://github.com/torvalds/linux/blob/v6.18/drivers/firmware/efi/libstub/gop.c).
+Check at most 16 handles. Never break a tie by enumeration order.
+On skip the reporter names the failed step, from handle selection through
+BGRT validation and row reads. Older recordings lack a reason.
 
 Treat missing records or `skip=1` as unknown. Otherwise `match=1` means
 exact RGB equality throughout the logo rectangle. Independently, `band=1`
