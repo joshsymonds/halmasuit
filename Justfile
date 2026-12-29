@@ -234,6 +234,7 @@ fmt:
 # Run unit + integration tests via nextest. Zero tests is fine while the
 # workspace is still scaffolding; nextest is strict about this by default.
 test:
+    python3 -B tests/vm-batch-test.py
     bash packaging/arch/check
     PYTHONPATH=tests/lib python3 -B tests/arch/test_login.py
     python3 -B -m unittest discover -s tools/backdrops
@@ -255,15 +256,18 @@ pacing out:
     out=$(realpath "$1")
     vm=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/pacing.XXXXXXXX")
     trap 'rm -r -- "$vm"' EXIT
-    (cd "$vm" && "$driver/bin/nixos-test-driver" -o "$out") 2>&1 | tee "$out/driver.log"
+    batch="$PWD/tests/lib/vm-batch"
+    # Resolve the lock before entering the driver's disposable directory.
+    bash "$batch" bash -c 'cd "$1" && exec "$2/bin/nixos-test-driver" -o "$3"' \
+        _ "$vm" "$driver" "$out" 2>&1 | tee "$out/driver.log"
     cat "$out/pacing.json"
 
 # Full headless sweep by default. login-flash checks PID continuity.
 # halmasuit-session-handover checks nested niri, DMS and the frame stream.
 #
 # Each `nix build` exits before the next batch to release evaluator memory.
-# `jobs` caps concurrency within each batch and defaults to a quarter of the
-# host's CPUs because each VM takes 1–4 cores and up to 4 GiB. All batches
+# A batch defaults to one guest per four cores, capped at two. Each guest
+# takes 1–4 cores and up to 4 GiB. Set `jobs` to override. All batches
 # and solo gates run even after a failure. See `nix log .#checks.x86_64-linux.<gate>`.
 #
 # Sample peak evaluator RSS with GNU time on a warm store. Compare each
@@ -278,7 +282,10 @@ test-vm jobs="" *only:
     set -euo pipefail
     jobs="$1"
     shift
-    [ -n "$jobs" ] || jobs=$(( ($(nproc) + 3) / 4 ))
+    if [[ -z "$jobs" ]]; then
+        jobs=$(( ($(nproc) + 3) / 4 ))
+        if (( jobs > 2 )); then jobs=2; fi
+    fi
     batch_size="${HALMASUIT_VM_BATCH_SIZE-8}"
     # Keep the stride positive and small enough for Bash integer arithmetic.
     if [[ ! $batch_size =~ ^[1-9][0-9]{0,8}$ ]]; then
@@ -405,16 +412,17 @@ test-vm jobs="" *only:
         done
     fi
     rc=0
+    echo "VM gates: ${#gates[@]} batched + ${#solo[@]} standalone, $(( ${#gates[@]} + ${#solo[@]} )) total"
     for ((offset=0; offset<${#gates[@]}; offset+=batch_size)); do
         chunk=("${gates[@]:offset:batch_size}")
         end=$((offset + ${#chunk[@]}))
         echo "── test-vm: gates $((offset + 1))–$end of ${#gates[@]}, up to $jobs VMs at once ──"
-        nix build --keep-going --max-jobs "$jobs" --no-link -L \
+        bash tests/lib/vm-batch nix build --keep-going --max-jobs "$jobs" --no-link -L \
             "${chunk[@]/#/.#checks.x86_64-linux.}" || rc=$?
     done
     for gate in "${solo[@]}"; do
         echo "── test-vm: $gate (alone) ──"
-        nix build --no-link -L ".#checks.x86_64-linux.$gate" || rc=$?
+        bash tests/lib/vm-batch nix build --no-link -L ".#checks.x86_64-linux.$gate" || rc=$?
     done
     exit "$rc"
 

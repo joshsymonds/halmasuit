@@ -48,6 +48,12 @@ just test-vm-only continuity
 just test-vm-only login-flash halmasuit-session-handover
 ```
 
+Linked worktrees take turns at batch boundaries for `just test-vm`,
+`just test-vm-only` and `just pacing`. The default is at most two concurrent
+VM jobs per batch. Use `just test-vm 1` on a busy host. Each batch reports
+its queue time and elapsed runtime separately. Independent clones and
+direct Nix invocations do not share the queue.
+
 Use `just test-vm-drive <name>` for interactive VM debugging.
 `login-flash` checks the PID across broker launch. The handover test
 checks the visible transition and `assert_no_flash_stream`. Preserve
