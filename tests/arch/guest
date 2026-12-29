@@ -108,7 +108,7 @@ PY
         systemctl set-default graphical.target
         ;;
     production | audit | guarded | early)
-        trap 'journalctl -b -u "halmasuit*" --no-pager -n 100; journalctl -b -p err --no-pager -n 40' ERR
+        trap 'journalctl -b -u "halmasuit*" --no-pager; journalctl -b -p err --no-pager -n 40' ERR
         systemctl is-active graphical.target
         for unit in halmasuit.service halmasuit-{greeter,input,session}.socket; do
             systemctl is-active "$unit"

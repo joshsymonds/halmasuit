@@ -63,6 +63,11 @@ class LoginEvents(unittest.TestCase):
         verify(early, "early")
         with self.assertRaises(AssertionError):
             verify(early, "guarded")
+        # A new renderer after switch_root can make a perfectly good login.
+        with self.assertRaises(AssertionError):
+            verify([early[0], *events], "early")
+        with self.assertRaises(AssertionError):
+            verify([early[0], early[2], *events], "early")
 
 
 if __name__ == "__main__":

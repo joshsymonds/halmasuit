@@ -76,9 +76,14 @@ def verify(events, phase):
     assert "session_ended" not in names
     ids = [e["frame_id"] for e in events if e["event"] == "frame_rendered"]
     phases = [e["phase"] for e in events if e["event"] == "phase_entered"]
-    assert "scanout_active" in phases, phases
+    assert phases.count("scanout_active") == 1, phases
     if phase == "early":
-        assert phases.index("initramfs_init") < phases.index("rootfs_ready")
+        boundary = [
+            p
+            for p in phases
+            if p in {"initramfs_init", "scanout_active", "rootfs_ready"}
+        ]
+        assert boundary == ["initramfs_init", "scanout_active", "rootfs_ready"], phases
     else:
         assert "initramfs_init" not in phases, phases
     if phase == "audit":
@@ -119,7 +124,8 @@ def login(journal, phase):
         if swapped and (phase != "audit" or name == "frame_rendered"):
             break
     assert swapped
-    assert pids == {before}, pids
+    assert pids == {before}, f"renderer PID changed during {phase} boot: {pids}"
+    print(f"{phase} boot, renderer PID {before}, {len(events)} events")
     verify(events, phase)
     sessions = output("loginctl", "show-user", "test", "-p", "Sessions", "--value")
     assert any(
