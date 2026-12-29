@@ -49,7 +49,7 @@ impl Hexrain {
         dir: &Path,
         uniforms: HashMap<String, super::config::UniformBinding>,
     ) -> io::Result<Self> {
-        let mut motion = motion::Motion::with_timeout(
+        let mut motion = motion::Motion::for_display(
             std::env::var("HALMASUIT_GREETER_IDLE_SECS")
                 .ok()
                 .and_then(|s| s.parse().ok())
@@ -76,7 +76,11 @@ impl Hexrain {
             return Err(io::Error::other("expected Hexrain stage between 0 and 3"));
         }
         self.stage = stage;
-        self.prepared = None;
+        // Stage changes invalidate the draws, but the shared grid and
+        // uniform storage remain reusable throughout a profile sweep.
+        if let Some(prepared) = &mut self.prepared {
+            prepared.buffers.clear();
+        }
         Ok(())
     }
 

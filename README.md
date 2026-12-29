@@ -171,8 +171,15 @@ device handoff, login boundaries and trust placed in the renderer.
 The renderer can see all input and displayed content, including during
 disk unlock. The privileged session broker alone links libpam.
 
-Leave the LUKS file options unset for keyboard entry. For unattended
-unlock, provision a root-only file in the initramfs before the agent starts
+Leave the LUKS file options unset for keyboard entry. During early boot,
+`halmasuit-luks` shows a centered panel over the running wallpaper when
+systemd requests a passphrase. Type the passphrase and press **Enter**.
+**Backspace** removes a character and **Esc** cancels the request.
+Four dots mean the field contains input of any length. Silent requests
+show no typing feedback. If cryptsetup asks again for the same volume,
+the panel returns with an empty field and a retry message.
+
+For unattended unlock, provision a root-only file in the initramfs before the agent starts
 and set `services.halmasuit.luks.passphraseRuntimePath` to its absolute
 path as a string. The old `passphraseFile` option copied its input into the
 world-readable Nix store. Only public test data belongs in its replacement

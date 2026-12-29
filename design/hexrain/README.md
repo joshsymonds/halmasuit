@@ -1,8 +1,11 @@
 # Hexrain transitions
 
 Hexrain uses the same [wallpaper events](../wallpaper-events.md) as
-custom shaders and video. The first redraw starts the boot turn. As boot
-ends or the greeter appears, the tiles turn graphite. Opening the session
+custom shaders and video. Live scanout starts halfway through the blue boot
+turn so the first frame has visible tiles even without a firmware overlay.
+The end of initrd boot selects graphite. Mapping the greeter also selects
+graphite if that signal was missed. Enter, a hidden prompt and a rejected
+passphrase have no effect on the animation. Opening the session
 starts the turn to Satin while the desktop prepares its first frame.
 Shutdown reverses the sequence and holds black. Each cue retargets
 the current motion. None delays input, login or power-off. All heads
@@ -18,13 +21,36 @@ their own internal locks unless they also provide an appearance cue.
 The stage coordinate runs from 0 (black) through 1 (blue) and 2 (graphite)
 to 3 (desktop). Each unit turns the tiles 180 degrees. The cell pass sets
 the tile orientation and bounds. A stable hash of each tile’s canvas position
-picks its start time and symmetry axis across the whole field. A normal
-flip lasts three seconds. Thicker tiles move more slowly, with individual
-turns lasting 0.90 to 1.74 seconds. Shutdown halves those times.
+picks its symmetry axis and weight. A normal flip lasts three seconds.
+
+The blue-to-graphite turn starts at the passphrase field, 26.5 pixels below
+the center of a single display. Spanning layouts use one origin on the whole
+canvas. Distance schedules the moment each tile turns edge-on, with up to
+30 ms of jitter. Individual turns take 0.72 to 0.99 seconds. On long canvases
+the variation shrinks so the far side turns before the nearest corner. Gold catches
+the bevels and shines through the gaps as they open. Other stages retain
+their scattered timing and 0.90 to 1.74 second turns. Shutdown plays the
+same motion in reverse at twice the speed, so the gold wave travels inward.
+
+`lib.mkHexrain` applies `nix/hexrain-unlock.patch` to the pinned DMS shader
+sources in the build directory before compiling the Halmasuit bundle.
+Run `just test-hexrain-wave` in the development shell to sample the compiled
+cell function with GL transform feedback on six canvas shapes. This uses
+the same host flake as `just hexrain-bundle`. To check the Mesa software
+path too, run `LIBGL_ALWAYS_SOFTWARE=1 just test-hexrain-wave`.
 
 The moving tiles reveal light from the next face. A shared pass computes
-bloom and occasional shafts at half width and height across the canvas.
+bloom and occasional shafts at one quarter of the canvas width and height.
+Each sample uses 24 rays for the halo and 24 steps per shaft. Neighboring
+samples use alternating halves of the original 48-point halo spiral.
+Bilinear filtering blends them without relying on a previous frame.
 The final pass shades geometry, direct light and edges at full resolution.
+
+The patched bundle declares `shader.scatterPitch` in canvas pixels. Both
+programs use the same pitch and round up at the far edge. Older bundles
+omit it and keep their original two-pixel blocks. Older renderers leave
+the uniform at zero, which the new shaders interpret as two pixels.
+
 At rest the renderer skips the bloom pass. The desktop also uses a
 separate program compiled from the same source with the stage fixed at 3.
 DMS owns the Satin material, scene and build script in

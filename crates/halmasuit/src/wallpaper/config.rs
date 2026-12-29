@@ -156,7 +156,7 @@ pub enum UniformBinding {
     /// A scalar timeline. Later cues replace a pending target.
     EventTrack {
         #[serde(default)]
-        initial: f32,
+        initial: Option<f32>,
         targets: HashMap<String, super::track::Target>,
     },
     /// The latest scalar payload for an event.

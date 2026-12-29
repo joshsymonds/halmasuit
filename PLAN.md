@@ -993,7 +993,7 @@ assertion drift (above) is the only known in-repo loose end.
 | Multi-seat | One halmasuit per seat or one serving multiple. Post-v2. |
 | Screen casting / remote display infrastructure | Post-v2. |
 | Real-hardware verification beyond gnomon | gnomon (daily-driver) is the v2 deployment target; broader hardware coverage comes later. |
-| Edge-case adapter UX (LUKS retry, fsck repair Y/N, emergency recovery menu) | Happy paths only for v2. Edge cases are polish passes. |
+| Edge-case adapter UX (advanced LUKS options, fsck repair Y/N, emergency recovery menu) | Happy paths only for v2. Edge cases are polish passes. |
 
 ## Open decisions for the v2 brainstorm
 

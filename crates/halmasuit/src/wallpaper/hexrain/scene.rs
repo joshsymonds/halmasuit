@@ -22,6 +22,7 @@ pub(super) struct Frame {
 pub(super) struct Scene {
     values: Uniforms,
     cell_size: f64,
+    scatter_pitch: i32,
     speed: f64,
     drift: f64,
     clocks: [(&'static str, f64); 4],
@@ -90,11 +91,22 @@ impl Scene {
         if speed < 0. || fround(cell_size) <= 0. {
             return Err(invalid("invalid Hexrain speed or cellSize"));
         }
+        // Unmodified DMS shaders hard-code a two-pixel block. Patched
+        // bundles declare their pitch for both allocation and sampling.
+        let scatter_pitch = match shader.get("scatterPitch") {
+            None => 2,
+            Some(value) => match value.as_u64() {
+                Some(2) => 2,
+                Some(4) => 4,
+                _ => return Err(invalid("invalid Hexrain scatterPitch")),
+            },
+        };
         let mut values = Uniforms::with_capacity(128);
         for (key, value) in [
             ("gridMargin", MARGIN),
             ("gridCellTexels", CELL_TEXELS),
             ("lightTexelPx", LIGHT_PITCH),
+            ("scatterPitch", scatter_pitch),
         ] {
             values.insert(key.into(), vec![fround(f64::from(value))]);
         }
@@ -133,6 +145,7 @@ impl Scene {
         Ok(Self {
             values,
             cell_size,
+            scatter_pitch,
             speed,
             suns,
             drift: number(shader, "sunDriftSpeed")?,
@@ -193,7 +206,7 @@ impl Scene {
             resolution: res,
             cells: [cols * CELL_TEXELS, rows],
             light: [light_cols * LIGHT_BLOCKS, light_rows],
-            scatter: [(width + 1) / 2, (height + 1) / 2],
+            scatter: canvas.map(|n| (n + self.scatter_pitch - 1) / self.scatter_pitch),
         };
         self.advance(&mut frame, seconds)?;
         Ok(frame)
@@ -410,6 +423,29 @@ mod tests {
             .frame(1., [5119, 1439], [2560, 0, 2559, 1439])
             .unwrap();
         assert_eq!(frame.scatter, [2560, 720]);
+    }
+
+    #[test]
+    fn quarter_scatter_covers_odd_and_split_canvases() {
+        let mut data = bundle();
+        data["shader"]["scatterPitch"] = json!(4);
+        let scene = Scene::parse(&data).unwrap();
+        for viewport in [[0, 0, 2560, 1441], [2560, 0, 2561, 1441]] {
+            let frame = scene.frame(1., [5121, 1441], viewport).unwrap();
+            assert_eq!(frame.scatter, [1281, 361]);
+            assert_eq!(frame.values["scatterPitch"], [4.]);
+        }
+        let tiny = scene.frame(1., [1, 1], [0, 0, 1, 1]).unwrap();
+        assert_eq!(tiny.scatter, [1, 1]);
+    }
+
+    #[test]
+    fn scatter_pitch_must_match_a_supported_grid() {
+        let mut data = bundle();
+        for invalid in [json!(0), json!(-1), json!(2.5), json!(8), Value::Null] {
+            data["shader"]["scatterPitch"] = invalid;
+            assert!(Scene::parse(&data).is_err());
+        }
     }
 
     #[test]

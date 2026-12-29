@@ -324,16 +324,66 @@ mod profile {
         damage: OutputDamageTracker,
     }
 
+    #[derive(Clone, Copy)]
+    enum Turn {
+        Boot,
+        Login,
+    }
+
+    impl Turn {
+        // Sample the midpoint of each interval, including for a single pair.
+        // Both outputs see one stage and one instant of the shared clock.
+        fn point(self, frame: u16, pairs: u16) -> (f32, std::time::Duration) {
+            let (stage, start) = match self {
+                Self::Boot => (1., 5.25),
+                Self::Login => (2., 11.25),
+            };
+            let progress = (f32::from(frame) + 0.5) / f32::from(pairs);
+            (
+                stage + progress,
+                std::time::Duration::from_secs_f64(3.0_f64.mul_add(f64::from(progress), start)),
+            )
+        }
+    }
+
+    #[test]
+    fn turn_samples_cover_the_interval_between_resting_stages() {
+        for (turn, start, ms) in [(Turn::Boot, 1., 5250_u128), (Turn::Login, 2., 11250)] {
+            let (stage, at) = turn.point(0, 1);
+            assert_eq!(stage, start + 0.5);
+            assert_eq!(at.as_millis(), ms + 1500);
+            let mut previous = start;
+            for i in 0..120 {
+                let (stage, _) = turn.point(i, 120);
+                assert!(previous < stage && stage < start + 1.);
+                previous = stage;
+            }
+        }
+    }
+
     // A pair is an accounting unit. Both draws use the same scene time.
     // No frame clock, readback, target allocation or waits in this loop.
     fn draw(
         renderer: &mut GlesRenderer,
         heads: &mut [Head<'_>; 2],
         scene: &mut Option<Scene>,
+        turn: Option<Turn>,
         pairs: u16,
     ) -> io::Result<u32> {
         let mut submitted = 0;
         for frame in 0..pairs {
+            let at = if let Some(turn) = turn {
+                let Some(Scene::Hexrain(hexrain)) = scene else {
+                    return Err(io::Error::other(
+                        "transition profiling requires a Hexrain bundle",
+                    ));
+                };
+                let (stage, at) = turn.point(frame, pairs);
+                hexrain.preview_stage(stage)?;
+                at
+            } else {
+                std::time::Duration::from_secs_f64(f64::from(frame) / f64::from(HZ))
+            };
             for head in &mut *heads {
                 let element = scene
                     .as_mut()
@@ -342,7 +392,7 @@ mod profile {
                             renderer,
                             Rectangle::new((head.x, 0).into(), (WIDTH, HEIGHT).into()),
                             (2 * WIDTH, HEIGHT).into(),
-                            std::time::Duration::from_secs_f64(f64::from(frame) / f64::from(HZ)),
+                            at,
                             i32::from(frame),
                             HZ,
                         )
@@ -414,10 +464,11 @@ mod profile {
         renderer: &mut GlesRenderer,
         heads: &mut [Head<'_>; 2],
         scene: &mut Option<Scene>,
+        turn: Option<Turn>,
         pairs: u16,
         bits: i32,
     ) -> io::Result<Value> {
-        draw(renderer, heads, scene, WARMUP)?;
+        draw(renderer, heads, scene, turn, WARMUP)?;
         let mut query = 0;
         let mut disjoint = 0;
         // SAFETY: All calls run in the same current Smithay context, with
@@ -434,7 +485,7 @@ mod profile {
             .map_err(io::Error::other)?;
 
         let start = Instant::now();
-        let result = draw(renderer, heads, scene, pairs);
+        let result = draw(renderer, heads, scene, turn, pairs);
         let submit_ns = start.elapsed().as_nanos();
         // SAFETY: Close and release the single query even on draw error.
         let (wall_ns, gl_ns, error) = renderer
@@ -469,7 +520,7 @@ mod profile {
         args: impl Iterator<Item = std::ffi::OsString>,
     ) -> io::Result<()> {
         let args = args.collect::<Vec<_>>();
-        let [pairs, rounds] = args.as_slice() else {
+        let [pairs, rounds, mode @ ..] = args.as_slice() else {
             return Err(io::Error::other("expected pair and round counts"));
         };
         let count = |s: &std::ffi::OsString| {
@@ -483,18 +534,33 @@ mod profile {
         let (mut device, bits) = renderer.with_context(device).map_err(io::Error::other)?;
         let egl = EGLDevice::device_for_display(renderer.egl_context().display()).ok();
         device["mesa_software"] = json!(egl.as_ref().map(EGLDevice::is_software));
-        let cheap = Scene::load(&mut renderer, &dir.join("cheap.glsl"))?;
-        let hexrain = Scene::load(&mut renderer, &dir.join("hexrain.json"))?;
-        let mut cases = vec![
-            ("clear", None),
-            ("cheap", Some(cheap)),
-            ("hexrain", Some(hexrain)),
-        ];
+        let (turn, mut cases) = match mode {
+            [] => {
+                let cheap = Scene::load(&mut renderer, &dir.join("cheap.glsl"))?;
+                let hexrain = Scene::load(&mut renderer, &dir.join("hexrain.json"))?;
+                let mut cases = vec![
+                    ("clear", None),
+                    ("cheap", Some(cheap)),
+                    ("hexrain", Some(hexrain)),
+                ];
 
-        let bundle = dir.join("multipass");
-        if bundle.is_dir() {
-            cases.push(("multipass", Some(Scene::load(&mut renderer, &bundle)?)));
-        }
+                let bundle = dir.join("multipass");
+                if bundle.is_dir() {
+                    cases.push(("multipass", Some(Scene::load(&mut renderer, &bundle)?)));
+                }
+                (None, cases)
+            }
+            [name] => {
+                let (label, turn) = match name.to_str() {
+                    Some("boot") => ("boot", Some(Turn::Boot)),
+                    Some("login") => ("login", Some(Turn::Login)),
+                    Some("desktop") => ("desktop", None),
+                    _ => return Err(io::Error::other("expected boot, login or desktop")),
+                };
+                (turn, vec![(label, Some(Scene::load(&mut renderer, dir)?))])
+            }
+            _ => return Err(io::Error::other("expected at most one profile mode")),
+        };
 
         let mut texture = || {
             Offscreen::<GlesTexture>::create_buffer(
@@ -520,7 +586,7 @@ mod profile {
         let mut samples = Vec::new();
         for round in 1..=rounds {
             for (name, scene) in &mut cases {
-                let mut timing = sample(&mut renderer, &mut heads, scene, pairs, bits)?;
+                let mut timing = sample(&mut renderer, &mut heads, scene, turn, pairs, bits)?;
                 timing["case"] = json!(*name);
                 timing["round"] = json!(round);
                 samples.push(timing);
@@ -533,7 +599,8 @@ mod profile {
             "{}",
             json!({
                 "device": device, "head_size": [WIDTH, HEIGHT], "heads": head_count,
-                "scene_hz": HZ, "warmup_pairs": WARMUP, "pairs": pairs, "samples": samples,
+                "scene_hz": turn.map_or_else(|| json!(HZ), |_| json!(f64::from(pairs) / 3.)),
+                "warmup_pairs": WARMUP, "pairs": pairs, "samples": samples,
             })
         );
         Ok(())

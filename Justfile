@@ -118,6 +118,28 @@ hexrain-bundle:
     @nix build --impure --no-link --print-out-paths --expr \
         'let hs = builtins.getFlake (toString ./.); host = builtins.getFlake (builtins.getEnv "HOME" + "/nix-config"); in hs.lib.mkHexrain { dmsSource = host.inputs.dms; }'
 
+# Sample the compiled shader's tile angles without drawing any pixels.
+test-hexrain-wave:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    bundle=$(just hexrain-bundle)
+    python=$(nix build --impure --no-link --print-out-paths --expr \
+        'let pkgs = (builtins.getFlake (toString ./.)).inputs.nixpkgs.legacyPackages.x86_64-linux;
+         in pkgs.python3.withPackages (p: [ p.moderngl ])')
+    export LD_LIBRARY_PATH="$(pkg-config --variable=libdir egl)${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    exec "$python/bin/python" -B design/hexrain/test_wave.py "$bundle"
+
+# Two 1440p heads. Sample one three-second turn or the settled desktop.
+[positional-arguments]
+profile-hexrain mode='boot' pairs='30' rounds='3' bundle='':
+    #!/usr/bin/env bash
+    set -euo pipefail
+    bundle=$4
+    if [[ -z "$bundle" ]]; then bundle=$(just hexrain-bundle); fi
+    export LD_LIBRARY_PATH="$(pkg-config --variable=libdir egl)${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    exec cargo run --quiet --locked -p halmasuit --features preview --bin halmasuit -- \
+        --preview --profile "$bundle" "$2" "$3" "$1"
+
 # Two offscreen 1440p heads, fixed work per sample. See tests/hw/wallpaper-profile.md.
 [positional-arguments]
 profile-wallpaper out pairs='120' rounds='3' scene='':
@@ -163,8 +185,14 @@ capture-hexrain run out scene='':
     scene="${3:-}"
     if [[ -z "$scene" ]]; then scene=$(just hexrain-bundle); fi
     export HALMASUIT_SCENE="$(realpath "$scene")"
+    # Preserve the store reference for the initrd builder when using a
+    # prebuilt bundle. A plain absolute string is invisible in its sandbox.
     driver=$(nix build --no-link --print-out-paths --impure --expr \
-        '(builtins.getFlake (toString ./.)).lib.recordHexrain (builtins.toPath (builtins.getEnv "HALMASUIT_SCENE"))')
+        'let
+           scene = builtins.getEnv "HALMASUIT_SCENE";
+           source = if builtins.match "/nix/store/.*" scene != null
+                    then builtins.storePath scene else builtins.toPath scene;
+         in (builtins.getFlake (toString ./.)).lib.recordHexrain source')
     mkdir -m 700 "$2"
     export HALMASUIT_CAPTURE_DIR="$(realpath "$2")"
     vm=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/hexrain.XXXXXXXX")

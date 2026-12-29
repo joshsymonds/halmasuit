@@ -46,6 +46,7 @@ struct AskFile {
     response_socket: PathBuf,
     message: String,
     echo: bool,
+    silent: bool,
     pid: Option<NonZeroU32>,
     not_after: u64,
     id: Option<String>,
@@ -61,6 +62,7 @@ impl AskFile {
         let mut socket: Option<PathBuf> = None;
         let mut message = String::new();
         let mut echo = false;
+        let mut silent = false;
         let mut pid = None;
         let mut not_after = 0;
         let mut id = None;
@@ -81,6 +83,12 @@ impl AskFile {
                 "Socket" => socket = Some(PathBuf::from(value)),
                 "Message" => value.clone_into(&mut message),
                 "Echo" => echo = matches!(value, "1" | "yes" | "true"),
+                "Silent" => {
+                    silent = matches!(
+                        value.to_ascii_lowercase().as_str(),
+                        "1" | "true" | "yes" | "on"
+                    );
+                }
                 _ => {}
             }
         }
@@ -94,6 +102,7 @@ impl AskFile {
             response_socket,
             message,
             echo,
+            silent,
             pid,
             not_after,
             id,
@@ -192,13 +201,24 @@ impl Request {
         })
     }
 
-    /// Automated replies are only for identified cryptsetup requests.
-    pub fn accepts_keyfile(&self) -> bool {
+    fn volume(&self) -> Option<&str> {
         self.ask
             .id
             .as_deref()
             .and_then(|id| id.strip_prefix("cryptsetup:"))
-            .is_some_and(|volume| !volume.is_empty())
+            .filter(|volume| !volume.is_empty())
+    }
+
+    /// Automated replies are only for identified cryptsetup requests.
+    pub fn accepts_keyfile(&self) -> bool {
+        self.volume().is_some()
+    }
+
+    pub fn question(&self) -> crate::prompt::Question<'_> {
+        crate::prompt::Question {
+            volume: self.volume(),
+            silent: self.ask.silent,
+        }
     }
 
     /// The wire copy is wiped on both success and error. The caller
@@ -371,6 +391,22 @@ mod tests {
         let uid = fs::metadata(dir).expect("metadata").uid();
         let request = Request::open_owned(&path, uid).expect("read+parse");
         (request, listener)
+    }
+
+    #[test]
+    fn changing_silent_changes_the_request() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (ask, _listener) = request_in(tmp.path());
+        let body = fs::read_to_string(&ask.path).expect("read request");
+        for value in ["1", "true", "yes", "ON"] {
+            fs::write(&ask.path, format!("{body}Silent={value}\n")).expect("update request");
+            assert!(
+                !ask.is_current(),
+                "new input visibility must reset the prompt"
+            );
+            let updated = Request::open_owned(&ask.path, ask.uid).expect("read update");
+            assert!(updated.question().silent);
+        }
     }
 
     #[test]

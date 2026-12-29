@@ -168,6 +168,47 @@ starts at scene time 5.25 s and spans three seconds. Unlock starts at
 11.25 s. The regular `just profile-wallpaper` command measures the steady
 desktop only. These offscreen timings exclude scanout and session content.
 
+## Profiling a turn
+
+Use the development shell and the same render node for each run. These
+commands run offscreen without taking the seat, reading back frames or
+starting a VM. They target the two 2560 × 1440 heads used above.
+
+```sh
+export HALMASUIT_PREVIEW_RENDER_NODE=/dev/dri/renderD128
+bundle=$(just hexrain-bundle)
+just profile-hexrain boot 30 3 "$bundle"
+just profile-hexrain login 30 3 "$bundle"
+just profile-hexrain desktop 30 3 "$bundle"
+```
+
+The arguments select a phase, pairs per round, rounds and an optional
+bundle path. Boot samples the three-second blue-to-graphite wave from
+5.25 s. Login samples the three-second graphite-to-desktop flip from
+11.25 s. Each pair samples the midpoint of one equal interval. The
+desktop control uses the ordinary 120 Hz scene clock. Both outputs use
+the same stage per pair. The timer includes composition into the offscreen
+targets. For each round, divide `gl_elapsed_ns` by `pairs * 1000000` for
+GPU milliseconds per pair. A null GPU result means the timer was unavailable
+or invalid. Wall time includes CPU scheduling delays.
+
+### Shared lighting on Vermissian
+
+The AMD integrated GPU on Vermissian ran both bundles under Mesa 26.3.0
+with the same cell, light and material settings. Each row reports the
+median of three GPU measurements per pair of 2560 × 1440 outputs. Each
+measurement covered 15 pairs spread across one three-second turn. The
+order of the bundles reversed in the second round.
+
+| Turn | 2 px blocks and 48 samples | 4 px blocks and 24 samples | GPU time saved |
+| --- | ---: | ---: | ---: |
+| Blue to graphite | 76.89 ms | 56.51 ms | 26.5% |
+| Graphite to desktop | 93.23 ms | 61.86 ms | 33.7% |
+
+Both turns still exceed a 16.67 ms frame budget on this GPU at that
+combined resolution. These timings exclude VM capture and display
+scanout. Gnomon and Shrike use different GPUs.
+
 ## Diagnosing a hitch on the hosted desktop
 
 The desktop trial enables `HALMASUIT_LAB_FLIP_TIMING`. Read the

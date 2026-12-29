@@ -298,9 +298,10 @@ impl ShaderBackend {
         let tracks = bindings
             .iter()
             .filter_map(|(name, binding)| match binding {
-                UniformBinding::EventTrack { initial, .. } => {
-                    Some((name.clone(), super::track::Track::new(*initial)))
-                }
+                UniformBinding::EventTrack { initial, .. } => Some((
+                    name.clone(),
+                    super::track::Track::new(initial.unwrap_or_default()),
+                )),
                 _ => None,
             })
             .collect();

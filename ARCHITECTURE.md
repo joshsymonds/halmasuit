@@ -1522,7 +1522,7 @@ Scope:
 
 Scope refinements live in [`PLAN.md`](PLAN.md). All adapters
 (`halmasuit-luks`, `halmasuit-fsck`, `halmasuit-emergency`) are in scope
-for v2 at happy-path quality; edge-case UX (LUKS retry, fsck repair
+for v2 at happy-path quality; edge-case UX (fsck repair
 prompts, emergency recovery menu) is Phase B polish.
 
 Done condition:
@@ -1616,7 +1616,7 @@ These exist so the scope cannot creep without an explicit decision.
   re-architecture, just extending backward through the kernel
   handoff.
 - **NOT in v2 (happy path only):** advanced UX in the adapter crates —
-  LUKS retry / advanced options, fsck repair-decision Y/N flow,
+  advanced LUKS options, fsck repair-decision Y/N flow,
   emergency recovery menu. The adapters themselves (`halmasuit-luks`,
   `halmasuit-fsck`, `halmasuit-emergency`) ARE in scope at happy-path
   quality per [`PLAN.md`](PLAN.md).
@@ -1735,10 +1735,10 @@ These are explicit "we know this needs deciding, just not yet":
    `GetBrokerStatus` (no mutating/state-injection methods; pinned
    read-only by an introspection-XML unit test). See the IPC section for login-scoped
    lock requests.
-7. **`halmasuit-luks` UI form.** During `INITRAMFS_SPLASH` the screen
-   shows the splash; when cryptsetup needs a passphrase, do we
-   (a) replace the splash with `halmasuit-luks` as foreground, or
-   (b) overlay `halmasuit-luks`'s prompt on top of the still-rendered
-   splash via subsurface composition? (b) is more visually continuous
-   but more compositor complexity. Decision when the adapter is
-   implemented.
+7. **Resolved — disk unlock UI.** The initrd agent presents a centered
+   480×240 `xdg_toplevel` over the wallpaper during a live request.
+   The build converts the static panel and alternate labels to native
+   premultiplied ARGB. The client selects a fixed mask from the presence
+   of input and honors `Silent=`. A new cryptsetup request for the last
+   submitted volume prompts the user to try again. Only cryptsetup knows
+   the outcome of the previous attempt. The desktop greeter starts later.

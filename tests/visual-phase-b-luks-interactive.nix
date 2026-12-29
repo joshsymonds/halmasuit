@@ -15,7 +15,8 @@
 #   - The prompt was handled via the centered, self-sized window path
 #     (NOT fullscreen) — the windowed-path log line (centering math
 #     itself is unit-tested in drm::centered_origin).
-#   - The typed passphrase unlocks /dev/mapper/test-luks-data and the
+#   - A rejected passphrase produces a fresh, empty retry prompt.
+#   - The corrected passphrase unlocks /dev/mapper/test-luks-data and the
 #     boot proceeds to the rootfs (multi-user.target).
 #
 # The non-interactive matrix covers the file responder and session goldens.
@@ -45,6 +46,8 @@ pkgs.testers.runNixOSTest {
   skipTypeCheck = true;
 
   nodes.machine = {
+    # The graphical agent must receive both attempts, including Enter.
+    boot.kernelParams = [ "rd.systemd.mask=systemd-ask-password-console.path" ];
     imports = [
       ../nix/module.nix
       (import ./lib/phase-b-golden.nix {
@@ -76,6 +79,8 @@ pkgs.testers.runNixOSTest {
     # the passphrase.
     machine.start()
     machine.wait_for_unit("multi-user.target")
+    first_boot = machine.succeed("journalctl -b -u halmasuit-luks -o cat")
+    assert "prompt committed" not in first_boot, "no volume needs a prompt yet"
     machine.succeed(
         f"printf '{PASSPHRASE}' | "
         "cryptsetup luksFormat -q --iter-time 1 /dev/vdb -"
@@ -116,32 +121,36 @@ pkgs.testers.runNixOSTest {
     # agent ONLY because halmasuit wired libinput in the initramfs
     # (device enumerated) and routed keyboard focus to the prompt
     # (epic req 11 / task #7).
-    machine.send_chars(PASSPHRASE)
+    machine.send_chars("incorrect")
+    machine.send_key("ret")
+    machine.wait_for_console_text("Failed to activate with specified passphrase")
+    machine.wait_for_console_text("new ask-password request")
+    machine.wait_for_console_text("disk unlock retry prompt committed")
+    # Erase to empty, then correct a typo in the middle of the input.
+    machine.send_chars("x")
+    machine.send_key("backspace")
+    machine.send_chars(PASSPHRASE[:4] + "x")
+    machine.send_key("backspace")
+    machine.send_chars(PASSPHRASE[4:])
     machine.send_key("ret")
 
-    # systemd-cryptsetup ACCEPTED the typed passphrase and set up the
-    # crypt device for /dev/vdb — the end-to-end proof that interactive
-    # initramfs unlock works. This single line implies the whole chain:
-    # the agent received the typed keystrokes and submitted the CORRECT
-    # passphrase (cryptsetup only sets the cipher on a correct key).
-    #
-    # Asserted on the SERIAL console, not journalctl: the entire unlock
-    # happens in the initramfs, before the test driver's shell backdoor
-    # (which only comes up with the rootfs, post-pivot) exists. We also
-    # wait ONLY for this line after typing — not the near-simultaneous
-    # "passphrase submitted" — because the two emit in racy order and
-    # wait_for_console_text matches forward-only; this is the later-or-
-    # equal, definitive marker. The centered/non-fullscreen prompt was
-    # already asserted on the console above (luks_prompt_shown +
-    # "centered, self-sized"); its arithmetic is unit-tested in
-    # drm::centered_origin.
+    # The cipher message appears on failed attempts too. Check that
+    # cryptsetup received this attempt, then verify the actual mapping.
     machine.wait_for_console_text("key size 512 bits for device /dev/vdb")
-    print("PASS: typed passphrase unlocked /dev/vdb — "
-          "interactive initramfs keyboard unlock works end to end")
-
     machine.wait_for_unit("multi-user.target")
     machine.succeed("test -b /dev/mapper/test-luks-data")
     machine.succeed("journalctl -b -u halmasuit-luks -o cat | grep -F 'passphrase submitted'")
+    agent = machine.succeed("journalctl -b -u halmasuit-luks -o cat")
+    assert agent.count("passphrase submitted") == 2, "expected two replies"
+    assert "disk unlock retry prompt committed" in agent, "missing visible retry"
+    assert (
+        agent.index("disk unlock prompt committed")
+        < agent.index("passphrase submitted")
+        < agent.index("disk unlock retry prompt committed")
+        < agent.rindex("passphrase submitted")
+    ), "the retry must appear between the two attempts"
+    assert PASSPHRASE not in agent
+    print("PASS: cryptsetup rejected the first attempt and accepted the corrected retry")
     pid = boot.check_renderer_start(
         machine, from_initrd=True, frame_audit=True, interactive=True
     )

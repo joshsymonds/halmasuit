@@ -788,6 +788,7 @@ dependencies = [
  "calloop",
  "calloop-wayland-source",
  "nix",
+ "png",
  "smithay-client-toolkit",
  "tempfile",
  "tracing",

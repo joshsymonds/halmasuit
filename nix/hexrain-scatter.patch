@@ -1,0 +1,64 @@
+--- a/frag/chrome_hexrain.frag
++++ b/frag/chrome_hexrain.frag
+@@ -27,4 +27,5 @@
+     mat4 qt_Matrix;
+     float qt_Opacity;
++    float scatterPitch;
+     float hsStage;  // 0 black, 1 boot, 2 wall, 3 desktop
+     float iTime;
+@@ -537,10 +538,16 @@
+     if(max(radiance.r,max(radiance.g,radiance.b))<0.009)return vec3(0);
+     float openSum=0.0;
+-    for(int j=0;j<48;j++){
+-        float angle=float(j)*2.39996323;
+-        vec2 tap=px+vec2(cos(angle),sin(angle))*(0.65+float(j)*0.39);
++    // Adjacent samples cover complementary spirals. The bilinear
++    // resolve combines them without a temporal jitter or history buffer.
++    vec2 grid = floor(gl_FragCoord.xy);
++    float parity = mod(grid.x + grid.y, 2.0);
++    const int taps = 24;
++    for(int j=0;j<taps;j++){
++        float sampleIndex = 2.0 * float(j) + parity;
++        float angle=sampleIndex*2.39996323;
++        vec2 tap=px+vec2(cos(angle),sin(angle))*(0.65+sampleIndex*0.39);
+         openSum+=cameraGap(tap,ro,dx,dy,a);
+     }
+-    return radiance*(0.88/48.0)*openSum;
++    return radiance*(0.88/float(taps))*openSum;
+ }
+
+@@ -602,5 +609,5 @@
+         float sum=0.0;
+         float offset=fract(52.982*fract(dot(px,vec2(0.06711056,0.00583715))));
+-        const int N=48;
++        const int N=24;
+         for(int j=0;j<N;j++){
+             float f=(float(j)+0.30+0.40*offset)/float(N);
+@@ -980,5 +987,8 @@
+     if (fract(HS_STAGE) != 0.0) {
+ #ifdef HS_CANVAS
+-        vec2 uv = px / (ceil(ubuf.iResolution.xy * 0.5) * 2.0);
++        // Older renderers leave the new uniform at zero and allocate
++        // a half-resolution target. Cover partial blocks at the far edge.
++        float pitch = max(2.0, ubuf.scatterPitch);
++        vec2 uv = px / (ceil(ubuf.iResolution.xy / pitch) * pitch);
+ #else
+         vec2 uv = (px - ubuf.windowGeom.xy) / (ceil(ubuf.windowGeom.zw * 0.5) * 2.0);
+@@ -1029,7 +1039,7 @@
+ #ifdef HS_SCATTER
+ void main() {
+-    // One light sample per 2x2 block of the virtual canvas.
++    // One light sample per block of the virtual canvas.
+ #ifdef HS_CANVAS
+-    vec2 p = gl_FragCoord.xy * 2.0;
++    vec2 p = gl_FragCoord.xy * max(2.0, ubuf.scatterPitch);
+ #else
+     vec2 p = ubuf.windowGeom.xy + qt_TexCoord0 * (ceil(ubuf.windowGeom.zw * 0.5) * 2.0);
+--- a/scenes/wallpaper.json
++++ b/scenes/wallpaper.json
+@@ -3,4 +3,5 @@
+   "_schema": "Keys under .shader MUST match std140 uniform names in the .frag exactly.",
+   "shader": {
++    "scatterPitch": 4,
+     "intensity": 0.76,
+     "cellSize": 31,

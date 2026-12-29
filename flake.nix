@@ -366,7 +366,7 @@
           # client. Spawned by initramfs systemd alongside halmasuit
           # in the `services.halmasuit.fromInitrd.enable` deployment;
           # watches /run/systemd/ask-password/ for LUKS unlock
-          # requests, prompts the user via a fullscreen xdg_toplevel
+          # requests, prompts the user via a centered xdg_toplevel
           # over halmasuit's wayland socket, writes responses to the
           # agent socket. Replaceable by any other implementation of
           # the systemd password-agent protocol.
@@ -808,7 +808,11 @@
           nativeBuildInputs = [ (pkgs.lib.getBin pkgs.qt6.qtshadertools) ];
           dontWrapQtApps = true;
         } ''
-          bash ${dmsSource}/quickshell/Shaders/compile-hexrain halmasuit "$out"
+          cp -r ${dmsSource}/quickshell/Shaders shaders
+          chmod -R u+w shaders
+          patch -d shaders -p1 --fuzz=0 < ${./nix/hexrain-unlock.patch}
+          patch -d shaders -p1 --fuzz=0 < ${./nix/hexrain-scatter.patch}
+          bash shaders/compile-hexrain halmasuit "$out"
         '';
 
       # Opt-in local recording. The shader comes from the same Nix

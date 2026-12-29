@@ -33,11 +33,16 @@ impl Default for Motion {
 }
 
 impl Motion {
-    pub(super) fn with_timeout(timeout: Option<Duration>) -> Self {
-        Self {
+    pub(super) fn for_display(timeout: Option<Duration>) -> Self {
+        // The first scanout may lack a firmware overlay. Start with
+        // some blue tiles visible, even with a custom fullscreen cue.
+        let mut motion = Self {
+            track: Track::new(0.5),
             timeout,
             ..Self::default()
-        }
+        };
+        motion.turn_to(Duration::ZERO, Phase::Boot);
+        motion
     }
 
     pub(super) fn configure(
@@ -52,6 +57,7 @@ impl Motion {
                 "Hexrain expects an event_track named stage",
             ));
         };
+        let initial = initial.unwrap_or_else(|| self.position(Duration::ZERO));
         if !bindings.is_empty()
             || !(0.0..=3.0).contains(&initial)
             || targets.values().any(|t| !(0.0..=3.0).contains(&t.value))
@@ -153,6 +159,41 @@ impl Motion {
 #[cfg(test)]
 mod tests {
     use super::{Duration, Motion, Phase};
+
+    #[test]
+    fn live_boot_is_already_visible_without_a_firmware_overlay() {
+        for idle in [None, Some(Duration::from_secs(20))] {
+            let mut motion = Motion::for_display(idle);
+            let start = motion.position(Duration::ZERO);
+            assert!((0.5..1.).contains(&start), "first live stage was {start}");
+            let early = Duration::from_millis(100);
+            let before = motion.position(early);
+            assert!(before > start);
+            motion.retarget(early, Phase::Greeter);
+            assert_eq!(motion.position(early), before);
+            motion.retarget(Duration::from_secs(6), Phase::Shutdown);
+            assert_eq!(motion.position(Duration::from_secs(10)), 0.);
+        }
+    }
+
+    #[test]
+    fn fullscreen_customization_preserves_visible_boot() {
+        let mut motion = Motion::for_display(None);
+        motion
+            .configure(
+                serde_json::from_str(
+                    r#"{
+            "stage": { "kind": "event_track", "targets": {
+                "halmasuit.fullscreen.entered": { "value": 2 }
+            }}
+        }"#,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(motion.position(Duration::ZERO), 0.5);
+        assert_eq!(motion.position(Duration::from_millis(1500)), 1.);
+    }
 
     #[test]
     fn configurable_fullscreen_track_reverses_and_lock_supersedes_it() {

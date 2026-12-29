@@ -1,7 +1,7 @@
 // halmasuit-luks — Phase B systemd password-agent Wayland client.
 //
 // Watches `/run/systemd/ask-password/` for outstanding LUKS unlock
-// requests, prompts the user via a fullscreen `xdg_toplevel`, captures
+// requests, prompts the user via a centered `xdg_toplevel`, captures
 // keystrokes via `wl_keyboard`, and writes the response to the agent
 // socket named in each request file. Replaceable: any other
 // implementation of the systemd password-agent protocol can be
@@ -12,19 +12,13 @@
 // disappears (= `switch_root` complete; rootfs systemd's own
 // password-agents take over from here).
 //
-// MVP scope: fullscreen solid-color surface (no text rendering yet),
-// captures keystrokes into a `Zeroizing<Vec<u8>>`, submits on Enter,
-// cancels on ESC. Visual polish (text rendering, theming, masked
-// asterisks) is later-task work. The test surface this gates is the
-// SURVIVAL + SUBMIT mechanism, not UI fidelity.
+// The client paints only while a live request exists. Input is held in
+// zeroizing storage. Only a fixed mask can reach the display.
 
 #![deny(unsafe_code)]
 // reason: sctk's idiomatic State struct uses the *_state field names;
 // renaming would diverge from every sctk downstream example.
 #![allow(clippy::struct_field_names)]
-// reason: shm buffer dims are u32 on the wire but i32 in sctk's
-// create_buffer API; our sizes are bounded well below i32::MAX.
-#![allow(clippy::cast_possible_wrap)]
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -62,30 +56,10 @@ use tracing_subscriber::EnvFilter;
 use zeroize::{Zeroize, Zeroizing};
 
 mod agent;
+mod prompt;
 
 use agent::{Request, live_requests};
-
-/// Solid background color for the prompt surface — a deep teal that's
-/// distinct from halmasuit's brand clear (`#0a0014`) and from any
-/// likely greeter colour. Frame audit identifies this colour as the
-/// "halmasuit-luks is up" sentinel.
-///
-/// ARGB8888-LE byte order: `[B, G, R, A]`.
-const PROMPT_BGRA: [u8; 4] = [0x66, 0x4C, 0x0A, 0xFF];
-
-/// Lighter teal painted while keystrokes are being captured — gives a
-/// minimal visual indication that input is being received. Same brand
-/// family, just brighter.
-const ACTIVE_BGRA: [u8; 4] = [0xAA, 0x88, 0x22, 0xFF];
-
-/// The prompt window's self-chosen size. halmasuit (the host
-/// compositor) centers this window over the wallpaper rather than
-/// dictating a size — the client owns its content size (proper Wayland),
-/// and the reactive wallpaper shows around the box. A fixed size is the
-/// MVP (solid-color box, no text yet); real prompt UI will size to its
-/// content here.
-const PROMPT_W: u32 = 480;
-const PROMPT_H: u32 = 240;
+use prompt::{Title, View};
 
 /// Polling cadence for the ask-password directory and the
 /// `/etc/initrd-release` pivot marker. systemd-cryptsetup writes the
@@ -182,11 +156,7 @@ fn main() -> anyhow::Result<()> {
     window.set_app_id("halmasuit.luks");
     window.commit();
 
-    // 1080p worst-case buffer pool. Real output is read from
-    // configure(); the pool is sized once for the lifetime of the
-    // process. SCTK's SlotPool grows on demand if we exceed this, but
-    // we never should in the boot-time prompt path.
-    let pool = SlotPool::new(1920 * 1080 * 4, &shm)?;
+    let pool = SlotPool::new(2 * prompt::FRAME_BYTES, &shm)?;
 
     let mut state = State {
         registry_state: RegistryState::new(&globals),
@@ -198,12 +168,11 @@ fn main() -> anyhow::Result<()> {
         window,
         pool,
         keyboard: None,
-        width: 0,
-        height: 0,
+        displayed: None,
         configured: false,
         passphrase: Zeroizing::new(Vec::with_capacity(128)),
         current_request: None,
-        active: false,
+        last_volume: None,
         ask_dir: PathBuf::from(ASK_DIR),
         initrd_release: PathBuf::from(INITRD_RELEASE),
         should_exit: false,
@@ -235,6 +204,7 @@ fn main() -> anyhow::Result<()> {
 
     while !state.should_exit {
         event_loop.dispatch(Some(POLL_INTERVAL), &mut state)?;
+        state.refresh();
     }
 
     tracing::info!("halmasuit-luks exiting (pivot complete)");
@@ -286,6 +256,18 @@ fn run_noninteractive(
     }
 }
 
+/// Wipe one UTF-8 character before shortening the buffer.
+fn erase_last_character(input: &mut Vec<u8>) {
+    while let Some(last) = input.last_mut() {
+        let continuation = (0x80..=0xbf).contains(last);
+        last.zeroize();
+        input.pop();
+        if !continuation {
+            break;
+        }
+    }
+}
+
 struct State {
     registry_state: RegistryState,
     output_state: OutputState,
@@ -298,8 +280,7 @@ struct State {
     /// `wl_keyboard` for the bound seat. Set when the seat advertises
     /// the Keyboard capability; cleared if it goes away.
     keyboard: Option<WlKeyboard>,
-    width: u32,
-    height: u32,
+    displayed: Option<View>,
     /// `true` once we have received the first `configure` event; the
     /// surface is committable from this point on.
     configured: bool,
@@ -309,11 +290,8 @@ struct State {
     /// The ask-password request currently being prompted, if any.
     /// `None` means we're idle — no outstanding request, splash-only.
     current_request: Option<Request>,
-    /// `true` while at least one character has been typed since the
-    /// current prompt opened. Toggles the surface tint so the user
-    /// gets a minimal "input is being received" signal even without
-    /// text rendering.
-    active: bool,
+    /// The last volume we answered, for a subsequent cryptsetup retry.
+    last_volume: Option<String>,
     /// `/run/systemd/ask-password/` (override-friendly for unit
     /// tests; defaults to the canonical path).
     ask_dir: PathBuf,
@@ -352,10 +330,6 @@ impl State {
 
     fn clear_input(&mut self) {
         self.passphrase.zeroize();
-        self.active = false;
-        if self.configured {
-            self.paint();
-        }
     }
 
     /// Append a typed printable character to the passphrase buffer.
@@ -370,27 +344,6 @@ impl State {
             self.passphrase = larger;
         }
         self.passphrase.push(b);
-        if !self.active {
-            self.active = true;
-            if self.configured {
-                self.paint();
-            }
-        }
-    }
-
-    /// Wipe a whole UTF-8 character before shortening the buffer.
-    fn backspace(&mut self) {
-        if self.current_request.is_none() {
-            return;
-        }
-        while let Some(last) = self.passphrase.last_mut() {
-            let continuation = (0x80..=0xbf).contains(last);
-            last.zeroize();
-            self.passphrase.pop();
-            if !continuation {
-                break;
-            }
-        }
     }
 
     /// Submit the typed passphrase to the agent and clear.
@@ -399,6 +352,7 @@ impl State {
             return;
         };
         let result = req.send_passphrase(&self.passphrase);
+        self.last_volume = req.question().volume.map(str::to_owned);
         self.clear_input();
         match result {
             Ok(()) => tracing::info!(
@@ -419,6 +373,7 @@ impl State {
             return;
         };
         self.clear_input();
+        self.last_volume = None;
         if let Err(e) = req.send_cancel() {
             tracing::warn!(
                 request = %req.path.display(),
@@ -428,25 +383,23 @@ impl State {
         }
     }
 
-    fn paint(&mut self) {
-        if self.width == 0 || self.height == 0 {
+    /// Coalesce changes after dispatch. With no request, leave the
+    /// wallpaper visible. Never redraw for individual masked keystrokes.
+    fn refresh(&mut self) {
+        let view = View::select(
+            self.current_request.as_ref().map(Request::question),
+            self.last_volume.as_deref(),
+            !self.passphrase.is_empty(),
+        );
+        if !self.configured || view == self.displayed {
             return;
         }
-        let w = self.width as i32;
-        let h = self.height as i32;
-        let stride = w * 4;
-        let Ok((buffer, canvas)) = self.pool.create_buffer(w, h, stride, Format::Argb8888) else {
-            tracing::warn!("create_buffer failed; skipping paint");
+        let (w, h) = (prompt::WIDTH, prompt::HEIGHT);
+        let Ok((buffer, canvas)) = self.pool.create_buffer(w, h, w * 4, Format::Argb8888) else {
+            tracing::warn!("create_buffer failed; retrying on next dispatch");
             return;
         };
-        let color = if self.active {
-            ACTIVE_BGRA
-        } else {
-            PROMPT_BGRA
-        };
-        for px in canvas.as_chunks_mut::<4>().0 {
-            px.copy_from_slice(&color);
-        }
+        prompt::draw(canvas, view);
         let surface = self.window.wl_surface();
         surface.damage_buffer(0, 0, w, h);
         if let Err(e) = buffer.attach_to(surface) {
@@ -454,6 +407,14 @@ impl State {
             return;
         }
         self.window.commit();
+        if self.displayed.is_none() {
+            match view.map(|v| v.title) {
+                Some(Title::Retry) => tracing::info!("disk unlock retry prompt committed"),
+                Some(Title::Unlock) => tracing::info!("disk unlock prompt committed"),
+                _ => (),
+            }
+        }
+        self.displayed = view;
     }
 }
 
@@ -476,14 +437,8 @@ impl WindowHandler for State {
         _configure: WindowConfigure,
         _serial: u32,
     ) {
-        // Self-size to the fixed prompt box, ignoring the compositor's
-        // suggested size: halmasuit leaves `size` unset (it centers the
-        // window rather than dictating its size). The wallpaper shows
-        // around this box.
-        self.width = PROMPT_W;
-        self.height = PROMPT_H;
         self.configured = true;
-        self.paint();
+        self.displayed = None;
     }
 }
 
@@ -616,7 +571,7 @@ impl KeyboardHandler for State {
             // XKB_KEY_Escape = 0xff1b.
             0xff1b => self.cancel(),
             // XKB_KEY_BackSpace = 0xff08.
-            0xff08 => self.backspace(),
+            0xff08 => erase_last_character(&mut self.passphrase),
             _ => {
                 // Use the UTF-8 character (already translated by
                 // xkbcommon for us by sctk). Only accept printable
@@ -724,6 +679,21 @@ fn accept_passphrase_byte(b: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::accept_passphrase_byte;
+
+    #[test]
+    fn backspace_removes_a_whole_character_and_clears_the_mask() {
+        let mut input = zeroize::Zeroizing::new("aé💡".as_bytes().to_vec());
+        for expected in ["aé", "a", "", ""] {
+            super::erase_last_character(&mut input);
+            assert_eq!(input.as_slice(), expected.as_bytes());
+            let question = super::prompt::Question {
+                volume: Some("disk"),
+                silent: false,
+            };
+            let view = |typed| super::View::select(Some(question), None, typed);
+            assert_eq!(view(!input.is_empty()), view(!expected.is_empty()));
+        }
+    }
 
     /// The keystroke filter must accept printable ASCII, accept UTF-8
     /// continuation/lead bytes (multi-byte chars pass through whole),

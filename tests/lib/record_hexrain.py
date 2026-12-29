@@ -64,8 +64,9 @@ def record(machine, dms, niri, out):
     machine.send_chars("luks-test-unlock-secret", delay=timedelta(milliseconds=80))
     machine.send_key("ret")
     machine.wait_for_console_text("key size 512 bits for device /dev/vdb", timeout=timedelta(seconds=60))
-    # Exercise the outer compositor's console while the desktop is
-    # still starting. Real boot traffic should advance the kernel tail.
+    # Leave the blue-to-graphite turn visible through switch-root.
+    # Exercise the kernel tail during real rootfs startup traffic.
+    machine.wait_for_console_text("rootfs_ready", timeout=timedelta(seconds=60))
     machine.send_key("ctrl-alt-k")
     time.sleep(6)
     machine.send_key("esc")
