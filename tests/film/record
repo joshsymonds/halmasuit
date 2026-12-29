@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Usage from the repository root: tests/film/record /dev/shm/new-empty-take
+set -euo pipefail
+ulimit -c 0
+mkdir -m 700 -- "${1:?supply a fresh scratch directory}"
+export FILM_DIR
+FILM_DIR=$(realpath -- "$1")
+here=$(realpath tests/film)
+nix build --offline --impure --out-link "$FILM_DIR/tools" --expr \
+  '(import ./tests/film { flake = builtins.getFlake (toString ./.); }).tools'
+cd "$FILM_DIR"
+export XDG_RUNTIME_DIR="$FILM_DIR" DISPLAY=
+unset WAYLAND_DISPLAY QEMU_OPTS
+tools/dbus/bin/dbus-run-session -- bash -eu <<'RUN'
+tools/listener >frames.tsv 2>listener.log &
+listener=$!
+trap 'kill "$listener" 2>/dev/null || true' EXIT
+tools/driver/bin/nixos-test-driver >driver.log 2>&1
+wait "$listener"
+trap - EXIT
+RUN
+tools/python/bin/python "$here/encode.py" . >report.json
+cat report.json
