@@ -32,9 +32,7 @@ use std::time::{Duration, Instant};
 use halmasuit::seat_drm;
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::allocator::gbm::{GbmAllocator, GbmBufferFlags, GbmDevice};
-use smithay::backend::drm::compositor::{
-    DrmCompositor, FrameError, FrameFlags, PrimaryPlaneElement,
-};
+use smithay::backend::drm::compositor::{DrmCompositor, FrameError, PrimaryPlaneElement};
 use smithay::backend::drm::exporter::gbm::GbmFramebufferExporter;
 use smithay::backend::drm::{
     CreateDrmNodeError, DrmDevice, DrmDeviceFd, DrmEvent, DrmNode, DrmSurface, NodeType,
@@ -65,6 +63,7 @@ mod background;
 mod capture_indicator;
 pub mod feed;
 mod presentation;
+mod primary;
 mod redraw;
 mod render_sync;
 mod scanout_copy;
@@ -365,6 +364,7 @@ struct FlipWindow {
     wallpaper_pulls: u64,
     feed_ready_total_us: u64,
     replaced: u64,
+    paths: timing::Paths,
 }
 
 impl FlipWindow {
@@ -1112,17 +1112,12 @@ where
                 (w, h),
             )?))
         } else {
-            // Per-output allocator + framebuffer exporter, each wrapping a
-            // clone of the shared GBM device. `NodeFilter::None` = "use this
-            // GBM device for all framebuffer exports" (single-GPU).
+            // Per-output allocator and exporter on the same GBM device.
             let allocator = GbmAllocator::new(
                 gbm.clone(),
                 GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT,
             );
-            let exporter = GbmFramebufferExporter::new(
-                gbm.clone(),
-                smithay::backend::drm::exporter::gbm::NodeFilter::None,
-            );
+            let exporter = GbmFramebufferExporter::new(gbm.clone(), primary::IMPORT_NODES);
 
             // DrmCompositor: drives this CRTC's surface + swapchain.
             // `OutputModeSource::Auto(output.downgrade())` ties its working
@@ -2305,6 +2300,12 @@ impl DrmBackend {
         } else {
             surface.desktop_damage = redraw::DesktopDamage::default();
         }
+        let submission = primary::Submission::new(
+            surface,
+            &elements,
+            repaint,
+            foreground.is_some() && self.wallpaper.phase() == crate::wallpaper::Phase::Desktop,
+        );
         let queued = render_one_output(
             surface,
             &self.commits,
@@ -2312,7 +2313,7 @@ impl DrmBackend {
             &mut elements,
             clear_color,
             marked,
-            repaint,
+            submission,
         )?;
         Ok(queued.then_some(elements))
     }
@@ -2796,7 +2797,7 @@ fn render_one_output(
     elements: &mut Vec<SceneElement>,
     clear_color: [u8; 4],
     marked: bool,
-    repaint: Repaint,
+    mut submission: primary::Submission,
 ) -> io::Result<bool> {
     let color = xrgb_le_to_color32f(clear_color);
     if let Some(timing) = &mut surface.cadence {
@@ -2807,30 +2808,31 @@ fn render_one_output(
     let states = match &mut surface.scanout {
         Scanout::Compositor(compositor) => loop {
             let render_res = compositor
-                .render_frame::<_, SceneElement>(renderer, elements, color, FrameFlags::DEFAULT)
+                .render_frame::<_, SceneElement>(renderer, elements, color, submission.flags())
                 .map_err(|e| io::Error::other(format!("render_frame: {e}")))?;
 
             if render_res.is_empty {
                 return Ok(false);
             }
 
+            let direct = matches!(render_res.primary_element, PrimaryPlaneElement::Element(_));
             if let Some(timing) = &mut surface.cadence {
-                timing.drawn();
+                timing.drawn(if direct {
+                    timing::Primary::Direct
+                } else {
+                    timing::Primary::Gpu(submission.fallback(elements, &render_res.states))
+                });
             }
             let point = match &render_res.primary_element {
                 PrimaryPlaneElement::Swapchain(slot) => Some(&slot.sync),
                 PrimaryPlaneElement::Element(_) => None,
             };
-            // Initial scanout and transitions submit immediately. Also
-            // keep recovery behind an outstanding flip synchronous. A
-            // vblank could otherwise promote a queued successor and
-            // invalidate Smithay's plane comparison for this frame.
-            let can_defer = matches!(repaint, Repaint::Scheduled)
-                && !surface.presentation.in_flight()
-                && !surface.inherited_flip
-                && !synchronous_retry;
-            let sync = RenderSync::prepare(point, render_res.needs_sync(), can_defer)
-                .inspect_err(|_| compositor.reset_buffer_ages())?;
+            let sync = RenderSync::prepare(
+                point,
+                render_res.needs_sync(),
+                submission.can_defer && !synchronous_retry,
+            )
+            .inspect_err(|_| compositor.reset_buffer_ages())?;
             if sync == RenderSync::Pending {
                 surface.prepared = Some(PreparedFrame {
                     fence: point.expect("only a swapchain frame can need sync").clone(),
@@ -2860,6 +2862,14 @@ fn render_one_output(
             }
             match compositor.queue_frame(cookie) {
                 Ok(()) => break states,
+                Err(error) if direct => {
+                    // A real flip can fail after TEST_ONLY. No cookie or
+                    // feedback was published. Retry this exact scene once
+                    // on the host swapchain, even for a static client.
+                    tracing::warn!(%error, crtc = ?surface.crtc, "direct primary rejected");
+                    submission.rejected();
+                    compositor.reset_buffer_ages();
+                }
                 Err(FrameError::DrmError(error))
                     if surface.inherited_flip && takeover::requires_modeset(&error) =>
                 {
