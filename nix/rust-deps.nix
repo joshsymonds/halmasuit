@@ -12,28 +12,25 @@
 # selected packages in the coordinator's normal gates before switching over.
 { lib, packages }:
 let
-  manifest = dir: builtins.fromTOML (builtins.readFile "${dir}/Cargo.toml");
-
   # Derive the skeleton from the caller's filtered source. Keep configuration,
   # path patches and build inputs verbatim. Ordinary Rust edits don't enter
   # this store path, including through the source's original store name.
-  dependencySource = src:
-    let members = (manifest src).workspace.members;
-    in builtins.path {
+  dependencySource = src: src.overrideAttrs (old: {
+    files = builtins.path {
       name = "source";
-      path = src;
+      path = old.files;
       filter = path: type:
-        let rel = lib.removePrefix "${src}/" path;
+        let rel = lib.removePrefix "${old.files}/" path;
         in lib.hasPrefix "vendor/" rel || lib.hasPrefix ".cargo/" rel
           || (type == "directory" && (lib.elem rel [ ".cargo" "vendor" ]
-            || lib.elem rel members || lib.any (lib.hasPrefix "${rel}/") members))
+            || lib.elem rel src.members || lib.any (lib.hasPrefix "${rel}/") src.members))
           || lib.elem (baseNameOf path) [
             "Cargo.toml" "Cargo.lock" "rust-toolchain.toml" "build.rs" "ffmpeg_binding.rs"
           ];
     };
+  });
 
-  # Reuse the target inventory used to filter the workspace. Omitted
-  # members still need their target paths for Cargo manifest discovery.
+  # Preserve Cargo target discovery for members of the projected workspace.
   stubTargets = src:
     let files = src.workspaceTargets;
     in ''
@@ -55,7 +52,7 @@ let
       # cache handoff here to avoid a dependency on the artifacts themselves.
       artifacts = final.finalPackage.overrideAttrs (old: {
         pname = "${old.pname}-deps";
-        src = dependencySource old.src.filteredSource;
+        src = dependencySource old.src;
         preBuild = stubTargets old.src;
         installPhase = ''
           runHook preInstall
@@ -99,15 +96,16 @@ let
       inherit (cached) halmasuit halmasuit-debug;
       key = p: p.cargoArtifacts.drvPath;
       without = file: halmasuit.overrideAttrs (old: {
-        src = rec {
-          inherit (old.src) workspaceTargets;
-          filteredSource = builtins.path {
+        src = old.src.overrideAttrs (inputs: {
+          files = builtins.path {
             name = "source";
-            path = old.src.filteredSource;
-            filter = path: _: path != "${old.src.filteredSource}/${file}";
+            path = inputs.files;
+            filter = path: _: path != "${inputs.files}/${file}";
           };
-          outPath = filteredSource;
-        };
+        });
+      });
+      changedLock = halmasuit.overrideAttrs (old: {
+        src = old.src.overrideAttrs { workspaceLock = builtins.toFile "Cargo.lock" ""; };
       });
       edited = without "crates/halmasuit/src/bin";
       seatLab = halmasuit-debug.overrideAttrs (old: {
@@ -130,13 +128,15 @@ let
           && lib.elem deps.drvPath (builtins.attrNames (builtins.getContext result.preBuild));
       sameManifest = member:
         let hash = src: builtins.hashFile "sha256" "${src}/${member}/Cargo.toml";
-        in hash halmasuit.src.filteredSource == hash halmasuit.cargoArtifacts.src;
+        in hash halmasuit.src.files == hash halmasuit.cargoArtifacts.src.files;
     in
     assert lib.all sameInputs (builtins.attrNames cached);
-    assert lib.all sameManifest ([ "." ] ++ (manifest halmasuit.src.filteredSource).workspace.members);
+    assert halmasuit.src.workspaceManifest == halmasuit.cargoArtifacts.src.workspaceManifest;
+    assert halmasuit.src.workspaceLock == halmasuit.cargoArtifacts.src.workspaceLock;
+    assert lib.all sameManifest halmasuit.src.members;
     assert edited.drvPath != halmasuit.drvPath;
     assert key edited == key halmasuit;
-    assert key (without "Cargo.lock") != key halmasuit;
+    assert key changedLock != key halmasuit;
     assert key (without ".cargo/config.toml") != key halmasuit;
     assert key (halmasuit.overrideAttrs { buildInputs = [ ]; }) != key halmasuit;
     assert key halmasuit-debug != key halmasuit;

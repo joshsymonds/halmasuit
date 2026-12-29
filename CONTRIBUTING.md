@@ -61,6 +61,11 @@ both gates. Headless screenshots cannot verify physical display behavior.
 Run `just check` during development and reserve one full `just test-vm`
 sweep for the integrated change. See the [Justfile](Justfile).
 
+`just check` probes Rust package invalidation. Run `just vm-cache-check`
+to compare VM derivations and output paths after isolated edits without
+booting guests. See [VM cache measurements](design/vm-cache.md) for the
+inputs each gate needs and the cost of changing the packaging itself.
+
 ## Pull requests
 
 Use signed, atomic commits (`git commit -S`). Describe the observable
