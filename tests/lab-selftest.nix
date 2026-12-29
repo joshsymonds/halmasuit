@@ -13,7 +13,14 @@ runCommand "lab-selftest" {
   # test_vm_runner.py invokes the real Justfile with a stubbed nix.
   nativeBuildInputs = [ python3 git ffmpeg_8-headless just ];
 } ''
-  cd "$src"
+  # The sandbox has no /usr/bin/env. Resolve the Justfile recipes
+  # and the fake nix/nproc scripts to the pinned shell.
+  cp -R "$src" lab
+  cd lab
+  chmod u+w . tests/hw Justfile tests/hw/test_vm_runner.py
+  substituteInPlace Justfile tests/hw/test_vm_runner.py \
+    --replace-fail '#!/usr/bin/env bash' "#!$SHELL" \
+    --replace-quiet '#!/usr/bin/env sh' "#!$SHELL"
   bash tests/hw/selftest.sh
   touch "$out"
 ''
