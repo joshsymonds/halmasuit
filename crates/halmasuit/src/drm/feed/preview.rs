@@ -68,7 +68,6 @@ impl Probe {
             dims,
         )?;
         self.feed.target = Some(buffer);
-        self.feed.requested = true;
         self.feed.sample(renderer, output, source, true, None);
         if !matches!(self.feed.pending, Some((Pixels::Dma(_), _, _))) {
             return Err(io::Error::other("DMA draw failed"));

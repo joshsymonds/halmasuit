@@ -44,6 +44,12 @@ pub trait WallpaperBackend: Send {
         None
     }
 
+    /// Can the same viewport be requested again after drawing other heads
+    /// in this dispatch, without advancing time, decoding or drawing again?
+    fn caches_viewports(&self) -> bool {
+        false
+    }
+
     /// True when physical activity resumes a paused wallpaper.
     fn activity(&mut self) -> bool {
         false

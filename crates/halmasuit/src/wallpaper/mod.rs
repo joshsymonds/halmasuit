@@ -116,6 +116,10 @@ impl WallpaperEngine {
         self.appearance.phase
     }
 
+    pub(crate) fn caches_viewports(&self) -> bool {
+        self.backend.as_ref().is_some_and(|b| b.caches_viewports())
+    }
+
     pub fn begin_frame(&mut self) -> Option<Instant> {
         self.backend.as_mut().and_then(|b| b.begin_frame())
     }

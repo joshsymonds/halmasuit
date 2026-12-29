@@ -188,6 +188,11 @@ impl Hexrain {
 }
 
 impl WallpaperBackend for Hexrain {
+    fn caches_viewports(&self) -> bool {
+        // Prepared::buffers retains each head until the next sample.
+        true
+    }
+
     fn begin_frame(&mut self) -> Option<Instant> {
         let epoch = *self.epoch.get_or_insert_with(Instant::now);
         let (time, next) = self.motion.sample(epoch.elapsed());

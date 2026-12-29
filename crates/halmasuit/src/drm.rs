@@ -1667,7 +1667,12 @@ impl DrmBackend {
 
     /// The feed can only see the engine element. Share sample accounting
     /// with exports that do not need a host scene at all.
-    fn wallpaper_element(&mut self, i: usize, occluded: bool) -> io::Result<Option<SceneElement>> {
+    fn wallpaper_element(
+        &mut self,
+        i: usize,
+        occluded: bool,
+        pass: feed::Pass,
+    ) -> io::Result<Option<SceneElement>> {
         let surface = &mut self.outputs[i];
         let Some(element) = self.wallpaper.render_element(
             &mut self.renderer,
@@ -1678,8 +1683,15 @@ impl DrmBackend {
         else {
             return Ok(None);
         };
+        let export = surface.feed.requested
+            && surface
+                .feed
+                .take_sample(pass, self.wallpaper.caches_viewports());
         if let Some(timing) = &mut surface.cadence {
-            timing.wallpaper(&element, surface.feed.requested);
+            timing.wallpaper(&element, export);
+        }
+        if !export {
+            return Ok(Some(element));
         }
         Ok(Some(surface.feed.sample(
             &mut self.renderer,
@@ -1720,7 +1732,7 @@ impl DrmBackend {
             if occluded && surface.feed.requested {
                 return Ok(false);
             }
-            if let Some(element) = self.wallpaper_element(i, occluded)? {
+            if let Some(element) = self.wallpaper_element(i, occluded, feed::Pass::Scene)? {
                 // Keep clients (including the LUKS prompt) above the dissolve.
                 // The wallpaper itself remains the final, full-screen layer.
                 if primary && let Some(dissolve) = &self.outputs[0].dissolve {
@@ -2068,7 +2080,9 @@ impl DrmBackend {
                     let next = *sample.get_or_insert_with(|| self.wallpaper.begin_frame());
                     let drawn = self.draw_scene(i, foreground, clear_color, timing, next);
                     let head = &self.outputs[i];
-                    if head.feed.requested && head.redraw.covered {
+                    // A covered head skipped its wallpaper. A visible cached
+                    // head left the same sample ready for a private copy.
+                    if head.feed.requested && (head.redraw.covered || drawn.is_ok()) {
                         exports.push(i);
                     }
                     drawn
@@ -2102,7 +2116,7 @@ impl DrmBackend {
         for i in exports {
             self.outputs[i].feed.next_sample =
                 *sample.get_or_insert_with(|| self.wallpaper.begin_frame());
-            if let Err(e) = self.wallpaper_element(i, false) {
+            if let Err(e) = self.wallpaper_element(i, false, feed::Pass::Export) {
                 error.get_or_insert(e);
             }
         }

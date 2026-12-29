@@ -46,7 +46,20 @@ pub(super) struct Feed {
     pub(super) next_sample: Option<Instant>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Pass {
+    Scene,
+    Export,
+}
+
 impl Feed {
+    // Keep the request and its private target until all ready displays
+    // have submitted their work. Only a backend retaining this exact
+    // sample can serve a second visit without another draw.
+    pub(super) fn take_sample(&mut self, pass: Pass, cached: bool) -> bool {
+        (pass == Pass::Export || !cached) && std::mem::take(&mut self.requested)
+    }
+
     // Never copy the same cached animation frame on each client callback.
     // Keep the readback bandwidth limit independent of the shader rate.
     fn due(&self) -> Option<Instant> {
@@ -62,9 +75,6 @@ impl Feed {
         animated: bool,
         timing: Option<&mut timing::Timing>,
     ) -> SceneElement {
-        if !std::mem::take(&mut self.requested) {
-            return source;
-        }
         let timer = timing.map(|t| (t, timing::now_us()));
         let size = crate::desktop::viewport(output).size;
         let kind = if animated { FRAME } else { STATIC };
@@ -368,10 +378,11 @@ impl DrmBackend {
             };
         }
         feed.owner = Rc::downgrade(peer);
-        feed.requested = true;
         // Scheduled rendering consumes the pull independently of scene
         // damage. An opaque desktop can export without a scanout.
-        if !self.wallpaper.wants_continuous_render() {
+        if self.wallpaper.wants_continuous_render() {
+            feed.requested = true;
+        } else {
             // Static scanout may be idle indefinitely. Sample its existing
             // texture once without scheduling a repaint.
             let Some(element) = self.wallpaper.render_element(
@@ -398,6 +409,25 @@ impl DrmBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_wallpaper_waits_for_the_export_pass_without_losing_the_pull() {
+        let mut feed = Feed::default();
+        assert!(!feed.take_sample(Pass::Scene, true));
+        feed.requested = true;
+        assert!(!feed.take_sample(Pass::Scene, true));
+        assert!(feed.requested);
+        assert!(feed.take_sample(Pass::Export, true));
+        assert!(!feed.take_sample(Pass::Export, true));
+
+        // A live decoder may advance on every call. Sample it exactly once.
+        feed.requested = true;
+        assert!(feed.take_sample(Pass::Scene, false));
+        assert!(!feed.take_sample(Pass::Export, false));
+        // A covered head can go straight to the export pass.
+        feed.requested = true;
+        assert!(feed.take_sample(Pass::Export, false));
+    }
 
     #[test]
     fn export_follows_the_next_distinct_sample_and_respects_readback_rate() {
