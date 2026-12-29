@@ -31,8 +31,7 @@ pub struct Grant {
     pub id: u64,
     pub recovery: bool,
     login: Login,
-    delivery: OwnedFd,
-    pub gate: UnixStream,
+    pub presentation: Presentation,
     deadline: Instant,
 }
 
@@ -68,14 +67,16 @@ impl Grant {
             id,
             recovery,
             login,
-            delivery,
-            gate,
+            presentation: Presentation {
+                delivery: Some(delivery),
+                gate,
+            },
             deadline: Instant::now() + Duration::from_secs(30),
         })
     }
 
     pub fn watch<'a>(&'a self, fds: &mut Vec<PollFd<'a>>) {
-        fds.extend([watch(&self.gate), watch(&self.login)]);
+        fds.extend([watch(&self.presentation.gate), watch(&self.login)]);
     }
 
     pub fn eligible(&self, confirmed: bool) -> bool {
@@ -92,17 +93,32 @@ impl Grant {
     pub fn presented(&self) -> bool {
         let mut reply = [0; 2];
         matches!(
-            net::recv(&self.gate, &mut reply, RecvFlags::DONTWAIT),
+            net::recv(&self.presentation.gate, &mut reply, RecvFlags::DONTWAIT),
             Ok((1, _))
         ) && reply[0] == b'+'
-            && !ready(&self.gate)
+            && !ready(&self.presentation.gate)
     }
 }
 
-impl Drop for Grant {
+pub struct Presentation {
+    delivery: Option<OwnedFd>,
+    pub gate: UnixStream,
+}
+
+impl Presentation {
+    pub fn control_lost(&mut self) {
+        // Drop our copy only. SHUT_WR would also invalidate the
+        // broker's copy, making fresh presentation impossible.
+        self.delivery = None;
+    }
+}
+
+impl Drop for Presentation {
     fn drop(&mut self) {
         // Invalidate the copy retained by the broker for crash recovery.
-        let _ = net::shutdown(&self.delivery, Shutdown::Write);
+        if let Some(delivery) = &self.delivery {
+            let _ = net::shutdown(delivery, Shutdown::Write);
+        }
         send(&self.gate, b'-');
     }
 }
@@ -147,7 +163,7 @@ impl Live {
     }
 
     pub fn step(&mut self, output: &mut Output, broker: &OwnedFd) -> bool {
-        if ready(&self.grant.gate) || !self.grant.eligible(self.confirmed) {
+        if ready(&self.grant.presentation.gate) || !self.grant.eligible(self.confirmed) {
             return false;
         }
         // A passive sink monitor stops producing packets when the graph
@@ -189,9 +205,21 @@ impl Live {
         }
         self.last_audio = Some(Instant::now());
         output.write(&data[..size], || {
-            self.grant.login.selected() && !ready(broker) && !ready(&self.grant.gate)
+            self.grant.login.selected() && !ready(broker) && !ready(&self.grant.presentation.gate)
         });
         true
+    }
+
+    pub fn control_lost(&mut self) {
+        // Concurrent withdrawal, client exit or selection loss still
+        // retires this activation. Never replay the previous client.
+        let connected = self.client.as_ref().is_none_or(|client| {
+            let mut peer = [PollFd::new(client.as_fd(), nix::poll::PollFlags::empty())];
+            nix::poll::poll(&mut peer, nix::poll::PollTimeout::ZERO) == Ok(0)
+        });
+        if connected && !ready(&self.grant.presentation.gate) && self.grant.login.selected() {
+            self.grant.presentation.control_lost();
+        }
     }
 
     pub fn retire(self) {
@@ -201,5 +229,34 @@ impl Live {
             eprintln!("unlink listener: {e}");
         }
         drop(self.grant);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    #[test]
+    fn control_loss_releases_old_latch_but_only_retirement_disables_replay() {
+        let (broker, _display) =
+            net::socketpair(AddressFamily::UNIX, SocketType::SEQPACKET, FLAGS, None).unwrap();
+        let attempt = || {
+            let (gate, display) = UnixStream::pair().unwrap();
+            let delivery = Some(broker.try_clone().unwrap());
+            (Presentation { delivery, gate }, display)
+        };
+        let (mut old, mut first) = attempt();
+        old.control_lost();
+        drop(old);
+        let mut ack = [0];
+        first.read_exact(&mut ack).unwrap();
+        assert_eq!(ack, *b"-");
+        assert!(control::offer(&broker).is_ok());
+        let (current, mut second) = attempt();
+        drop(current);
+        second.read_exact(&mut ack).unwrap();
+        assert_eq!(ack, *b"-");
+        assert!(control::offer(&broker).is_err());
     }
 }

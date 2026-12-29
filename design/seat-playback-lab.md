@@ -123,6 +123,23 @@ not provide mutual isolation among such processes.
   The provider must keep PCM in the process that creates the latch. A
   surviving helper holding the device would invalidate the pidfd proof.
 
+### Control loss versus retirement
+
+On broker EOF or connection reset the native output service closes the
+current PCM, adapter and listener before acknowledging the old latch.
+For an eligible pending attempt or a still-selected live login with no
+withdrawal or observed client hangup, it drops its local delivery descriptor
+without shutting down the shared socket. This lets the broker submit a
+new recovery offer on its retained endpoint. The new offer still needs
+logind validation and a fresh latch. Normal retirement invalidates delivery
+with `SHUT_WR`. A malformed control packet is an error, never a request
+for recovery.
+
+The [native regression test](../crates/halmasuit-output/src/route.rs)
+checks acknowledgement and subsequent offer delivery over real Unix
+sockets. The VM exercises replacement of the service process. A transport
+reset with both live processes intact has only component-level coverage.
+
 ## Native output path
 
 Build `nix build .#halmasuit-output` for the service alone. PID 1 hands

@@ -102,6 +102,19 @@ impl<'a> Handoff<'a> {
         }
     }
 
+    // Preserve only delivery for broker revalidation. Drop still
+    // closes PCM, the client, listener and each old cutoff latch.
+    fn disconnect(&mut self) {
+        if let Some(live) = &mut self.live {
+            live.control_lost();
+        }
+        for grant in &mut self.pending {
+            if grant.eligible(false) {
+                grant.presentation.control_lost();
+            }
+        }
+    }
+
     fn command(&mut self, command: Command) {
         match command {
             Command::Begin => self.pending.retain(|g| g.recovery),
@@ -162,10 +175,14 @@ impl<'a> Handoff<'a> {
             // Process broker changes and withdrawals before attempting a
             // promotion, including when all three become readable at once.
             if ready(&self.broker) {
-                let Some(command) = control::receive(&self.broker, &mut self.serial)? else {
-                    return Ok(());
-                };
-                self.command(command);
+                match control::receive(&self.broker, &mut self.serial) {
+                    Ok(Some(command)) => self.command(command),
+                    Ok(None) => break,
+                    Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {
+                        break;
+                    }
+                    Err(error) => return Err(error),
+                }
                 continue;
             }
             if ready(&self.changes) {
@@ -184,11 +201,11 @@ impl<'a> Handoff<'a> {
                 let grant = &self.pending[index];
                 if !grant.eligible(false) {
                     self.pending.remove(index);
-                } else if ready(&grant.gate) {
+                } else if ready(&grant.presentation.gate) {
                     let grant = self.pending.remove(index);
                     if self.live.is_none() && grant.presented() {
                         self.scan();
-                        if grant.eligible(false) && !ready(&grant.gate) {
+                        if grant.eligible(false) && !ready(&grant.presentation.gate) {
                             self.live = Some(Live::listen(grant, self.seat)?);
                         }
                     }
@@ -197,6 +214,8 @@ impl<'a> Handoff<'a> {
                 }
             }
         }
+        self.disconnect();
+        Ok(())
     }
 }
 
