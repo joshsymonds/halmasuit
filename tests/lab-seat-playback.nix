@@ -222,6 +222,10 @@ pkgs.testers.runNixOSTest (
           LockPersonality = true;
         };
       };
+      # Both original players must survive final logout. Keep their
+      # private graphs running independently of the PAM sessions so a
+      # slow guest cannot pass a silence check by losing a writer.
+      services.logind.settings.Login.UserStopDelaySec = "infinity";
       services.pipewire = {
         extraConfig.pipewire."91-lab-sink"."context.objects" = [
           {

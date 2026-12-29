@@ -213,13 +213,16 @@ def run(
         device.closed()
         print("Silent, previous writers still alive", players)
 
+    def graph_command(user):
+        return (
+            f"setpriv --reuid={user} --regid={user} --init-groups "
+            f"env HOME=/home/{user} XDG_RUNTIME_DIR=/run/user/$(id -u {user})"
+        )
+
     def tone(user):
         assert user not in players
         uid = machine.succeed(f"id -u {user}").strip()
-        run = (
-            f"setpriv --reuid={user} --regid={user} --init-groups "
-            f"env HOME=/home/{user} XDG_RUNTIME_DIR=/run/user/{uid}"
-        )
+        run = graph_command(user)
         machine.wait_until_succeeds(
             f"{run} {wpctl} inspect @DEFAULT_AUDIO_SINK@ | grep lab-sink"
         )
@@ -236,12 +239,15 @@ def run(
             audio.audible(user)
             selected(user)
         except AssertionError:
-            print(
-                machine.succeed(
-                    "journalctl -b -u seat-playback -u halmasuit-session -o cat; "
-                    "ls -l /dev/snd; cat /proc/asound/cards"
-                )
+            # Preserve the original sample assertion even if the device
+            # or private graph has already gone away.
+            _, details = machine.execute(
+                "journalctl -b -u seat-playback -u halmasuit-session -o cat; "
+                "ls -l /dev/snd; cat /proc/asound/cards /proc/asound/card*/pcm*p/sub*/status; "
+                "journalctl -k -b -o cat | grep -E 'clocksource|stall|underrun' | tail -8; "
+                f"timeout 3 {graph_command(user)} {wpctl} status"
             )
+            print(details)
             raise
         check_players()
 
