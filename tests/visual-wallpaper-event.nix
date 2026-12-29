@@ -20,6 +20,7 @@
 }:
 
 let
+  driverInputs = import ./driver-inputs.nix pkgs.lib;
   pkgs = import nixpkgs { inherit system; };
 
   swayConfig = pkgs.writeText "wallpaper-sway.conf" ''
@@ -179,7 +180,7 @@ pkgs.testers.runNixOSTest {
     import time
     from PIL import Image
 
-    sys.path.insert(0, "${./lib}")
+    sys.path.insert(0, "${driverInputs.visual}")
     import visual
 
     machine.start()

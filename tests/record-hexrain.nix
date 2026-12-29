@@ -2,6 +2,7 @@
 # session in one guest, with an export that survives both root pivots.
 { nixpkgs, packages, hexrain, niri-flake, dms, dank-greeter }:
 let
+  driverInputs = import ./driver-inputs.nix pkgs.lib;
   pkgs = import nixpkgs { system = "x86_64-linux"; config.allowUnfree = true; };
   # A prebuilt DMS bundle is also the input accepted by the live service.
   # Explicit single-pass Nix scenes remain useful as the comparison case.
@@ -115,7 +116,7 @@ pkgs.testers.runNixOSTest {
   };
   testScript = ''
     import sys
-    sys.path.insert(0, "${./lib}")
+    sys.path.insert(0, "${driverInputs.recording}")
     import record_hexrain
     record_hexrain.run(machine, "${dms-hosted}/bin/dms", "${niri-hosted}/bin/niri", "${volume}")
   '';

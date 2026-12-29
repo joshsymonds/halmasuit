@@ -9,6 +9,7 @@
   halmasuit-vm-client,
 }:
 let
+  driverInputs = import ./driver-inputs.nix pkgs.lib;
   pkgs = import nixpkgs { inherit system; };
   desktop = pkgs.writeShellScript "lock-desktop" ''
     set -eu
@@ -62,7 +63,7 @@ pkgs.testers.runNixOSTest {
   testScript = ''
     import re
     import sys
-    sys.path.insert(0, "${./lib}")
+    sys.path.insert(0, "${driverInputs.visual}")
     import visual
 
     def authenticate(user="test", password="test", reject=False):

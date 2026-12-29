@@ -21,6 +21,7 @@
 }:
 
 let
+  driverInputs = import ./driver-inputs.nix pkgs.lib;
   pkgs = import nixpkgs { inherit system; };
   fixture = ./fixtures/splash-test.png;
 in
@@ -108,9 +109,9 @@ pkgs.testers.runNixOSTest {
     import sys
     import time
 
-    sys.path.insert(0, "${./lib}")
+    sys.path.insert(0, "${driverInputs.visual}")
     os.environ["PATH"] = "${ssimulacra2-cli}/bin:" + os.environ.get("PATH", "")
-    os.environ.setdefault("GOLDENS_DIR", "${./goldens}")
+    os.environ.setdefault("GOLDENS_DIR", "${driverInputs.goldens [ "halmasuit-toplevel" ]}")
 
     import visual
 

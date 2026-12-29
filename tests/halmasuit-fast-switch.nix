@@ -11,6 +11,7 @@
 }:
 
 let
+  driverInputs = import ./driver-inputs.nix pkgs.lib;
   pkgs = import nixpkgs { inherit system; };
 
   # wev maps an xdg_toplevel and binds wl_keyboard. Keep the broker's
@@ -81,7 +82,7 @@ pkgs.testers.runNixOSTest {
     import sys
     from typing import NamedTuple
 
-    sys.path.insert(0, "${./lib}")
+    sys.path.insert(0, "${driverInputs.visual}")
     import visual
 
     class Desktop(NamedTuple):

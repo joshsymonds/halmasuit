@@ -14,6 +14,7 @@
 }:
 
 let
+  driverInputs = import ./driver-inputs.nix pkgs.lib;
   pkgs = import nixpkgs { inherit system; };
 
   pythonWithEvdev = pkgs.python3.withPackages (ps: [ ps.evdev ]);
@@ -135,7 +136,7 @@ pkgs.testers.runNixOSTest {
     import json
     import sys
 
-    sys.path.insert(0, "${./lib}")
+    sys.path.insert(0, "${driverInputs.boot}")
     import phase_b_testscript as boot
 
     def journal(unit_args=""):

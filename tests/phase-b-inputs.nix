@@ -3,25 +3,11 @@
 # should not invalidate these VM results.
 { pkgs, shutdown ? false }:
 let
-  inherit (pkgs.lib) fileset;
+  driver = import ./driver-inputs.nix pkgs.lib;
 in
 {
-  scripts = fileset.toSource {
-    root = ./lib;
-    fileset = fileset.unions ([
-      ./lib/visual.py
-      ./lib/phase_b_testscript.py
-      ./lib/phash_progression.py
-    ] ++ pkgs.lib.optional shutdown ./lib/shutdown_testscript.py);
-  };
-
-  imageGoldens = cell: fileset.toSource {
-    root = ./goldens;
-    fileset = fileset.unions [
-      (./goldens + "/${cell}-session.png")
-      (./goldens + "/${cell}-wallpaper.png")
-    ];
-  };
+  scripts = if shutdown then driver.bootShutdown else driver.boot;
+  imageGoldens = cell: driver.goldens [ "${cell}-session" "${cell}-wallpaper" ];
 
   # 2s, 320x240, 30fps, baseline-profile h264 in mp4 — short enough
   # that the loop-on-EOF path fires during the test window (same

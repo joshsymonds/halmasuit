@@ -35,6 +35,7 @@
 }:
 
 let
+  driverInputs = import ./driver-inputs.nix pkgs.lib;
   pkgs = import nixpkgs { inherit system; };
   python = pkgs.python3.withPackages (ps: [ ps.pillow ]);
 
@@ -294,7 +295,7 @@ pkgs.testers.runNixOSTest {
     import sys
     import zlib
 
-    sys.path.insert(0, "${./lib}")
+    sys.path.insert(0, "${driverInputs.boot}")
     os.environ["PATH"] = "${ssimulacra2-cli}/bin:" + os.environ.get("PATH", "")
 
     import phase_b_testscript as boot

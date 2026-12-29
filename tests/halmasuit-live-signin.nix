@@ -43,6 +43,7 @@
 }:
 
 let
+  driverInputs = import ./driver-inputs.nix pkgs.lib;
   pkgs = import nixpkgs {
     inherit system;
     config.allowUnfree = true;
@@ -192,9 +193,8 @@ pkgs.testers.runNixOSTest {
     import time
     from PIL import Image
 
-    sys.path.insert(0, "${./lib}")
+    sys.path.insert(0, "${driverInputs.visual}")
     os.environ["PATH"] = "${ssimulacra2-cli}/bin:" + os.environ.get("PATH", "")
-    os.environ.setdefault("GOLDENS_DIR", "${./goldens}")
 
     import visual
 

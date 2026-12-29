@@ -25,6 +25,7 @@
 }:
 
 let
+  driverInputs = import ./driver-inputs.nix pkgs.lib;
   pkgs = import nixpkgs { inherit system; config.allowUnfree = true; };
 
   # Tiny GTK4 smoke client. Creates an ApplicationWindow with a
@@ -164,9 +165,8 @@ pkgs.testers.runNixOSTest {
     import os
     import sys
 
-    sys.path.insert(0, "${./lib}")
+    sys.path.insert(0, "${driverInputs.visual}")
     os.environ["PATH"] = "${ssimulacra2-cli}/bin:" + os.environ.get("PATH", "")
-    os.environ.setdefault("GOLDENS_DIR", "${./goldens}")
 
     import visual
 

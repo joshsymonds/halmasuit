@@ -22,6 +22,7 @@
 }:
 
 let
+  driverInputs = import ./driver-inputs.nix pkgs.lib;
   pkgs = import nixpkgs { inherit system; };
 in
 pkgs.testers.runNixOSTest {
@@ -95,9 +96,9 @@ pkgs.testers.runNixOSTest {
     import os
     import sys
 
-    sys.path.insert(0, "${./lib}")
+    sys.path.insert(0, "${driverInputs.visual}")
     os.environ["PATH"] = "${ssimulacra2-cli}/bin:" + os.environ.get("PATH", "")
-    os.environ.setdefault("GOLDENS_DIR", "${./goldens}")
+    os.environ.setdefault("GOLDENS_DIR", "${driverInputs.goldens [ "halmasuit-layer-green" ]}")
 
     import visual
 

@@ -17,6 +17,7 @@
 }:
 
 let
+  driverInputs = import ./driver-inputs.nix pkgs.lib;
   pkgs = import nixpkgs {
     inherit system;
     config.allowUnfree = true;
@@ -112,7 +113,7 @@ pkgs.testers.runNixOSTest {
     import shlex
     import sys
 
-    sys.path.insert(0, "${./lib}")
+    sys.path.insert(0, "${driverInputs.pacing}")
     import pacing
 
     def run(vm, label, niri):
