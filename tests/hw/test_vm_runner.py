@@ -14,6 +14,13 @@ CHECK = ".#checks.x86_64-linux."
 SOLO = ["visual-wallpaper-render-rate", "visual-dankgreeter"]
 LABS = ["lab-seat-playback", "lab-seat-topology"]
 
+SHARED = {
+    "visual-protocols": ["visual-sync-subsurface", "visual-deferred-configure", "visual-popup"],
+    "visual-lifecycle": ["visual-foreground", "visual-revert", "visual-pidfd-revert"],
+    "halmasuit-observability": ["compositor1-dbus", "diagnostic-overlay"],
+    "halmasuit-greeter-contracts": ["halmasuit-input", "halmasuit-greeter-focus"],
+}
+
 
 def parallel(*names, jobs=4):
     args = ["build", "--keep-going", "--max-jobs", str(jobs), "--no-link", "-L"]
@@ -64,6 +71,15 @@ done
         self.assertTrue(set(LABS).isdisjoint(gates))
         batches = [parallel(*gates[i : i + 8]) for i in range(0, len(gates), 8)]
         self.assertEqual(self.invoke("test-vm"), batches + [alone(name) for name in SOLO])
+
+    def test_shared_boot_cases_still_run_standalone(self):
+        default = {arg for call in self.invoke("test-vm") for arg in call}
+        for group, cases in SHARED.items():
+            with self.subTest(group=group):
+                self.assertIn(CHECK + group, default)
+                for case in cases:
+                    self.assertNotIn(CHECK + case, default)
+                self.assertEqual(self.invoke("test-vm-only", *cases), [parallel(*cases)])
 
     def test_named_labs_and_duplicates(self):
         calls = self.invoke("test-vm-only", SOLO[0], *LABS, *LABS, SOLO[0], size="1")

@@ -4,6 +4,7 @@ args@{ system, nixpkgs, halmasuit, halmasuit-session, ssimulacra2-cli, ... }:
 cases:
 
 let
+  driverInputs = import ../driver-inputs.nix pkgs.lib;
   pkgs = import nixpkgs { inherit system; config.allowUnfree = true; };
   clients = {
     visual-sync-subsurface = args.halmasuit-subsurface-test-client;
@@ -76,9 +77,8 @@ pkgs.testers.runNixOSTest {
     import os
     import sys
 
-    sys.path.insert(0, "${./.}")
+    sys.path.insert(0, "${driverInputs.visual}")
     os.environ["PATH"] = "${ssimulacra2-cli}/bin:" + os.environ.get("PATH", "")
-    os.environ.setdefault("GOLDENS_DIR", "${../goldens}")
 
     ${builtins.readFile ./protocol-checks.py}
 

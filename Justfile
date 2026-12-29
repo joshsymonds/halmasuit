@@ -249,8 +249,7 @@ test-vm jobs="" *only:
         halmasuit-initrd-input
         halmasuit-tty-graphics
         vt-cooperative-switch
-        compositor1-dbus
-        diagnostic-overlay
+        halmasuit-observability
         halmasuit-shutdown-probe-phase0
         halmasuit-shutdown-probe-phase1
         halmasuit-shutdown-probe-phase2
@@ -272,8 +271,7 @@ test-vm jobs="" *only:
         halmasuit-conv-e2e
         login-flash
         visual-wallpaper-event
-        halmasuit-input
-        halmasuit-greeter-focus
+        halmasuit-greeter-contracts
         halmasuit-greeter-popup
         halmasuit-session-handover
         halmasuit-fast-switch
@@ -284,9 +282,7 @@ test-vm jobs="" *only:
         visual-halmasuit-splash
         visual-backdrop
         visual-halmasuit-toplevel
-        visual-foreground
-        visual-revert
-        visual-pidfd-revert
+        visual-lifecycle
         # Real broker-launched niri, software-rendered headless (llvmpipe).
         visual-niri-session
         visual-logout-respawn
@@ -300,12 +296,8 @@ test-vm jobs="" *only:
         halmasuit-live-signin
         # Convergence epic R2: wl_surface.frame callbacks (no Mesa-EGL wedge).
         visual-frame-callbacks
-        # Convergence epic R3: sync-subsurface commits aggregate to parent.
-        visual-sync-subsurface
-        # Convergence epic R4: initial xdg_surface.configure deferred to commit handler.
-        visual-deferred-configure
-        # Convergence epic R5: smithay PopupManager + positioner-driven popup geometry.
-        visual-popup
+        # R3–R5 share one boot with fresh compositor and greeter invocations.
+        visual-protocols
         # Epic #12: real halmasuit-decoder sandbox + crash-recovery +
         # budget-exhaustion + login-flash continuity under video wallpaper.
         visual-wallpaper-video
@@ -333,6 +325,21 @@ test-vm jobs="" *only:
     )
     if (( $# )); then
         declare -A batch=()
+        # Each shared-boot case can still run in a fresh VM by name.
+        # visual-protocols
+        batch[visual-sync-subsurface]=parallel
+        batch[visual-deferred-configure]=parallel
+        batch[visual-popup]=parallel
+        # visual-lifecycle
+        batch[visual-foreground]=parallel
+        batch[visual-revert]=parallel
+        batch[visual-pidfd-revert]=parallel
+        # halmasuit-observability
+        batch[compositor1-dbus]=parallel
+        batch[diagnostic-overlay]=parallel
+        # halmasuit-greeter-contracts
+        batch[halmasuit-input]=parallel
+        batch[halmasuit-greeter-focus]=parallel
         # Explicit lab target only. It uses a separate broker build.
         batch[lab-seat-playback]=parallel
         batch[lab-seat-topology]=parallel

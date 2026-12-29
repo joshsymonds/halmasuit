@@ -14,6 +14,7 @@
 }:
 
 let
+  driverInputs = import ./driver-inputs.nix pkgs.lib;
   pkgs = import nixpkgs { inherit system; };
   cases = if name == "visual-lifecycle" then [
     "visual-foreground"
@@ -64,11 +65,11 @@ pkgs.testers.runNixOSTest {
   testScript = ''
     import sys
 
-    sys.path.insert(0, "${./lib}")
+    sys.path.insert(0, "${driverInputs.lifecycle}")
     ${pkgs.lib.optionalString snapshots ''
       import os
       os.environ["PATH"] = "${ssimulacra2-cli}/bin:" + os.environ.get("PATH", "")
-      os.environ.setdefault("GOLDENS_DIR", "${./goldens}")
+      os.environ.setdefault("GOLDENS_DIR", "${driverInputs.goldens [ "foreground-greeter" "foreground-session" ]}")
     ''}
     import lifecycle
 

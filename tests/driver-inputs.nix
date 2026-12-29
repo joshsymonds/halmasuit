@@ -12,6 +12,7 @@ let
 in
 {
   visual = scripts [ ./lib/visual.py ];
+  lifecycle = scripts [ ./lib/lifecycle.py ./lib/visual.py ];
   boot = scripts bootFiles;
   shutdown = scripts shutdownFiles;
   visualShutdown = scripts (shutdownFiles ++ [ ./lib/visual.py ]);

@@ -8,7 +8,7 @@ cp -R "$src" "$tmp/base"
 chmod -R u+w "$tmp/base"
 cp tests/lab-selftest.nix "$tmp/base/tests/"
 
-for file in README.md tests/hw/{selftest.sh,test_new.py,lab_ec2.py} \
+for file in README.md Justfile tests/hw/{selftest.sh,test_new.py,lab_ec2.py} \
     tests/hw/fixtures/synthetic-baseline/firmware/boot_params/data \
     tests/lib/{visual,phash_progression}.py nix/lab/lab_probe.py; do
     variant="$tmp/${file##*/}"
@@ -24,7 +24,7 @@ LAB_VARIANTS="$tmp" nix eval --impure --json --expr '
     check = name: pkgs.callPackage (root + "/" + name + "/tests/lab-selftest.nix") {};
     original = flake.checks.x86_64-linux.lab-selftest.drvPath;
     variants = builtins.mapAttrs (name: _: check name) (builtins.readDir root);
-    tools = pkgs.lib.genAttrs [ "python3" "git" "ffmpeg_8-headless" ] (tool:
+    tools = pkgs.lib.genAttrs [ "python3" "git" "ffmpeg_8-headless" "just" ] (tool:
       variants.base.override (pkgs.lib.setAttrByPath [ tool ] pkgs.emptyDirectory));
   in builtins.mapAttrs (name: drv:
     let reuse = name == "base" || name == "README.md";
