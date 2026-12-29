@@ -363,6 +363,40 @@ unsafe extern "C" fn conv_trampoline(
     result.unwrap_or(PAM_CONV_ERR as c_int)
 }
 
+/// Record successful acquisitions only. Consume each obligation before
+/// attempting it, so explicit teardown and Drop can share this path.
+#[derive(Default)]
+struct Acquired {
+    credentials: bool,
+    session: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Cleanup {
+    CloseSession,
+    DeleteCredentials,
+}
+
+impl Acquired {
+    fn release(
+        self,
+        mut perform: impl FnMut(Cleanup) -> Result<(), PamError>,
+    ) -> Result<(), PamError> {
+        let close = if self.session {
+            perform(Cleanup::CloseSession)
+        } else {
+            Ok(())
+        };
+        // Eager even after a close error. Preserve the first failure.
+        let delete = if self.credentials {
+            perform(Cleanup::DeleteCredentials)
+        } else {
+            Ok(())
+        };
+        close.and(delete)
+    }
+}
+
 /// RAII libpam transaction handle.
 ///
 /// Ported from `halmasuit-pam::Pam` (Epic R14). `pam_end` runs in
@@ -373,6 +407,7 @@ pub struct Pam<'c> {
     handle: *mut pam_handle_t,
     _conv: Box<pam_conv>,
     last_status: c_int,
+    acquired: Acquired,
     _ctx: PhantomData<&'c mut ConvCtx<'c>>,
 }
 
@@ -419,6 +454,7 @@ impl<'c> Pam<'c> {
             handle,
             _conv: conv,
             last_status: status,
+            acquired: Acquired::default(),
             _ctx: PhantomData,
         })
     }
@@ -509,6 +545,7 @@ impl<'c> Pam<'c> {
         let status = unsafe { pam_setcred(self.handle, PAM_ESTABLISH_CRED as c_int) };
         self.last_status = status;
         if status == PAM_SUCCESS as c_int {
+            self.acquired.credentials = true;
             Ok(())
         } else {
             Err(PamError::SetCred(status))
@@ -622,10 +659,28 @@ impl<'c> Pam<'c> {
         let status = unsafe { pam_open_session(self.handle, 0) };
         self.last_status = status;
         if status == PAM_SUCCESS as c_int {
+            self.acquired.session = true;
             Ok(())
         } else {
             Err(PamError::OpenSession(status))
         }
+    }
+
+    /// Report the first teardown failure on normal logout. On earlier
+    /// errors Drop runs this same cleanup and preserves the original error.
+    pub(crate) fn finish_session(&mut self) -> Result<(), PamError> {
+        use std::io::Write;
+
+        std::mem::take(&mut self.acquired).release(|step| {
+            let result = match step {
+                Cleanup::CloseSession => self.close_session(),
+                Cleanup::DeleteCredentials => self.set_cred_deleted(),
+            };
+            if let Err(e) = &result {
+                let _ = writeln!(std::io::stderr(), "halmasuit-session: {e}");
+            }
+            result
+        })
     }
 
     /// Run `pam_close_session` on the SAME handle at logout (Epic R1),
@@ -634,7 +689,7 @@ impl<'c> Pam<'c> {
     ///
     /// # Errors
     /// [`PamError::CloseSession`] on a non-success status.
-    pub fn close_session(&mut self) -> Result<(), PamError> {
+    fn close_session(&mut self) -> Result<(), PamError> {
         #[expect(
             unsafe_code,
             reason = "FFI: pam_close_session; handle owned by self, flags=0."
@@ -655,7 +710,7 @@ impl<'c> Pam<'c> {
     ///
     /// # Errors
     /// [`PamError::SetCred`] on a non-success status.
-    pub fn set_cred_deleted(&mut self) -> Result<(), PamError> {
+    fn set_cred_deleted(&mut self) -> Result<(), PamError> {
         #[expect(
             unsafe_code,
             reason = "FFI: pam_setcred(PAM_DELETE_CRED); handle owned by self."
@@ -700,6 +755,7 @@ impl<'c> Pam<'c> {
 
 impl Drop for Pam<'_> {
     fn drop(&mut self) {
+        let _ = self.finish_session();
         #[expect(
             unsafe_code,
             reason = "FFI: pam_end closes the transaction. _conv and the \
@@ -719,6 +775,40 @@ mod tests {
     use crate::pam_sys;
     use halmasuit_session_ipc::{BrokerToCompositor, DisplayStyle, PromptStyle};
     use std::ffi::{CString, c_void};
+
+    #[test]
+    fn teardown_consumes_only_acquired_resources_even_when_both_steps_fail() {
+        use Cleanup::{CloseSession, DeleteCredentials};
+
+        for (credentials, session, expected) in [
+            (false, false, vec![]),
+            (true, false, vec![DeleteCredentials]),
+            (true, true, vec![CloseSession, DeleteCredentials]),
+        ] {
+            let mut acquired = Acquired {
+                credentials,
+                session,
+            };
+            let mut steps = Vec::new();
+            let result = std::mem::take(&mut acquired).release(|step| {
+                let error = match step {
+                    CloseSession => PamError::CloseSession(1),
+                    DeleteCredentials => PamError::SetCred(2),
+                };
+                steps.push(step);
+                Err(error)
+            });
+            assert_eq!(steps, expected);
+            if session {
+                assert!(matches!(result, Err(PamError::CloseSession(1))));
+            } else if credentials {
+                assert!(matches!(result, Err(PamError::SetCred(2))));
+            } else {
+                result.unwrap();
+            }
+            acquired.release(|_| panic!("duplicate cleanup")).unwrap();
+        }
+    }
 
     /// A scripted [`ConvResponder`] for direct trampoline invocation —
     /// NO libpam involved (Epic R12: this mocks nothing; it exercises

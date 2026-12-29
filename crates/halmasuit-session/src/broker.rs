@@ -70,6 +70,9 @@
 //! The relay is the step-driven `Relay` state machine (Amendment A2):
 //! the calloop loop in `run_broker` pumps `on_worker_readable`/
 //! `on_compositor_readable` on FD readiness, never blocking the thread.
+//! A full send queue is relay loss. Cancel and reap pre-start auth,
+//! or detach and drain a started worker through PAM teardown. Never
+//! queue a credential or pidfd for retry.
 //! It mirrors the PAM conversation — the worker prompts and the broker
 //! pumps the answer back, then the worker reports `AuthOk` and BLOCKS
 //! for the greeter's `StartSession` (Amendment A1.1 — the spec is read
@@ -381,7 +384,7 @@ impl Relay {
                     })?;
                     return Ok(RelayStep::Finished(Disposition::Cancelled));
                 }
-                worker.channel().send(&frame)?;
+                worker.channel().try_send(&frame)?;
                 // The worker can enter pam_open_session immediately.
                 // Waiting for SessionOpened would leave a race here.
                 self.session_started |= expect_start;
@@ -880,13 +883,6 @@ fn admit_one(bl: &mut BrokerLoop) -> io::Result<bool> {
         bl.refusal_log.record_refusal(puid, relay_uid);
         return Ok(true);
     }
-    // accept4 does not inherit O_NONBLOCK. In the lab, even a relay
-    // that stops draining Success with its latch cannot stall revocation.
-    #[cfg(feature = "seat-lab")]
-    if bl.policy == LoginPolicy::FastSwitch {
-        use nix::fcntl::{FcntlArg, OFlag, fcntl};
-        fcntl(compositor.as_fd(), FcntlArg::F_SETFL(OFlag::O_NONBLOCK))?;
-    }
     if bl.pending.len() >= MAX_PENDING
         && let Some(old) = bl.pending.pop_front()
     {
@@ -1037,8 +1033,10 @@ fn register_relay(bl: &mut BrokerLoop, compositor: SeqpacketChannel) -> io::Resu
     bl.active = Some(Active {
         id,
         compositor: Some((compositor, compositor_token)),
+        #[cfg(not(feature = "seat-lab"))]
+        relay: Relay::new(),
+        #[cfg(feature = "seat-lab")]
         relay: Relay {
-            #[cfg(feature = "seat-lab")]
             grant: bl.playback.begin(bl.policy == LoginPolicy::FastSwitch),
             ..Relay::new()
         },
@@ -2242,6 +2240,68 @@ mod tests {
             SeqpacketChannel::new(s)
         };
         (listener, open)
+    }
+
+    #[test]
+    fn full_authorized_relay_is_reaped_and_another_auth_progresses() {
+        use nix::fcntl::{FcntlArg, OFlag, fcntl};
+        use nix::sys::socket::{MsgFlags, send};
+
+        let (listener, open) = test_listener("stalled");
+        let uid = nix::unistd::geteuid().as_raw();
+        let mut events = EventLoop::try_new().unwrap();
+        let mut bl = BrokerLoop::new(
+            listener.as_raw_fd(),
+            uid,
+            TEST_SERVICE.into(),
+            events.handle(),
+            events.get_signal(),
+        );
+        let _stalled = open();
+        assert!(admit_one(&mut bl).unwrap());
+        let pending = bl.pending.pop_front().unwrap();
+        bl.loop_handle.remove(pending.token);
+        let sock = pending.chan.as_fd();
+        let flags = fcntl(sock, FcntlArg::F_GETFL).unwrap();
+        assert!(OFlag::from_bits_retain(flags).contains(OFlag::O_NONBLOCK));
+        // Fill the real accepted socket to EAGAIN before relaying AuthOk.
+        while send(sock.as_raw_fd(), &[0; 1024], MsgFlags::MSG_DONTWAIT).is_ok() {}
+        assert_eq!(
+            send(sock.as_raw_fd(), &[0], MsgFlags::MSG_DONTWAIT),
+            Err(nix::errno::Errno::EAGAIN)
+        );
+        activate_with(&mut bl, pending.chan, pending.puid, |w, _| {
+            w.send(&WorkerOutcome::AuthOk {
+                username: "alice".into(),
+                uid: RELAY_UID,
+                gid: RELAY_UID,
+            })
+            .unwrap();
+            let _ = w.recv::<CompositorToBroker>();
+        })
+        .unwrap();
+        let pid = bl.slot.current().unwrap().pid;
+        dispatch(&mut events, &mut bl);
+        assert!(bl.active.is_none());
+        assert_reaped(pid);
+
+        // Leave the first peer open and unread throughout the next auth.
+        let next = open();
+        assert!(admit_one(&mut bl).unwrap());
+        next.send(&CompositorToBroker::BeginAuth {
+            service: TEST_SERVICE.into(),
+            username: "nobody".into(),
+        })
+        .unwrap();
+        dispatch(&mut events, &mut bl);
+        dispatch(&mut events, &mut bl);
+        assert!(matches!(
+            next.recv::<BrokerToCompositor>().unwrap(),
+            BrokerToCompositor::ConvPrompt { .. }
+                | BrokerToCompositor::ConvDisplay { .. }
+                | BrokerToCompositor::Failure { .. }
+        ));
+        bl.shutdown();
     }
 
     #[test]

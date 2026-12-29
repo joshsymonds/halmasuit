@@ -49,6 +49,7 @@ pkgs.testers.runNixOSTest {
       security.pam.services.halmasuit-pam-test.text = ''
         auth     required ${pkgs.pam}/lib/security/pam_unix.so
         account  required ${pkgs.pam}/lib/security/pam_unix.so
+        session  required ${pkgs.pam}/lib/security/pam_unix.so
       '';
 
       environment.systemPackages = [ halmasuit-session-pam-testdriver ];
@@ -61,6 +62,8 @@ pkgs.testers.runNixOSTest {
     };
 
   testScript = ''
+    from datetime import timedelta
+
     machine.wait_for_unit("multi-user.target")
 
     # Correct password (test user's password is "test", per
@@ -126,6 +129,49 @@ pkgs.testers.runNixOSTest {
         f"evict-demo: the fresh worker must be reaped: {out!r}"
     )
     machine.fail("pgrep -f halmasuit-session-pam-testdriver")
+
+    # P2: allow the driver, the PAM worker and unix_chkpwd. After
+    # AuthOk the watchdog takes the helper's slot. The leader fork
+    # must fail with EAGAIN after pam_open_session.
+    driver = "halmasuit-session-pam-testdriver halmasuit-pam-test test /tmp/pw"
+    out = machine.succeed(
+        "systemd-run --wait --pipe --quiet -p RuntimeMaxSec=30s -p TasksMax=3 " + driver + " --fork-failure"
+    )
+    assert "worker reaped" in out, out
+    failed = int(out.split("worker=")[1].split()[0])
+
+    def pam_events(pid):
+        return machine.succeed(
+            f"journalctl -b _PID={pid} -o cat --no-pager"
+        ).splitlines()
+
+    def assert_closed_once(pid):
+        events = [line for line in pam_events(pid) if "halmasuit-pam-test:session" in line]
+        assert len(events) == 2, events
+        assert "session opened for user test" in events[0], events
+        assert "session closed for user test" in events[1], events
+
+    machine.succeed("journalctl --sync")
+    assert_closed_once(failed)
+    machine.fail("test -e /tmp/session-leader")
+
+    # Drop the broker end before SessionOpened. The worker must still
+    # own the live leader and keep PAM open until the FIFO is released.
+    machine.succeed("mkfifo -m 644 /run/session-release")
+    machine.succeed(driver + " --disconnect > /tmp/session-worker 2>&1 &")
+    machine.wait_until_succeeds("test -s /tmp/session-leader", timeout=timedelta(seconds=15))
+    worker = int(machine.succeed("sed -n 's/^worker=//p' /tmp/session-worker"))
+    leader = int(machine.succeed("cat /tmp/session-leader"))
+    machine.succeed(f"test $(ps -o ppid= -p {leader}) = {worker}")
+    machine.succeed("journalctl --sync")
+    events = pam_events(worker)
+    assert any("session opened for user test" in line for line in events), events
+    assert not any("session closed" in line for line in events), events
+    machine.succeed("echo release > /run/session-release", timeout=timedelta(seconds=10))
+    machine.wait_until_succeeds("grep -q 'worker reaped' /tmp/session-worker")
+    machine.succeed(f"test ! -d /proc/{leader} && test ! -d /proc/{worker}")
+    machine.succeed("journalctl --sync")
+    assert_closed_once(worker)
 
     print(
         "run-pam-auth: REAL pam_unix succeeded for test (uid=1000 "
