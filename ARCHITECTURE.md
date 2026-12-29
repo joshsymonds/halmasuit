@@ -1064,11 +1064,19 @@ process signals such as `kill -INT` and service stops still work. The
 `vt-cooperative-switch` VM forces the race with a real console Ctrl+C,
 then checks mode restoration through two switches and a service stop.
 
-`Ctrl+Alt+F<n>` is a local `VT_ACTIVATE(n)` on that fd; the kernel sends
-the cooperative **relsig** to halmasuit, which drops DRM master and
-`VT_RELDISP`-releases so the target (a getty — the recovery console)
-comes up untouched. Switching back fires **acqsig** → reacquire master +
-`VT_RELDISP(VT_ACKACQ)`. relsig/acqsig are **realtime signals**
+`Ctrl+Alt+F<n>` requests `VT_ACTIVATE(n)`. On **relsig** the renderer
+stops local shortcuts and scene input, clears focus and held input,
+retires libinput and its device requests, then drops DRM master before
+acknowledging release with `VT_RELDISP`.
+
+On **acqsig** the renderer verifies the home VT is active, mutes its
+keyboard, resumes DRM and acknowledges acquisition before restoring
+input to the current scene. The rootfs opener supplies fresh descriptors.
+In the initramfs the renderer can reuse a bootstrap descriptor only after
+draining its nonblocking queue. The cooperative VT test checks that
+input from the other console never reaches the client on return.
+
+The release and acquire signals are **realtime signals**
 (`SIGRTMIN+4/+5`) on a dedicated `signalfd`, NOT `SIGUSR1`/`SIGUSR2` —
 those are process-directed and get stolen by Mesa/EGL worker threads
 (freedesktop #87322). `SIGHUP` is ignored (a getty's `vhangup()` on its
