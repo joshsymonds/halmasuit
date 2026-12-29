@@ -103,6 +103,14 @@ pkgs.testers.runNixOSTest {
     )
     print("PASS: interactive LUKS prompt mapped as a centered, non-fullscreen window")
 
+    # No rootfs opener exists yet. The same bootstrap keyboard must work
+    # after a VT round trip. A deferred X would spoil the first attempt.
+    machine.send_key("ctrl-alt-f2")
+    machine.wait_for_console_text("VT_RELSIG_HANDLED", timeout=30)
+    machine.send_key("x")
+    machine.send_key("ctrl-alt-f1")
+    machine.wait_for_console_text("VT_ACQSIG_HANDLED", timeout=30)
+
     # Type the passphrase on the emulated keyboard. This reaches the
     # agent ONLY because halmasuit wired libinput in the initramfs
     # (device enumerated) and routed keyboard focus to the prompt

@@ -6,9 +6,9 @@
 # foreground at startup. A switch is a plain VT_ACTIVATE(target) on that
 # controlling-tty fd; the kernel sends the cooperative relsig (a
 # REALTIME signal — SIGUSR1/2 get stolen by Mesa/EGL threads,
-# freedesktop #87322) to halmasuit's dedicated signalfd, which drops DRM
-# master + VT_RELDISP(release); switching back fires acqsig → reacquire
-# + VT_RELDISP(ackacq).
+# freedesktop #87322) to halmasuit's dedicated signalfd. The compositor
+# detaches input and drops DRM master before VT_RELDISP(release).
+# Switching back fires acqsig → reacquire + VT_RELDISP(ackacq).
 #
 #   1. startup → halmasuit becomes tty8's VT_PROCESS controller and
 #      VT_ACTIVATEs it → active=tty8.
@@ -25,9 +25,8 @@
 # that getty's vhangup() no longer revokes halmasuit's fd because
 # halmasuit never grabbed tty2 (the bug the home-VT model fixes).
 #
-# Asserts journal markers AND kernel VT state (/sys/class/tty/tty0/
-# active) — both observable in headless (no pixels needed). State-based
-# polling throughout (wait_until_succeeds).
+# Assert kernel VT state, journal markers and client-side seat events.
+# Only synthetic input goes to this test greeter. No login is attempted.
 
 {
   system,
@@ -40,7 +39,9 @@ let
   pkgs = import nixpkgs { inherit system; };
 
   testGreeter = pkgs.writeShellScript "halmasuit-vtcoop-greeter" ''
-    exec ${pkgs.coreutils}/bin/sleep infinity
+    umask 077
+    export WAYLAND_DEBUG=client
+    exec ${pkgs.wev}/bin/wev 2>/tmp/vt.wire
   '';
 in
 pkgs.testers.runNixOSTest {
@@ -100,11 +101,22 @@ pkgs.testers.runNixOSTest {
           "-vga none"
           "-device virtio-gpu-pci"
           "-device virtio-keyboard-pci"
+          "-device virtio-mouse-pci"
         ];
       };
     };
 
   testScript = ''
+    import re
+
+    def wait_wire(pattern, count=1):
+        machine.wait_until_succeeds(
+            f"test $(grep -Ec '{pattern}' /tmp/vt.wire) -ge {count}", timeout=30,
+        )
+
+    def button(down):
+        machine.send_monitor_command(f"mouse_button {int(down)}")
+
     def wait_keyboard(vt, mode):
         machine.wait_until_succeeds(
             f"LC_ALL=C kbd_mode -C /dev/tty{vt} 2>&1 | grep -F '{mode}'",
@@ -139,9 +151,21 @@ pkgs.testers.runNixOSTest {
             assert ("-" + flag if muted else flag) in flags, flags
 
     check_terminal(True)
+    wait_wire("wl_keyboard.*[.]enter")
+    wait_wire("wl_pointer.*[.]enter")
+    pid = machine.succeed("systemctl show -P MainPID halmasuit").strip()
+    # Compare device numbers. The opener can have a different mount
+    # namespace, so /proc symlink text need not match bootstrap's.
+    devices = f"stat -Lc '%t:%T' /proc/{pid}/fd/* | grep '^d:' | sort | paste -sd,"
+    inputs = machine.succeed(devices).strip()
+    assert inputs
+
+    def wait_devices():
+        # The socket-activated opener restores evdev asynchronously.
+        machine.wait_until_succeeds(f'test "$({devices})" = "{inputs}"', timeout=30)
+
     # A console reset can re-enable translation without a VT switch.
     # Freeze the controller so Ctrl+C races ahead of any periodic check.
-    pid = machine.succeed("systemctl show -P MainPID halmasuit").strip()
     machine.succeed(f"kill -STOP {pid}")
     try:
         machine.succeed("kbd_mode -C /dev/tty8 -f -u", "stty -F /dev/tty8 isig")
@@ -172,6 +196,12 @@ pkgs.testers.runNixOSTest {
     # + VT_RELDISP(release) → the switch to tty2 completes (tty2's getty
     # comes up, untouched). THE load-bearing assertion: the cooperative
     # release handshake ran (it does NOT grab tty2, so no vhangup/EIO).
+    # Confirm delivery first. Hold a button through release so a stale
+    # grab or a forwarded tail will also show up on the wire.
+    machine.send_key("a")
+    wait_wire("wl_keyboard.*[.]key[(].*, 30, 0[)]")
+    button(True)
+    wait_wire("wl_pointer.*[.]button[(].*, 272, 1[)]")
     machine.send_key("ctrl-alt-f2")
     machine.wait_until_succeeds(
         "journalctl -u halmasuit | grep -qF 'VT_RELSIG_HANDLED'",
@@ -185,10 +215,28 @@ pkgs.testers.runNixOSTest {
     wait_keyboard(2, "Unicode")
     print("relsig handled: DRM paused + VT_RELDISP(release) → switched to tty2 (getty)")
 
+    button(False)
+    button(True)
+    button(False)
+    machine.send_key("b")
+    machine.send_key("ctrl-alt-shift-esc")
+    wait_wire("wl_keyboard.*[.]leave")
+    wait_wire("wl_pointer.*[.]leave")
+    machine.succeed(f'test -d /proc/{pid}/fd && test -z "$({devices})"')
+    for interface in ("keyboard", "pointer"):
+        machine.succeed(f"test $(grep -Ec 'wl_{interface}.*[.]enter' /tmp/vt.wire) = 1")
+
     # ── 2. Switch BACK (chvt 8) → acqsig → reacquire ──
     # The kernel switches tty2→tty8; tty8 is VT_PROCESS so it sends
     # acqsig to halmasuit → reacquire DRM master + VT_RELDISP(ackacq).
-    machine.succeed("timeout 15 chvt 8 || true")
+    # Also queue a probe and the acquire together, independent of the
+    # order in which calloop services input and the VT signalfd.
+    machine.succeed(f"kill -STOP {pid}")
+    try:
+        machine.send_key("d")
+        machine.succeed("timeout 15 chvt 8 || true")
+    finally:
+        machine.succeed(f"kill -CONT {pid}")
     machine.wait_until_succeeds(
         "journalctl -u halmasuit | grep -qF 'VT_ACQSIG_HANDLED'",
         timeout=30,
@@ -198,6 +246,31 @@ pkgs.testers.runNixOSTest {
     )
     wait_keyboard(8, "Disabled")
     print("acqsig handled: DRM resumed + VT_RELDISP(ackacq) → back on tty8")
+    wait_wire("wl_keyboard.*[.]enter", 2)
+    wait_wire("wl_pointer.*[.]enter", 2)
+    wait_devices()
+    machine.send_key("e")
+    wait_wire("wl_keyboard.*[.]key[(].*, 18, 0[)]")
+    button(True)
+    button(False)
+    wait_wire("wl_pointer.*[.]button[(].*, 272, 0[)]")
+    trace = machine.succeed("grep -E 'wl_(keyboard|pointer).*[.](enter|leave|key|button|modifiers)[(]' /tmp/vt.wire")
+    for interface in ("keyboard", "pointer"):
+        focus = re.findall(rf"wl_{interface}[@#]\d+\.(enter|leave)\(", trace)
+        assert focus == ["enter", "leave", "enter"], trace
+    restored = trace.split(".leave(")[-1]
+    assert re.search(r"wl_keyboard[@#]\d+\.enter\(.*array\[0\]", restored), trace
+    assert re.search(r"\.modifiers\(\d+, 0, 0, 0, 0\)", restored), trace
+    # Every key after leave must belong to the fresh E tap. Check the
+    # whole trace for B, D and the diagnostic chord as well.
+    key_pattern = r"wl_keyboard[@#]\d+\.key\(\d+, \d+, (\d+), (\d+)\)"
+    keys = re.findall(key_pattern, trace)
+    assert ("30", "1") in keys and all(code not in ("48", "32", "1", "42") for code, _ in keys), trace
+    after_leave = re.split(r"wl_keyboard[@#]\d+\.leave\(", trace)[1]
+    assert re.findall(key_pattern, after_leave) == [("18", "1"), ("18", "0")], trace
+    buttons = re.findall(r"wl_pointer[@#]\d+\.button\(\d+, \d+, 272, (\d+)\)", trace)
+    assert buttons == ["1", "1", "0"], trace
+    machine.fail("journalctl -b -u halmasuit -o cat | grep -F OVERLAY_OPEN")
 
     # ── 3. Second chord switch (multi-switch: both take effect) ──
     # halmasuit is foreground on tty8 again; a SECOND chord to a
@@ -218,6 +291,9 @@ pkgs.testers.runNixOSTest {
         '[ "$(cat /sys/class/tty/tty0/active)" = tty8 ]', timeout=30
     )
     wait_keyboard(8, "Disabled")
+    wait_wire("wl_keyboard.*[.]enter", 3)
+    wait_devices()
+    machine.succeed(f"test $(systemctl show -P MainPID halmasuit) = {pid}")
     print("second chord switch (tty8→tty3→tty8) also took effect")
 
     machine.succeed("systemctl stop halmasuit.service")

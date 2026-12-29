@@ -124,6 +124,7 @@ fn set_keyboard_mode(fd: BorrowedFd<'_>, mode: libc::c_int) -> io::Result<()> {
 /// through /dev/tty0, which could now refer to the recovery console.
 pub struct VtController {
     fd: OwnedFd,
+    number: u8,
     saved_mode: Option<libc::c_int>,
     saved_flags: Option<LocalFlags>,
 }
@@ -135,6 +136,12 @@ impl AsFd for VtController {
 }
 
 impl VtController {
+    /// An acquire signal alone cannot establish that the home VT is
+    /// still active when the event loop handles it.
+    pub fn is_foreground(&self) -> bool {
+        foreground(self.number).unwrap_or(false)
+    }
+
     /// Read the home VT's current kernel keyboard mode (K_OFF = 4).
     /// The saved restoration mode cannot tell us what is active now.
     pub fn keyboard_mode(&self) -> io::Result<libc::c_int> {
@@ -231,10 +238,14 @@ pub fn home_vt_from_env() -> Option<u8> {
 /// Without an explicit home only foreground tty1 is reserved. Never
 /// activate an inferred VT over a recovery console, even on restart.
 fn confirm_tty1() -> io::Result<()> {
-    if std::fs::read_to_string("/sys/class/tty/tty0/active")?.trim() != "tty1" {
+    if !foreground(1)? {
         return Err(io::Error::other("cannot confirm tty1 is the compositor VT"));
     }
     Ok(())
+}
+
+fn foreground(vt: u8) -> io::Result<bool> {
+    Ok(std::fs::read_to_string("/sys/class/tty/tty0/active")?.trim() == format!("tty{vt}"))
 }
 
 fn claim_home_vt(home: Option<u8>) -> io::Result<OwnedFd> {
@@ -337,7 +348,7 @@ impl HomeVt {
             confirm_tty1()?;
         }
         let vt = home.unwrap_or(1);
-        let mut controller = arm_controller(fd)?;
+        let mut controller = arm_controller(fd, vt)?;
         if let Err(e) = controller.mute("startup") {
             tracing::error!(vt, error = %e, "could not mute VT keyboard at startup");
         }
@@ -356,7 +367,7 @@ impl HomeVt {
     }
 }
 
-fn arm_controller(fd: OwnedFd) -> io::Result<VtController> {
+fn arm_controller(fd: OwnedFd, number: u8) -> io::Result<VtController> {
     // SIGKILL bypasses Drop. A switch away from a dead VT_PROCESS
     // controller resets the kernel mode, but a watchdog restart can
     // arrive first. Only recover K_OFF left with our own signal pair.
@@ -364,6 +375,7 @@ fn arm_controller(fd: OwnedFd) -> io::Result<VtController> {
     vt_setmode_process(fd.as_raw_fd(), vt_relsig(), vt_acqsig())?;
     Ok(VtController {
         fd,
+        number,
         saved_mode: inherited_mute.then_some(K_UNICODE),
         saved_flags: None,
     })
@@ -694,6 +706,7 @@ mod tests {
         let (socket, _peer) = std::os::unix::net::UnixStream::pair().expect("socket pair");
         let controller = VtController {
             fd: socket.into(),
+            number: 1,
             saved_mode: None,
             saved_flags: None,
         };

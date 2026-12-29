@@ -311,6 +311,9 @@ struct HalmasuitState {
     /// prompt and greeter can use the same keyboard. None on the SKIP path
     /// or if the initramfs could not attach the backend.
     libinput: Option<DirectInput>,
+    /// Before rootfs the bootstrap grants are the only way to recover
+    /// input. Never register these with a fresh context without draining.
+    suspended_input: Vec<OwnedFd>,
 
     // ── greetd I/O ──────────────────────────────────────────────────────
     /// LoopHandle for inserting per-connection sources from inside
@@ -556,6 +559,11 @@ impl HalmasuitState {
     /// pointer trivially equals the keyboard focus. Per-protocol
     /// `frame()` batching is emitted after each event group.
     fn dispatch_libinput(&mut self, event: InputEvent<LibinputInputBackend>) {
+        // Before focus validation, held-state tracking, greeter activity
+        // and every local chord, including shutdown shortcuts.
+        if self.vt_released {
+            return;
+        }
         self.validate_input_focus();
         if !self.accept_scene_input(&event) {
             return;
@@ -807,23 +815,20 @@ impl HalmasuitState {
         }
     }
 
-    /// Epic #71 R-honest.7: handle the kernel's VT relsig —
-    /// "release your VT, someone's switching away". Per the systemd
-    /// #21388 ordering, drop DRM master FIRST, then `VT_RELDISP` with
-    /// the RELEASE arg so the kernel completes the switch to the
-    /// incoming VT. No-ops with a log if we hold no VT controller fd.
+    /// Stop input and drop DRM master before letting the kernel switch.
     fn handle_vt_relsig(&mut self) {
         use std::os::fd::AsFd as _;
-        let Some(vt) = self.vt.as_mut() else {
+        if self.vt.is_none() {
             tracing::warn!("VT relsig with no home VT fd; ignoring");
             return;
-        };
-        self.vt_released = true;
+        }
+        self.suspend_vt_input();
         if let Some(backend) = self.drm_backend.as_mut()
             && let Err(e) = backend.pause()
         {
             tracing::warn!(error = %e, "DRM pause on VT relsig failed");
         }
+        let vt = self.vt.as_mut().expect("checked above");
         match vt_switch::vt_reldisp(vt.as_fd(), vt_switch::VT_RELDISP_RELEASE) {
             Ok(()) => {
                 // Keep the foreground keyboard muted if release failed.
@@ -834,28 +839,66 @@ impl HalmasuitState {
         }
     }
 
-    /// Epic #71 R-honest.7: handle the kernel's VT acqsig —
-    /// "your VT is active again". Reacquire DRM master, then
-    /// `VT_RELDISP` with the ACKACQ arg to confirm the acquire.
+    /// Confirm ownership and finish the acquire before restoring input.
     fn handle_vt_acqsig(&mut self) {
         use std::os::fd::AsFd as _;
         let Some(vt) = self.vt.as_mut() else {
             tracing::warn!("VT acqsig with no home VT fd; ignoring");
             return;
         };
-        if let Err(e) = vt.mute("acquire") {
-            tracing::error!(error = %e, "could not mute VT keyboard on acquire");
+        if !vt.is_foreground() {
+            tracing::warn!("cannot confirm home VT on acquire");
+            self.suspend_vt_input();
+            return;
         }
-        if let Some(backend) = self.drm_backend.as_ref() {
-            match backend.resume() {
-                Ok(()) => self.vt_released = false,
-                Err(e) => tracing::warn!(error = %e, "DRM resume on VT acqsig failed"),
+        let muted = vt.mute("acquire");
+        let resumed = self.drm_backend.as_ref().map_or_else(
+            || Err(io::Error::other("missing DRM backend")),
+            drm::DrmBackend::resume,
+        );
+        let ack = vt_switch::vt_reldisp(vt.as_fd(), vt_switch::VT_RELDISP_ACKACQ);
+        if let Err(error) = muted.and(resumed).and(ack) {
+            tracing::error!(%error, "VT acquire failed, keeping input disabled");
+            self.suspend_vt_input();
+            return;
+        }
+        if self.vt_released {
+            if let Err(error) = self.resume_vt_input() {
+                tracing::error!(%error, "could not restore VT input");
+                return;
+            }
+            self.vt_released = false;
+            self.set_keyboard_focus(self.foreground_input_surface());
+            self.frame_pending = true;
+        }
+        tracing::info!("VT_ACQSIG_HANDLED: DRM resumed + VT_RELDISP(ackacq)");
+    }
+
+    /// The greeter, desktop or even login may have changed while away.
+    /// Re-evaluate mapped surfaces in primary-output order, including
+    /// static clients that won't commit again just because we returned.
+    fn foreground_input_surface(&self) -> Option<WlSurface> {
+        if self.session.foreground() == Foreground::Greeter {
+            for output in &self.outputs {
+                let map = layer_map_for_output(output);
+                if let Some(layer) = map.layers().find(|layer| {
+                    let surface = layer.wl_surface();
+                    layer.can_receive_keyboard_focus()
+                        && self.active_surface(surface)
+                        && smithay::backend::renderer::utils::with_renderer_surface_state(
+                            surface,
+                            |state| state.buffer().is_some(),
+                        )
+                        .unwrap_or(false)
+                }) {
+                    return Some(layer.wl_surface().clone());
+                }
             }
         }
-        match vt_switch::vt_reldisp(vt.as_fd(), vt_switch::VT_RELDISP_ACKACQ) {
-            Ok(()) => tracing::info!("VT_ACQSIG_HANDLED: DRM resumed + VT_RELDISP(ackacq)"),
-            Err(e) => tracing::warn!(error = %e, "VT_RELDISP(ackacq) failed"),
-        }
+        self.foreground_toplevel
+            .as_ref()
+            .filter(|root| switching::mapped(root))
+            .map(|root| root.wl_surface().clone())
     }
 
     /// Resolve pointer input in desktop coordinates. The nested session
@@ -1119,7 +1162,7 @@ impl HalmasuitState {
     /// Point keyboard focus at `surface` (or clear it). No-op if it is
     /// already the focus, to avoid enter/leave churn.
     fn set_keyboard_focus(&mut self, surface: Option<WlSurface>) {
-        let surface = surface.filter(|s| self.active_surface(s));
+        let surface = surface.filter(|s| !self.vt_released && self.active_surface(s));
         let Some(keyboard) = self.seat.get_keyboard() else {
             return;
         };
@@ -1771,7 +1814,7 @@ impl HalmasuitState {
             .and_then(|kb| kb.current_focus())
             .as_ref()
             == Some(surface);
-        if !already_focused {
+        if !self.vt_released && !already_focused {
             tracing::info!("FOREGROUND_TOPLEVEL_KEYBOARD_FOCUSED");
         }
         self.set_keyboard_focus(Some(surface.clone()));
@@ -2131,7 +2174,7 @@ impl SeatHandler for HalmasuitState {
         // WlSurface). text-input takes the surface directly via the
         // seat's lazily-initialized TextInputHandle.
         use smithay::wayland::text_input::TextInputSeat;
-        let focused = focused.filter(|s| self.active_surface(s));
+        let focused = focused.filter(|s| !self.vt_released && self.active_surface(s));
         let client = focused.and_then(|surface| self.display_handle.get_client(surface.id()).ok());
         smithay::wayland::selection::data_device::set_data_device_focus(
             &self.display_handle,
@@ -2224,7 +2267,8 @@ impl smithay::wayland::pointer_warp::PointerWarpHandler for HalmasuitState {
         // Only the current desktop root spans the seat at (0, 0). The
         // enter serial becomes stale even when switching back to that
         // same desktop after a leave. Never grant a parked root a warp.
-        if self.shutting_down
+        if self.vt_released
+            || self.shutting_down
             || self.should_exit
             || self.session.foreground() != Foreground::Session
             || !self.active_surface(&surface)
@@ -3304,7 +3348,10 @@ fn run_post_pivot_setup(state: &mut HalmasuitState, compositor_uid: Option<u32>)
 
     // Keep the prompt's input context and its keyboard descriptors.
     // Only attach a context here if the initramfs had none.
-    if state.libinput.is_none() {
+    if state.vt_released {
+        // The rootfs opener can now provide fresh descriptors on acquire.
+        state.suspended_input.clear();
+    } else if state.libinput.is_none() {
         step_errors.extend(setup_post_pivot_input(state));
     }
     // Start watching for late devices, including keyd's virtual keyboard.
@@ -3400,6 +3447,10 @@ impl smithay::reexports::input::LibinputInterface for DirectInputInterface {
     }
 
     fn close_restricted(&mut self, fd: std::os::fd::OwnedFd) {
+        if let Some(parked) = &mut self.held.borrow_mut().suspending {
+            parked.push(fd);
+            return;
+        }
         let file = std::fs::File::from(fd);
         match file.metadata() {
             Ok(metadata) => self.held.borrow_mut().close(metadata.rdev()),
@@ -3408,6 +3459,47 @@ impl smithay::reexports::input::LibinputInterface for DirectInputInterface {
                 "close_restricted: fstat failed; the device number stays counted as held"
             ),
         }
+    }
+}
+
+impl HalmasuitState {
+    fn suspend_vt_input(&mut self) {
+        self.vt_released = true;
+        self.release_seat();
+        if let Some(direct) = self.libinput.take() {
+            // Retire in-flight opener replies, timers and the entire
+            // libinput context, including any deferred gesture events.
+            direct.unregister(&self.loop_handle);
+            if self.in_initramfs {
+                direct.held.borrow_mut().suspending = Some(Vec::new());
+                direct.context.suspend();
+                self.suspended_input = direct
+                    .held
+                    .borrow_mut()
+                    .suspending
+                    .take()
+                    .unwrap_or_default();
+            }
+        }
+    }
+
+    fn resume_vt_input(&mut self) -> io::Result<()> {
+        if self.shutting_down && self.kernel_log.is_none() {
+            return Ok(());
+        }
+        let mut initial = std::mem::take(&mut self.suspended_input);
+        initial.retain(input_hotplug::discard_pending);
+        let mut direct = setup_libinput_direct(&self.loop_handle, initial)?;
+        // The usual asynchronous rescan requests fresh seat-checked
+        // descriptors. No synchronous opens or stale hotplug replies.
+        if !self.in_initramfs
+            && let Err(error) = start_input_hotplug(&self.loop_handle, &mut direct)
+        {
+            self.loop_handle.remove(direct.token);
+            return Err(error);
+        }
+        self.libinput = Some(direct);
+        Ok(())
     }
 }
 
@@ -3423,6 +3515,15 @@ struct DirectInput {
     /// Calloop source of the hotplug watch. `None` until
     /// `start_input_hotplug` runs.
     hotplug: Option<RegistrationToken>,
+}
+
+impl DirectInput {
+    fn unregister(&self, handle: &LoopHandle<'static, HalmasuitState>) {
+        if let Some(token) = self.hotplug {
+            handle.remove(token);
+        }
+        handle.remove(self.token);
+    }
 }
 
 /// Attach the startup devices before dispatch so the initramfs password
@@ -3817,10 +3918,7 @@ fn graceful_shutdown(state: &mut HalmasuitState, reason: ShutdownReason) {
     if state.kernel_log.is_none()
         && let Some(direct) = state.libinput.take()
     {
-        if let Some(tok) = direct.hotplug {
-            state.loop_handle.remove(tok);
-        }
-        state.loop_handle.remove(direct.token);
+        direct.unregister(&state.loop_handle);
     }
 
     emit(&Event::Shutdown { reason });
@@ -5061,6 +5159,7 @@ fn main() -> io::Result<()> {
         cursor_status: CursorImageStatus::default_named(),
         frame_pending: false,
         vt_released: false,
+        suspended_input: Vec::new(),
         desktop,
         _viewporter_state: viewporter_state,
         _fractional_scale_state: fractional_scale_state,
@@ -5112,6 +5211,12 @@ fn main() -> io::Result<()> {
         greeter_swap: swap_gate::GreeterSwapGate::new(),
         start_time: std::time::Instant::now(),
     };
+
+    // VT_ACTIVATE is asynchronous and may also fail. Wait for a
+    // confirmed acquire if startup didn't bring the home VT forward.
+    if state.vt.as_ref().is_some_and(|vt| !vt.is_foreground()) {
+        state.suspend_vt_input();
+    }
 
     // Epic #71 R-honest.1: share the Compositor1 observability frame
     // counter into the render backend so `GetFrameCounter` (DBus)
