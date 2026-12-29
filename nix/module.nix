@@ -1325,24 +1325,12 @@ in
         # `graceful_shutdown` and the wallpaper-only post-shutdown
         # paint loop right before the rootfs→shutdownRamfs pivot.
         KillMode       = "process";
-        # halmasuit emits its NDJSON event stream on stderr via
-        # tracing-subscriber; stdout is reserved for the R2.2 shutdown-
-        # liveness writes (one line per HALMASUIT_LIVENESS_INTERVAL_MS
-        # while the always-on liveness timer is running). Routing
-        # stdout to `file:/dev/kmsg` is what makes those lines survive
-        # the entire shutdown sequence end-to-end: systemd opens fd 1
-        # against /dev/kmsg directly (NOT through the journal socket,
-        # which `StandardOutput=kmsg` does), so the fd remains valid
-        # after systemd-journald is killed by the shutdown kill spree
-        # and across the rootfs→shutdownRamfs pivot. The compositor
-        # has `ProtectKernelLogs=true` and can't open /dev/kmsg
-        # itself, but the pre-opened fd inherited from systemd works
-        # regardless. The /dev/kmsg character device is kernel-owned
-        # and survives every userspace teardown, so writes land in
-        # the kernel ring buffer (visible via dmesg and on the serial
-        # console) all the way until the kernel halts.
+        # Keep tracing on stderr. Bootstrap passes stdio through the UID
+        # drop, so a writable log device here would grant the renderer
+        # kernel log access for its entire lifetime. Only shutdown test
+        # fixtures need a direct stdout sink after journald exits.
         OpenFile = lib.mkIf cfg.diagnostic.kernelLog "/dev/kmsg:kernel-log:read-only,graceful";
-        StandardOutput = "file:/dev/kmsg";
+        StandardOutput = "null";
         StandardError  = "journal";
         # tmpfiles creates the renderer-owned setgid socket directory.
         ReadWritePaths = [ "/run/halmasuit" ]
@@ -1534,9 +1522,9 @@ in
            <policy context="default">
              <deny send_destination="org.halmasuit"/>
              <allow receive_sender="org.halmasuit"/>
-             <!-- Compositor1 read methods are unauthenticated per
-                  Epic #71 (no Set*/Force*/Inject*/Override*; the
-                  read/write split is enforced in code). -->
+             <!-- Public read-only interface. ListWindows checks the
+                  sender UID on the system bus and returns an empty
+                  array unless the sender is root. -->
              <allow send_destination="org.halmasuit.Compositor1"/>
              <allow receive_sender="org.halmasuit.Compositor1"/>
            </policy>
@@ -2151,13 +2139,9 @@ in
                 + bootstrap
            else bootstrap);
          Restart        = "no";
-         # `file:/dev/kmsg` for the same shutdown-liveness reason as
-         # the rootfs unit (see the long comment in the `enable`
-         # branch above): halmasuit writes liveness lines on stdout;
-         # `file:/dev/kmsg` has systemd open the device directly so
-         # the fd survives journald death and the rootfs pivot.
+         # As on rootfs, never pass a writable kernel log to the renderer.
          OpenFile = lib.mkIf cfg.diagnostic.kernelLog "/dev/kmsg:kernel-log:read-only,graceful";
-         StandardOutput = "file:/dev/kmsg";
+         StandardOutput = "null";
          StandardError  = "journal";
        };
        environment = {

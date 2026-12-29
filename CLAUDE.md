@@ -53,16 +53,16 @@ without explicit user direction.
   `MAX_SESSION_BUILDS_PER_CONNECTION`. Privilege-drop+exec exists ONLY
   in the broker's non-setuid session-leader child (fork-then-drop from
   already-root).
-- **The compositor retains zero escalation capability.** Its
-  bounding set is emptied at the top of `main`, before any thread
-  exists (the set is per-thread and inherited), so every thread —
-  including Mesa/NVIDIA EGL and zbus runtime threads — has `CapBnd=0`;
-  `drop_privileges` audits every `/proc/self/task/*/status` and fails
-  on any violation. After the drop it keeps only `CAP_KILL` (to signal
-  its greeter child), on the main thread alone. Do NOT re-add
-  `{CAP_SETUID,CAP_SETGID}` (or anything) to the compositor bounding
-  set — it execs no setuid helper, so any retained cap is a
-  least-authority regression.
+- **Every compositor thread runs with zero capabilities.** The
+  single-threaded `halmasuit-bootstrap` empties the bounding, ambient
+  and inheritable sets before preparing the seat. It drops supplementary
+  groups, changes all IDs and verifies every capability set is empty
+  before executing the renderer. The renderer audits
+  `/proc/self/task/*/status` and fails on any violation, including
+  in Mesa/NVIDIA EGL and zbus threads. Never grant the compositor
+  `CAP_KILL`, `CAP_SETUID`, `CAP_SETGID` or any other capability.
+  Closing the greeter lease releases its supervisor. PID 1 cleans up
+  the greeter service's cgroup.
 - **UID floor is load-bearing — enforced by the broker's
   session-leader child.** Refuse any `uid`/`gid < UID_MIN` (typically
   1000); reject `(uid_t)-1`/overflow. The broker independently

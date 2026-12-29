@@ -52,6 +52,26 @@ pub struct HeldDevices {
     counts: HashMap<u64, usize>,
     prepared: Option<(PathBuf, u64, OwnedFd)>,
     on_release: Option<Box<dyn Fn()>>,
+    /// Collect the initramfs grants only during libinput teardown.
+    pub(super) suspending: Option<Vec<OwnedFd>>,
+}
+
+/// The initramfs has no opener. Only reuse a bootstrap descriptor after
+/// exhausting its nonblocking evdev queue. Drop unplugged or continuously
+/// busy devices instead of blocking the loop or replaying their backlog.
+pub fn discard_pending(fd: &OwnedFd) -> bool {
+    if !fcntl(fd, FcntlArg::F_GETFL).is_ok_and(|flags| flags & libc::O_NONBLOCK != 0) {
+        return false;
+    }
+    let mut bytes = zeroize::Zeroizing::new([0u8; 4096]);
+    for _ in 0..64 {
+        match nix::unistd::read(fd, &mut bytes[..]) {
+            Err(Errno::EAGAIN) => return true,
+            Err(Errno::EINTR) | Ok(1..) => {}
+            Err(_) | Ok(0) => return false,
+        }
+    }
+    false
 }
 
 impl HeldDevices {
@@ -567,6 +587,24 @@ mod tests {
             SockFlag::SOCK_NONBLOCK | SockFlag::SOCK_CLOEXEC,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn bootstrap_input_requires_a_drained_live_nonblocking_fd() {
+        let (device, writer) = pair();
+        for byte in [1, 2, 3] {
+            send(writer.as_raw_fd(), &[byte], MsgFlags::empty()).unwrap();
+        }
+        assert!(discard_pending(&device));
+        let mut probe = [0];
+        assert_eq!(nix::unistd::read(&device, &mut probe), Err(Errno::EAGAIN));
+        send(writer.as_raw_fd(), &[4], MsgFlags::empty()).unwrap();
+        assert_eq!(nix::unistd::read(&device, &mut probe), Ok(1));
+        assert_eq!(probe, [4]);
+        drop(writer);
+        assert!(!discard_pending(&device));
+        let (blocking, _writer) = nix::unistd::pipe().unwrap();
+        assert!(!discard_pending(&blocking));
     }
 
     fn reply(socket: &OwnedFd, packet: &[u8], fds: &[RawFd]) {

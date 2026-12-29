@@ -193,7 +193,7 @@ pub fn run_session(
     // treats its copy strictly poll-only (never waitid/reap/signal).
     // No raw leader pid is ever serialized into any frame (A5) — only
     // the fd crosses, kernel-dup'd.
-    send_frame_with_fd(
+    let announced = send_frame_with_fd(
         ch,
         &WorkerOutcome::SessionOpened {
             username: id.username.clone(),
@@ -201,14 +201,17 @@ pub fn run_session(
             gid: id.gid,
         },
         Some(handle.pidfd()),
-    )?;
+    );
 
+    // Losing the broker cannot shorten the leader's PAM lifetime.
+    // Always reap first, even if the pidfd could not be delivered.
     let status = handle.wait()?;
+    announced?;
 
-    // Teardown on the SAME handle, in order (R7): close_session →
-    // setcred(DELETE) → (Drop) pam_end.
-    pam.close_session()?;
-    pam.set_cred_deleted()?;
+    // Earlier errors take this same path in Drop. Finish before the
+    // terminal frame so the broker can still service PAM conversations.
+    pam.finish_session()?;
+    drop(pam);
 
     // Preserve the leader's crash-vs-clean distinction to the wire
     // (Amendment A5.2). `handle.wait()` blocked until termination, so
@@ -222,7 +225,6 @@ pub fn run_session(
     };
     ch.send(&WorkerOutcome::SessionEnded { outcome })?;
     Ok(())
-    // `pam` drops here → pam_end. Handle closed LAST (R1).
 }
 
 #[cfg(test)]

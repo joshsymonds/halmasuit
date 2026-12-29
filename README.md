@@ -176,8 +176,13 @@ world-readable Nix store. Only public test data belongs in its replacement
 
 ## Console shortcuts
 
-**Ctrl+Alt+Shift+Esc** shows Halmasuit diagnostics. **Ctrl+Alt+K** toggles
-a [live kernel log window](PLAN.md#live-kernel-output) when
+**Ctrl+Alt+Shift+Esc** shows the compositor phase and broker status.
+This shortcut works even while locked. For more detail, switch to a
+recovery VT with `Ctrl+Alt+F<n>` and sign in. `halmasuit logs` uses
+your journal permissions. `halmasuit windows` shows foreground PIDs
+only to root and returns an empty list to other users.
+
+**Ctrl+Alt+K** toggles a [live kernel log window](PLAN.md#live-kernel-output) when
 `services.halmasuit.diagnostic.kernelLog = true;`. **Esc** closes either
 view. Kernel output is off by default because anyone at the keyboard
 can see it before login and while locked.
@@ -192,6 +197,21 @@ just check           # local CI checks and unit tests
 just test-vm-only login-flash halmasuit-session-handover
 just test-vm         # complete headless sweep
 ```
+
+Use `just check` during development and `just test-vm-only <name>` to
+exercise one VM contract on a fresh boot when its inputs change. Run the
+full sweep once at the task boundary. Nix can reuse successful checks.
+Compatible cases share a boot in the sweep and retain their individual
+names for debugging.
+
+The sweep evaluates eight gates per Nix process by default. To reduce
+peak evaluator memory, try `HALMASUIT_VM_BATCH_SIZE=4 just test-vm`.
+The separate jobs argument limits concurrent builds within each batch.
+Timing-sensitive checks still run alone. A failure in any batch fails
+the sweep after the remaining batches finish.
+
+The [snapshot probe](tests/snapshot-lab/README.md) is an opt-in experiment.
+Restoring guest state leaves files in writable host shares unchanged.
 
 The [local preview](PLAN.md#preview-a-dissolve-locally) renders a saved
 firmware logo into an animated shader with `just preview` (PNGs) or

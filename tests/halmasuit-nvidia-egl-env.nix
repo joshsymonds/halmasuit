@@ -11,12 +11,9 @@
 # definition or (b) a writeShellScript referenced from the unit but
 # not baked into the initramfs storePaths closure.
 #
-# Implementation: pure Nix-eval. Builds a synthetic `nixosSystem` with
-# the halmasuit module + nvidia backend + fromInitrd, reads the
-# initramfs and rootfs halmasuit.service units and the storePaths list
-# directly out of the evaluated config, and asserts string contents
-# via a `runCommand` shell test. No VM, no kernel boot, no waiting on
-# multi-user.target — runs in ~3-5 seconds.
+# Evaluate the initramfs and rootfs services on a synthetic NVIDIA
+# system. The shell test checks their settings, reads EGL descriptors,
+# runs the module's devnodes script and scans initrd text files.
 
 {
   system,
@@ -108,10 +105,27 @@ let
 
   # The initramfs closure ROOTS. Each entry is a submodule attrset
   # `{ source, target, enable, dlopen }` — `.source` is the /nix/store
-  # path that NixOS follows transitively into the cpio. coreutils +
-  # gnugrep flow in via the nvidia-devnodes script's own references,
-  # not as direct entries.
-  initrdStorePaths = map (e: e.source) cfg.boot.initrd.systemd.storePaths;
+  # path that NixOS copies into the cpio. The devnodes script and
+  # the tools it invokes need separate entries (check #6).
+  initrd = cfg.boot.initrd.systemd;
+  initrdStorePaths = map (e: "${e.source}") initrd.storePaths;
+
+  # Check these exact Rust ELFs and the generated unit directory at
+  # evaluation time. The text scan skips ELFs and directories, and
+  # building the unit directory alone would pull both releases back in.
+  # Any other entry, including a new script, still goes through file(1).
+  nonTextPaths = [
+    "${halmasuit}/bin/halmasuit-bootstrap"
+    "${halmasuit}/bin/halmasuit"
+    "${halmasuit}/bin/halmasuit-tty-graphics"
+    "${halmasuit-luks}/bin/halmasuit-luks"
+    "${initrd.contents."/etc/systemd/system".source}"
+  ];
+  scanPaths = builtins.filter (path: !builtins.elem path nonTextPaths) initrdStorePaths;
+
+  # Keep every path for reference matching and diagnostics. Only the
+  # scan list below needs the string contexts that realize the files.
+  manifest = builtins.unsafeDiscardStringContext (builtins.concatStringsSep "\n" initrdStorePaths);
 
   # Service definition fields — we assert against the structured
   # values that NixOS will use to render the unit, not the rendered
@@ -137,6 +151,8 @@ let
 in
 assert builtins.elem "halmasuit-greeter-setup.service" greeter.wants;
 assert builtins.elem "halmasuit-greeter-setup.service" greeter.after;
+assert builtins.all (path: builtins.elem path initrdStorePaths) nonTextPaths;
+assert builtins.elem devnodesScriptPath scanPaths;
 pkgs.runCommand "halmasuit-nvidia-egl-env-gate" { } ''
   set -eu
 
@@ -155,7 +171,7 @@ ${rootfsExecPre}
 EOF
 
   cat > $out/initrd-store-paths.txt <<'EOF'
-${builtins.concatStringsSep "\n" initrdStorePaths}
+${manifest}
 EOF
 
   cat > $out/broker.env <<'EOF'
@@ -353,7 +369,9 @@ EOF
     done <<EOF
 $refs
 EOF
-  done < $out/initrd-store-paths.txt
+  done <<'EOF'
+${builtins.concatStringsSep "\n" scanPaths}
+EOF
   if [ "$any_failed" -ne 0 ]; then
     fail "text-format storePaths entries reference paths not in storePaths"
   fi

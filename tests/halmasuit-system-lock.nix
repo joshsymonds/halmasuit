@@ -9,6 +9,7 @@
   halmasuit-vm-client,
 }:
 let
+  driverInputs = import ./driver-inputs.nix pkgs.lib;
   pkgs = import nixpkgs { inherit system; };
   desktop = pkgs.writeShellScript "lock-desktop" ''
     set -eu
@@ -62,7 +63,7 @@ pkgs.testers.runNixOSTest {
   testScript = ''
     import re
     import sys
-    sys.path.insert(0, "${./lib}")
+    sys.path.insert(0, "${driverInputs.visual}")
     import visual
 
     def authenticate(user="test", password="test", reject=False):
@@ -184,10 +185,23 @@ pkgs.testers.runNixOSTest {
         keyboard("first", "enter", 2)
 
     with subtest("A logind lock targets the original login and still requires PAM"):
+        # Leave diagnostics open across parking, then reopen them on
+        # the lock greeter. Neither scene may add client or log text.
+        machine.send_key("ctrl-alt-shift-esc")
+        wait_for("OVERLAY_OPEN: diagnostic content composed")
         machine.succeed(f"loginctl lock-session {sid}")
         greeter(4)
         machine.succeed(ctl + "status | grep -x locked")
         machine.fail(switch)
+        # The handoff clears the old overlay. One chord must open a new one.
+        machine.send_key("ctrl-alt-shift-esc")
+        wait_for("OVERLAY_OPEN: diagnostic content composed", 2)
+        journal = machine.succeed("journalctl -b -u halmasuit -o cat | grep OVERLAY_OPEN")
+        expected = "halmasuit diagnostic overlay\n(esc to close)\n\nphase:  scanout_active\nbroker: connected\n"
+        lengths = [int(n) for n in re.findall(r'"content_len":(\d+)', journal)]
+        assert lengths == [len(expected)] * 2, journal
+        machine.send_key("esc")
+        wait_for("OVERLAY_CLOSE: diagnostic overlay hidden")
         authenticate()
         keyboard("first", "enter", 3)
         machine.succeed(ctl + "status | grep -x unlocked", f"kill -0 {leader} {primary} {secondary}")

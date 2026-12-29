@@ -94,28 +94,6 @@
           });
       };
 
-      # What the Rust package builds read: the workspace plus the one
-      # test fixture a unit test compiles in (shader.rs include_str!).
-      # Test scripts, goldens, fixtures, docs, and the NixOS module stay
-      # out, so editing them doesn't rebuild every package and with it
-      # re-run every VM gate.
-      rustSrc = nixpkgs.lib.fileset.toSource {
-        root = ./.;
-        fileset = nixpkgs.lib.fileset.unions [
-          ./Cargo.toml
-          ./Cargo.lock
-          ./.cargo
-          # Local preview changes should not invalidate any VM closure.
-          (nixpkgs.lib.fileset.difference ./crates ./crates/halmasuit/src/preview.rs)
-          ./xtask
-          ./vendor
-          ./rust-toolchain.toml
-          ./clippy.toml
-          ./rustfmt.toml
-          ./tests/fixtures/wallpaper-shader.glsl
-        ];
-      };
-
       # Toolchain derived from rust-toolchain.toml. Single source of truth
       # shared by the devShell and every package build.
       rustToolchainFor = pkgs:
@@ -243,6 +221,7 @@
         let
           pkgs               = pkgsFor system;
           rustPlatform       = rustPlatformFor pkgs;
+          rustSrcFor         = import ./nix/rust-sources.nix { inherit pkgs; };
         in
         {
           # `nix build` with no attribute builds the compositor.
@@ -274,7 +253,7 @@
           halmasuit = rustPlatform.buildRustPackage {
             pname   = "halmasuit";
             version = "0.1.0";
-            src     = rustSrc;
+            src     = rustSrcFor "halmasuit";
             # smithay is pinned to a git rev. allowBuiltinFetchGit lets
             # nixpkgs's rustPlatform clone the rev at build time via
             # builtins.fetchGit rather than requiring a pre-computed
@@ -369,7 +348,7 @@
           halmasuit-vm-client = rustPlatform.buildRustPackage {
             pname   = "halmasuit-vm-client";
             version = "0.1.0";
-            src     = rustSrc;
+            src     = rustSrcFor "halmasuit-vm-client";
             cargoLock = {
               lockFile = ./Cargo.lock;
               allowBuiltinFetchGit = true;
@@ -398,7 +377,7 @@
           halmasuit-luks = rustPlatform.buildRustPackage {
             pname   = "halmasuit-luks";
             version = "0.1.0";
-            src     = rustSrc;
+            src     = rustSrcFor "halmasuit-luks";
             cargoLock = {
               lockFile = ./Cargo.lock;
               allowBuiltinFetchGit = true;
@@ -418,7 +397,7 @@
           seat-devices = rustPlatform.buildRustPackage {
             pname = "seat-devices";
             version = "0.1.0";
-            src = rustSrc;
+            src = rustSrcFor "halmasuit-devices";
             cargoLock = {
               lockFile = ./Cargo.lock;
               allowBuiltinFetchGit = true;
@@ -435,7 +414,7 @@
           halmasuit-output = rustPlatform.buildRustPackage {
             pname = "halmasuit-output";
             version = "0.1.0";
-            src = rustSrc;
+            src = rustSrcFor "halmasuit-output";
             cargoLock = {
               lockFile = ./Cargo.lock;
               allowBuiltinFetchGit = true;
@@ -452,7 +431,7 @@
           halmasuit-audio = rustPlatform.buildRustPackage {
             pname = "halmasuit-audio";
             version = "0.1.0";
-            src = rustSrc;
+            src = rustSrcFor "halmasuit-audio";
             cargoLock = {
               lockFile = ./Cargo.lock;
               allowBuiltinFetchGit = true;
@@ -483,7 +462,7 @@
           halmasuit-session = rustPlatform.buildRustPackage {
             pname   = "halmasuit-session";
             version = "0.1.0";
-            src     = rustSrc;
+            src     = rustSrcFor "halmasuit-session";
             cargoLock = {
               lockFile = ./Cargo.lock;
               allowBuiltinFetchGit = true;
@@ -524,7 +503,7 @@
           halmasuit-decoder = rustPlatform.buildRustPackage {
             pname   = "halmasuit-decoder";
             version = "0.1.0";
-            src     = rustSrc;
+            src     = rustSrcFor "halmasuit-decoder";
             cargoLock = {
               lockFile = ./Cargo.lock;
               allowBuiltinFetchGit = true;
@@ -553,7 +532,7 @@
           halmasuit-session-pam-testdriver = rustPlatform.buildRustPackage {
             pname   = "halmasuit-session-pam-testdriver";
             version = "0.1.0";
-            src     = rustSrc;
+            src     = rustSrcFor "halmasuit-session-pam-testdriver";
             cargoLock = {
               lockFile = ./Cargo.lock;
               allowBuiltinFetchGit = true;
@@ -580,7 +559,7 @@
           drm-master-probe = rustPlatform.buildRustPackage {
             pname   = "drm-master-probe";
             version = "0.1.0";
-            src     = rustSrc;
+            src     = rustSrcFor "drm-master-probe";
             cargoLock = {
               lockFile = ./Cargo.lock;
               allowBuiltinFetchGit = true;
@@ -601,7 +580,7 @@
           halmasuit-shutdown-probe = rustPlatform.buildRustPackage {
             pname   = "halmasuit-shutdown-probe";
             version = "0.1.0";
-            src     = rustSrc;
+            src     = rustSrcFor "halmasuit-shutdown-probe";
             cargoLock = {
               lockFile = ./Cargo.lock;
               allowBuiltinFetchGit = true;
@@ -623,7 +602,7 @@
           drm-master-probe-phase4 = rustPlatform.buildRustPackage {
             pname   = "drm-master-probe-phase4";
             version = "0.1.0";
-            src     = rustSrc;
+            src     = rustSrcFor "drm-master-probe";
             cargoLock = {
               lockFile = ./Cargo.lock;
               allowBuiltinFetchGit = true;
@@ -655,7 +634,7 @@
           halmasuit-layer-shell-test-client = rustPlatform.buildRustPackage {
             pname   = "halmasuit-layer-shell-test-client";
             version = "0.1.0";
-            src     = rustSrc;
+            src     = rustSrcFor "halmasuit-layer-shell-test-client";
             cargoLock = {
               lockFile = ./Cargo.lock;
               allowBuiltinFetchGit = true;
@@ -677,7 +656,7 @@
           halmasuit-toplevel-test-client = rustPlatform.buildRustPackage {
             pname   = "halmasuit-toplevel-test-client";
             version = "0.1.0";
-            src     = rustSrc;
+            src     = rustSrcFor "halmasuit-toplevel-test-client";
             cargoLock = {
               lockFile = ./Cargo.lock;
               allowBuiltinFetchGit = true;
@@ -701,7 +680,7 @@
           halmasuit-subsurface-test-client = rustPlatform.buildRustPackage {
             pname   = "halmasuit-subsurface-test-client";
             version = "0.1.0";
-            src     = rustSrc;
+            src     = rustSrcFor "halmasuit-subsurface-test-client";
             cargoLock = {
               lockFile = ./Cargo.lock;
               allowBuiltinFetchGit = true;
@@ -726,7 +705,7 @@
           halmasuit-deferred-configure-test-client = rustPlatform.buildRustPackage {
             pname   = "halmasuit-deferred-configure-test-client";
             version = "0.1.0";
-            src     = rustSrc;
+            src     = rustSrcFor "halmasuit-deferred-configure-test-client";
             cargoLock = {
               lockFile = ./Cargo.lock;
               allowBuiltinFetchGit = true;
@@ -750,7 +729,7 @@
           halmasuit-popup-test-client = rustPlatform.buildRustPackage {
             pname   = "halmasuit-popup-test-client";
             version = "0.1.0";
-            src     = rustSrc;
+            src     = rustSrcFor "halmasuit-popup-test-client";
             cargoLock = {
               lockFile = ./Cargo.lock;
               allowBuiltinFetchGit = true;
@@ -814,6 +793,13 @@
 
       # Adapt the caller's Niri package, including its source and build options.
       lib.mkHostedNiri = import ./nix/niri-hosted.nix;
+
+      # Opt in with e.g. nix build .#lib.rustDeps.x86_64-linux.halmasuit-debug.
+      # Keep packages and VM gates on their existing builds during validation.
+      lib.rustDeps = forEachSystem (system: import ./nix/rust-deps.nix {
+        inherit (nixpkgs) lib;
+        packages = self.packages.${system};
+      });
 
       # Use the caller's pinned DMS source. Only the generated GLES shaders
       # and scene data enter the initrd, never Qt or its compilation tools.
@@ -989,6 +975,7 @@
           labExperiments = self.lib.labExperiments;
           labPatches = self.lib.labPatches;
         };
+        lab-selftest = nixpkgs.legacyPackages.x86_64-linux.callPackage ./tests/lab-selftest.nix { };
         # Lab vkms CRC sampler (halmasuit.lab.vkmsCrc, interface I2): real vkms,
         # stage 1 and rootfs units, black and lit frame CRCs.
         lab-vkms-crc = import ./tests/lab-vkms-crc.nix {
@@ -1233,6 +1220,15 @@
           inherit nixpkgs;
           halmasuit         = self.packages.x86_64-linux.halmasuit;
           halmasuit-session = self.packages.x86_64-linux.halmasuit-session;
+        };
+        # Run both observability gates in one boot, with the overlay first.
+        halmasuit-observability = import ./tests/halmasuit-observability.nix {
+          system = "x86_64-linux";
+          inherit nixpkgs;
+          halmasuit         = self.packages.x86_64-linux.halmasuit;
+          halmasuit-session = self.packages.x86_64-linux.halmasuit-session;
+          halmasuit-toplevel-test-client =
+            self.packages.x86_64-linux.halmasuit-toplevel-test-client;
         };
         # Epic #71 R-honest.7: real-compositor cooperative VT-switch
         # round-trip. Chord switch → retain fd → relsig/acqsig
@@ -1504,6 +1500,18 @@
           halmasuit-vm-client               = self.packages.x86_64-linux.halmasuit-vm-client;
           ssimulacra2-cli                   = self.packages.x86_64-linux.ssimulacra2-cli;
         };
+        # One cold greeter and one toplevel login for foreground and both
+        # revert gates. The two-login niri logout gate keeps its own boot.
+        visual-lifecycle = import ./tests/visual-lifecycle.nix {
+          system = "x86_64-linux";
+          inherit nixpkgs;
+          halmasuit                         = self.packages.x86_64-linux.halmasuit-debug;
+          halmasuit-session                 = self.packages.x86_64-linux.halmasuit-session;
+          halmasuit-layer-shell-test-client = self.packages.x86_64-linux.halmasuit-layer-shell-test-client;
+          halmasuit-toplevel-test-client    = self.packages.x86_64-linux.halmasuit-toplevel-test-client;
+          halmasuit-vm-client               = self.packages.x86_64-linux.halmasuit-vm-client;
+          ssimulacra2-cli                   = self.packages.x86_64-linux.ssimulacra2-cli;
+        };
         # Epic G-layer R2/R4: the REAL niri as the broker-launched
         # session (niri-flake pinned via halmasuit; unpatched).
         visual-niri-session = import ./tests/visual-niri-session.nix {
@@ -1702,6 +1710,17 @@
           halmasuit-popup-test-client = self.packages.x86_64-linux.halmasuit-popup-test-client;
           ssimulacra2-cli            = self.packages.x86_64-linux.ssimulacra2-cli;
         };
+        # Same three named protocol gates, sharing one VM boot.
+        visual-protocols = import ./tests/visual-protocols.nix {
+          system = "x86_64-linux";
+          inherit nixpkgs;
+          halmasuit = self.packages.x86_64-linux.halmasuit-debug;
+          inherit (self.packages.x86_64-linux)
+            halmasuit-session ssimulacra2-cli
+            halmasuit-subsurface-test-client
+            halmasuit-deferred-configure-test-client
+            halmasuit-popup-test-client;
+        };
         # Amendment A5.6: poll-only leader pidfd backstop — SCM_RIGHTS
         # worker→broker→compositor armed + fires on leader exit.
         visual-pidfd-revert = import ./tests/visual-pidfd-revert.nix {
@@ -1799,6 +1818,12 @@
           halmasuit                         = self.packages.x86_64-linux.halmasuit;
           halmasuit-session                 = self.packages.x86_64-linux.halmasuit-session;
           halmasuit-layer-shell-test-client = self.packages.x86_64-linux.halmasuit-layer-shell-test-client;
+        };
+        # One production boot for input and greeter focus. Popup uses Snapshot above.
+        halmasuit-greeter-contracts = import ./tests/halmasuit-greeter-contracts.nix {
+          system = "x86_64-linux";
+          inherit nixpkgs;
+          inherit (self.packages.x86_64-linux) halmasuit halmasuit-session halmasuit-layer-shell-test-client;
         };
       };
     };

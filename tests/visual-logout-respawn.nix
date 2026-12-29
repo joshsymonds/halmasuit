@@ -14,6 +14,8 @@
 #   6. New greeter_spawned event with a DIFFERENT pid.
 #   7. The broker idle-exits. A second login swaps and retires the new greeter.
 #   8. No-flash invariant holds across the entire arc.
+# A separate process as Alice spans both logins. Its old Wayland
+# connection must close at logout and a fresh one must work on return.
 
 {
   system,
@@ -27,6 +29,7 @@
 }:
 
 let
+  driverInputs = import ./driver-inputs.nix pkgs.lib;
   pkgs = import nixpkgs {
     inherit system;
     config.allowUnfree = true;
@@ -63,14 +66,53 @@ let
     export XDG_RUNTIME_DIR=/run/halmasuit-niri
     # Keep the session endpoint supplied by the relay through the broker.
     if [[ -z "$WAYLAND_DISPLAY" || "$WAYLAND_DISPLAY" == /run/halmasuit/wayland-0 ]]; then
-      echo "missing private session WAYLAND_DISPLAY" >&2
+      echo "missing per-login WAYLAND_DISPLAY" >&2
       exit 1
     fi
+    printf '%s' "$WAYLAND_DISPLAY" > "$XDG_RUNTIME_DIR/upstream"
     export LIBGL_ALWAYS_SOFTWARE=1
     export GALLIUM_DRIVER=llvmpipe
     export MESA_LOADER_DRIVER_OVERRIDE=llvmpipe
     export LIBGL_DRI3_DISABLE=1
     exec ${niri}/bin/niri --config ${niriConfig}
+  '';
+
+  # Run outside both PAM sessions. A successful connect alone only
+  # proves we reached the public listen queue, before SO_PEERCRED.
+  survivor = pkgs.writeScript "same-account-client" ''
+    #!${pkgs.python3}/bin/python3
+    import os
+    import socket
+    import struct
+    import time
+    from pathlib import Path
+
+    def roundtrip(peer, path):
+        peer.settimeout(10)
+        peer.connect(path)
+        # wl_display.sync(new_id=2). Drain both wl_callback.done and
+        # wl_display.delete_id so the next read observes disconnection.
+        peer.sendall(struct.pack("=III", 1, 12 << 16, 2))
+        with peer.makefile("rb") as stream:
+            events = [struct.unpack("=III", stream.read(12)) for _ in range(2)]
+        assert (1, (12 << 16) | 1, 2) in events, events
+        assert any(event[:2] == (2, 12 << 16) for event in events), events
+
+    assert os.getuid() == 1001
+    upstream = Path("/run/halmasuit-niri/upstream")
+    first = upstream.read_text()
+    with socket.socket(socket.AF_UNIX) as peer:
+        roundtrip(peer, first)
+        print("first sync complete", flush=True)
+        peer.settimeout(60)
+        assert peer.recv(1) == b"", "old connection still active"
+    assert not Path(first).exists(), first
+    print("old connection retired", flush=True)
+    while not (second := upstream.read_text()) or second == first:
+        time.sleep(0.1)
+    with socket.socket(socket.AF_UNIX) as peer:
+        roundtrip(peer, second)
+    print("fresh sync complete", flush=True)
   '';
 in
 pkgs.testers.runNixOSTest {
@@ -89,17 +131,13 @@ pkgs.testers.runNixOSTest {
     { pkgs, ... }:
     {
       imports = [
-        ../nix/module.nix
-        ./lib/test-user.nix
+        (import ./lib/lifecycle-machine.nix {
+          inherit halmasuit halmasuit-session halmasuit-vm-client;
+          snapshots = true;
+        })
       ];
 
       services.halmasuit = {
-        enable          = true;
-        package         = halmasuit;
-        session.package = halmasuit-session;
-        greeterUid      = 999;
-        greeterGroup    = "halmasuit-greeter";
-        compositorUid   = 998;
         wallpaper = { type = "image"; source = ./fixtures/wallpaper.png; };
         # Keep the configured greeter alive even if the Wayland client
         # disconnects on swap. Only lease teardown should retire the tree.
@@ -113,44 +151,16 @@ pkgs.testers.runNixOSTest {
         ''}";
       };
 
-      users.users.alice = {
-        isNormalUser = true;
-        uid          = 1001;
-        group        = "alice";
-        password     = "testpassword";
-      };
-      users.groups.alice.gid = 1001;
-
-      users.users.halmasuit-greeter = {
-        isSystemUser = true;
-        uid          = 999;
-        group        = "halmasuit-greeter";
-      };
-      users.groups.halmasuit-greeter.gid = 999;
-      users.users.halmasuit-compositor = {
-        isSystemUser = true;
-        uid          = 998;
-        group        = "halmasuit-greeter";
-      };
-
-      environment.systemPackages = [ halmasuit-vm-client ];
-
       systemd.tmpfiles.rules = [
-        "d /run/hsnap 0777 root root -"
         # niri's own XDG_RUNTIME_DIR — owned by alice for its listening
         # socket (matches visual-niri-session).
         "d /run/halmasuit-niri 0700 alice alice -"
       ];
-      systemd.services.halmasuit.serviceConfig.ReadWritePaths = [ "/run/hsnap" ];
 
       virtualisation = {
         memorySize = 4096;
         cores      = 4;
         diskSize   = 4096;
-        qemu.options = [
-          "-vga none"
-          "-device virtio-gpu-pci"
-        ];
       };
     };
 
@@ -159,9 +169,8 @@ pkgs.testers.runNixOSTest {
     import shlex
     import sys
 
-    sys.path.insert(0, "${./lib}")
+    sys.path.insert(0, "${driverInputs.visual}")
     os.environ["PATH"] = "${ssimulacra2-cli}/bin:" + os.environ.get("PATH", "")
-    os.environ.setdefault("GOLDENS_DIR", "${./goldens}")
 
     import visual
 
@@ -177,6 +186,12 @@ pkgs.testers.runNixOSTest {
             e["pid"] for e in visual.introspect_events(machine)
             if e["event"] == "greeter_spawned"
         ]
+
+    def wait_for_survivor(marker):
+        machine.wait_until_succeeds(
+            f"journalctl -b -u same-account-client -o cat | grep -Fx {shlex.quote(marker)}",
+            timeout=30,
+        )
 
     def live_greeter(child):
         cgroup = machine.succeed(f"cut -d: -f3 /proc/{child}/cgroup").strip()
@@ -286,6 +301,8 @@ pkgs.testers.runNixOSTest {
     assert_retired(first_instance)
     machine.succeed("systemctl is-active halmasuit-session.service")
     print("PASS: first login arc swap fired (foreground=session)")
+    machine.succeed("systemd-run --unit=same-account-client --uid=alice ${survivor}")
+    wait_for_survivor("first sync complete")
 
     # ── Trigger logout: SIGKILL niri ───────────────────────────────
     # Broker is the sole reaper; niri's death → SessionEnded →
@@ -300,6 +317,7 @@ pkgs.testers.runNixOSTest {
         timeout=60,
     )
     assert fg_events() == ["greeter", "session", "greeter"], fg_events()
+    wait_for_survivor("old connection retired")
     assert len(greeter_pids()) == 2, greeter_pids()
     greeter_pid_2 = greeter_pids()[-1]
     assert greeter_pid_2 != greeter_pid_1
@@ -351,6 +369,7 @@ pkgs.testers.runNixOSTest {
     assert fg_events() == ["greeter", "session", "greeter", "session"], fg_events()
     assert greeter_pids() == [greeter_pid_1, greeter_pid_2], greeter_pids()
     assert_retired(second_instance)
+    wait_for_survivor("fresh sync complete")
     machine.succeed(f"test $(systemctl show -P MainPID halmasuit.service) = {halmasuit_pid}")
     print("PASS: second login reached session_opened and retired its greeter on swap")
 

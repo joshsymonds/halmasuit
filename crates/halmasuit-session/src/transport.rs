@@ -98,8 +98,22 @@ impl SeqpacketChannel {
     /// if the kernel accepted only part of the datagram (a SEQPACKET
     /// message cannot be meaningfully continued).
     pub fn send<M: serde::Serialize>(&self, msg: &M) -> Result<(), TransportError> {
+        self.send_with_flags(msg, MsgFlags::empty())
+    }
+
+    /// Keep the broker's writes to the worker bounded without changing
+    /// the blocking reads used by PAM and the shutdown drain.
+    pub(crate) fn try_send<M: serde::Serialize>(&self, msg: &M) -> Result<(), TransportError> {
+        self.send_with_flags(msg, MsgFlags::MSG_DONTWAIT)
+    }
+
+    fn send_with_flags<M: serde::Serialize>(
+        &self,
+        msg: &M,
+        flags: MsgFlags,
+    ) -> Result<(), TransportError> {
         let bytes = Zeroizing::new(encode(msg)?);
-        let n = send(self.fd.as_raw_fd(), &bytes, MsgFlags::empty())?;
+        let n = send(self.fd.as_raw_fd(), &bytes, flags)?;
         if n == bytes.len() {
             Ok(())
         } else {

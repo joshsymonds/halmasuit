@@ -138,11 +138,8 @@ pub fn current_phase_name() -> &'static str {
     Phase::from_u32(CURRENT_PHASE.load(Ordering::Relaxed)).map_or("unknown", Phase::name)
 }
 
-/// The single source of truth for compositor observability state,
-/// written by the calloop thread and read by BOTH the Compositor1
-/// DBus server thread AND (R3.x) the in-process diagnostic overlay
-/// renderer. Both readers share the live counters and window snapshot.
-/// Only the in-process overlay displays window metadata.
+/// Live counters and the root-only PID snapshot shared between
+/// calloop and the D-Bus worker. The physical overlay needs neither.
 #[derive(Clone)]
 pub struct CompositorObservability {
     /// Process start time (anchored once at compositor startup).
@@ -154,12 +151,9 @@ pub struct CompositorObservability {
     /// backend via `set_frame_counter`, so `GetFrameCounter` observes
     /// the live render count.
     pub frame_counter: Arc<AtomicU64>,
-    /// Snapshot of nested-compositor windows as `(pid, app_id,
-    /// title)` (R-honest.4). The surface handles are `!Send`, so the
-    /// calloop thread snapshots them to this plain `Vec` on every
-    /// window-set change. `ListWindows` reads only the PIDs captured
-    /// via SO_PEERCRED at client accept.
-    pub windows: Arc<Mutex<Vec<(u32, String, String)>>>,
+    /// One SO_PEERCRED PID per foreground window. Keep client-supplied
+    /// titles, app IDs and layer namespaces out of the snapshot entirely.
+    pub window_pids: Arc<Mutex<Vec<u32>>>,
 }
 
 impl CompositorObservability {
@@ -170,7 +164,7 @@ impl CompositorObservability {
         Self {
             startup: Instant::now(),
             frame_counter: Arc::new(AtomicU64::new(0)),
-            windows: Arc::new(Mutex::new(Vec::new())),
+            window_pids: Arc::new(Mutex::new(Vec::new())),
         }
     }
 }
@@ -191,6 +185,28 @@ impl Compositor1 {
     pub const fn new(state: CompositorObservability) -> Self {
         Self { state }
     }
+
+    fn windows_for_uid(&self, uid: Option<u32>) -> Vec<(u32, String, String)> {
+        if uid != Some(0) {
+            return Vec::new();
+        }
+        let Ok(pids) = self.state.window_pids.lock() else {
+            return Vec::new();
+        };
+        pids.iter()
+            .map(|&pid| (pid, String::new(), String::new()))
+            .collect()
+    }
+}
+
+/// Ask the system bus about this call's unique sender on the serving
+/// connection. Missing credentials and disconnected senders fail closed.
+async fn sender_uid(conn: &zbus::Connection, header: &zbus::message::Header<'_>) -> Option<u32> {
+    let sender = header.sender()?;
+    let bus = zbus::fdo::DBusProxy::new(conn).await.ok()?;
+    bus.get_connection_unix_user(sender.clone().into())
+        .await
+        .ok()
 }
 
 #[zbus::interface(name = "org.halmasuit.Compositor1")]
@@ -224,19 +240,14 @@ impl Compositor1 {
         self.state.frame_counter.load(Ordering::Relaxed)
     }
 
-    /// List nested-compositor windows (xdg toplevels + layer-shell
-    /// surfaces) as `(pid, app_id, title)` tuples. Any local client can
-    /// read the system bus interface, so keep the SO_PEERCRED PID and
-    /// leave both strings empty to preserve the `a(uss)` wire signature
-    /// without publishing app IDs, layer namespaces or window titles.
-    fn list_windows(&self) -> Vec<(u32, String, String)> {
-        let Ok(windows) = self.state.windows.lock() else {
-            return Vec::new();
-        };
-        windows
-            .iter()
-            .map(|(pid, _, _)| (*pid, String::new(), String::new()))
-            .collect()
+    /// Root receives one (pid, "", "") per foreground window. Other
+    /// callers get an empty array with the same a(uss) signature.
+    async fn list_windows(
+        &self,
+        #[zbus(connection)] conn: &zbus::Connection,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> Vec<(u32, String, String)> {
+        self.windows_for_uid(sender_uid(conn, &header).await)
     }
 
     /// Broker reachability state as a stable snake_case name: one of
@@ -358,31 +369,23 @@ mod tests {
         assert_ne!(comp.get_broker_status(), "Unknown");
     }
 
-    /// `ListWindows` reports each live PID and keeps the full metadata
-    /// in the shared snapshot for the physical diagnostic overlay.
     #[test]
-    fn list_windows_reflects_shared_store() {
+    fn only_verified_root_can_list_window_pids() {
         let state = CompositorObservability::new();
         let comp = Compositor1::new(state.clone());
-        // Empty store → empty list.
-        assert_eq!(comp.list_windows(), [] as [(u32, String, String); 0]);
-        let snapshot = [
-            (
-                1234,
-                "halmasuit.test.toplevel".to_owned(),
-                "Test Window".to_owned(),
-            ),
-            (5678, "wlr-layer".to_owned(), String::new()),
-        ];
-        *state.windows.lock().unwrap() = snapshot.to_vec();
+        let empty: [(u32, String, String); 0] = [];
+        assert_eq!(comp.windows_for_uid(Some(0)), empty);
+        *state.window_pids.lock().unwrap() = vec![1234, 5678];
+        assert_eq!(comp.windows_for_uid(None), empty);
+        assert_eq!(comp.windows_for_uid(Some(1000)), empty);
         assert_eq!(
-            comp.list_windows(),
+            comp.windows_for_uid(Some(0)),
             [
                 (1234, String::new(), String::new()),
                 (5678, String::new(), String::new()),
             ]
         );
-        assert_eq!(*state.windows.lock().unwrap(), snapshot);
+        assert_eq!(*state.window_pids.lock().unwrap(), [1234, 5678]);
     }
 
     /// R-honest.2: `record_phase` updates the global store and

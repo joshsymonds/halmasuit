@@ -19,6 +19,7 @@
 }:
 
 let
+  inputs = import ./phase-b-inputs.nix { inherit pkgs; shutdown = true; };
   pkgs = import nixpkgs {
     inherit system;
     config.allowUnfree = true;
@@ -44,6 +45,8 @@ pkgs.testers.runNixOSTest {
     boot.initrd.systemd.storePaths = [ firmware ];
     boot.initrd.systemd.services.halmasuit.environment.HALMASUIT_FIRMWARE_CAPTURE = "${firmware}";
     # Follow the same PID through both switch-root and shutdown.
+    boot.initrd.systemd.services.halmasuit.serviceConfig.StandardOutput =
+      pkgs.lib.mkForce "file:/dev/kmsg";
     boot.initrd.systemd.services.halmasuit.environment.HALMASUIT_LIVENESS_INTERVAL_MS = "25";
     boot.kernelParams = [ "printk.devkmsg=on" ];
     imports = [
@@ -66,9 +69,8 @@ pkgs.testers.runNixOSTest {
     import re
     import sys
 
-    sys.path.insert(0, "${./lib}")
+    sys.path.insert(0, "${inputs.scripts}")
     os.environ["PATH"] = "${ssimulacra2-cli}/bin:" + os.environ.get("PATH", "")
-    os.environ.setdefault("GOLDENS_DIR", "${./goldens}")
 
     import phase_b_testscript
     import shutdown_testscript

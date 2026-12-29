@@ -13,6 +13,7 @@
 }:
 
 let
+  driverInputs = import ./driver-inputs.nix pkgs.lib;
   pkgs = import nixpkgs { inherit system; };
 
   media = "${pkgs.python3}/bin/python3 -I -u ${./lib/fast_switch_media.py}";
@@ -174,7 +175,7 @@ pkgs.testers.runNixOSTest {
     import sys
     from typing import NamedTuple
 
-    sys.path.insert(0, "${./lib}")
+    sys.path.insert(0, "${driverInputs.visual}")
     import visual
     sys.path.insert(0, "${./seat}")
     from sleep import suspend_and_wake

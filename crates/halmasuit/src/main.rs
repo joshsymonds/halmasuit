@@ -311,6 +311,9 @@ struct HalmasuitState {
     /// prompt and greeter can use the same keyboard. None on the SKIP path
     /// or if the initramfs could not attach the backend.
     libinput: Option<DirectInput>,
+    /// Before rootfs the bootstrap grants are the only way to recover
+    /// input. Never register these with a fresh context without draining.
+    suspended_input: Vec<OwnedFd>,
 
     // ── greetd I/O ──────────────────────────────────────────────────────
     /// LoopHandle for inserting per-connection sources from inside
@@ -341,17 +344,6 @@ struct HalmasuitState {
     intercepted_keys: std::collections::HashSet<smithay::backend::input::Keycode>,
     overlay: Option<Overlay>,
     kernel_log: Option<kernel_log::KernelLog>,
-    /// Epic #71 R-honest.6: last journal tail fetched off-thread for
-    /// the diagnostic overlay (the last 20 `halmasuit.service` lines).
-    /// Populated by the overlay-journal calloop channel; read by
-    /// `compose_overlay_text`. Empty until the first fetch lands.
-    overlay_journal: String,
-    /// Epic #71 R-honest.6: sender for the overlay-journal calloop
-    /// channel. On overlay-open, a detached worker runs `journalctl`
-    /// and sends the tail here; the channel handler recomposes +
-    /// re-renders. `None` only if the channel failed to register
-    /// (the overlay then shows an empty journal section).
-    journal_tx: Option<calloop::channel::Sender<String>>,
     /// The controlling VT and its saved kernel keyboard mode.
     vt: Option<vt_switch::VtController>,
     vt_released: bool,
@@ -567,6 +559,11 @@ impl HalmasuitState {
     /// pointer trivially equals the keyboard focus. Per-protocol
     /// `frame()` batching is emitted after each event group.
     fn dispatch_libinput(&mut self, event: InputEvent<LibinputInputBackend>) {
+        // Before focus validation, held-state tracking, greeter activity
+        // and every local chord, including shutdown shortcuts.
+        if self.vt_released {
+            return;
+        }
         self.validate_input_focus();
         if !self.accept_scene_input(&event) {
             return;
@@ -806,7 +803,7 @@ impl HalmasuitState {
         if self.overlay == Some(Overlay::Kernel) {
             self.refresh_kernel_log(true);
         } else if self.overlay == Some(Overlay::Diagnostics) {
-            let text = self.compose_overlay_text();
+            let text = diagnostic::overlay_text();
             // Marker for the VM test: headless renders black, so the
             // gate asserts THIS (overlay opened + real content built),
             // not pixels. `content_len` proves the composer ran with
@@ -818,45 +815,10 @@ impl HalmasuitState {
             if let Some(backend) = self.drm_backend.as_mut() {
                 backend.set_overlay_text(text);
             }
-            // Off-thread journal fetch; its calloop-channel handler
-            // recomposes + re-renders with the journal tail.
-            if let Some(tx) = self.journal_tx.clone() {
-                spawn_overlay_journal_fetch(tx);
-            }
         } else {
             tracing::info!("OVERLAY_CLOSE: diagnostic overlay hidden");
         }
         self.frame_pending = true;
-    }
-
-    /// Epic #71 R-honest.6: compose the diagnostic-overlay text from
-    /// the live observability store (phase / broker / windows — the
-    /// SAME values `org.halmasuit.Compositor1` exposes, so the overlay
-    /// and `halmasuit status` can never disagree) plus the last-known
-    /// journal tail fetched off-thread. Pure read; no IO.
-    fn compose_overlay_text(&self) -> String {
-        use std::fmt::Write as _;
-        let phase = dbus_compositor1::current_phase_name();
-        let broker = dbus_compositor1::broker_state_name();
-        let windows = self
-            .dbus_state
-            .windows
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default();
-
-        let mut s = String::new();
-        s.push_str("halmasuit diagnostic overlay\n");
-        s.push_str("(esc to close)\n\n");
-        let _ = writeln!(s, "phase:  {phase}");
-        let _ = writeln!(s, "broker: {broker}");
-        let _ = writeln!(s, "windows: {}", windows.len());
-        for (pid, app_id, title) in &windows {
-            let _ = writeln!(s, "  [{pid}] {app_id} {title}");
-        }
-        s.push_str("\n--- journal (last 20) ---\n");
-        s.push_str(&self.overlay_journal);
-        s
     }
 
     /// Epic #71 R-honest.7 (home-VT model): request a switch to
@@ -897,11 +859,7 @@ impl HalmasuitState {
         }
     }
 
-    /// Epic #71 R-honest.7: handle the kernel's VT relsig —
-    /// "release your VT, someone's switching away". Per the systemd
-    /// #21388 ordering, drop DRM master FIRST, then `VT_RELDISP` with
-    /// the RELEASE arg so the kernel completes the switch to the
-    /// incoming VT. No-ops with a log if we hold no VT controller fd.
+    /// Stop input and drop DRM master before letting the kernel switch.
     fn handle_vt_relsig(&mut self) {
         #[cfg(feature = "seat-lab")]
         if self.switching.fast_users && self.vt.is_some() && !self.in_initramfs {
@@ -915,16 +873,17 @@ impl HalmasuitState {
 
     fn release_home_vt(&mut self) {
         use std::os::fd::AsFd as _;
-        let Some(vt) = self.vt.as_mut() else {
+        if self.vt.is_none() {
             tracing::warn!("VT relsig with no home VT fd; ignoring");
             return;
-        };
-        self.vt_released = true;
+        }
+        self.suspend_vt_input();
         if let Some(backend) = self.drm_backend.as_mut()
             && let Err(e) = backend.pause()
         {
             tracing::warn!(error = %e, "DRM pause on VT relsig failed");
         }
+        let vt = self.vt.as_mut().expect("checked above");
         match vt_switch::vt_reldisp(vt.as_fd(), vt_switch::VT_RELDISP_RELEASE) {
             Ok(()) => {
                 // Keep the foreground keyboard muted if release failed.
@@ -935,28 +894,66 @@ impl HalmasuitState {
         }
     }
 
-    /// Epic #71 R-honest.7: handle the kernel's VT acqsig —
-    /// "your VT is active again". Reacquire DRM master, then
-    /// `VT_RELDISP` with the ACKACQ arg to confirm the acquire.
+    /// Confirm ownership and finish the acquire before restoring input.
     fn handle_vt_acqsig(&mut self) {
         use std::os::fd::AsFd as _;
         let Some(vt) = self.vt.as_mut() else {
             tracing::warn!("VT acqsig with no home VT fd; ignoring");
             return;
         };
-        if let Err(e) = vt.mute("acquire") {
-            tracing::error!(error = %e, "could not mute VT keyboard on acquire");
+        if !vt.is_foreground() {
+            tracing::warn!("cannot confirm home VT on acquire");
+            self.suspend_vt_input();
+            return;
         }
-        if let Some(backend) = self.drm_backend.as_ref() {
-            match backend.resume() {
-                Ok(()) => self.vt_released = false,
-                Err(e) => tracing::warn!(error = %e, "DRM resume on VT acqsig failed"),
+        let muted = vt.mute("acquire");
+        let resumed = self.drm_backend.as_ref().map_or_else(
+            || Err(io::Error::other("missing DRM backend")),
+            drm::DrmBackend::resume,
+        );
+        let ack = vt_switch::vt_reldisp(vt.as_fd(), vt_switch::VT_RELDISP_ACKACQ);
+        if let Err(error) = muted.and(resumed).and(ack) {
+            tracing::error!(%error, "VT acquire failed, keeping input disabled");
+            self.suspend_vt_input();
+            return;
+        }
+        if self.vt_released {
+            if let Err(error) = self.resume_vt_input() {
+                tracing::error!(%error, "could not restore VT input");
+                return;
+            }
+            self.vt_released = false;
+            self.set_keyboard_focus(self.foreground_input_surface());
+            self.frame_pending = true;
+        }
+        tracing::info!("VT_ACQSIG_HANDLED: DRM resumed + VT_RELDISP(ackacq)");
+    }
+
+    /// The greeter, desktop or even login may have changed while away.
+    /// Re-evaluate mapped surfaces in primary-output order, including
+    /// static clients that won't commit again just because we returned.
+    fn foreground_input_surface(&self) -> Option<WlSurface> {
+        if self.session.foreground() == Foreground::Greeter {
+            for output in &self.outputs {
+                let map = layer_map_for_output(output);
+                if let Some(layer) = map.layers().find(|layer| {
+                    let surface = layer.wl_surface();
+                    layer.can_receive_keyboard_focus()
+                        && self.active_surface(surface)
+                        && smithay::backend::renderer::utils::with_renderer_surface_state(
+                            surface,
+                            |state| state.buffer().is_some(),
+                        )
+                        .unwrap_or(false)
+                }) {
+                    return Some(layer.wl_surface().clone());
+                }
             }
         }
-        match vt_switch::vt_reldisp(vt.as_fd(), vt_switch::VT_RELDISP_ACKACQ) {
-            Ok(()) => tracing::info!("VT_ACQSIG_HANDLED: DRM resumed + VT_RELDISP(ackacq)"),
-            Err(e) => tracing::warn!(error = %e, "VT_RELDISP(ackacq) failed"),
-        }
+        self.foreground_toplevel
+            .as_ref()
+            .filter(|root| switching::mapped(root))
+            .map(|root| root.wl_surface().clone())
     }
 
     /// Resolve pointer input in desktop coordinates. The nested session
@@ -1220,7 +1217,7 @@ impl HalmasuitState {
     /// Point keyboard focus at `surface` (or clear it). No-op if it is
     /// already the focus, to avoid enter/leave churn.
     fn set_keyboard_focus(&mut self, surface: Option<WlSurface>) {
-        let surface = surface.filter(|s| self.active_surface(s));
+        let surface = surface.filter(|s| !self.vt_released && self.active_surface(s));
         let Some(keyboard) = self.seat.get_keyboard() else {
             return;
         };
@@ -1872,14 +1869,10 @@ impl HalmasuitState {
             .and_then(|kb| kb.current_focus())
             .as_ref()
             == Some(surface);
-        if !already_focused {
+        if !self.vt_released && !already_focused {
             tracing::info!("FOREGROUND_TOPLEVEL_KEYBOARD_FOCUSED");
         }
         self.set_keyboard_focus(Some(surface.clone()));
-        // A toplevel with a buffer + foreground focus has set its
-        // title/app_id by now (clients set those before their
-        // first commit). Refresh the window snapshot so
-        // Compositor1.ListWindows reflects the live metadata.
         self.refresh_window_snapshot();
     }
 
@@ -1892,9 +1885,6 @@ impl HalmasuitState {
     /// client-asserted. Called on every window-set change
     /// (toplevel mapped/focused/destroyed, layer mapped/destroyed).
     fn refresh_window_snapshot(&self) {
-        use smithay::wayland::compositor::with_states;
-        use smithay::wayland::shell::xdg::XdgToplevelSurfaceData;
-
         let surface_pid = |surface: &WlSurface| -> u32 {
             surface
                 .client()
@@ -1902,46 +1892,22 @@ impl HalmasuitState {
                 .unwrap_or(0)
         };
 
-        let mut windows: Vec<(u32, String, String)> = Vec::new();
-
+        let mut pids = Vec::new();
         for toplevel in self.xdg_shell_state.toplevel_surfaces() {
             let surface = toplevel.wl_surface();
-            if !self.active_surface(surface) {
-                continue;
+            if self.active_surface(surface) {
+                pids.push(surface_pid(surface));
             }
-            let (app_id, title) = with_states(surface, |states| {
-                states
-                    .data_map
-                    .get::<XdgToplevelSurfaceData>()
-                    .map(|d| {
-                        let d = d.lock().unwrap();
-                        (
-                            d.app_id.clone().unwrap_or_default(),
-                            d.title.clone().unwrap_or_default(),
-                        )
-                    })
-                    .unwrap_or_default()
-            });
-            windows.push((surface_pid(surface), app_id, title));
         }
-
-        // Layer-shell surfaces have no title/app_id — their namespace
-        // is the closest identity. Reported as app_id with empty title.
-        // Enumerate every output's layer map (extended multi-output);
-        // each per-iteration guard drops at scope end.
         for output in &self.outputs {
             let map = layer_map_for_output(output);
             for layer in map.layers() {
-                windows.push((
-                    surface_pid(layer.wl_surface()),
-                    layer.namespace().to_owned(),
-                    String::new(),
-                ));
+                pids.push(surface_pid(layer.wl_surface()));
             }
         }
 
-        if let Ok(mut slot) = self.dbus_state.windows.lock() {
-            *slot = windows;
+        if let Ok(mut slot) = self.dbus_state.window_pids.lock() {
+            *slot = pids;
         }
     }
 
@@ -2135,9 +2101,6 @@ impl XdgShellHandler for HalmasuitState {
             output.enter(surface.wl_surface());
         }
         self.foreground_toplevel = Some(surface);
-        // R-honest.4: a new toplevel exists (title/app_id may still be
-        // unset until first commit; the focus path re-snapshots once
-        // the buffer + metadata arrive).
         self.refresh_window_snapshot();
     }
 
@@ -2266,7 +2229,7 @@ impl SeatHandler for HalmasuitState {
         // WlSurface). text-input takes the surface directly via the
         // seat's lazily-initialized TextInputHandle.
         use smithay::wayland::text_input::TextInputSeat;
-        let focused = focused.filter(|s| self.active_surface(s));
+        let focused = focused.filter(|s| !self.vt_released && self.active_surface(s));
         let client = focused.and_then(|surface| self.display_handle.get_client(surface.id()).ok());
         smithay::wayland::selection::data_device::set_data_device_focus(
             &self.display_handle,
@@ -2359,7 +2322,8 @@ impl smithay::wayland::pointer_warp::PointerWarpHandler for HalmasuitState {
         // Only the current desktop root spans the seat at (0, 0). The
         // enter serial becomes stale even when switching back to that
         // same desktop after a leave. Never grant a parked root a warp.
-        if self.shutting_down
+        if self.vt_released
+            || self.shutting_down
             || self.should_exit
             || self.session.foreground() != Foreground::Session
             || !self.active_surface(&surface)
@@ -3441,7 +3405,10 @@ fn run_post_pivot_setup(state: &mut HalmasuitState, compositor_uid: Option<u32>)
 
     // Keep the prompt's input context and its keyboard descriptors.
     // Only attach a context here if the initramfs had none.
-    if state.libinput.is_none() {
+    if state.vt_released {
+        // The rootfs opener can now provide fresh descriptors on acquire.
+        state.suspended_input.clear();
+    } else if state.libinput.is_none() {
         step_errors.extend(setup_post_pivot_input(state));
     }
     // Start watching for late devices, including keyd's virtual keyboard.
@@ -3537,6 +3504,10 @@ impl smithay::reexports::input::LibinputInterface for DirectInputInterface {
     }
 
     fn close_restricted(&mut self, fd: std::os::fd::OwnedFd) {
+        if let Some(parked) = &mut self.held.borrow_mut().suspending {
+            parked.push(fd);
+            return;
+        }
         let file = std::fs::File::from(fd);
         match file.metadata() {
             Ok(metadata) => self.held.borrow_mut().close(metadata.rdev()),
@@ -3545,6 +3516,47 @@ impl smithay::reexports::input::LibinputInterface for DirectInputInterface {
                 "close_restricted: fstat failed; the device number stays counted as held"
             ),
         }
+    }
+}
+
+impl HalmasuitState {
+    fn suspend_vt_input(&mut self) {
+        self.vt_released = true;
+        self.release_seat();
+        if let Some(direct) = self.libinput.take() {
+            // Retire in-flight opener replies, timers and the entire
+            // libinput context, including any deferred gesture events.
+            direct.unregister(&self.loop_handle);
+            if self.in_initramfs {
+                direct.held.borrow_mut().suspending = Some(Vec::new());
+                direct.context.suspend();
+                self.suspended_input = direct
+                    .held
+                    .borrow_mut()
+                    .suspending
+                    .take()
+                    .unwrap_or_default();
+            }
+        }
+    }
+
+    fn resume_vt_input(&mut self) -> io::Result<()> {
+        if self.shutting_down && self.kernel_log.is_none() {
+            return Ok(());
+        }
+        let mut initial = std::mem::take(&mut self.suspended_input);
+        initial.retain(input_hotplug::discard_pending);
+        let mut direct = setup_libinput_direct(&self.loop_handle, initial)?;
+        // The usual asynchronous rescan requests fresh seat-checked
+        // descriptors. No synchronous opens or stale hotplug replies.
+        if !self.in_initramfs
+            && let Err(error) = start_input_hotplug(&self.loop_handle, &mut direct)
+        {
+            self.loop_handle.remove(direct.token);
+            return Err(error);
+        }
+        self.libinput = Some(direct);
+        Ok(())
     }
 }
 
@@ -3560,6 +3572,15 @@ struct DirectInput {
     /// Calloop source of the hotplug watch. `None` until
     /// `start_input_hotplug` runs.
     hotplug: Option<RegistrationToken>,
+}
+
+impl DirectInput {
+    fn unregister(&self, handle: &LoopHandle<'static, HalmasuitState>) {
+        if let Some(token) = self.hotplug {
+            handle.remove(token);
+        }
+        handle.remove(self.token);
+    }
 }
 
 /// Attach the startup devices before dispatch so the initramfs password
@@ -3954,10 +3975,7 @@ fn graceful_shutdown(state: &mut HalmasuitState, reason: ShutdownReason) {
     if state.kernel_log.is_none()
         && let Some(direct) = state.libinput.take()
     {
-        if let Some(tok) = direct.hotplug {
-            state.loop_handle.remove(tok);
-        }
-        state.loop_handle.remove(direct.token);
+        direct.unregister(&state.loop_handle);
     }
 
     emit(&Event::Shutdown { reason });
@@ -3971,57 +3989,28 @@ fn graceful_shutdown(state: &mut HalmasuitState, reason: ShutdownReason) {
     // so the inhibitor simply drops with `state` at process exit.
     drop(state.shutdown_inhibitor.take());
 
-    // R2.2 liveness signal: write one kmsg line on entry so that
-    // tests which deliver SIGTERM directly (visual-shutdown-tear-down
-    // sends `kill -TERM`, not the SurviveFinalKillSignal-blocked
-    // shutdown spree) can observe the transition immediately. The
-    // periodic liveness cadence is driven by the always-on
-    // `HALMASUIT_LIVENESS_INTERVAL_MS` timer registered at startup —
-    // that one fires regardless of whether the SIGTERM signal handler
-    // ran, which is what's needed under SurviveFinalKillSignal=yes
-    // where SIGTERM is never delivered.
+    // Mark entry separately from the periodic samples so the shutdown
+    // tests can identify the start of wallpaper-only rendering.
     let pid = std::process::id();
     let frames = state
         .drm_backend
         .as_ref()
         .map_or(0, drm::DrmBackend::frame_counter);
-    write_kmsg(&format!(
+    write_liveness(&format!(
         "halmasuit-shutdown-liveness pid={pid} frames={frames} init"
     ));
 }
 
-/// Best-effort write of a liveness line. The shutdown-liveness timer
-/// hits this every 250ms while halmasuit is in the post-SIGTERM
-/// wallpaper-only mode. The NixOS module pins halmasuit's stdout to
-/// `StandardOutput=journal+kmsg`, so systemd opens fd 1 against
-/// /dev/kmsg pre-exec (bypassing the compositor's `ProtectKernelLogs`
-/// seccomp filter, which only blocks the compositor from opening it
-/// itself). The inherited fd is a character-device handle owned by
-/// the kernel, so writes survive the rootfs→shutdownRamfs pivot —
-/// post-pivot lines still land on the kernel ring buffer + serial
-/// console, where the pivot-survival VM test reads them back.
-/// A stderr wrapper that silently swallows write errors. tracing_subscriber's
-/// fmt layer ultimately routes through `_eprint`, which **panics** when its
-/// write returns `Err` ("failed printing to stderr"). During shutdown,
-/// systemd-journald is killed mid-spree and halmasuit's `StandardOutput=kmsg`
-/// pipe breaks; the next `tracing::info!`/`warn!` panics, the default panic
-/// handler ALSO writes to stderr, that ALSO panics, and Rust's runtime
-/// resolves "panic while panicking" by calling `std::process::abort()` —
-/// which is exactly the SIGABRT this whole investigation was chasing. The
-/// fix is to never let a write error propagate out of the tracing writer.
-///
-/// `make_shutdown_safe_stderr` is the MakeWriter the fmt layer calls per
-/// event; `ShutdownSafeStderr` is the actual `io::Write` it returns. We
-/// take a fresh lock per event (cheap, matches what `io::stderr` does).
+/// Keep tracing best-effort when the journal stream closes mid-shutdown.
+/// Reporting a write error on the same broken stream can panic and abort
+/// the renderer while it still owns the display.
 struct ShutdownSafeStderr(std::io::StderrLock<'static>);
 
 impl io::Write for ShutdownSafeStderr {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let _ = self.0.write(buf);
         // Always claim full success so tracing's `_eprint` path never
-        // sees an `Err` and never panics. Bytes that don't reach the
-        // kernel ring buffer during shutdown are by definition not
-        // recoverable anyway.
+        // sees an `Err` and never panics.
         Ok(buf.len())
     }
     fn flush(&mut self) -> io::Result<()> {
@@ -4034,106 +4023,14 @@ fn make_shutdown_safe_stderr() -> ShutdownSafeStderr {
     ShutdownSafeStderr(io::stderr().lock())
 }
 
-/// Write a single line to the kernel ring buffer via halmasuit's
-/// stdout. The unit's `StandardOutput=file:/dev/kmsg` arranges for
-/// systemd (as PID 1, with the necessary privileges) to open
-/// `/dev/kmsg` directly and pass that fd as stdout — bypassing
-/// journald entirely. The fd survives `systemd-journald` being
-/// killed mid-shutdown, so liveness lines keep landing in dmesg
-/// through the rootfs→shutdownRamfs pivot until kernel halt.
-///
-/// Deliberately ignores write/flush errors. The same double-panic
-/// hazard documented on `ShutdownSafeStderr` would fire if these
-/// were routed through `tracing::warn!` during shutdown — stderr is
-/// the same potentially-broken pipe as stdout in dev environments
-/// without `file:/dev/kmsg`, and `_eprint`'s `failed printing to
-/// stderr` panic would abort the process. Silently dropping bytes
-/// is fine: by the time write_kmsg would fail, there's no surviving
-/// log sink to report the failure to anyway.
-fn write_kmsg(line: &str) {
+/// Production stdout goes to /dev/null. Shutdown fixtures direct it to
+/// /dev/kmsg so samples survive journald exit and the shutdown pivot.
+/// As with tracing, a missing sink must never stop painting.
+fn write_liveness(line: &str) {
     use std::io::Write as _;
     let mut stdout = std::io::stdout().lock();
     let _ = writeln!(stdout, "{line}");
     let _ = stdout.flush();
-}
-
-/// Epic #71 R-honest.6: register the overlay-journal calloop channel.
-/// A detached `journalctl` worker (spawned on overlay-open) sends the
-/// last-20-lines tail here; the handler stores it and — if the
-/// overlay is still open — recomposes the diagnostic text and
-/// re-renders. Keeps the `journalctl` shell-out OFF the render/calloop
-/// thread (the worker runs it; the handler only stores the result).
-/// Returns the `Sender` to stash on `HalmasuitState`, or `None` if
-/// registration failed.
-fn setup_overlay_journal_channel(
-    loop_handle: &LoopHandle<'static, HalmasuitState>,
-) -> Option<calloop::channel::Sender<String>> {
-    let (tx, channel) = calloop::channel::channel::<String>();
-    if let Err(e) = loop_handle.insert_source(channel, |event, (), state: &mut HalmasuitState| {
-        let calloop::channel::Event::Msg(journal) = event else {
-            return;
-        };
-        state.overlay_journal = journal;
-        if state.overlay != Some(Overlay::Diagnostics) {
-            return; // overlay closed before the fetch landed; just cache.
-        }
-        let text = state.compose_overlay_text();
-        let fg = state
-            .foreground_toplevel
-            .as_ref()
-            .map(|t| t.wl_surface().clone());
-        if let Some(backend) = state.drm_backend.as_mut() {
-            backend.set_overlay_text(text);
-            if let Err(e) = backend.render_layer_elements(fg.as_ref(), HALMASUIT_BRAND_CLEAR) {
-                tracing::warn!(error = %e, "render on overlay-journal update failed");
-            }
-        }
-    }) {
-        tracing::error!(error = %e, "insert overlay-journal calloop channel failed");
-        return None;
-    }
-    Some(tx)
-}
-
-/// Epic #71 R-honest.6: detached worker that fetches the last 20
-/// `halmasuit.service` journal lines and posts them to the overlay-
-/// journal channel. Runs `journalctl` on its OWN thread so the
-/// render/calloop thread never blocks on the shell-out. One-shot:
-/// spawned per overlay-open, exits after sending.
-fn spawn_overlay_journal_fetch(tx: calloop::channel::Sender<String>) {
-    let spawn = std::thread::Builder::new()
-        .name("overlay-journal".to_owned())
-        .spawn(move || {
-            use nix::sys::signal::{SigSet, SigmaskHow, sigprocmask};
-            use std::os::unix::process::CommandExt as _;
-            let mut journal = std::process::Command::new("journalctl");
-            // SAFETY: in the child, only reset the inherited signalfd mask.
-            // sigprocmask is async-signal-safe and no state is allocated.
-            #[expect(unsafe_code, reason = "pre_exec resets the child mask before exec")]
-            unsafe {
-                journal.pre_exec(|| {
-                    sigprocmask(SigmaskHow::SIG_SETMASK, Some(&SigSet::empty()), None)
-                        .map_err(io::Error::from)
-                });
-            }
-            let text = match journal
-                .args(["-u", "halmasuit", "-n", "20", "--output=cat"])
-                .output()
-            {
-                Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
-                Ok(o) => format!(
-                    "(journalctl exited {}): {}",
-                    o.status,
-                    String::from_utf8_lossy(&o.stderr)
-                ),
-                Err(e) => format!("(journalctl failed: {e})"),
-            };
-            // Receiver gone (compositor shutting down) → drop silently.
-            let _ = tx.send(text);
-        });
-    if let Err(e) = spawn {
-        tracing::warn!(error = %e, "spawn overlay-journal worker failed");
-    }
 }
 
 enum ShutdownMessage {
@@ -4612,7 +4509,7 @@ fn main() -> io::Result<()> {
 
     // Block the calloop-consumed signals process-wide BEFORE anything
     // spawns a thread (Mesa/EGL driver threads start during DRM init;
-    // the DBus + journal + watcher threads later). New threads inherit
+    // the DBus and watcher threads later). New threads inherit
     // this mask, so the kernel can only deliver these process-directed
     // signals to the main thread's signalfd — never to a worker thread
     // that would default-terminate the compositor. calloop's `Signals`
@@ -5186,27 +5083,9 @@ fn main() -> io::Result<()> {
         )
         .map_err(|e| io::Error::other(format!("insert popup-cleanup timer: {e}")))?;
 
-    // Epic #47 R2.2 liveness timer.
-    //
-    // systemd-shutdown's `SurviveFinalKillSignal=yes` semantics
-    // SUPPRESS the SIGTERM that would otherwise trigger
-    // `graceful_shutdown` — protected units never see it. Without
-    // that signal halmasuit can't infer "shutdown is happening" and
-    // can't switch into a faster liveness cadence, so we keep one
-    // always-running calloop timer that writes
-    // `halmasuit-shutdown-liveness pid=N` to stdout (routed to
-    // /dev/kmsg by `StandardOutput=kmsg`). The kmsg writes survive
-    // the rootfs→shutdownRamfs pivot because /dev/kmsg is a kernel-
-    // owned character device that doesn't go away with the rootfs
-    // unmount.
-    //
-    // The cadence is gated on the `HALMASUIT_LIVENESS_INTERVAL_MS`
-    // environment variable: unset (the production default), the
-    // timer is not registered at all and there is no kmsg noise.
-    // The VM pivot-survival test sets it to a small value (25 ms,
-    // well below the ~50 ms window between post-pivot pivot-marker
-    // and kernel power-off) so it can reliably observe at least one
-    // liveness line post-pivot.
+    // Sample throughout an instrumented run, independently of signal
+    // delivery. The pivot tests use 25 ms to catch the short interval
+    // before kernel halt. Production leaves this timer disabled.
     if let Ok(interval_ms_str) = std::env::var("HALMASUIT_LIVENESS_INTERVAL_MS")
         && let Ok(interval_ms) = interval_ms_str.parse::<u64>()
         && interval_ms > 0
@@ -5228,7 +5107,7 @@ fn main() -> io::Result<()> {
                         .as_ref()
                         .map_or(0, drm::DrmBackend::frame_counter);
                     let flips = state.drm_backend.as_ref().map_or(0, drm::DrmBackend::shutdown_flips);
-                    write_kmsg(&format!(
+                    write_liveness(&format!(
                         "halmasuit-shutdown-liveness pid={pid} frames={frames} shutdown_flips={flips}"
                     ));
                     TimeoutAction::ToDuration(interval)
@@ -5241,10 +5120,6 @@ fn main() -> io::Result<()> {
     // EventTime/EventValue uniforms. Registered here so it is live as
     // early as possible (earlier lifecycle events are not replayed).
     spawn_wallpaper_event_consumer(&loop_handle);
-
-    // Epic #71 R-honest.6: overlay-journal channel (registered before
-    // state construction; the Sender is stashed on HalmasuitState).
-    let journal_tx = setup_overlay_journal_channel(&loop_handle);
 
     // greetd socket setup. Production: NixOS module sets
     // HALMASUIT_GREETD_SOCKET to `/run/halmasuit/greetd.sock` and
@@ -5281,6 +5156,7 @@ fn main() -> io::Result<()> {
         cursor_status: CursorImageStatus::default_named(),
         frame_pending: false,
         vt_released: false,
+        suspended_input: Vec::new(),
         desktop,
         _viewporter_state: viewporter_state,
         _fractional_scale_state: fractional_scale_state,
@@ -5315,9 +5191,6 @@ fn main() -> io::Result<()> {
         intercepted_keys: std::collections::HashSet::new(),
         overlay: None,
         kernel_log,
-        // Epic #71 R-honest.6: overlay journal cache + channel sender.
-        overlay_journal: String::new(),
-        journal_tx,
         vt,
         // Epic #71 R3.3: DBus state anchored at startup; the
         // background thread reads from this via Arc clone.
@@ -5336,9 +5209,15 @@ fn main() -> io::Result<()> {
         start_time: std::time::Instant::now(),
     };
 
+    // VT_ACTIVATE is asynchronous and may also fail. Wait for a
+    // confirmed acquire if startup didn't bring the home VT forward.
+    if state.vt.as_ref().is_some_and(|vt| !vt.is_foreground()) {
+        state.suspend_vt_input();
+    }
+
     // Epic #71 R-honest.1: share the Compositor1 observability frame
-    // counter into the render backend so `GetFrameCounter` (DBus) and
-    // the diagnostic overlay observe the LIVE render count — one Arc,
+    // counter into the render backend so `GetFrameCounter` (DBus)
+    // observes the live render count — one Arc,
     // no second copy. Done here (after state construction, before the
     // initial render below) so the backend's own bootstrap counter is
     // never incremented.

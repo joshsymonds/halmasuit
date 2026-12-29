@@ -13,6 +13,7 @@
 }:
 
 let
+  driverInputs = import ./driver-inputs.nix pkgs.lib;
   pkgs = import nixpkgs { inherit system; };
 in
 pkgs.testers.runNixOSTest (
@@ -292,7 +293,7 @@ pkgs.testers.runNixOSTest (
       import runpy
       import sys
 
-      sys.path[:0] = ["${./lib}", "${./seat}"]
+      sys.path[:0] = ["${driverInputs.visual}", "${./seat}"]
       from scenarios import run
       from usb import Headset
 

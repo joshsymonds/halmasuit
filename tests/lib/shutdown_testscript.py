@@ -55,6 +55,17 @@ from typing import Any, Callable
 import phash_progression
 
 
+def assert_no_kernel_log(machine: Any, pid: int | str) -> None:
+    """Default launches must leave no kmsg handle, even under another fd number."""
+    devices = machine.succeed(
+        f"test /proc/{pid}/fd/1 -ef /dev/null && "
+        f"for fd in /proc/{pid}/fd/*; do "
+        'stat -Lc "%t:%T" "$fd" || test ! -e "$fd" || exit 1; done'
+    ).splitlines()
+    assert "1:3" in devices and "1:b" not in devices, devices  # null and kmsg
+    print(f"PASS: renderer {pid} has null stdout and no kernel log descriptor")
+
+
 def run(
     machine: Any,
     *,
@@ -158,7 +169,7 @@ def shutdown_and_check(
     # serial reader may still be draining QEMU's last output, which
     # holds everything systemd-shutdown logged — including the
     # post-pivot binary's output and any kmsg lines halmasuit wrote via
-    # its journal+kmsg-routed stdout. Read the console once it ends.
+    # the fixture's direct stdout descriptor. Read the console once it ends.
     machine.shutdown()
     assert machine.serial_thread is not None
     machine.serial_thread.join()
@@ -187,7 +198,7 @@ def shutdown_and_check(
     # ── Heartbeat-after-pivot assertion ────────────────────────────
     # halmasuit's always-on liveness timer writes
     # `halmasuit-shutdown-liveness pid=N frames=M` every
-    # HALMASUIT_LIVENESS_INTERVAL_MS to stdout. Production has
+    # HALMASUIT_LIVENESS_INTERVAL_MS to stdout. Only these fixtures set
     # `StandardOutput=file:/dev/kmsg`, which makes systemd open
     # /dev/kmsg directly and pass the fd to halmasuit — bypassing
     # the journald-stdout pipe, so the bytes still reach the kernel

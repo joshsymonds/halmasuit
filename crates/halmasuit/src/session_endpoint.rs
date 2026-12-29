@@ -1,6 +1,8 @@
 //! Each greetd episode reserves a new Wayland address before the broker
-//! can launch a desktop. The address is public. Only the current login's
-//! SO_PEERCRED uid can use it, even across successive logins by one user.
+//! can launch a desktop. The address is public. Admission matches the
+//! listener's episode and the peer's SO_PEERCRED UID to the starting or
+//! visible login. An old connection cannot change episodes. A surviving
+//! process with that UID can open a fresh connection on the next login.
 
 use std::fs::{self, File, Permissions};
 use std::io::{self, Read, Write};

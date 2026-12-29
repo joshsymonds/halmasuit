@@ -35,6 +35,7 @@
 }:
 
 let
+  driverInputs = import ./driver-inputs.nix pkgs.lib;
   pkgs = import nixpkgs {
     inherit system;
     config.allowUnfree = true;
@@ -122,7 +123,7 @@ pkgs.testers.runNixOSTest {
   testScript = ''
     import sys
 
-    sys.path.insert(0, "${./lib}")
+    sys.path.insert(0, "${driverInputs.shutdown}")
 
     import shutdown_testscript
 

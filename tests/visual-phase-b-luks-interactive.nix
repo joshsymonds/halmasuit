@@ -33,6 +33,7 @@
 }:
 
 let
+  inputs = import ./phase-b-inputs.nix { inherit pkgs; };
   pkgs = import nixpkgs {
     inherit system;
     config.allowUnfree = true;
@@ -63,7 +64,7 @@ pkgs.testers.runNixOSTest {
   testScript = ''
     import sys
 
-    sys.path.insert(0, "${./lib}")
+    sys.path.insert(0, "${inputs.scripts}")
     import phase_b_testscript as boot
 
     PASSPHRASE = "luks-test-unlock-secret"
@@ -102,6 +103,14 @@ pkgs.testers.runNixOSTest {
         r"(?s)\A(?=.*luks_prompt_shown.*centered, self-sized)(?=.*new ask-password request)"
     )
     print("PASS: interactive LUKS prompt mapped as a centered, non-fullscreen window")
+
+    # No rootfs opener exists yet. The same bootstrap keyboard must work
+    # after a VT round trip. A deferred X would spoil the first attempt.
+    machine.send_key("ctrl-alt-f2")
+    machine.wait_for_console_text("VT_RELSIG_HANDLED", timeout=30)
+    machine.send_key("x")
+    machine.send_key("ctrl-alt-f1")
+    machine.wait_for_console_text("VT_ACQSIG_HANDLED", timeout=30)
 
     # Type the passphrase on the emulated keyboard. This reaches the
     # agent ONLY because halmasuit wired libinput in the initramfs

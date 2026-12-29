@@ -839,9 +839,14 @@ specialized to a process-continuous system compositor. Three tiers:
   when no connection is open (PID 1's retained socket re-activates it
   losslessly). The compositor connects on the first greeter request.
   The broker limits pending connections and authorizes the relay by
-  `SO_PEERCRED`. A new login may evict an authentication attempt. From
-  `StartSession` until worker exit the slot is reserved, even on relay
-  disconnect. The worker stays with the session to run PAM teardown.
+  `SO_PEERCRED`. A new login may evict an authentication attempt until
+  the broker forwards `StartSession`. The broker uses nonblocking writes
+  to the relay and worker. A full queue ends the relay without retaining
+  answers or descriptors for retry. Before start the broker cancels
+  and reaps the worker. After start the worker stays with the session
+  through PAM teardown, even on relay disconnect. With system locking
+  or fast switching, `SessionOpened` moves the worker out of the auth
+  slot so a new authentication can proceed.
 - **(A) Session leader — fork-then-drop in a non-setuid child.** After
   `pam_open_session` the root broker `fork`s once; the child becomes
   the leader and drops privileges in-process (the sequence in "Process
@@ -882,19 +887,22 @@ to a running session that bypasses a real
 `pam_authenticate`+`pam_acct_mgmt` success. Property tests exercise
 the transitions; cargo-fuzz fuzzes the wire decoder.
 
-**Teardown / reaping.** The broker's slot owns the worker's
-`WorkerHandle{pid,pidfd}`; kill is via `pidfd_send_signal` (`ESRCH`
-treated as benign), reap is a synchronous `waitpid` at every
-connection-terminal point — success, auth-fail, greeter-cancel,
-out-of-phase, and the transport-error path (worker died mid-relay) —
-so no transient zombie lingers. The pure `#![forbid(unsafe_code)]`
-protocol crate stays pid-unaware; there is no `Drop`-based reaping and
-no second `waitid(P_PIDFD)` reaper. The earlier design's
-"extend-the-compositor's-SIGCHLD-reaper" idea is **superseded** by
-this out-of-process slot-owned reaping and no longer applies — it went
-away with the deleted in-compositor PAM path (R9, Amendment A4). The
-compositor reaps only its own greeter child; the session leader is the
-broker's child, broker-reaped.
+**Child ownership.** The broker reaps its PAM workers. Each worker
+reaps its own session leader. At both forks the child waits on a private
+pipe until the parent has opened a pidfd. If setup fails, closing the
+pipe makes the child exit before authentication or leader setup. The
+parent reaps it before reporting failure. Cancellation uses
+`pidfd_send_signal`. Each parent retries interrupted `waitpid` calls.
+There is no reaping in `Drop`. The compositor can only poll its copy of
+the leader pidfd. PID 1 manages the greeter service separately.
+
+**PAM cleanup.** The worker waits for a live leader even if sending
+`SessionOpened` fails. The original PAM handle tracks each successful
+acquisition. On normal logout and on error it attempts to close any
+opened session, then delete any established credentials, then end the
+transaction. A close error still permits credential deletion. Each
+cleanup step runs at most once. The original error takes precedence
+and the worker logs failures to close sessions or delete credentials.
 
 Credential material (challenge strings, password responses) is
 `Zeroize`d the moment PAM completes; nothing sensitive outlives the
@@ -994,11 +1002,13 @@ Outbound service (halmasuit-as-server):
   a diagnostic surface that can be driven to report false state is a
   security anti-pattern, so the read-only contract is pinned by a unit
   test that parses the generated introspection XML and asserts exactly
-  those five methods. Readable by any local client — this is a
-  single-seat system compositor and the data is pure observability;
-  every reported window PID is `SO_PEERCRED`-attested, never
-  client-asserted. The `halmasuit` CLI (see IPC layer) is the
-  first-class consumer.
+  those five methods. Phase, uptime, frame counter and broker status
+  are public. For each `ListWindows` call, the D-Bus worker asks the
+  system bus for the Unix UID of the message's unique sender. Only
+  UID 0 receives foreground window PIDs, taken from Wayland socket
+  `SO_PEERCRED`. Other callers and failed lookups get an empty array,
+  hiding even the window count. The reply remains `a(uss)` with empty
+  app ID and title fields for every row.
 - System locking leaves this interface read-only. The login owns its
   lock and status sockets. Only the authenticated greeter path can resume.
 
@@ -1014,8 +1024,9 @@ separate control socket:
 
 - `halmasuit status` — phase, uptime, frame counter, broker connection
   state
-- `halmasuit windows` — the nested-surface list (pid, app_id, title)
-- `halmasuit logs [-f]` — the compositor's journal
+- `halmasuit windows` — foreground PIDs for root, an empty list otherwise
+- `halmasuit logs [-f]` — the compositor's journal under the caller's
+  journal permissions
 
 With `systemLock`, `halmasuitctl lock` connects once to the login's
 `.lock` socket and waits using `.status`. Either socket replies with one
@@ -1029,7 +1040,7 @@ reports changes. No control socket accepts an unlock request.
 Logging and tracing via the `tracing` ecosystem:
 
 - `tracing` for span/event macros throughout the codebase
-- `tracing-subscriber` for default sink (JSON to stdout, captured by
+- `tracing-subscriber` for default sink (JSON to stderr, captured by
   systemd → journald)
 - `tracing-journald` for direct journald structured fields
 - Per-frame spans: frame_id, output_id, presentation timing
@@ -1073,11 +1084,19 @@ process signals such as `kill -INT` and service stops still work. The
 `vt-cooperative-switch` VM forces the race with a real console Ctrl+C,
 then checks mode restoration through two switches and a service stop.
 
-`Ctrl+Alt+F<n>` is a local `VT_ACTIVATE(n)` on that fd; the kernel sends
-the cooperative **relsig** to halmasuit, which drops DRM master and
-`VT_RELDISP`-releases so the target (a getty — the recovery console)
-comes up untouched. Switching back fires **acqsig** → reacquire master +
-`VT_RELDISP(VT_ACKACQ)`. relsig/acqsig are **realtime signals**
+`Ctrl+Alt+F<n>` requests `VT_ACTIVATE(n)`. On **relsig** the renderer
+stops local shortcuts and scene input, clears focus and held input,
+retires libinput and its device requests, then drops DRM master before
+acknowledging release with `VT_RELDISP`.
+
+On **acqsig** the renderer verifies the home VT is active, mutes its
+keyboard, resumes DRM and acknowledges acquisition before restoring
+input to the current scene. The rootfs opener supplies fresh descriptors.
+In the initramfs the renderer can reuse a bootstrap descriptor only after
+draining its nonblocking queue. The cooperative VT test checks that
+input from the other console never reaches the client on return.
+
+The release and acquire signals are **realtime signals**
 (`SIGRTMIN+4/+5`) on a dedicated `signalfd`, NOT `SIGUSR1`/`SIGUSR2` —
 those are process-directed and get stolen by Mesa/EGL worker threads
 (freedesktop #87322). `SIGHUP` is ignored (a getty's `vhangup()` on its
@@ -1095,15 +1114,15 @@ hung-but-alive case).
 
 ### Diagnostic overlay
 
-`Ctrl+Alt+Shift+Esc` (the Linux SAK chord) toggles an in-compositor
-diagnostic overlay; `Esc` dismisses it. It renders four live fields —
-current phase, broker connection state, the nested-window list, and the
-last lines of halmasuit's journal — as text through an embedded ~KB
-public-domain bitmap console font (no heavy font stack). The phase /
-broker / window data is read from the same `Arc<CompositorObservability>`
-the `Compositor1` surface exposes (one source of truth, the overlay and
-`halmasuit status` can never disagree); the journal tail is fetched by a
-one-shot worker thread on open, never on the render/calloop thread.
+`Ctrl+Alt+Shift+Esc` toggles the diagnostic overlay. `Esc` dismisses it.
+Anyone at the keyboard can open it. It shows only the lifecycle phase
+and broker reachability sampled on open from the same stores as
+`halmasuit status`. The overlay never reads the journal or window list.
+
+Foreground handoffs clear the open panel, its text and its cached bitmap.
+A nested lock can take effect without any outer transition, so the same
+restricted text applies even on the desktop. Use a recovery VT to sign
+in and inspect the journal or run `halmasuit windows` as root.
 
 ### Kernel log window
 
@@ -1111,8 +1130,18 @@ With `services.halmasuit.diagnostic.kernelLog` enabled, PID 1 opens
 `/dev/kmsg` read-only via `OpenFile=`. The launcher moves that descriptor
 to stdin and execs Halmasuit. The compositor checks the device and access
 mode, sets close-on-exec and uses bounded nonblocking reads. Startup
-can continue without a reader. The shutdown heartbeat keeps its separate
-write-only stdout. The broker and session receive no kernel log handle.
+can continue without a reader. The broker and session receive no kernel
+log handle.
+
+In both boot modes systemd sends renderer stdout to `/dev/null`. Shutdown
+painting needs no writable kernel log. Tracing tolerates losing the journal
+on stderr. Production loses the single shutdown-entry marker in dmesg
+and has no periodic heartbeat. Only the shutdown and recording VM fixtures
+route stdout directly to `/dev/kmsg` to observe the same PID and frame
+counts after journald exits and the shutdown pivot completes. They sample
+every 25 ms and disable kernel write throttling. This grants unrestricted
+log writes for the life of the renderer in those guests. The timer cadence
+cannot limit a compromised process.
 
 `Ctrl+Alt+K` toggles a read-only panel over the scene. It follows kernel
 records while visible and ignores userspace writes. The panel keeps the
@@ -1162,7 +1191,7 @@ Attackers, in order of likelihood:
 | 6 | Bug in the privileged broker → privilege escalation | The broker owns PAM and privileged child setup. Changes to either require review. Review the hand-written PAM ABI, conversation trampoline, child process code and descriptor transfer together. |
 | 7 | Credential material lingers in halmasuit memory after auth | Owned response and transport buffers are wiped on release. PAM owns successful C replies. This does not guarantee erasure of copies internal to parsers, input libraries or PAM modules. |
 | 8 | DRM master takeover by another process | The kernel enforces single-master-per-DRM-node: once halmasuit calls `DRM_IOCTL_SET_MASTER`, any other process's `SET_MASTER` returns `EACCES` until halmasuit closes the fd or calls `DROP_MASTER`. logind, if it tries to broker the device for another caller post-boot, will be denied the same way. Halmasuit takes master directly (no logind brokerage) — confirmed by [`RESEARCH.md`](RESEARCH.md). |
-| 9 | Unauthorized D-Bus diagnostics | Compositor1 is read-only. Public ListWindows retains attested PIDs and returns empty metadata strings. Only root may call the separate debug destination. |
+| 9 | Unauthorized D-Bus diagnostics | Compositor1 is read-only. Only root can list foreground PIDs or call the separate debug destination. Window metadata strings stay empty for everyone. |
 | 10 | Lock-screen bypass | The default nested locker protects one desktop. Optional system locking parks every desktop of the login. Logind can request locking. Its Unlock signal has no authority to resume a parked login. |
 | 11 | Compromised halmasuit asks the broker to start a session as uid 0 / a system uid / `(uid_t)-1` | **UID floor**: the broker independently re-derives identity from PAM (`pam_get_user` → pwent) and refuses any `uid`/`gid < UID_MIN` (typically 1000), rejecting `(uid_t)-1`/negative/overflow (CVE-2019-14287 class) and a pwent (uid,gid,user) mismatch — *before* the group/uid drop. It never trusts a compositor-asserted "PAM succeeded for uid N" (`SO_PEERCRED` authenticates the peer, never authorizes the action). Worst case bounded to a session as a legitimate non-system user. **This is the load-bearing security property of the privilege split** — without it, the split is theater. |
 | 12 | Renderer sends signals to another account | The renderer has zero capabilities. Closing its lease releases the corresponding greeter service. PID 1 owns cgroup cleanup. |
@@ -1193,12 +1222,32 @@ the descriptor before libinput calls its synchronous open callback.
 
 `halmasuit-greeter@` is an unprivileged service per connection. The
 greeter uses the stable Wayland socket and the greetd socket. A setgid
-runtime directory supplies their group. Each login has a separate
-`/run/halmasuit/session-<32 hex digits>` listener. Admission requires both
-the authenticated UID and the current login ID. The broker validates
-the display path before registering it with PAM. Dropping the login
-removes the listener and revokes its clients. Processes sharing the same
-UID can still connect to a fresh socket for that account.
+runtime directory supplies their group. Each greetd episode reserves a
+public `/run/halmasuit/session-<32 hex digits>` Wayland listener (0666).
+The broker validates the display path before registering it with PAM.
+The random name keeps addresses distinct. Knowing it grants no authority.
+
+At accept time the renderer matches the listener's internal episode ID
+and the peer's `SO_PEERCRED` UID to the starting or visible login. A
+successful `connect` alone can mean the peer is still queued. Admission
+can precede `SessionOpened`. Any admitted client can supply the first
+nonempty desktop toplevel, and visibility still requires both swap keys.
+The renderer records the peer PID without checking process ancestry,
+cgroup or membership in the PAM session.
+
+**Same-account trust boundary.** All processes with the admitted UID
+share this authority, including user services and processes surviving
+an earlier logout. This lets a second compositor join the same login.
+Parking preserves existing clients and excludes fresh Wayland admission
+while parked. Logout unlinks the listener and disconnects its clients.
+An old connection cannot follow the UID into a new login. The same process
+can open a fresh connection to the next listener for that UID, as tested
+by [visual-logout-respawn](tests/visual-logout-respawn.nix).
+
+**Owner review needed.** Retain this account-wide trust model for desktop
+integration or require per-login process isolation. The latter needs a
+separate design for authorizing user services and additional desktops
+that run outside the session leader's process tree.
 
 The renderer remains trusted for visible content and keystrokes. A
 password agent sends the disk secret to the requestor. The compositor

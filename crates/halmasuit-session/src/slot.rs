@@ -85,12 +85,7 @@ impl InFlight {
     }
 
     pub(crate) fn reap(self) -> io::Result<WaitStatus> {
-        loop {
-            match self.handle.wait() {
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                result => return result,
-            }
-        }
+        self.handle.wait()
     }
 
     fn cancel(self) -> io::Result<WaitStatus> {

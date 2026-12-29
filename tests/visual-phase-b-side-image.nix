@@ -39,6 +39,7 @@
 }:
 
 let
+  inputs = import ./phase-b-inputs.nix { inherit pkgs; };
   pkgs = import nixpkgs {
     inherit system;
     # niri-flake's niri-unstable may pull unfree deps transitively
@@ -78,9 +79,9 @@ pkgs.testers.runNixOSTest {
     import os
     import sys
 
-    sys.path.insert(0, "${./lib}")
+    sys.path.insert(0, "${inputs.scripts}")
     os.environ["PATH"] = "${ssimulacra2-cli}/bin:" + os.environ.get("PATH", "")
-    os.environ.setdefault("GOLDENS_DIR", "${./goldens}")
+    os.environ.setdefault("GOLDENS_DIR", "${inputs.imageGoldens "phase-b-side-image"}")
 
     import visual
     import phase_b_testscript

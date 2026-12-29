@@ -33,6 +33,7 @@
 }:
 
 let
+  driverInputs = import ./driver-inputs.nix pkgs.lib;
   pkgs = import nixpkgs {
     inherit system;
     config.allowUnfree = true;
@@ -143,10 +144,10 @@ pkgs.testers.runNixOSTest {
     import os
     import sys
 
-    sys.path.insert(0, "${./lib}")
+    sys.path.insert(0, "${driverInputs.visualShutdown}")
     os.environ["PATH"] = "${ssimulacra2-cli}/bin:" + os.environ.get("PATH", "")
-    os.environ.setdefault("GOLDENS_DIR", "${./goldens}")
 
+    import shutdown_testscript
     import visual
 
     machine.start()
@@ -182,6 +183,7 @@ pkgs.testers.runNixOSTest {
         "systemctl show -p MainPID --value halmasuit.service"
     ).strip()
     print(f"PASS: halmasuit pid {halmasuit_pid} with niri session up")
+    shutdown_testscript.assert_no_kernel_log(machine, halmasuit_pid)
 
     # No-flash invariant over the OPERATION arc (boot → greeter →
     # session), while halmasuit is still running and serving Snapshot().

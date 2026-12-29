@@ -1,21 +1,18 @@
-//! Epic #71 R3 — the macOS-Force-Quit analog for halmasuit.
-//!
-//! Three layers, landing one sub-task at a time:
-//!
-//! - **R3.1 (this commit)** — chord interception in `HalmasuitState`.
-//!   Ctrl+Alt+Shift+Esc toggles diagnostics (the Linux Secure
-//!   Attention Key, aligned with systemd PR #29542's
-//!   `SecureAttentionKey` direction). Bare Esc dismisses when open.
-//! - **R3.2** — actual overlay rendering layer composited on top
-//!   of the wallpaper + foreground surfaces. Reads state (current
-//!   SystemPhase, broker connection, journal tail, window list).
-//! - **R3.3** — `org.halmasuit.Compositor1` DBus surface with the
-//!   strict read/write split documented in Epic #71's requirements.
-//! - **R3.4** — `halmasuit` CLI tool consuming the DBus surface.
+//! Ctrl+Alt+Shift+Esc toggles the physical diagnostic overlay.
+//! Bare Esc dismisses it.
 //!
 //! The chord is HARDCODED per Epic anti-patterns — not
 //! user-configurable. A reconfigurable chord would itself be an
 //! attack surface (a compromised config could shadow it).
+
+/// A physical shortcut authenticates nobody. A nested lock may be
+/// invisible to us, so even the cached text of an already open overlay
+/// must be safe in every scene. Use only fixed operational state names.
+pub fn overlay_text() -> String {
+    let phase = crate::dbus_compositor1::current_phase_name();
+    let broker = crate::dbus_compositor1::broker_state_name();
+    format!("halmasuit diagnostic overlay\n(esc to close)\n\nphase:  {phase}\nbroker: {broker}\n")
+}
 
 /// XK_Escape per xkbcommon's `keysymdef.h`.
 const XK_ESCAPE: u32 = 0xFF1B;
@@ -51,6 +48,22 @@ pub const fn is_dismiss_key(keysym_raw: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlay_contains_only_public_operational_state() {
+        let phase = crate::dbus_compositor1::current_phase_name();
+        let broker = crate::dbus_compositor1::broker_state_name();
+        assert_eq!(
+            overlay_text().lines().collect::<Vec<_>>(),
+            [
+                "halmasuit diagnostic overlay",
+                "(esc to close)",
+                "",
+                &format!("phase:  {phase}"),
+                &format!("broker: {broker}"),
+            ]
+        );
+    }
 
     /// The chord MUST require all three modifiers + the Escape
     /// keysym. Verified across the 8-way modifier truth table.

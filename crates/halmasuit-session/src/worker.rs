@@ -21,9 +21,11 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::OnceLock;
 
 use halmasuit_session_ipc::{SessionOutcome, encode, try_decode};
-use nix::fcntl::{FcntlArg, FdFlag, fcntl};
+use nix::fcntl::{FcntlArg, FdFlag, OFlag, fcntl};
 use nix::sys::resource::{Resource::RLIMIT_CPU, getrlimit, setrlimit};
 use nix::sys::socket::{ControlMessage, ControlMessageOwned, MsgFlags, recvmsg, sendmsg};
+use nix::sys::wait::{WaitStatus, waitpid};
+use nix::unistd::{ForkResult, Pid, pipe2, read, write};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -51,7 +53,7 @@ pub enum WorkerOutcome {
     /// Wire tag `worker_failure` — see [`WorkerOutcome::Success`].
     #[serde(rename = "worker_failure")]
     Failure { reason: String },
-    /// Amendment A1.1: auth + `setcred(ESTABLISH)` succeeded; the
+    /// Amendment A1.1: auth and identity checks succeeded; the
     /// handle owner is now BLOCKING for a `CompositorToBroker::
     /// StartSession` frame on the same channel (greetd sequencing: the
     /// spec is read after auth success and before `pam_open_session`).
@@ -144,7 +146,7 @@ impl WorkerHandle {
         let pid = nix::unistd::Pid::from_raw(
             i32::try_from(self.pid).map_err(|_| io::Error::other("pid out of range"))?,
         );
-        nix::sys::wait::waitpid(pid, None).map_err(io::Error::from)
+        wait_for_child(pid)
     }
 
     /// Borrow the child's pidfd for Amendment-A5.6 SCM_RIGHTS transfer
@@ -155,6 +157,61 @@ impl WorkerHandle {
     #[must_use]
     pub fn pidfd(&self) -> BorrowedFd<'_> {
         self.pidfd.as_fd()
+    }
+}
+
+// Both the normal and failed-setup paths must retain ownership through
+// termination. A signal interruption or a traced stop is not a reap.
+fn wait_for_child(pid: Pid) -> io::Result<WaitStatus> {
+    loop {
+        match waitpid(pid, None) {
+            Ok(status @ (WaitStatus::Exited(..) | WaitStatus::Signaled(..))) => return Ok(status),
+            Ok(_) | Err(nix::errno::Errno::EINTR) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+enum TrackedFork {
+    Child,
+    Parent(WorkerHandle),
+}
+
+// The child cannot run PAM or exec until its sole reaper has a pidfd.
+// Keep the gate private to this single-threaded fork. On setup failure
+// EOF makes the child _exit before any user code, without signalling a
+// numeric pid. Reap synchronously before returning the original error.
+fn fork_tracked(open_pidfd: impl FnOnce(u32) -> io::Result<OwnedFd>) -> io::Result<TrackedFork> {
+    let (reader, writer) = pipe2(OFlag::O_CLOEXEC)?;
+    // SAFETY: Both callers enter a dedicated child branch ending in
+    // _exit or execve. The gate uses only close/read/_exit in the child.
+    #[expect(unsafe_code, reason = "fork the gated PAM worker or session leader")]
+    match unsafe { nix::unistd::fork() }? {
+        ForkResult::Child => {
+            drop(writer);
+            let mut token = [0];
+            if read(&reader, &mut token) != Ok(1) || token != [1] {
+                child_exit(91);
+            }
+            Ok(TrackedFork::Child)
+        }
+        ForkResult::Parent { child } => {
+            drop(reader);
+            let setup = (|| {
+                let pid = u32::try_from(child.as_raw())
+                    .map_err(|_| io::Error::other("child pid out of range"))?;
+                let pidfd = open_pidfd(pid)?;
+                if write(&writer, &[1])? != 1 {
+                    return Err(io::ErrorKind::WriteZero.into());
+                }
+                Ok(TrackedFork::Parent(WorkerHandle { pid, pidfd }))
+            })();
+            drop(writer);
+            if setup.is_err() {
+                wait_for_child(child)?;
+            }
+            setup
+        }
     }
 }
 
@@ -260,7 +317,12 @@ fn child_exit(code: i32) -> ! {
 /// Any errno from `accept4(2)`.
 pub fn accept_seqpacket(listener_fd: std::os::fd::RawFd) -> io::Result<SeqpacketChannel> {
     use nix::sys::socket::{SockFlag, accept4};
-    let accepted = accept4(listener_fd, SockFlag::SOCK_CLOEXEC).map_err(io::Error::from)?;
+    // accept4 does not inherit O_NONBLOCK. Both send and sendmsg
+    // (including SCM_RIGHTS) must fail immediately on a full relay.
+    let accepted = accept4(
+        listener_fd,
+        SockFlag::SOCK_CLOEXEC | SockFlag::SOCK_NONBLOCK,
+    )?;
     // SAFETY: `accepted` is a fresh fd just returned by accept4(2);
     // nothing else owns it. Adopting it into OwnedFd gives it RAII
     // close — the same idiom as the pidfd adoption above.
@@ -487,16 +549,8 @@ where
     )
     .map_err(io::Error::from)?;
 
-    // SAFETY: fork(2). The child path is straight-line — drop the
-    // parent fd, reset the signal mask, setrlimit, run child_main on
-    // its socket end, then _exit; it never returns into Rust unwinding
-    // or the test harness. The parent records the pid and opens a
-    // pidfd before returning (R9 ordering: pid known before any reap).
-    #[expect(unsafe_code, reason = "fork(2) for the ephemeral auth child (Epic R4)")]
-    let fork = unsafe { nix::unistd::fork() }.map_err(io::Error::from)?;
-
-    match fork {
-        nix::unistd::ForkResult::Child => {
+    match fork_tracked(pidfd_open_for)? {
+        TrackedFork::Child => {
             drop(parent_fd);
             if bound_worker_cpu().is_err() {
                 child_exit(88);
@@ -510,15 +564,9 @@ where
             };
             child_exit(code)
         }
-        nix::unistd::ForkResult::Parent { child } => {
+        TrackedFork::Parent(handle) => {
             drop(child_fd);
-            let pid = u32::try_from(child.as_raw())
-                .map_err(|_| io::Error::other("child pid out of range"))?;
-            let pidfd = pidfd_open_for(pid)?;
-            Ok((
-                WorkerHandle { pid, pidfd },
-                SeqpacketChannel::new(parent_fd),
-            ))
+            Ok((handle, SeqpacketChannel::new(parent_fd)))
         }
     }
 }
@@ -732,21 +780,10 @@ pub fn spawn_session_leader(
     let uid = Uid::from_raw(spec.uid);
     let gid = Gid::from_raw(spec.gid);
 
-    // SAFETY: fork(2). The child path is straight-line, every syscall
-    // return checked, and ends in libc::_exit on ANY failure — it
-    // NEVER returns into Rust (a `?`/return would re-enter the root
-    // parent with duplicated state, Epic R7). All argv/env/gids are
-    // already built (no alloc between the first setres* and execve).
-    // The parent records the pid + opens a pidfd before returning
-    // (R9 ordering).
-    #[expect(
-        unsafe_code,
-        reason = "fork(2) for the Design-A session leader (Epic R7)"
-    )]
-    let fork = unsafe { nix::unistd::fork() }.map_err(io::Error::from)?;
-
-    match fork {
-        nix::unistd::ForkResult::Child => {
+    // Never return into the privileged parent from the child. All
+    // argv/env/gids are already built before the drop and execve.
+    match fork_tracked(pidfd_open_for)? {
+        TrackedFork::Child => {
             if let Some((soft, hard)) = restore_cpu
                 && setrlimit(RLIMIT_CPU, soft, hard).is_err()
             {
@@ -754,12 +791,7 @@ pub fn spawn_session_leader(
             }
             child_exec(uid, gid, &gids, &args)
         }
-        nix::unistd::ForkResult::Parent { child } => {
-            let pid = u32::try_from(child.as_raw())
-                .map_err(|_| io::Error::other("child pid out of range"))?;
-            let pidfd = pidfd_open_for(pid)?;
-            Ok(WorkerHandle { pid, pidfd })
-        }
+        TrackedFork::Parent(handle) => Ok(handle),
     }
 }
 
@@ -882,6 +914,30 @@ mod tests {
             matches!(got2, WorkerOutcome::AuthOk { .. }) && fd2.is_none(),
             "no ancillary fd ⇒ None"
         );
+    }
+
+    #[test]
+    fn pidfd_failure_reaps_before_return_and_never_releases_child() {
+        let (reader, writer) = pipe2(OFlag::O_CLOEXEC).unwrap();
+        let mut child = None;
+        let result = fork_tracked(|pid| {
+            child = Some(Pid::from_raw(i32::try_from(pid).unwrap()));
+            Err(io::Error::from_raw_os_error(libc::EMFILE))
+        });
+        match result {
+            Ok(TrackedFork::Child) => {
+                let _ = write(&writer, &[1]);
+                child_exit(1);
+            }
+            Ok(TrackedFork::Parent(_)) => panic!("unexpected worker handle"),
+            Err(e) => assert_eq!(e.raw_os_error(), Some(libc::EMFILE)),
+        }
+        drop(writer);
+        assert_eq!(
+            waitpid(child.unwrap(), Some(nix::sys::wait::WaitPidFlag::WNOHANG)),
+            Err(nix::errno::Errno::ECHILD)
+        );
+        assert_eq!(read(&reader, &mut [0]), Ok(0));
     }
 
     #[test]

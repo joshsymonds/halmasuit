@@ -19,6 +19,7 @@
 }:
 
 let
+  driverInputs = import ./driver-inputs.nix pkgs.lib;
   pkgs = import nixpkgs { inherit system; };
 in
 pkgs.testers.runNixOSTest {
@@ -85,7 +86,7 @@ pkgs.testers.runNixOSTest {
     import sys
     import zlib
 
-    sys.path.insert(0, "${./lib}")
+    sys.path.insert(0, "${driverInputs.visual}")
     import visual
 
     MAGENTA = (0xFF, 0x00, 0xFF, 0xFF)

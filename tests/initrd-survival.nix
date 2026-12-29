@@ -13,6 +13,7 @@
 }:
 
 let
+  driverInputs = import ./driver-inputs.nix pkgs.lib;
   pkgs = import nixpkgs { inherit system; };
 in
 pkgs.testers.runNixOSTest {
@@ -64,7 +65,7 @@ pkgs.testers.runNixOSTest {
     import importlib
     import sys
 
-    sys.path.insert(0, "${./lib}")
+    sys.path.insert(0, "${driverInputs.bootShutdown}")
     boot = importlib.import_module("phase_b_testscript")
 
     machine.start()
@@ -73,6 +74,7 @@ pkgs.testers.runNixOSTest {
     started_pid = boot.check_renderer_start(
         machine, from_initrd=True, frame_audit=False, timeout=15
     )
+    importlib.import_module("shutdown_testscript").assert_no_kernel_log(machine, started_pid)
 
     # SurviveFinalKillSignal=yes was parsed by systemd, not
     # silently dropped as an "Unknown key". A misplaced directive
