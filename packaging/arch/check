@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# Source checks, also run by the system package before installation.
+set -euo pipefail
+cd "$(dirname "$0")"
+for file in */PKGBUILD stage check verify-installed dms-hosted/dms \
+    halmasuit-system/{lib/*,halmasuit-niri-session,initrd/install}; do
+    bash -n "$file"
+done
+python3 - <<'PY'
+import json
+import subprocess
+import tomllib
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+repo = Path("../..")
+nodes = json.loads((repo / "flake.lock").read_text())["nodes"]
+pins = {"dms-hosted": ["dms", "dank-qml-common"], "niri-hosted": ["niri-unstable"]}
+smithay = tomllib.loads((repo / "Cargo.toml").read_text())["workspace"]["dependencies"]["smithay"]["rev"]
+for name in ["halmasuit", "niri-hosted", "dms-hosted", "halmasuit-system"]:
+    recipe = Path(name, "PKGBUILD").read_text()
+    assert "SKIP" not in recipe and "@SHA256@" in recipe
+    for node in pins.get(name, []):
+        pin = nodes[node]["locked"]
+        assert pin["rev"] in recipe and f'{pin["owner"]}/{pin["repo"]}' in recipe
+    if name in ("halmasuit", "niri-hosted"):
+        assert smithay in recipe and "--frozen" in recipe
+
+# The hosted backend generates the refresh observer from the crate-root XML.
+protocol = repo / "crates/halmasuit/refresh.xml"
+assert ET.parse(protocol).find("interface[@name='halmasuit_refresh_v1']") is not None
+assert 'cp "$srcdir/halmasuit/crates/halmasuit/refresh.xml" refresh.xml' in Path("niri-hosted/PKGBUILD").read_text()
+
+system = Path("halmasuit-system")
+ET.parse(system / "org.halmasuit.conf")
+pam = (system / "pam").read_text()
+rules = [line.split() for line in pam.splitlines() if line and not line.startswith("#")]
+assert any("pam_unix.so" in rule for rule in rules)
+assert all("nullok" not in rule and "pam_permit.so" not in rule for rule in rules)
+for phase in ("account", "password", "session"):
+    assert [phase, "include", "system-local-login"] in rules
+assert "ExecStart=/usr/bin/halmasuit-bootstrap" in (system / "system/halmasuit.service").read_text()
+for role in ("input", "greeter"):
+    service = (system / f"system/halmasuit-{role}@.service").read_text().splitlines()
+    assert "CapabilityBoundingSet=" in service and "NoNewPrivileges=yes" in service
+    assert "StandardInput=socket" in service
+with TemporaryDirectory() as tmp:
+    output = Path(tmp)
+    subprocess.run(["python3", system / "backdrops.py", repo / "backdrops", output], check=True)
+    for project in (repo / "backdrops").glob("*/wallpaper.json"):
+        folder = output / "usr/share/halmasuit/backdrops" / project.parent.name
+        manifest = json.loads((folder / "runtime.json").read_text())
+        assert (output / manifest["source"].lstrip("/")).read_bytes() == project.with_name("main.glsl").read_bytes()
+        assert manifest["uniforms"] == json.loads(project.read_text())["uniforms"]
+print("Arch source checks passed")
+PY

@@ -1,0 +1,36 @@
+[Unit]
+Description=Halmasuit system compositor
+DefaultDependencies=no
+SurviveFinalKillSignal=yes
+Wants=systemd-udev-settle.service
+Wants=halmasuit-seat-ready.service
+After=basic.target local-fs.target systemd-udev-settle.service halmasuit-seat-ready.service
+Conflicts=getty@tty1.service
+After=getty@tty1.service
+Before=shutdown.target
+
+[Service]
+EnvironmentFile=/run/halmasuit-ids
+EnvironmentFile=/usr/share/halmasuit/renderer.env
+EnvironmentFile=-/etc/halmasuit/renderer.env
+ExecStartPre=/usr/bin/test -f /run/halmasuit-seat-ready
+ExecStart=/usr/bin/halmasuit-bootstrap
+NoNewPrivileges=yes
+LimitCORE=0
+Restart=on-failure
+RestartSec=1s
+WatchdogSec=30s
+NotifyAccess=main
+KillMode=process
+StandardOutput=null
+StandardError=journal
+ReadWritePaths=/run/halmasuit
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+
+[Install]
+Alias=display-manager.service
+Also=halmasuit-seat-ready.service

@@ -1,0 +1,45 @@
+#!/usr/bin/bash
+# mkinitcpio install hook. Never copy host account databases or keys.
+build() {
+    local ids unit target file xkb system=/usr/lib/systemd/system
+    if ! declare -F add_systemd_unit >/dev/null; then
+        error 'halmasuit requires the systemd hook first'
+        return 1
+    fi
+    if ! ids=$(/usr/lib/halmasuit/identities); then
+        error 'Invalid Halmasuit service accounts'
+        return 1
+    fi
+    printf '%s\n' "$ids" | add_file - /etc/halmasuit-ids 0644
+    add_systemd_unit systemd-udev-settle.service
+    for unit in halmasuit halmasuit-tty-graphics halmasuit-luks halmasuit-boot-ending; do
+        target=initrd.target
+        if [[ $unit == halmasuit-boot-ending ]]; then target=initrd-switch-root.target; fi
+        add_file "/usr/lib/halmasuit/initrd/$unit.service" "$system/$unit.service"
+        add_symlink "$system/$target.wants/$unit.service" "../$unit.service"
+    done
+    # Leave the stock console agent available on the fallback boot entry.
+    printf '[Unit]\nConditionKernelCommandLine=!halmasuit.early=1\n' |
+        add_file - /etc/systemd/system/systemd-ask-password-console.path.d/halmasuit.conf 0644
+
+    map add_binary /usr/bin/{install,touch,halmasuit,halmasuit-bootstrap,halmasuit-tty-graphics,halmasuit-luks}
+    map add_udev_rule 60-input-id.rules 71-seat.rules 80-libinput-device-groups.rules 90-libinput-fuzz-override.rules
+    add_full_dir /usr/share/libinput
+    xkb=$(realpath /usr/share/X11/xkb)
+    add_full_dir "$xkb"
+    if [[ $xkb != /usr/share/X11/xkb ]]; then add_symlink /usr/share/X11/xkb "$xkb"; fi
+
+    # dlopen dependencies do not appear in the renderer's ELF closure.
+    map add_binary /usr/lib/{libEGL.so.1,libGLESv2.so.2,libGL.so.1,libEGL_mesa.so.0,libgbm.so.1,libwayland-server.so.0,libwayland-client.so.0}
+    add_file /usr/share/glvnd/egl_vendor.d/50_mesa.json
+    for file in /usr/lib/dri/*_dri.so /usr/lib/libgallium*.so*; do
+        if [[ -L $file ]]; then add_file "$file"; else add_binary "$file"; fi
+    done
+    add_binary /usr/lib/gbm/dri_gbm.so
+    map add_file /usr/share/halmasuit/{renderer.env,wallpaper.json}
+    add_full_dir /usr/share/halmasuit/hexrain
+}
+
+help() {
+    echo 'Add after systemd, kms, keyboard and sd-encrypt (if used). Set halmasuit.early=1 for early Mesa graphics.'
+}

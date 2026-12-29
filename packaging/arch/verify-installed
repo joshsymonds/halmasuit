@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# Run inside a disposable Arch root after pacman -U. No manager is started.
+set -euo pipefail
+test ! -L /etc/systemd/system/display-manager.service
+test ! -e /etc/systemd/system/graphical.target.wants/halmasuit-seat-ready.service
+test ! -e /usr/lib/initcpio/install/halmasuit
+test -f /etc/initcpio/install/halmasuit
+
+systemd-analyze verify /usr/lib/systemd/system/halmasuit*
+runtime=$(mktemp -d)
+trap 'find "$runtime" -depth -delete' EXIT
+XDG_RUNTIME_DIR="$runtime" systemd-analyze --user verify /usr/lib/systemd/user/halmasuit*
+ids=$(/usr/lib/halmasuit/identities --check-early)
+grep -Fx "HALMASUIT_BROKER_PEER_UID=$(id -u halmasuit-compositor)" <<< "$ids"
+grep -Fx "HALMASUIT_GREETER_UID=$(id -u halmasuit-greeter)" <<< "$ids"
+[[ $(stat -c %a:%U:%G /run/halmasuit) == 2755:halmasuit-compositor:halmasuit-greeter ]]
+[[ $(stat -c %a:%U:%G /run/halmasuit-greeter) == 700:halmasuit-greeter:halmasuit-greeter ]]
+for name in session input greeter; do
+    unit=/usr/lib/systemd/system/halmasuit-$name.socket
+    grep -Fxq SocketMode=0600 "$unit"
+    grep -Fxq SocketUser=halmasuit-compositor "$unit"
+    grep -Fxq RemoveOnStop=yes "$unit"
+done
+for bin in /usr/bin/halmasuit* /usr/lib/halmasuit/bin/*; do
+    [[ -x $bin && ! -u $bin && ! -g $bin ]]
+done
+bins=$(pacman -Qlq halmasuit | grep '^/usr/bin/[^/].*')
+while read -r bin; do
+    libs=$(ldd "$bin")
+    [[ $libs != *"not found"* ]]
+    if [[ $bin == /usr/bin/halmasuit-session ]]; then
+        [[ $libs == *libpam.so* ]]
+    else
+        [[ $libs != *libpam.so* ]]
+    fi
+done <<< "$bins"
+test -r /etc/pam.d/halmasuit
+test -r /usr/share/halmasuit/dms/DCommon/Widgets/DIcon.qml
+test -r /usr/share/halmasuit/hexrain/scene.json
+/usr/lib/halmasuit/bin/niri --version
+if (( EUID == 0 )); then
+    runuser -u halmasuit-greeter -- /usr/lib/halmasuit/bin/dms version
+else
+    /usr/lib/halmasuit/bin/dms version
+fi
+
+if (( $# )); then
+    # Optional argument is a directory extracted with lsinitcpio -x.
+    early=$(realpath "$1")
+    systemd-analyze --root="$early" verify halmasuit{,-tty-graphics,-luks,-boot-ending}.service
+    cmp "$early/etc/halmasuit-ids" - <<< "$ids"
+    for file in etc/initrd-release usr/bin/halmasuit{,-bootstrap,-tty-graphics,-luks} \
+        usr/lib/systemd/system/initrd.target.wants/halmasuit.service \
+        usr/lib/systemd/system/initrd-switch-root.target.wants/halmasuit-boot-ending.service \
+        usr/share/halmasuit/{renderer.env,hexrain/scene.json} usr/lib/libEGL_mesa.so.0 usr/lib/gbm/dri_gbm.so; do
+        [[ -e $early/$file || -L $early/$file ]]
+    done
+    # Only the synthetic locked account created by Arch's systemd hook.
+    [[ ! -L $early/etc/shadow && $(stat -c %a "$early/etc/shadow") == 400 ]]
+    printf 'root:*:::::::\n' | cmp - "$early/etc/shadow"
+    printf 'root:x:0:0:root:/root:/bin/sh\n' | cmp - "$early/etc/passwd"
+    for file in usr/bin/halmasuit-{session,greeter-supervisor} etc/pam.d/halmasuit usr/lib/security/pam_unix.so; do
+        [[ ! -e $early/$file && ! -L $early/$file ]]
+    done
+fi
+echo 'Halmasuit package checks passed'

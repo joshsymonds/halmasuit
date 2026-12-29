@@ -1,0 +1,14 @@
+[Unit]
+Description=Open one Halmasuit seat input device
+CollectMode=inactive-or-failed
+
+[Service]
+EnvironmentFile=/run/halmasuit-ids
+ExecStart=/usr/bin/halmasuit-input
+StandardInput=socket
+DynamicUser=yes
+SupplementaryGroups=input
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+LimitCORE=0
+RestrictAddressFamilies=AF_UNIX

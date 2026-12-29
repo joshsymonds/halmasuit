@@ -1,0 +1,22 @@
+#!/usr/bin/bash
+# The broker launches this as the authenticated user through PAM.
+set -eu
+[[ ${WAYLAND_DISPLAY-} =~ ^/run/halmasuit/session-[0-9a-f]{32}$ ]]
+if [[ ${1-} != -l && -n ${SHELL-} ]] && grep -Fxq -- "$SHELL" /etc/shells; then
+    exec "$SHELL" -l -c 'exec /usr/bin/halmasuit-niri-session -l'
+fi
+if systemctl --user is-active --quiet halmasuit-niri.service; then
+    echo 'An existing Halmasuit session is still active.' >&2
+    exit 1
+fi
+export PATH="/usr/lib/halmasuit/bin:${PATH:-/usr/bin}"
+export HALMASUIT_DISPLAY="$WAYLAND_DISPLAY" HALMASUIT_SYSTEM_LOCK=1
+export XDG_CURRENT_DESKTOP=niri XDG_SESSION_TYPE=wayland
+cleanup() {
+    systemctl --user start --job-mode=replace-irreversibly halmasuit-niri-shutdown.target
+    systemctl --user unset-environment WAYLAND_DISPLAY DISPLAY NIRI_SOCKET XDG_CURRENT_DESKTOP \
+        XDG_SESSION_TYPE HALMASUIT_DISPLAY HALMASUIT_SYSTEM_LOCK
+}
+trap cleanup EXIT
+dbus-update-activation-environment --systemd --all
+systemctl --user --wait start halmasuit-niri.service

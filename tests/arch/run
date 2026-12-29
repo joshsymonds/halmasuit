@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+# Host driver. All pacman, makepkg and systemctl commands run inside QEMU.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+work=${1:?usage: run WORKDIR prepare|build|test|early [SOURCE_TREE [REV]]}
+action=${2:?missing action}
+source_tree=$(realpath "${3:-$here/../..}")
+mkdir -p "$work"
+cd "$work"
+work=$PWD
+[[ $work != *,* ]] || {
+    echo 'QEMU paths cannot contain commas' >&2
+    exit 1
+}
+exec 9> .lock
+flock -w 2 9
+image=Arch-Linux-x86_64-cloudimg-20261215.640028.qcow2
+digest=3de1de012f79d1a1f7b06be245563f37074f02502361016419e3dcb35e64cb29
+mirror=https://geo.mirror.pkgbuild.com/images/v20261215.640028
+packages=(halmasuit niri-hosted dms-hosted halmasuit-system)
+drives=()
+
+overlay() {
+    qemu-img create -f qcow2 -F qcow2 -b "$work/$1" "$2" 40G
+}
+
+boot() {
+    local disk=$1 phase=$2
+    shift 2
+    echo "$phase" > phase
+    tar -cf input.tar -C "$here" guest -C "$work" phase "$@"
+    echo "Booting $phase (kernel and cloud-init log in $work/$phase.console)"
+    timeout --foreground "${HANG_GUARD:-45m}" qemu-system-x86_64 \
+        -machine q35,accel=kvm -cpu host -smp "${CPUS:-6}" -m "${RAM:-6G}" \
+        -display none -vga none -device virtio-gpu-pci -rtc base=utc -device virtio-rng-pci \
+        -nic user,model=virtio-net-pci -monitor none -no-reboot \
+        -serial "file:$phase.console" -serial stdio \
+        -drive "file=$disk,format=qcow2,if=none,id=os,cache=unsafe" -device virtio-blk-pci,drive=os,bootindex=1 \
+        -drive file=seed.img,format=raw,if=none,id=seed,readonly=on -device virtio-blk-pci,drive=seed \
+        -drive file=input.tar,format=raw,if=none,id=input,readonly=on -device virtio-blk-pci,drive=input,serial=hs-input \
+        "${drives[@]}" \
+        < /dev/null | stdbuf -oL tr -d '\r' | tee "$phase.log"
+    grep -Fxq "ARCH PASS $phase" "$phase.log"
+}
+
+prepare() {
+    : > built
+    if [[ ! -e $image ]]; then
+        curl --fail --location --retry 3 "$mirror/$image" -o "$image.part"
+        mv "$image.part" "$image"
+    fi
+    echo "$digest  $image" | sha256sum -c -
+    printf 'instance-id: halmasuit-arch\nlocal-hostname: arch-vm\n' > meta-data
+    mformat -i seed.img -C -T 32768 -v cidata ::
+    mcopy -i seed.img meta-data "$here/user-data" ::
+    overlay "$image" preparing.qcow2
+    boot preparing.qcow2 prepare
+    mv preparing.qcow2 base.qcow2
+}
+
+attach() {
+    drives+=(-drive "file=$1.tar,format=raw,if=none,id=$1,readonly=$2"
+        -device "virtio-blk-pci,drive=$1,serial=hs-$1")
+}
+
+build() {
+    local stage pkg dep
+    : > built
+    stage=$(mktemp -d "$work/stage.XXXXXX")
+    "$source_tree/packaging/arch/stage" "$stage/src" "$rev"
+    for pkg in "${packages[@]}"; do
+        drives=()
+        if [[ $pkg == halmasuit-system ]]; then
+            for dep in "${packages[@]:0:3}"; do attach "$dep" on; done
+        fi
+        truncate -s 0 output.tar
+        truncate -s 1G output.tar
+        attach output off
+        overlay base.qcow2 builder.qcow2
+        boot builder.qcow2 "build-$pkg" -C "$stage/src" "$pkg" SOURCE_DATE_EPOCH
+        mv output.tar "$pkg.tar"
+    done
+    echo "$rev" > built
+}
+
+test_boot() {
+    local pkg
+    [[ $(cat built) == "$rev" ]] || {
+        echo "Build $rev first" >&2
+        exit 1
+    }
+    nix eval --offline --json --file "$here/../lib/test-user.nix" \
+        --apply 'm: (m {}).users.users.test' > user.json
+    local inputs=(user.json -C "$here" login.py -C "$here/../lib" visual.py)
+    git -C "$source_tree" show "$rev:packaging/arch/verify-installed" > verify-installed
+    for pkg in "${packages[@]}"; do attach "$pkg" on; done
+    overlay base.qcow2 install.qcow2
+    boot install.qcow2 "install-$action" verify-installed "${inputs[@]}"
+    drives=()
+    overlay install.qcow2 test.qcow2
+    if [[ $action == early ]]; then
+        boot test.qcow2 guarded "${inputs[@]}"
+        boot test.qcow2 early "${inputs[@]}"
+    else
+        boot test.qcow2 production "${inputs[@]}"
+        boot test.qcow2 audit "${inputs[@]}"
+    fi
+    boot test.qcow2 remove
+    boot test.qcow2 rollback
+}
+
+if [[ $action != prepare ]]; then
+    rev=$(git -C "$source_tree" rev-parse --verify "${4:-HEAD}^{commit}")
+    echo "Arch package source $rev"
+fi
+case $action in
+    prepare) prepare ;;
+    build) build ;;
+    test | early) test_boot ;;
+    *) exit 2 ;;
+esac

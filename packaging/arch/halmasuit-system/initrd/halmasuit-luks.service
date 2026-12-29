@@ -1,0 +1,18 @@
+[Unit]
+Description=Halmasuit interactive password agent
+ConditionKernelCommandLine=halmasuit.early=1
+DefaultDependencies=no
+IgnoreOnIsolate=yes
+Requires=halmasuit.service
+After=halmasuit.service
+Before=initrd-switch-root.service
+
+[Service]
+Environment=XDG_RUNTIME_DIR=/run/halmasuit WAYLAND_DISPLAY=wayland-0 RUST_LOG=info
+ExecStart=/usr/bin/halmasuit-luks
+NoNewPrivileges=yes
+LimitCORE=0
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX
+Restart=on-failure
+RestartSec=1s

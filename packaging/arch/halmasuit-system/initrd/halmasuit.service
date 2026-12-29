@@ -1,0 +1,21 @@
+[Unit]
+Description=Halmasuit early system compositor
+ConditionKernelCommandLine=halmasuit.early=1
+DefaultDependencies=no
+IgnoreOnIsolate=yes
+SurviveFinalKillSignal=yes
+Wants=systemd-modules-load.service systemd-udev-settle.service
+After=systemd-modules-load.service systemd-udev-settle.service
+Before=initrd-switch-root.service
+
+[Service]
+EnvironmentFile=/etc/halmasuit-ids
+EnvironmentFile=/usr/share/halmasuit/renderer.env
+ExecStartPre=/usr/bin/install -m 0644 /etc/halmasuit-ids /run/halmasuit-early-ids
+ExecStartPre=/usr/bin/install -d -m 2755 -o ${HALMASUIT_COMPOSITOR_UID} -g ${HALMASUIT_WAYLAND_GROUP_GID} /run/halmasuit
+ExecStart=/usr/bin/halmasuit-bootstrap
+NoNewPrivileges=yes
+LimitCORE=0
+Restart=no
+StandardOutput=null
+StandardError=journal

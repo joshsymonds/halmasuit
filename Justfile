@@ -234,6 +234,8 @@ fmt:
 # Run unit + integration tests via nextest. Zero tests is fine while the
 # workspace is still scaffolding; nextest is strict about this by default.
 test:
+    bash packaging/arch/check
+    PYTHONPATH=tests/lib python3 -B tests/arch/test_login.py
     python3 -B -m unittest discover -s tools/backdrops
     cargo nextest run --workspace --all-features --no-fail-fast --no-tests=pass
 

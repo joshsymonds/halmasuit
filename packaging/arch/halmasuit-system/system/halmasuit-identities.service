@@ -1,0 +1,13 @@
+[Unit]
+Description=Resolve Halmasuit service accounts
+DefaultDependencies=no
+Requires=systemd-tmpfiles-setup.service
+After=systemd-tmpfiles-setup.service
+Before=shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+StandardOutput=truncate:/run/halmasuit-ids
+ExecStart=/usr/lib/halmasuit/identities --check-early
