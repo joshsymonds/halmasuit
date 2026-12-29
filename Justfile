@@ -210,12 +210,17 @@ pacing out:
 # Full headless sweep by default. login-flash checks PID continuity.
 # halmasuit-session-handover checks nested niri, DMS and the frame stream.
 #
-# The main batch shares one `nix build`, so Nix boots independent VMs in
-# parallel. `jobs` caps the concurrency; it defaults to a quarter of
-# the host's CPUs because each VM takes 1–4 cores and up to 4 GiB.
-# `--keep-going` reports every failing gate in one pass; a gate's full
-# log is `nix log .#checks.x86_64-linux.<gate>`. Passing gates are
-# cached in the store, so a re-run only boots what changed.
+# Each `nix build` exits before the next batch to release evaluator memory.
+# `jobs` caps concurrency within each batch and defaults to a quarter of the
+# host's CPUs because each VM takes 1–4 cores and up to 4 GiB. All batches
+# and solo gates run even after a failure. See `nix log .#checks.x86_64-linux.<gate>`.
+#
+# Sample peak evaluator RSS with GNU time on a warm store. Compare each
+# gate alone with the pair below. Dry runs skip VM builds.
+# env time -f '%M KiB' nix build --offline --dry-run --no-link --option eval-cache false \
+#     .#checks.x86_64-linux.{halmasuit-vm,login-flash}
+#
+# Run headless VM gates in batches (HALMASUIT_VM_BATCH_SIZE defaults to 8).
 [positional-arguments]
 test-vm jobs="" *only:
     #!/usr/bin/env bash
@@ -223,6 +228,12 @@ test-vm jobs="" *only:
     jobs="$1"
     shift
     [ -n "$jobs" ] || jobs=$(( ($(nproc) + 3) / 4 ))
+    batch_size="${HALMASUIT_VM_BATCH_SIZE-8}"
+    # Keep the stride positive and small enough for Bash integer arithmetic.
+    if [[ ! $batch_size =~ ^[1-9][0-9]{0,8}$ ]]; then
+        echo "HALMASUIT_VM_BATCH_SIZE must be a decimal integer from 1 to 999999999" >&2
+        exit 2
+    fi
     gates=(
         halmasuit-vm
         halmasuit-multi-drm-path
@@ -302,7 +313,7 @@ test-vm jobs="" *only:
         # Diagnostic frame recorder: recordFrames wiring for rootfs and initrd units.
         halmasuit-recorder
     )
-    # Timing-bound gates run alone after the parallel batch: sharing the
+    # Timing-bound gates run alone after the parallel batches: sharing the
     # host with other llvmpipe VMs slows the guest. Throughput gates
     # measure a render rate inside the VM (42 fps among 8 VMs vs 75 alone
     # for visual-wallpaper-render-rate, whose bar is 50).
@@ -335,11 +346,13 @@ test-vm jobs="" *only:
         done
     fi
     rc=0
-    if (( ${#gates[@]} )); then
-        echo "── test-vm: ${#gates[@]} gates, up to $jobs VMs at once ──"
+    for ((offset=0; offset<${#gates[@]}; offset+=batch_size)); do
+        chunk=("${gates[@]:offset:batch_size}")
+        end=$((offset + ${#chunk[@]}))
+        echo "── test-vm: gates $((offset + 1))–$end of ${#gates[@]}, up to $jobs VMs at once ──"
         nix build --keep-going --max-jobs "$jobs" --no-link -L \
-            "${gates[@]/#/.#checks.x86_64-linux.}" || rc=$?
-    fi
+            "${chunk[@]/#/.#checks.x86_64-linux.}" || rc=$?
+    done
     for gate in "${solo[@]}"; do
         echo "── test-vm: $gate (alone) ──"
         nix build --no-link -L ".#checks.x86_64-linux.$gate" || rc=$?
