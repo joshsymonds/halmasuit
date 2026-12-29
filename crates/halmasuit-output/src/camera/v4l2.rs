@@ -13,6 +13,7 @@ const WIDTH: u32 = 640;
 const HEIGHT: u32 = 480;
 const STRIDE: u32 = WIDTH * 2;
 const SIZE: u32 = STRIDE * HEIGHT;
+const MAX_MAPPING: u32 = 2 * SIZE;
 pub(super) const FRAME: usize = SIZE as usize;
 const CAPTURE: u32 = 1;
 const MMAP: u32 = 1;
@@ -80,6 +81,20 @@ struct Pixels {
     rest: [u8; 176],
 }
 
+// A complete payload includes all padded rows. The driver may reserve
+// additional space in sizeimage and page-round the mapping beyond that.
+struct Layout {
+    stride: u32,
+    rows_size: u32,
+    image_size: u32,
+}
+
+impl Layout {
+    const fn fits(&self, length: u32) -> bool {
+        self.image_size <= length && length <= MAX_MAPPING
+    }
+}
+
 impl Format {
     const fn requested() -> Self {
         Self {
@@ -96,14 +111,24 @@ impl Format {
         }
     }
 
-    const fn exact(&self) -> bool {
-        self.kind == CAPTURE
-            && self.pix.width == WIDTH
-            && self.pix.height == HEIGHT
-            && self.pix.fourcc == YUYV
-            && self.pix.field == FIELD_NONE
-            && self.pix.stride == STRIDE
-            && self.pix.size == SIZE
+    fn layout(&self) -> Option<Layout> {
+        let pix = &self.pix;
+        let rows_size = pix.stride.checked_mul(HEIGHT)?;
+        if self.kind != CAPTURE
+            || pix.width != WIDTH
+            || pix.height != HEIGHT
+            || pix.fourcc != YUYV
+            || pix.field != FIELD_NONE
+            || pix.stride < STRIDE
+            || !(rows_size..=MAX_MAPPING).contains(&pix.size)
+        {
+            return None;
+        }
+        Some(Layout {
+            stride: pix.stride,
+            rows_size,
+            image_size: pix.size,
+        })
     }
 }
 
@@ -146,9 +171,12 @@ impl Buffer {
         }
     }
 
-    const fn complete(&self) -> bool {
+    const fn complete(&self, layout: &Layout) -> bool {
         const ERROR: u32 = 0x40;
-        self.flags & ERROR == 0 && self.used == SIZE && self.field == FIELD_NONE
+        self.flags & ERROR == 0
+            && self.field == FIELD_NONE
+            && self.used >= layout.rows_size
+            && self.used <= layout.image_size
     }
 
     fn fresh(&self, approved_at: Duration, now: Duration) -> bool {
@@ -225,9 +253,9 @@ struct Mapping {
 }
 
 impl Mapping {
-    fn new(file: &File, buffer: &Buffer) -> io::Result<Self> {
+    fn new(file: &File, buffer: &Buffer, layout: &Layout) -> io::Result<Self> {
         // Allow page rounding but never map an arbitrary driver-supplied size.
-        if !(SIZE..=2 * SIZE).contains(&buffer.length) {
+        if !layout.fits(buffer.length) {
             return Err(INVALID.into());
         }
         let length = buffer.length as usize;
@@ -253,6 +281,48 @@ impl Mapping {
         }
         Ok(mapping)
     }
+
+    fn read(
+        &self,
+        layout: &Layout,
+        buffer: &Buffer,
+        frame: &mut [u8],
+        approved_at: Duration,
+        now: Duration,
+    ) -> io::Result<bool> {
+        const QUEUED_OR_LAST: u32 = 0x0000_0002 | 0x0010_0000;
+        if buffer.kind != CAPTURE
+            || buffer.memory != MMAP
+            || buffer.flags & QUEUED_OR_LAST != 0
+            || buffer.length as usize != self.length
+            || buffer.used > buffer.length
+            || frame.len() != FRAME
+        {
+            return Err(INVALID.into());
+        }
+        // Requeue incomplete or stale buffers without copying any pixels.
+        // The caller's original frame deadline still applies.
+        if !buffer.complete(layout) || !buffer.fresh(approved_at, now) {
+            return Ok(false);
+        }
+        for (index, row) in frame
+            .as_chunks_mut::<{ STRIDE as usize }>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            let offset = index * layout.stride as usize;
+            // SAFETY: DQBUF gives us the mapping until QBUF. The checked
+            // stride * HEIGHT fits in bytesused and the mapping. STRIDE
+            // fits in each source row and frame is a separate allocation.
+            #[expect(unsafe_code, reason = "copy only completed V4L2 row bytes")]
+            unsafe {
+                let source = self.address.cast::<u8>().add(offset);
+                ptr::copy_nonoverlapping(source, row.as_mut_ptr(), row.len());
+            }
+        }
+        Ok(true)
+    }
 }
 
 impl Drop for Mapping {
@@ -275,6 +345,7 @@ pub(super) struct Camera {
     // Rust drops fields in declaration order after STREAMOFF.
     mappings: Vec<Mapping>,
     file: File,
+    layout: Layout,
     approved_at: Duration,
 }
 
@@ -329,9 +400,9 @@ impl<'a> Device<'a> {
         check()?;
         let mut format = Format::requested();
         set_format(&file, &mut format)?;
-        if !format.exact() {
-            return Err(io::Error::other("expected packed 640x480 YUYV"));
-        }
+        let layout = format
+            .layout()
+            .ok_or_else(|| io::Error::other("expected progressive 640x480 YUYV"))?;
         check()?;
         let mut request = Request {
             count: 4,
@@ -353,7 +424,7 @@ impl<'a> Device<'a> {
                 return Err(INVALID.into());
             }
             check()?;
-            mappings.push(Mapping::new(&file, &buffer)?);
+            mappings.push(Mapping::new(&file, &buffer, &layout)?);
             check()?;
             queue(&file, &mut Buffer::new(index))?;
         }
@@ -363,6 +434,7 @@ impl<'a> Device<'a> {
         Ok(Camera {
             mappings,
             file,
+            layout,
             approved_at,
         })
     }
@@ -374,7 +446,6 @@ impl Camera {
         frame: &mut [u8],
         check: impl Fn() -> io::Result<()>,
     ) -> io::Result<bool> {
-        const QUEUED_OR_LAST: u32 = 0x0000_0002 | 0x0010_0000;
         let mut buffer = Buffer::new(0);
         match dequeue(&self.file, &mut buffer) {
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
@@ -383,27 +454,7 @@ impl Camera {
         let now = monotonic_now()?;
         check()?;
         let mapping = self.mappings.get(buffer.index as usize).ok_or(INVALID)?;
-        if buffer.kind != CAPTURE
-            || buffer.memory != MMAP
-            || buffer.flags & QUEUED_OR_LAST != 0
-            || buffer.length as usize != mapping.length
-            || buffer.used > buffer.length
-            || frame.len() != FRAME
-        {
-            return Err(INVALID.into());
-        }
-        // Requeue incomplete or stale buffers without copying any pixels.
-        // The caller's original frame deadline still applies.
-        let accepted = buffer.complete() && buffer.fresh(self.approved_at, now);
-        if accepted {
-            // SAFETY: DQBUF transferred this buffer to us until QBUF. The
-            // mapping covers FRAME bytes, and the destination is a distinct
-            // frame-sized allocation. No reference survives requeue.
-            #[expect(unsafe_code, reason = "copy only completed V4L2 payload bytes")]
-            unsafe {
-                ptr::copy_nonoverlapping(mapping.address.cast::<u8>(), frame.as_mut_ptr(), FRAME);
-            }
-        }
+        let accepted = mapping.read(&self.layout, &buffer, frame, self.approved_at, now)?;
         check()?;
         queue(&self.file, &mut Buffer::new(buffer.index))?;
         Ok(accepted)
@@ -458,22 +509,105 @@ mod tests {
     }
 
     #[test]
+    fn accepts_padded_rows_with_bounded_image_size() {
+        let mut format = Format::requested();
+        format.pix.stride += 16;
+        format.pix.size = format.pix.stride * HEIGHT;
+        assert!(format.layout().is_some());
+        format.pix.size += 128;
+        let layout = format.layout().unwrap();
+        assert!(!layout.fits(format.pix.size - 1));
+        assert!(layout.fits(format.pix.size));
+        assert!(layout.fits(2 * SIZE));
+        assert!(!layout.fits(2 * SIZE + 1));
+        format.pix.size = 2 * SIZE + 1;
+        assert!(format.layout().is_none());
+        // Multiplying this stride by 480 would wrap back to SIZE.
+        format.pix.stride = (1 << 27) + STRIDE;
+        format.pix.size = SIZE;
+        assert!(format.layout().is_none());
+    }
+
+    #[test]
+    fn copies_only_visible_bytes_of_every_row() {
+        let expected: Vec<u8> = (0..=250).cycle().take(FRAME).collect();
+        let mut frame = vec![0; FRAME];
+        for (padding, tail) in [(0, 0), (16, 128), (STRIDE, 0)] {
+            let mut format = Format::requested();
+            format.pix.stride += padding;
+            format.pix.size = format.pix.stride * HEIGHT + tail;
+            let layout = format.layout().unwrap();
+            let mut source = vec![0xff; format.pix.size as usize];
+            for (pixels, row) in expected
+                .as_chunks::<{ STRIDE as usize }>()
+                .0
+                .iter()
+                .zip(source.chunks_exact_mut(format.pix.stride as usize))
+            {
+                row[..pixels.len()].copy_from_slice(pixels);
+            }
+            // The vector owns this synthetic mapping and must release it itself.
+            let mapping = std::mem::ManuallyDrop::new(Mapping {
+                address: source.as_mut_ptr().cast(),
+                length: source.len(),
+            });
+            let mut buffer = Buffer::new(0);
+            buffer.length = format.pix.size;
+            buffer.used = buffer.length - tail;
+            buffer.field = FIELD_NONE;
+            buffer.flags = 0x2000;
+            buffer.timestamp = [1, 0];
+            let now = Duration::from_secs(1);
+            let read = |buffer: &Buffer, frame: &mut [u8], approved_at| {
+                mapping.read(&layout, buffer, frame, approved_at, now)
+            };
+            frame.fill(0xff);
+            assert!(read(&buffer, &mut frame[1..], Duration::ZERO).is_err());
+            assert!(!read(&buffer, &mut frame, now).unwrap());
+            buffer.used -= 1;
+            assert!(!read(&buffer, &mut frame, Duration::ZERO).unwrap());
+            buffer.used = buffer.length + 1;
+            assert!(read(&buffer, &mut frame, Duration::ZERO).is_err());
+            buffer.length += 1;
+            assert!(read(&buffer, &mut frame, Duration::ZERO).is_err());
+            assert!(frame.iter().all(|&byte| byte == 0xff));
+            buffer.length = format.pix.size;
+            buffer.used = buffer.length - tail;
+            assert!(read(&buffer, &mut frame, Duration::ZERO).unwrap());
+            assert_eq!(frame, expected);
+        }
+    }
+
+    #[test]
     fn rejects_driver_substitutions_and_partial_frames() {
         let mut format = Format::requested();
-        assert!(format.exact());
+        let layout = format.layout().unwrap();
         format.pix.stride += 16;
-        assert!(!format.exact());
+        assert!(format.layout().is_none());
+        format.pix.stride = STRIDE - 1;
+        assert!(format.layout().is_none());
         format.pix.stride = STRIDE;
         format.pix.fourcc = u32::from_le_bytes(*b"MJPG");
-        assert!(!format.exact());
+        assert!(format.layout().is_none());
+        format.pix.fourcc = YUYV;
+        format.pix.width -= 1;
+        assert!(format.layout().is_none());
+        format.pix.width = WIDTH;
+        format.pix.height -= 1;
+        assert!(format.layout().is_none());
+        format.pix.height = HEIGHT;
+        format.pix.field = 0;
+        assert!(format.layout().is_none());
 
         let mut buffer = Buffer::new(0);
         buffer.field = FIELD_NONE;
         buffer.used = SIZE - 1;
-        assert!(!buffer.complete());
+        assert!(!buffer.complete(&layout));
+        buffer.used = SIZE + 1;
+        assert!(!buffer.complete(&layout));
         buffer.used = SIZE;
-        assert!(buffer.complete());
+        assert!(buffer.complete(&layout));
         buffer.flags = 0x40;
-        assert!(!buffer.complete());
+        assert!(!buffer.complete(&layout));
     }
 }

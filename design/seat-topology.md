@@ -45,7 +45,7 @@ private access to hardware would need equivalent enforcement.
 * Camera and microphone delivery default off. Use
   `services.halmasuit.seatDevices.cameraDevice` for a V4L2 path, preferably
   under `/dev/v4l/by-id/`. Supported cameras provide single-plane
-  640×480 packed YUYV with monotonic timestamps.
+  640×480 YUYV with monotonic timestamps. The provider strips row padding.
 * Set `services.halmasuit.seatDevices.microphoneDevice` to a control
   link under `/dev/snd/by-id/` or `/dev/snd/by-path/` followed by
   `:N` for PCM device N. For example, append `:0` for device zero.
@@ -95,6 +95,12 @@ Review the [broker channel](seat-playback-lab.md#privileged-boundary-for-indepen
 and [cutoff criteria](device-classes.md#cutoff-and-recovery) for each class.
 
 ### Attended hardware check
+
+Start with `python3 -B tests/hw/seat_preflight.py` on the machine.
+It reads device metadata and visible udev aliases without opening a
+camera or microphone. Use `--help` for checking configured paths and
+comparing port identities after a replug. An unknown state gives no
+evidence of closure. See also the [application-driven capture proposal](desktop-capture.md).
 
 Keep a known-good boot entry. Use a spare second account and a quiet
 playback stream. Get permission from anyone in view or earshot. No
