@@ -83,13 +83,18 @@ impl HalmasuitState {
         cancel_touches(self, &self.seat.clone());
     }
 
+    /// Leaving the VT detaches all recipients, but the foreground
+    /// principal hasn't changed. Keep its selection sources intact.
+    pub(super) fn release_seat(&mut self) {
+        clear_seat(self, &self.seat.clone());
+        self.intercepted_keys.clear();
+    }
+
     /// Call while the outgoing scene still owns the seat, before changing
     /// the foreground or desktop. The caller installs focus and repaints.
     pub(super) fn clear_scene_input(&mut self) {
-        let seat = self.seat.clone();
-        clear_seat(self, &seat);
-        self.intercepted_keys.clear();
-        clear_selections(&self.display_handle, &seat);
+        self.release_seat();
+        clear_selections(&self.display_handle, &self.seat);
 
         self.overlay = None;
         self.overlay_journal.clear();
