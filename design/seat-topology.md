@@ -42,20 +42,31 @@ private access to hardware would need equivalent enforcement.
   `port:` followed by `ID_PATH`. An ambiguous or absent selection stays
   silent. The provider accepts stereo 48 kHz S16_LE. Ordinary system lock
   preserves playback. Switching users or logging out retires it.
-* Camera delivery defaults off. Set
-  `services.halmasuit.seatDevices.cameraDevice` to a V4L2 path, preferably
-  under `/dev/v4l/by-id/`. The first supported format is single-plane
-  640×480 packed YUYV. Run `halmasuit-camera` from the original PAM
-  session. From a separate trusted administrator terminal, run
-  `halmasuit-camera --approve UID` as root with the numeric UID shown.
-  Keep that command open while sharing. The requesting process publishes
-  the stream to that user's PipeWire graph. Approval covers that login,
-  not one application. Ctrl+C, client loss, ordinary lock, switching or
-  logout ends capture. Fresh presentation and approval are required for
-  a new stream. This is a manual workflow, without desktop portal consent.
+* Camera and microphone delivery default off. Use
+  `services.halmasuit.seatDevices.cameraDevice` for a V4L2 path, preferably
+  under `/dev/v4l/by-id/`. Supported cameras provide single-plane
+  640×480 packed YUYV with monotonic timestamps.
+* Set `services.halmasuit.seatDevices.microphoneDevice` to a control
+  link under `/dev/snd/by-id/` or `/dev/snd/by-path/` followed by
+  `:N` for PCM device N. For example, append `:0` for device zero.
+  A literal capture path such as `/dev/snd/pcmC0D0c` follows card
+  numbering, which can change after replug or reboot. Capture requires
+  48 kHz S16_LE mono or stereo with a supported period size. Stereo
+  is mixed to mono. The provider never selects a fallback microphone.
+* Run `halmasuit-camera` or `halmasuit-microphone` in the original
+  PAM session. A process started outside that session cannot request
+  capture. Wait for the Halmasuit banner, then press **Ctrl+Alt+Shift+C**
+  for camera or **Ctrl+Alt+Shift+M** for microphone. The same chord stops
+  that stream. Check the banner disappears. A new request needs fresh
+  consent. There is no administrator terminal or automatic reconnect.
+* Consent makes a source available to **all apps in that login's PipeWire
+  graph**. This is login-wide sharing without per-app portal mediation.
+  System lock, user switch, VT departure, suspend and logout withdraw both
+  sources. A lock drawn inside a nested desktop alone gives Halmasuit no
+  system lock signal. Use the outer system lock for capture cutoff.
 * The policy restricts raw sound, V4L2 and media USB access system-wide,
-  even with audio/video group membership. Microphones and direct ALSA
-  applications have no mediated route. It does not isolate unrelated
+  even with audio/video group membership. Direct ALSA applications have
+  no mediated route. It does not isolate unrelated
   device classes or independent privileged services. Bytes already
   delivered to the former user cannot be recalled. Withdrawing playback
   drops the old PCM queue and attempts to advance silence on the same
@@ -63,16 +74,54 @@ private access to hardware would need equivalent enforcement.
 
 **Verification scope.** The installed-module
 [fast-switch VM](../tests/halmasuit-fast-switch.nix) exercises two real
-PAM logins, direct opens and numbered synthetic frames. It stops the
-outgoing login's audio adapter and camera reader with their sockets
+PAM logins, denial of direct opens, numbered synthetic camera frames
+and dummy ALSA input. It approves each class independently and stops
+and reauthorizes the camera while keeping the microphone running.
+It stops the outgoing login's adapter and camera reader with their sockets
 open until the incoming desktop is live. The lock variant uses a custom
 PAM service, switches away from the home VT and back, and separately
 stops the camera owner during withdrawal. The greeter must wait for
-that process to exit. The [paired lab runs](seat-playback-lab.md#recovery-validation)
+that process to exit. The other variant uses logind S3 suspend with a
+QEMU monitor wake. It checks device closure before kernel sleep and after
+wake, kernel suspend counters, monitor events and logind completion.
+The Q35 guest uses the KVM clock. With the harness default `acpi_pm`,
+resume timings read zero and the guest stalled at the USB root hub.
+Changing only the clock in the original S3 configuration let the guest
+complete the cycle. This setting applies only to the VM.
+The [paired lab runs](seat-playback-lab.md#recovery-validation)
 use different device rules for hotplug and failure injection. Lab evidence
 alone cannot establish production cutoff or physical device behavior.
 Review the [broker channel](seat-playback-lab.md#privileged-boundary-for-independent-review)
 and [cutoff criteria](device-classes.md#cutoff-and-recovery) for each class.
+
+### Attended hardware check
+
+Keep a known-good boot entry. Use a spare second account and a quiet
+playback stream. Get permission from anyone in view or earshot. No
+recording or screenshots are needed. Check the device names with
+`ls -l /dev/v4l/by-id /dev/snd/by-id /dev/snd/by-path` and the capture
+index in `/proc/asound/pcm` before selecting the devices. Use the
+normal desktop polkit configuration. Confirm `systemd-inhibit --list`
+shows Halmasuit's sleep delay. Without it logind can suspend before the
+protected scene and device cutoff complete. Even with it the delay is
+bounded. No policy exception is installed.
+
+1. In A's visible login request both sources. Confirm neither device is
+   open before pressing its chord. Approve separately. Verify the source
+   names with `wpctl status` and the camera activity light where available.
+   Stop camera, leave microphone running, then request camera again.
+2. System-lock A. Verify both inputs close while playback continues. Switch
+   to B. Check that A's audio stops and B receives neither old source.
+   A previously open application must need a new request after return.
+3. With consent, suspend while both sources are active. Wake locally and
+   check the first visible frame, input focus, sound and camera light.
+   Check `journalctl -b -u halmasuit -u seat-mic -u seat-camera -u seat-playback`
+   for cutoff. Verify the capture PCMs say `closed` under
+   `/proc/asound/card*/pcm*c/sub*/status` and the camera provider has no
+   video descriptor. Authenticate again and verify fresh consent is needed.
+4. Repeat with a USB disconnect and reconnect. Check that losing one
+   input never starts a different microphone or camera. Record the selected
+   paths, kernel and device versions, order of events and any audible tail.
 
 ## Evidence and support boundary
 
@@ -96,7 +145,7 @@ presentation and withdrawal signals are essential to route selection.
 | Concurrent logins on the same occupied VT or one VT per login | Occupied VT rejected for ordinary users. Activating another VT involves console handoff. | Excluded for seamless nested switching. Keep console recovery separate. |
 | Non-VT peripheral seat with direct user grants | New opens follow selection. Existing handles can survive. | Reject for isolation, including cooperative release by a user daemon. |
 | Non-VT peripheral seat with mediated output | Local sessions, one selected. No raw sound grant. | VM control only. Retain for comparison. |
-| Seatless with mediated output, no active seat0 session | Both logins active, neither local to polkit. No raw sound grant. | The installed fast-switch configuration also supports explicitly approved camera capture. No desktop parity claim. |
+| Seatless with mediated output, no active seat0 session | Both logins active, neither local to polkit. No raw sound grant. | The installed fast-switch configuration also supports explicitly approved camera and microphone capture. No desktop parity claim. |
 | Another active seat0 login, additional physical seats, unverified permissions or missing session/peer APIs | Exclusivity or binding unproven. | Outside preview. Offer single login before enabling. During use retire routes and stay silent on conflict. |
 
 Both mediated arms target x86_64 NixOS, two distinct UIDs, one login each,
@@ -180,7 +229,7 @@ support also affect `CanSuspend`. With system lock enabled the existing
 parks on sleep, cancels stale conversations and uses a delay inhibitor for
 display protection. [Delay is bounded](https://github.com/systemd/systemd/blob/v262/src/login/logind-dbus.c#L2050-L2076).
 Fast switching also watches for sleep when system lock is off.
-Sleep and VT loss invalidate both routes even from ordinary lock. The
+Sleep and VT loss invalidate all three routes even from ordinary lock. The
 renderer defers VT release asynchronously during cutoff. Resume requires
 fresh authentication and presentation. Hardware validation still needs
 real suspend from visible, locked and parked states, including device

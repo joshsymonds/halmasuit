@@ -41,15 +41,22 @@ Verify neither login receives the other's data, including after restart
 or node reuse. Check direct opens fail and A's late rumble requests have
 no effect. Keep unsupported classes outside the preview.
 
-## Installed fast-switch camera provider
+## Installed fast-switch capture providers
 
-The [native service](../crates/halmasuit-output/src/camera.rs) has its
-own UID and a V4L2 device policy. The renderer checks sender credentials
-against that class's local account on each offer, binds the offered
-socket to the same peer and retains its pidfd until withdrawal. The
-service checks client membership in the broker's original login. A
-separate root connection must approve this UID and a single-use
-challenge. The physical camera stays closed until approval.
+The [native providers](../crates/halmasuit-output/src/camera.rs) run
+as separate accounts. The renderer checks sender credentials against
+each provider's account, binds the offered socket to the same peer and
+retains its pidfd until withdrawal. Each provider checks client membership
+in the broker's original login. A presentation may support multiple
+successive requests. Each gets a fresh random challenge. Approval, stop
+and completion carry that challenge on the class-specific packet socket.
+Completion clears the indicator for that request. Handoff requires the
+final withdrawal acknowledgement or observed exit of that provider.
+
+The [microphone](../crates/halmasuit-output/src/camera/mic.rs) checks
+the selected link, node identity and ALSA device number, opens capture
+only after approval and sends 10 ms mono packets. Closing drops the PCM.
+The compositor handles consent without receiving samples or frames.
 
 The service binds the path to a device before requesting approval and
 checks the opened node again. Only complete packed YUYV frames with

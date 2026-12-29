@@ -518,12 +518,13 @@ in
       Concurrent logins are seatless. Enabling or disabling the media
       policy requires a reboot because permission changes cannot revoke
       existing device handles. On seat0 a dedicated service owns ALSA
-      playback. Camera delivery requires seatDevices.cameraDevice and
-      approval for each stream. Switching away withdraws both routes.
-      Ordinary lock withdraws camera access but keeps playback.
+      playback. Camera and microphone delivery require the corresponding
+      seatDevices device option and a separate approval for each stream.
+      Switching away withdraws all routes. Ordinary lock stops capture
+      but keeps playback.
 
       This changes device access system-wide, including for members of
-      audio and video groups. Direct ALSA, microphone capture, raw V4L2
+      audio and video groups. Direct ALSA, raw V4L2
       and USB access to media devices are restricted. Other device classes,
       previously delivered data and independent privileged services are
       outside this policy. Multiple desktops in one login do not need it'';

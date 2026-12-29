@@ -10,6 +10,28 @@
 let
   cfg = config.services.halmasuit;
   enabled = cfg.fastUserSwitching && (cfg.enable || cfg.fromInitrd.enable);
+  mic = cfg.seatDevices.microphoneDevice;
+  micLink = if mic == null then null else
+    builtins.match "/dev/snd/by-(id|path)/([a-zA-Z0-9_.:+-]+):([0-9]+)" mic;
+  # Scope capture ownership to the chosen node. For a control link,
+  # reproduce 60-persistent-alsa's identity on its sibling PCM. The
+  # provider independently resolves the actual link at consent time.
+  micRule = if mic == null then "" else if micLink == null then ''
+    SUBSYSTEM=="sound", KERNEL=="${baseNameOf mic}", OWNER:="seat-mic"
+  '' else let
+    index = builtins.elemAt micLink 2;
+    name = builtins.elemAt micLink 1;
+    match = ''SUBSYSTEM=="sound", KERNEL=="pcmC[0-9]*D${index}c"'';
+  in if builtins.head micLink == "path" then ''
+    ${match}, IMPORT{builtin}="path_id"
+    ${match}, ENV{ID_PATH}=="${name}", OWNER:="seat-mic"
+    ${match}, ENV{ID_PATH_WITH_USB_REVISION}=="${name}", OWNER:="seat-mic"
+  '' else ''
+    ${match}, SUBSYSTEMS=="usb", IMPORT{builtin}="usb_id"
+    ${match}, ENV{ID_SERIAL}=="?*", ENV{ID_USB_INTERFACE_NUM}=="?*", ENV{.HALMASUIT_MIC}="$env{ID_BUS}-$env{ID_SERIAL}-$env{ID_USB_INTERFACE_NUM}"
+    ${match}, ENV{ID_SERIAL}=="?*", ENV{ID_USB_INTERFACE_NUM}=="", ENV{.HALMASUIT_MIC}="$env{ID_BUS}-$env{ID_SERIAL}"
+    ${match}, ENV{.HALMASUIT_MIC}=="${name}", OWNER:="seat-mic"
+  '';
   restriction = "72-halmasuit-seat-devices";
   fallback = "75-halmasuit-seat-root";
   marker = "/run/udev/rules.d/${restriction}.rules";
@@ -54,6 +76,7 @@ let
     ENV{.HALMASUIT_PRIVATE}!="1", GOTO="halmasuit_end"
     ENV{ID_SEAT}=="?*", ENV{ID_SEAT}!="seat0", GOTO="halmasuit_root"
     SUBSYSTEM=="sound", KERNEL=="controlC[0-9]*|pcmC[0-9]*D[0-9]*p", OWNER:="seat-output"
+    ${micRule}
     SUBSYSTEM=="video4linux", KERNEL=="video[0-9]*", ENV{ID_V4L_CAPABILITIES}=="*:capture:*", OWNER:="seat-camera"
     LABEL="halmasuit_root"
     OWNER:="0"
@@ -110,10 +133,7 @@ in
             assertion = config.users.users.${user}.isSystemUser or false;
             message = "Halmasuit fast user switching requires the dedicated ${user} system account.";
           })
-          [
-            "seat-output"
-            "seat-camera"
-          ];
+          ([ "seat-output" "seat-camera" ] ++ lib.optional (mic != null) "seat-mic");
 
       # Stage-one tmpfiles install the rules that survive switch-root.
       # Older nixpkgs still expose a choice of initrd implementations.
@@ -135,7 +155,7 @@ in
       boot.initrd.systemd.tmpfiles.settings.halmasuit."/dev/snd".d.mode = "0700";
       systemd.tmpfiles.rules = [
         "d /dev/snd 0700 root root -"
-        "a /dev/snd - - - - u::rwx,u:seat-output:r-x,g::---,m::r-x,o::---"
+        "a /dev/snd - - - - u::rwx,u:seat-output:r-x,${lib.optionalString (mic != null) "u:seat-mic:--x,"}g::---,m::r-x,o::---"
       ];
       systemd.services.systemd-logind.serviceConfig.InaccessiblePaths = [ "-/dev/snd" ];
 

@@ -387,8 +387,8 @@ choice of nested desktop on that VT.
 
 The NixOS fast-switch configuration therefore keeps hardware descriptors
 outside the login. It installs restrictive media rules from the initrd.
-Stage 2 gives dedicated accounts access to seat0 playback and V4L2
-capture respectively. A boot boundary matters because withdrawing an ACL
+Stage 2 separates seat0 playback, V4L2 and the selected capture PCM
+under dedicated accounts. A boot boundary matters because withdrawing an ACL
 does nothing to an open device. The ordinary single-login policy is unchanged.
 
 **Privileged broker boundary.** The fast-switch build enables the
@@ -403,11 +403,16 @@ Only a visible promotion can accept a route. The renderer checks kernel
 sender credentials against the dedicated account for each class and the
 peer of the offered socket, and pins that peer by pidfd. Providers check
 the original logind session and the connecting client's membership.
-The renderer withdraws both routes on switching away, and camera alone
-on ordinary lock. A new promotion waits asynchronously for authenticated
-cutoff or observed provider exit. A hung provider can delay switching.
-Resumption requires fresh authentication. Camera also requires fresh
-approval. The [P9 deployment notes](design/seat-topology.md#p9-device-access-across-user-switches)
+Each capture request has its own nonce. A hotkey in the outer compositor
+approves one request for the visible login. A second press stops it.
+Approval and stop travel directly to the provider on its presentation
+socket. The broker receives no compositor lifecycle commands. Camera and
+microphone close independently on stop and together on system lock.
+Switching users, leaving the VT and sleep withdraw playback too. A new
+promotion waits asynchronously for authenticated cutoff or observed
+provider exit. A hung provider can delay switching. Returning to a parked
+login requires fresh authentication and new capture requests.
+The [P9 deployment notes](design/seat-topology.md#p9-device-access-across-user-switches)
 describe support limits and evidence.
 
 Two invariants hold across every transition:

@@ -1,4 +1,4 @@
-"""Guest-side device probes and a numbered V4L2 source for fast switching."""
+"""Guest-side device probes, capture clients and a numbered V4L2 source."""
 
 import fcntl
 import grp
@@ -10,7 +10,7 @@ import sys
 import time
 from pathlib import Path
 
-ROUTE = "/run/seat-camera/frames"
+ROUTES = {"camera": "/run/seat-camera/frames", "microphone": "/run/seat-mic/pcm"}
 DEVICE = "/dev/video0"
 FRAME = 640 * 480 * 2
 CHUNK = 30_720
@@ -25,13 +25,13 @@ def opens(user, state):
     for path, owner in (
         ("/dev/snd/controlC0", "seat-output"),
         ("/dev/snd/pcmC0D0p", "seat-output"),
-        ("/dev/snd/pcmC0D0c", "root"),
+        ("/dev/snd/pcmC0D0c", "seat-mic"),
         (DEVICE, "seat-camera"),
     ):
         if user == owner:
-            # The playback service can hold the sole substream. Exercise
-            # positive opens when idle so EBUSY is always a failure.
-            if state == "idle":
+            # Only the approved provider should ever open the capture PCM.
+            # Probe the other owners when idle so EBUSY is always a failure.
+            if state == "idle" and user != "seat-mic":
                 os.close(os.open(path, os.O_RDWR | os.O_NONBLOCK))
             continue
         for mode in (os.O_RDONLY, os.O_WRONLY, os.O_RDWR):
@@ -64,13 +64,7 @@ def source():
             time.sleep(0.1)
 
 
-def receive(peer):
-    packet = peer.recv(8)
-    if not packet:
-        print("denied")
-        return
-    assert packet == b"request", packet
-    print("request")
+def receive_camera(peer):
     last = count = 0
     while True:
         for offset in range(0, FRAME, CHUNK):
@@ -92,9 +86,22 @@ def receive(peer):
             print("streaming", first)
 
 
-def client():
+def receive_microphone(peer):
+    # Each seqpacket holds 10 ms of 48 kHz mono S16_LE. Read one extra
+    # byte so a truncated oversized packet cannot pass the length check.
+    count = 0
+    while packet := peer.recv(961):
+        assert len(packet) == 960, len(packet)
+        count += 1
+        if count == 3:
+            print("streaming")
+    assert count >= 3, count
+    print("closed")
+
+
+def client(device):
     # This process stays inside the original PAM session, even when parked.
-    trigger = Path.home() / "camera.try"
+    trigger = Path.home() / f"{device}.try"
     while True:
         if not trigger.exists():
             time.sleep(0.1)
@@ -102,8 +109,17 @@ def client():
         trigger.unlink()
         opens(pwd.getpwuid(os.geteuid()).pw_name, "active")
         with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as peer:
-            peer.connect(ROUTE)
-            receive(peer)
+            peer.connect(ROUTES[device])
+            packet = peer.recv(8)
+            if not packet:
+                print("denied")
+                continue
+            assert packet == b"request", packet
+            print("request")
+            if device == "camera":
+                receive_camera(peer)
+            else:
+                receive_microphone(peer)
 
 
 if __name__ == "__main__":

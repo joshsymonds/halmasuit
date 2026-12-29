@@ -617,6 +617,15 @@ impl HalmasuitState {
                             return FilterResult::Forward;
                         }
                         let keysym = handle.modified_sym().raw();
+                        #[cfg(feature = "seat-lab")]
+                        if mods.ctrl
+                            && mods.alt
+                            && mods.shift
+                            && !mods.logo
+                            && let Some(action) = state.capture_shortcut(keysym)
+                        {
+                            return FilterResult::Intercept(action);
+                        }
                         if state.kernel_log.is_some()
                             && mods.ctrl
                             && mods.alt
@@ -688,6 +697,10 @@ enum ChordAction {
     /// R2.1 Ctrl+Alt+F<N> → switch to VT N.
     VtSwitch(u8),
     SwitchUser,
+    #[cfg(feature = "seat-lab")]
+    Capture {
+        microphone: bool,
+    },
     /// R3.1 Ctrl+Alt+Shift+Esc → toggle the diagnostic overlay.
     OverlayToggle(Overlay),
     /// R3.1 bare Esc while overlay is open → close the overlay.
@@ -701,6 +714,35 @@ enum Overlay {
 }
 
 impl HalmasuitState {
+    #[cfg(feature = "seat-lab")]
+    fn capture_shortcut(&self, keysym: u32) -> Option<ChordAction> {
+        if self.shutting_down
+            || self.should_exit
+            || self.media_seat_away()
+            || self.switching.lock.sleeping
+            || !matches!(self.session, SessionState::Visible(_))
+        {
+            return None;
+        }
+        let microphone = match keysym {
+            0x43 | 0x63 => false,
+            0x4d | 0x6d => true,
+            _ => return None,
+        };
+        let status = self.switching.playback.indicators()[usize::from(microphone)];
+        (!status.is_empty()).then_some(ChordAction::Capture { microphone })
+    }
+
+    #[cfg(feature = "seat-lab")]
+    fn update_capture_indicator(&mut self) {
+        let status = self.capture_status();
+        if let Some(backend) = &mut self.drm_backend {
+            backend.set_capture_indicator(&status);
+            self.frame_pending = true;
+        }
+        tracing::info!(%status, "capture indicator updated");
+    }
+
     /// Dispatch a system-chord action detected by the keyboard
     /// filter in `dispatch_libinput`. One method so the filter
     /// closure stays small + each action's implementation can
@@ -711,6 +753,8 @@ impl HalmasuitState {
         }
         match action {
             ChordAction::Release => {}
+            #[cfg(feature = "seat-lab")]
+            ChordAction::Capture { microphone } => self.capture_chord(microphone),
             ChordAction::SwitchUser => {
                 #[cfg(feature = "seat-lab")]
                 self.retire_playback(true);
@@ -5549,12 +5593,6 @@ fn main() -> io::Result<()> {
                 state
                     .lock_retry()
                     .map(|at| at.saturating_duration_since(now)),
-                #[cfg(feature = "seat-lab")]
-                state
-                    .switching
-                    .playback
-                    .closing()
-                    .then_some(Duration::from_millis(20)),
                 pull.map(|at: Instant| at.saturating_duration_since(now)),
                 closing
                     .as_ref()

@@ -44,9 +44,16 @@ fn main() -> io::Result<()> {
     let listener = listener()?;
     let mut args = std::env::args().skip(1);
     let mode = args.next();
-    if mode.as_deref() == Some("camera") {
+    if matches!(mode.as_deref(), Some("camera" | "microphone")) {
         let device = args.next().ok_or(io::ErrorKind::InvalidInput)?;
-        return camera::run(&listener, &device);
+        if args.next().is_some() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        return if mode.as_deref() == Some("camera") {
+            camera::run(&listener, &device)
+        } else {
+            camera::microphone(&listener, &device)
+        };
     }
     let seat = mode
         .filter(|seat| matches!(seat.as_str(), "seat0" | "seat-lab"))

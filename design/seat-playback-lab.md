@@ -40,14 +40,15 @@ together. The following changes apply to both the lab and installed fast-switch 
   The broker never retains a service latch. The renderer remains trusted
   for presentation and withdrawal. It cannot name a login, UID, seat,
   service, generation or device on this channel.
-* **Camera boundary.** The fast-switch broker also attempts a
-  fresh connection to the root-owned `/run/seat-camera.sock` on publication.
-  It sends the PAM UID, the presentation delivery endpoint and leader pidfd
-  to this separate provider. This is a write-only socket retained by the
-  original attached login until replacement or teardown. Failure leaves
-  capture unavailable. No camera offer is replayed on playback recovery.
-  Review the [provider trust and cutoff protocol](device-classes.md#two-login-camera-check)
-  before enabling any physical capture.
+* **Capture boundary.** On publication the fast-switch broker attempts
+  independent connections to the root-only `/run/seat-camera.sock` and
+  `/run/seat-mic.sock`. Each configured provider receives the PAM UID,
+  presentation delivery endpoint and leader pidfd. The original attached
+  login retains these write-only connections until replacement or teardown.
+  Failure leaves that class unavailable. Playback recovery never replays
+  capture offers. Review the [capture protocol](device-classes.md#installed-fast-switch-capture-providers)
+  before enabling physical capture. The Python lab camera uses a separate
+  test-only protocol.
 * Only the peripheral control inserts pam_env immediately before
   pam_systemd to register `seat-lab` on the existing non-VT PAM path.
   Neither arm adds a PAM consumer, root helper, capability or polkit

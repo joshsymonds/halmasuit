@@ -60,6 +60,8 @@ use crate::wallpaper::{
     wallpaper_slot,
 };
 
+#[cfg(feature = "seat-lab")]
+mod capture_indicator;
 pub mod feed;
 mod presentation;
 mod redraw;
@@ -554,6 +556,8 @@ pub struct DrmBackend {
     /// Set on entry to wallpaper-only shutdown. Count actual DRM flip
     /// completions separately from frames queued by the render loop.
     shutdown_flips: Option<u64>,
+    #[cfg(feature = "seat-lab")]
+    capture_indicator: Option<capture_indicator::Indicator>,
     overlay: Option<crate::Overlay>,
     /// Epic #71 R-honest.6: the diagnostic text the overlay renders
     /// (phase / broker / windows / journal tail), composed on the
@@ -1249,6 +1253,8 @@ where
             frame_counter: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             shutdown_flips: None,
             // Epic #71 R3.2: overlay starts hidden; chord toggles it.
+            #[cfg(feature = "seat-lab")]
+            capture_indicator: None,
             overlay: None,
             overlay_text: String::new(),
             overlay_buffer: None,
@@ -1526,14 +1532,7 @@ impl DrmBackend {
         // Avoid client surfaces, diagnostics and cursor buffers as
         // their owners disappear, including on timer-driven repaints.
         if self.shutdown_flips.is_some() {
-            let mut elements = Vec::new();
-            if self.overlay == Some(crate::Overlay::Kernel)
-                && let Some(panel) = self.build_overlay_element(output)
-            {
-                elements.push(SceneElement::Memory(panel));
-            }
-            let marked = self.append_wallpaper(output, &mut elements)?;
-            return Ok((elements, marked));
+            return self.shutdown_scene(output);
         }
 
         let scale = Scale::from(1.0);
@@ -1636,6 +1635,10 @@ impl DrmBackend {
         {
             elements.insert(0, SceneElement::Memory(overlay));
         }
+        #[cfg(feature = "seat-lab")]
+        if let Some(badge) = self.capture_element(output) {
+            elements.insert(0, SceneElement::Memory(badge));
+        }
         // R8b-render: prepend cursor elements so they sit at index 0
         // (topmost). Smithay's render is front-to-back; the cursor
         // composites OVER all layers + foreground.
@@ -1644,6 +1647,19 @@ impl DrmBackend {
             combined.append(&mut elements);
             return Ok((combined, marked));
         }
+        Ok((elements, marked))
+    }
+    fn shutdown_scene(
+        &mut self,
+        output: &smithay::output::Output,
+    ) -> io::Result<(Vec<SceneElement>, bool)> {
+        let mut elements = Vec::new();
+        if self.overlay == Some(crate::Overlay::Kernel)
+            && let Some(panel) = self.build_overlay_element(output)
+        {
+            elements.push(SceneElement::Memory(panel));
+        }
+        let marked = self.append_wallpaper(output, &mut elements)?;
         Ok((elements, marked))
     }
 

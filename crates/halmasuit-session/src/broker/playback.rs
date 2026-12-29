@@ -120,11 +120,11 @@ impl Playback {
         );
     }
 
-    // A separate, one-shot route for camera capture. No receive path,
+    // One write-only route per configured capture class. No receive path,
     // recovery replay or hardware access. The provider can offer a
     // latch to this presentation, but still needs separate consent.
-    fn camera(uid: u32, delivery: &OwnedFd, leader: &OwnedFd) -> Option<OwnedFd> {
-        let socket = Self::connect("/run/seat-camera.sock").ok()?;
+    fn capture(path: &str, uid: u32, delivery: &OwnedFd, leader: &OwnedFd) -> Option<OwnedFd> {
+        let socket = Self::connect(path).ok()?;
         let rights = [delivery.as_raw_fd(), leader.as_raw_fd()];
         let sent = sendmsg::<()>(
             socket.as_raw_fd(),
@@ -166,7 +166,8 @@ impl Playback {
         // attempt. Bound even a renderer that never closes cancelled fds.
         grant.delivery.retain(|fd| !disconnected(fd));
         if grant.delivery.len() < 2 {
-            grant.camera = Self::camera(uid, &endpoint, leader);
+            grant.capture = ["/run/seat-camera.sock", "/run/seat-mic.sock"]
+                .map(|path| Self::capture(path, uid, &endpoint, leader));
             self.offer("offer", login.id, uid, &endpoint, leader);
             grant.delivery.push(endpoint);
         }
@@ -180,8 +181,8 @@ pub(super) struct Grant {
     pub(super) leader: Option<OwnedFd>,
     delivery: Vec<OwnedFd>,
     // Closing the attached login or replacing the activation also
-    // retires its camera control channel. Never retain a capture latch.
-    camera: Option<OwnedFd>,
+    // retires both capture channels. Never retain a capture latch.
+    capture: [Option<OwnedFd>; 2],
 }
 
 impl Grant {
@@ -190,7 +191,7 @@ impl Grant {
         pending: None,
         leader: None,
         delivery: Vec::new(),
-        camera: None,
+        capture: [None, None],
     };
 
     pub(super) fn prepare(&mut self) -> Option<OwnedFd> {

@@ -32,14 +32,16 @@ let
       exec ${pkgs.pipewire}/bin/pw-play --raw --format s16 --rate 48000 --channels 2 - < /dev/zero
     ) &
     player=$!
-    ${media} client > "$HOME/camera.log" &
+    ${media} client camera > "$HOME/camera.log" &
     camera=$!
+    ${media} client microphone > "$HOME/microphone.log" &
+    microphone=$!
     printf "%s" "$camera" > "$HOME/camera.pid"
     printf "%s" "$XDG_SESSION_ID" > "$HOME/session.id"
     printf '%s %s %s\n' "$$" "$window" "$WAYLAND_DISPLAY" >> "$HOME/desktop"
     # Closing this desktop's only window ends the login.
     wait "$window" || test "$?" -eq 143
-    kill "$player" "$camera"
+    kill "$player" "$camera" "$microphone"
   '';
 in
 pkgs.testers.runNixOSTest {
@@ -52,7 +54,11 @@ pkgs.testers.runNixOSTest {
       ./lib/test-user.nix
     ];
 
-    # One duplex card exercises playback beside a denied capture PCM.
+    # The test harness forces acpi_pm. On Q35 that clock stopped
+    # advancing during S3 resume. Override it only in the sleep guest.
+    boot.kernelParams = pkgs.lib.mkAfter (pkgs.lib.optionals (!systemLock) [ "clocksource=kvm-clock" ]);
+
+    # One duplex card exercises independent playback and capture owners.
     # Use loopback on kernels without VIVID. The installed module alone
     # supplies device rules, provider accounts and service confinement.
     boot.initrd.kernelModules = [ "snd-dummy" "v4l2loopback" ];
@@ -70,8 +76,31 @@ pkgs.testers.runNixOSTest {
       '')
     ];
 
-    # Snapshot the real nodes before switch-root, when neither provider
-    # exists. Keep this observation separate from the rootfs owner checks.
+    # Allow the ordinary logind delay inhibitor through stock policy.
+    # Inspect the descriptors before the kernel suspends as well as after.
+    security.polkit.enable = !systemLock;
+    systemd.services.observe-cutoff = pkgs.lib.mkIf (!systemLock) {
+      wantedBy = [ "systemd-suspend.service" ];
+      before = [ "systemd-suspend.service" ];
+      serviceConfig.Type = "oneshot";
+      path = [ pkgs.systemd pkgs.gnugrep pkgs.coreutils ];
+      script = ''
+        for stream in p c; do
+          grep -x closed /proc/asound/card0/pcm0$stream/sub0/status
+        done
+        test ! -e /run/seat-camera/frames
+        test ! -e /run/seat-mic/pcm
+        test ! -e /run/seat-playback/pcm
+        pid=$(systemctl show -P MainPID seat-camera.service)
+        test "$pid" -gt 1
+        targets=$(readlink /proc/"$pid"/fd/*)
+        if grep -Fx /dev/video0 <<< "$targets"; then exit 1; fi
+        touch /run/media-closed-before-suspend
+      '';
+    };
+
+    # Snapshot the real nodes before switch-root, before providers exist.
+    # Keep this observation separate from the rootfs owner checks.
     boot.initrd.systemd.storePaths = [ "${pkgs.coreutils}/bin/stat" ];
     boot.initrd.systemd.services.media-permissions = {
       wantedBy = [ "initrd.target" ];
@@ -98,6 +127,7 @@ pkgs.testers.runNixOSTest {
         audioPackage = halmasuit-audio;
         outputPackage = halmasuit-output;
         cameraDevice = "/dev/video0";
+        microphoneDevice = "/dev/snd/pcmC0D0c";
       };
       wallpaper = { type = "image"; source = ./fixtures/wallpaper.png; };
       greeterCommand = "${pkgs.writeShellScript "fast-switch-greeter" ''
@@ -123,11 +153,16 @@ pkgs.testers.runNixOSTest {
     environment.systemPackages = [ halmasuit-vm-client ];
 
     virtualisation = {
+      # Suspend needs a suspendable store and a PCI PM capable GPU.
+      # virtiofs rejects freeze, including when used for test shares.
+      useNixStoreImage = !systemLock;
+      sharedDirectories = pkgs.lib.mkIf (!systemLock) (pkgs.lib.mkForce { });
       memorySize = 2048;
       cores = 2;
       qemu.options = [
         "-vga none"
-        "-device virtio-gpu-pci"
+        (if systemLock then "-device virtio-gpu-pci" else
+          "-device pcie-root-port,id=seatgpu,chassis=1 -device virtio-gpu-pci,bus=seatgpu,x-pcie-pm-no-soft-reset=on")
         "-device virtio-keyboard-pci"
       ];
     };
@@ -141,17 +176,20 @@ pkgs.testers.runNixOSTest {
 
     sys.path.insert(0, "${./lib}")
     import visual
+    sys.path.insert(0, "${./seat}")
+    from sleep import suspend_and_wake
 
     def check_devices(state="active"):
         # Probe the real account groups, including before PAM has created
         # either login. Don't create a third login to check access.
-        for user in ("test", "alice", "seat-output", "seat-camera"):
+        for user in ("test", "alice", "seat-output", "seat-camera", "seat-mic"):
             machine.succeed(
                 f"setpriv --reuid={user} --regid={user} --init-groups "
                 f"${media} opens {user} {state}"
             )
 
     playback_status = "/proc/asound/card0/pcm0p/sub0/status"
+    capture_pcm = "/proc/asound/card0/pcm0c/sub0"
     route = "/run/seat-playback/pcm"
 
     def provider(unit, user):
@@ -183,45 +221,81 @@ pkgs.testers.runNixOSTest {
 
     def camera_fd(expected):
         pid = provider("seat-camera", "seat-camera")
-        targets = machine.succeed(f"readlink /proc/{pid}/fd/*").splitlines()
+        # The provider opens transient logind state files. Retry only
+        # incomplete snapshots, then assert against the full result.
+        targets = machine.wait_until_succeeds(f"readlink /proc/{pid}/fd/*", timeout=5).splitlines()
         assert ("/dev/video0" in targets) == expected, targets
 
-    def camera_event(user, event):
+    def microphone_running():
+        pid = provider("seat-mic", "seat-mic")
+        status = machine.succeed(f"cat {capture_pcm}/status")
+        assert re.search(r"^state:\s+RUNNING$", status, re.M), status
+        assert re.search(rf"^owner_pid\s*:\s*{pid}$", status, re.M), status
+
+    def capture_event(user, device, event):
         line = machine.wait_until_succeeds(
-            f"tail -1 /home/{user}/camera.log | grep -w '^{event}'", timeout=15,
+            f"tail -1 /home/{user}/{device}.log | grep -w '^{event}'", timeout=15,
         )
         return line.split()
 
-    def approve(user, tag):
-        machine.succeed(
-            f"systemd-run --unit=approve-{tag} /run/current-system/sw/bin/halmasuit-camera "
-            f"--approve $(id -u {user})"
-        )
-
-    def capture(user, tag, parked=None, after=0):
-        machine.wait_until_succeeds("test -S /run/seat-camera/frames", timeout=15)
-        if parked:
-            # Attempt from the original, still-live PAM session while
-            # the new listener is unclaimed. A busy route proves nothing.
-            machine.succeed(f"touch /home/{parked}/camera.try")
-            camera_event(parked, "denied")
-        machine.succeed(f"touch /home/{user}/camera.try")
-        camera_event(user, "request")
+    def request(user, *devices):
+        # An earlier prompt, even for this same login, cannot authorize a key.
+        cursor = json.loads(machine.succeed("journalctl -b -u halmasuit -n1 -o json"))["__CURSOR"]
+        machine.succeed("touch " + " ".join(f"/home/{user}/{d}.try" for d in devices))
+        for device in devices:
+            capture_event(user, device, "request")
+            machine.wait_until_succeeds(
+                f"journalctl -b -u halmasuit --after-cursor='{cursor}' -o cat "
+                f"| grep -iF '{device} pending - Ctrl+Alt+Shift'", timeout=15,
+            )
         camera_fd(False)
+
+    def approve_camera(user, after):
         # A queued frame from before approval must never become frame one.
         before = int(machine.succeed("cat /run/camera-pattern/current"))
-        approve(user, tag)
-        _, first_frame = camera_event(user, "streaming")
+        machine.send_key("ctrl-alt-shift-c")
+        _, first_frame = capture_event(user, "camera", "streaming")
         assert int(first_frame) > max(after, before), (user, first_frame, after, before)
+        camera_fd(True)
+
+    def capture(user, parked=None, after=0):
+        machine.wait_until_succeeds(
+            "test -S /run/seat-camera/frames && test -S /run/seat-mic/pcm", timeout=15,
+        )
+        camera_fd(False)
+        machine.succeed(f"grep -x closed {capture_pcm}/status")
+        if parked:
+            # Attempt from the original, still-live PAM session while
+            # the new listeners are unclaimed. A busy route proves nothing.
+            machine.succeed(f"touch /home/{parked}/camera.try /home/{parked}/microphone.try")
+            for device in ("camera", "microphone"):
+                capture_event(parked, device, "denied")
+        request(user, "camera", "microphone")
+        machine.succeed(f"grep -x closed {capture_pcm}/status")
+        approve_camera(user, after)
+        # Camera approval must leave the other request pending.
+        machine.succeed(
+            f"grep -x closed {capture_pcm}/status",
+            f"tail -1 /home/{user}/microphone.log | grep -x request",
+        )
+        machine.send_key("ctrl-alt-shift-m")
         check_devices()
+        capture_event(user, "microphone", "streaming")
+        microphone_running()
+        # The provider can downmix stereo hardware to the mono wire format.
+        params = machine.succeed(f"cat {capture_pcm}/hw_params")
+        assert "format: S16_LE" in params.splitlines(), params
+        assert re.search(r"^channels: [12]$", params, re.M), params
+        assert re.search(r"^rate: 48000\b", params, re.M), params
         camera_fd(True)
 
     def withdrawn():
         machine.succeed(
             f"test ! -e {route}",
             "test ! -e /run/seat-camera/frames",
+            "test ! -e /run/seat-mic/pcm",
             f"grep -x closed {playback_status}",
-            "grep -x closed /proc/asound/card0/pcm0c/sub0/status",
+            f"grep -x closed {capture_pcm}/status",
         )
         check_devices("idle")
 
@@ -328,7 +402,7 @@ pkgs.testers.runNixOSTest {
             # Even a modifier or a release must never reach a parked client.
             assert focused, (user, trace)
             _, _, code, pressed = map(int, args.split(","))
-            if pressed and code not in (29, 56, 88):  # Ctrl, Alt, F12
+            if pressed and code not in (29, 42, 56, 88):  # Ctrl, Shift, Alt, F12
                 received.append(code)
         assert received == expected, (user, received, expected)
 
@@ -349,6 +423,7 @@ pkgs.testers.runNixOSTest {
 
     def park(user, desktop, opened, *, lose_camera=False, stalled=False):
         camera_fd(True)
+        microphone_running()
         if lose_camera:
             owner = provider("seat-camera", "seat-camera")
             machine.succeed(f"kill -STOP {owner}")
@@ -357,7 +432,7 @@ pkgs.testers.runNixOSTest {
             reader = int(machine.succeed(f"cat /home/{user}/camera.pid"))
             machine.succeed(f"kill -STOP {reader}")
         if stalled and ${if systemLock then "True" else "False"}:
-            # VT release must wait for both owners, even with clients
+            # VT release must wait for all owners, even with clients
             # stopped. No sleep or voluntary application cleanup.
             machine.succeed(
                 "timeout 20 ${pkgs.kbd}/bin/chvt 2",
@@ -370,6 +445,10 @@ pkgs.testers.runNixOSTest {
             machine.wait_until_succeeds(
                 "journalctl -b -u halmasuit | grep -F VT_ACQSIG_HANDLED", timeout=20,
             )
+        elif not stalled and not lose_camera and ${if systemLock then "False" else "True"}:
+            machine.succeed("systemd-inhibit --list --no-pager | grep -E 'halmasuit.*sleep.*delay'")
+            suspend_and_wake(machine)
+            machine.succeed("test -f /run/media-closed-before-suspend")
         else:
             machine.send_key("ctrl-alt-f12")
         wait_keyboard(user, "leave")
@@ -392,10 +471,11 @@ pkgs.testers.runNixOSTest {
         if not lose_camera:
             camera_fd(False)
         withdrawn()
+        capture_event(user, "microphone", "closed")
         if stalled:
             machine.succeed(f"grep -Eq '^State:[[:space:]]+T' /proc/{reader}/status")
             return pid, int(machine.succeed("cat /run/camera-pattern/current"))
-        _, last_frame = camera_event(user, "closed")
+        _, last_frame = capture_event(user, "camera", "closed")
         return pid, int(last_frame)
 
     def logout(desktop, ended):
@@ -416,7 +496,7 @@ pkgs.testers.runNixOSTest {
         initrd = machine.succeed("cat /run/media-permissions").splitlines()
         for node, owner in (
             ("snd/controlC0", "seat-output"), ("snd/pcmC0D0p", "seat-output"),
-            ("snd/pcmC0D0c", "root"), ("video0", "seat-camera"),
+            ("snd/pcmC0D0c", "seat-mic"), ("video0", "seat-camera"),
         ):
             assert f"0:0:600:/dev/{node}" in initrd, (node, initrd)
             machine.succeed(
@@ -443,7 +523,16 @@ pkgs.testers.runNixOSTest {
     with subtest("Park the first login and open a distinct desktop"):
         first = login("test", "a", 30, opened=1)
         check_keys("test", ["enter", 30])
-        capture("test", "first")
+        capture("test")
+        # Stop just the camera. The same desktop must request and obtain
+        # fresh consent while microphone capture continues uninterrupted.
+        machine.send_key("ctrl-alt-shift-c")
+        _, stopped = capture_event("test", "camera", "closed")
+        camera_fd(False)
+        microphone_running()
+        request("test", "camera")
+        approve_camera("test", int(stopped))
+        microphone_running()
         # Freeze the accepted client with its socket still open. Withdrawal
         # has to work without any cooperation from the outgoing session.
         adapter, old_socket = playback("test", first)
@@ -464,9 +553,9 @@ pkgs.testers.runNixOSTest {
         # Drain the old socket only after Alice has a desktop and live
         # playback. No frame written after the handoff may be in it.
         machine.succeed("kill -CONT $(cat /home/test/camera.pid)")
-        _, last_test = camera_event("test", "closed")
+        _, last_test = capture_event("test", "camera", "closed")
         assert int(last_test) <= cutoff, (last_test, cutoff)
-        capture("alice", "second", parked="test", after=cutoff)
+        capture("alice", parked="test", after=cutoff)
         assert second.display != first.display
         assert identity("test") == first
         check_keys("test", ["enter", 30, "leave"])
@@ -499,7 +588,7 @@ pkgs.testers.runNixOSTest {
         login("test", "c", 46, opened=2, original=first)
         resumed, new_socket = playback("test", first)
         assert resumed == adapter and new_socket != old_socket
-        capture("test", "restore", parked="alice", after=last_alice)
+        capture("test", parked="alice", after=last_alice)
         check_keys("test", ["enter", 30, "leave", "enter", 46])
         check_keys("alice", ["enter", 48, "leave"])
 
@@ -508,7 +597,7 @@ pkgs.testers.runNixOSTest {
         assert identity("alice") == second
         login("alice", "d", 32, opened=2, ended=1, original=second)
         playback("alice", second)
-        capture("alice", "last")
+        capture("alice")
         check_keys("alice", ["enter", 48, "leave", "enter", 32])
         logout(second, ended=2)
 

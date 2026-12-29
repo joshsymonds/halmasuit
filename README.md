@@ -111,9 +111,12 @@ Save work before logging out or powering off.
 boot generation and reboot. The policy changes physical device permissions
 system-wide. Concurrent logins use private PipeWire graphs. Only the selected
 login can feed the seat0 playback provider. Ordinary lock keeps playback
-and stops camera delivery. Switching users withdraws both. Microphone
-capture is unavailable. Camera sharing is off by default and requires
-explicit operator approval when configured. See the
+and stops both capture devices. Switching users withdraws all three routes.
+Camera and microphone sharing are opt-in. Run `halmasuit-camera` or
+`halmasuit-microphone` in the active login, then use Ctrl+Alt+Shift+C
+or Ctrl+Alt+Shift+M respectively to approve or stop sharing. The banner
+appears on each display. Approval shares with that login's PipeWire graph,
+so other apps in that login can use it too. See the
 [device settings and limitations](design/seat-topology.md#p9-device-access-across-user-switches).
 For normal logind device access, leave `fastUserSwitching` off.
 `multipleDesktops` and `systemLock` work independently.
