@@ -3,6 +3,10 @@
 pkgs: name: cmd: pkgs.writeShellScriptBin name ''
   export WAYLAND_DEBUG=client
   exec ${cmd} "$@" 2> >(${pkgs.gawk}/bin/awk '
+    match($0, /hosted wallpaper hidden=(true|false) output=Virtual-[0-9]+/) {
+      print substr($0, RSTART, RLENGTH)
+      fflush()
+    }
     match($0, /wl_pointer[@#][0-9]+\.motion\(/) {
       print substr($0, RSTART)
       fflush()

@@ -10,16 +10,18 @@ use anyhow::{ensure, Context};
 use calloop::LoopSignal;
 use smithay::backend::egl::{EGLError, EGLSurface, SwapBuffersError};
 use smithay::backend::renderer::damage::OutputDamageTracker;
-use smithay::backend::renderer::element::{Element, RenderElement, RenderElementStates};
+use smithay::backend::renderer::element::{Id, RenderElement, RenderElementStates};
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::backend::renderer::{Bind, Frame, Renderer};
 use smithay::backend::winit::WinitGraphicsBackend;
+use smithay::desktop::layer_map_for_output;
 use smithay::desktop::utils::OutputPresentationFeedback;
 use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
 use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::Kind;
 use smithay::reexports::winit::platform::wayland::Window;
-use smithay::utils::{ClockSource, Monotonic, Physical, Rectangle, Size, Transform};
+use smithay::utils::{ClockSource, Monotonic, Physical, Rectangle, Transform};
 use smithay::wayland::presentation::Refresh;
+use smithay::wayland::shell::wlr_layer::Layer;
 use wayland_client::backend::{ObjectId, WaylandError};
 use wayland_client::globals::{registry_queue_init, GlobalListContents};
 use wayland_client::protocol::{
@@ -34,7 +36,12 @@ use wayland_protocols::wp::presentation_time::client::{wp_presentation, wp_prese
 
 use crate::backend::{tty, RenderResult};
 use crate::niri::{Hosted, Niri, RedrawState};
+use crate::render_helpers::RenderTarget;
 use niri_config::OutputName;
+
+#[path = "coverage.rs"]
+mod coverage;
+use coverage::{coverage, Coverage};
 
 mod refresh {
     use wayland_client;
@@ -166,7 +173,11 @@ impl Host {
                 },
             );
             let origin = (pos.x, pos.y).into();
-            output.user_data().insert_if_missing(|| Hosted { origin });
+            output.user_data().insert_if_missing(|| Hosted {
+                origin,
+                wallpaper_hidden: Default::default(),
+                wallpaper_revealed: Default::default(),
+            });
             output.user_data().insert_if_missing(|| OutputName {
                 connector: name,
                 make: None,
@@ -302,7 +313,28 @@ impl Host {
         let head = heads.iter_mut().find(|h| h.output == *output).unwrap();
         let size = output.current_mode().unwrap().size;
         let locked = niri.is_locked();
-        let opaque = !locked && fully_opaque(size, elements);
+        // An XRGB background can make the parent opaque all by itself.
+        // Only use elements above the background and its blur inputs as
+        // proof that the subscriber can sleep. The mirror is omitted from
+        // this output pass but can still be sampled by an xray effect.
+        let mut background: Vec<_> = layer_map_for_output(output)
+            .layers()
+            .filter(|layer| layer.layer() == Layer::Background)
+            .map(|layer| Id::from_wayland_resource(layer.wl_surface()))
+            .collect();
+        let xray = &niri.output_state[output].xray;
+        for buffers in [&xray.background, &xray.backdrop] {
+            background.push(buffers[RenderTarget::Output as usize].borrow().id().clone());
+        }
+        let coverage = coverage(size, elements, &background);
+        let opaque = !locked && coverage != Coverage::Exposed;
+        let hosted = output.user_data().get::<Hosted>().unwrap();
+        let hidden = locked || coverage == Coverage::Hidden;
+        let was_hidden = hosted.wallpaper_hidden.replace(hidden);
+        hosted.wallpaper_revealed.set(was_hidden && !hidden);
+        if hidden != was_hidden {
+            info!("hosted wallpaper hidden={hidden} output={}", output.name());
+        }
         let target = head.target.as_ref().unwrap();
         if target.locked != locked || target.opaque != opaque {
             // Never carry pre-lock pixels or an old coverage proof across a transition.
@@ -763,44 +795,19 @@ fn egl_damage(height: i32, damage: &[Rect]) -> Vec<Rect> {
         .collect()
 }
 
-// Only advertise a whole, proven head. In particular XRGB wallpaper passes
-// through the ordinary layer elements, with any opacity and crop applied.
-fn fully_opaque(size: Size<i32, Physical>, elements: &[impl Element]) -> bool {
-    if elements.iter().any(Element::is_framebuffer_effect) {
-        return false;
-    }
-    let head = Rectangle::from_size(size);
-    let scale = 1.0.into();
-    let mut regions = Vec::new();
-    for element in elements.iter().rev().filter(|e| e.alpha() == 1.) {
-        let geo = element.geometry(scale);
-        let Some(bounds) = geo.intersection(head) else {
-            continue;
-        };
-        for mut region in element.opaque_regions(scale) {
-            region.loc += geo.loc;
-            if let Some(clipped) = region.intersection(bounds) {
-                if clipped == head {
-                    return true;
-                }
-                // Bound union work even for highly fragmented client regions.
-                if regions.len() < 32 {
-                    regions.push(clipped);
-                }
-            }
-        }
-    }
-    regions.len() > 1 && head.subtract_rects(regions).is_empty()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use smithay::utils::Size;
     use smithay::backend::renderer::element::solid::{SolidColorBuffer, SolidColorRenderElement};
     use smithay::backend::renderer::element::utils::{
         CropRenderElement, Relocate, RelocateRenderElement, RescaleRenderElement,
     };
-    use smithay::backend::renderer::element::Kind;
+    use smithay::backend::renderer::element::{Element, Kind};
+
+    fn fully_opaque(size: Size<i32, Physical>, elements: &[impl Element]) -> bool {
+        coverage(size, elements, &[]) == Coverage::Hidden
+    }
 
     #[test]
     fn damage_is_local_to_the_egl_window() {
@@ -820,9 +827,9 @@ mod tests {
         let size = (100, 80).into();
         let wallpaper = SolidColorBuffer::new((100, 80), [0., 0., 0., 1.]);
         // Match Niri's scale_relocate_crop for the normal background layer.
-        let layer = |x, alpha| {
+        let wrap = |buffer: &SolidColorBuffer, x, alpha| {
             let elem = SolidColorRenderElement::from_buffer(
-                &wallpaper,
+                buffer,
                 (0, 0),
                 1.,
                 alpha,
@@ -832,6 +839,18 @@ mod tests {
             let elem = RelocateRenderElement::from_element(elem, (x, 0), Relocate::Relative);
             CropRenderElement::from_element(elem, 1.0, Rectangle::from_size(size)).unwrap()
         };
+        let layer = |x, alpha| wrap(&wallpaper, x, alpha);
+        let background = layer(0, 1.);
+        let dependency = std::slice::from_ref(background.id());
+        let foreground = SolidColorBuffer::new((100, 80), [1.; 4]);
+        for (x, alpha, expected) in [
+            (0, 1., Coverage::Hidden),
+            (1, 1., Coverage::Background),
+            (0, 0.999, Coverage::Background),
+        ] {
+            let scene = [wrap(&foreground, x, alpha), layer(0, 1.)];
+            assert_eq!(coverage(size, &scene, dependency), expected);
+        }
         assert!(fully_opaque(size, &[layer(0, 0.4), layer(0, 1.)]));
         assert!(!fully_opaque(size, &[layer(0, 0.999)]));
         assert!(!fully_opaque(size, &[layer(1, 1.)]));

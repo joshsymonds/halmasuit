@@ -22,6 +22,7 @@ niri.overrideAttrs (old:
     postPatch = (old.postPatch or "") + ''
       cp ${pkgs.writeText "Cargo.lock" lockFileContents} Cargo.lock
       cp ${../crates/halmasuit/refresh.xml} refresh.xml
+      cp ${../crates/halmasuit/src/drm/coverage.rs} src/backend/coverage.rs
       cp ${./niri-outputs.rs} src/backend/hosted.rs
       # Only this package's writable vendor copy. Recheck the button
       # numbering in wayland_button_to_winit when updating Winit.

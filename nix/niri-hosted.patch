@@ -381,13 +381,21 @@
          let size = transform.invert().transform_size(output_geo.size);
 --- a/src/niri.rs
 +++ b/src/niri.rs
-@@ -200,6 +200,11 @@
+@@ -200,6 +200,19 @@
 
  const CLEAR_COLOR_LOCKED: [f32; 4] = [0.3, 0.1, 0.1, 1.];
 
 +/// Hosted outputs share a parent surface above the host's trusted wallpaper.
 +pub(crate) struct Hosted {
 +    pub origin: Point<i32, Logical>,
++    pub wallpaper_hidden: Cell<bool>,
++    pub wallpaper_revealed: Cell<bool>,
++}
++
++fn hosted_wallpaper(surface: &LayerSurface) -> bool {
++    surface.layer() == Layer::Background
++        && matches!(surface.namespace(),
++            "halmasuit-wallpaper" | "halmasuit-wallpaper-mirror")
 +}
 +
  // We'll try to send frame callbacks at least once a second. We'll make a timer that fires once a
@@ -663,3 +671,42 @@
 +            }
              mapped.render_normal(ctx.r(), ns, loc, xray_pos, push);
          }
+@@ -5550,11 +5550,24 @@
+             );
+         }
+
++        let hosted = output.user_data().get::<Hosted>();
++        let revealed = hosted.is_some_and(|h| h.wallpaper_revealed.take());
+         for surface in layer_map_for_output(output).layers() {
++            let mut throttle = FRAME_CALLBACK_THROTTLE;
++            if hosted_wallpaper(surface) {
++                if hosted.is_some_and(|h| h.wallpaper_hidden.get()) {
++                    continue;
++                }
++                // Mirrors have no primary output. Release their pending
++                // callback on reveal without waiting for the fallback timer.
++                if revealed {
++                    throttle = Some(Duration::ZERO);
++                }
++            }
+             surface.send_frame(
+                 output,
+                 frame_callback_time,
+-                FRAME_CALLBACK_THROTTLE,
++                throttle,
+                 should_send,
+             );
+         }
+@@ -5622,7 +5635,12 @@
+         });
+
+         for (output, state) in self.output_state.iter() {
++            let hidden = output.user_data().get::<Hosted>()
++                .is_some_and(|h| h.wallpaper_hidden.get());
+             for surface in layer_map_for_output(output).layers() {
++                if hidden && hosted_wallpaper(surface) {
++                    continue;
++                }
+                 surface.send_frame(
+                     output,
+                     frame_callback_time,
