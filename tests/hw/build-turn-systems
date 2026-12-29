@@ -18,6 +18,6 @@ for variant in solid native reduced; do
           variant = builtins.getEnv "TURN_VARIANT";
         };
       in
-        assert hs.rev == (builtins.getFlake (toString ./.)).rev;
+        assert hs.rev == (builtins.getFlake ("git+file://" + toString ./.)).rev;
         (sys.extendModules { modules = [ trial ]; }).config.system.build.toplevel'
 done

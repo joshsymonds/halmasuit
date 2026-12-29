@@ -52,7 +52,9 @@ def run(machine, volume, turn=""):
 
     # Real-time lead-in while Quickshell creates the input controls.
     mark("greeter")
-    if mode == "login":
+    # Both modes validate active scanouts. The trace listener suppresses
+    # pixel reads even while the display window is open.
+    if mode in ("login", "trace"):
         (out / "record").touch()
     time.sleep(3)
     for field in ("username", "password"):
@@ -80,7 +82,7 @@ def run(machine, volume, turn=""):
     machine.wait_until_succeeds(invoke + "dms ipc call lock isLocked | grep -x false", timeout=minute)
     mark("desktop")
     time.sleep(4)
-    if mode == "login":
+    if mode in ("login", "trace"):
         (out / "record").unlink()
         mark("end")
     if mode in ("login", "boot") and not (out / "frames.tsv").stat().st_size:
