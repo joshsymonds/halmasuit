@@ -52,6 +52,15 @@ survive `switch_root`. Systemd supervises the greeter. The session broker
 handles PAM and launches the authenticated desktop. Halmasuit switches to the session once
 the broker reports it open and the client commits a nonempty buffer.
 
+## Fullscreen gaming
+
+The continuity profile enables adaptive sync independently on each
+eligible head while hosted Niri shows a fullscreen window. Use
+`nix run .#frame-report -- capture hosted DP-3 ~/frame-pair` inside
+Niri to chart frame delivery and submission-to-presentation timings.
+See [fullscreen refresh and frame delivery](design/frame-delivery.md)
+for the matched standalone run, hardware checks and measurement limits.
+
 ## Wallpaper inside a desktop
 
 [Wallpaper events](design/wallpaper-events.md) let Hexrain, custom GLSL

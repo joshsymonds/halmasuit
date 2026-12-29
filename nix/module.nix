@@ -45,6 +45,8 @@ let
   };
   rendererSwitchingEnv = loginEnv // lib.optionalAttrs cfg.multipleDesktops {
     HALMASUIT_MULTIPLE_DESKTOPS = "1";
+  } // lib.optionalAttrs cfg.rendering.fullscreenVrr {
+    HALMASUIT_FULLSCREEN_VRR = "1";
   };
 
   # niri nested in halmasuit as the user's session (see
@@ -1074,6 +1076,11 @@ in
           to the normal wallpaper. Null disables the effect.
         '';
       };
+
+      fullscreenVrr = lib.mkEnableOption ''
+        per-output variable refresh while a hosted fullscreen window is visible.
+        Only connectors supporting changes without a modeset are eligible
+      '';
 
       primaryOutput = lib.mkOption {
         type    = lib.types.nullOr lib.types.str;

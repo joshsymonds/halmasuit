@@ -34,6 +34,7 @@ frame_audit = ["dep:png"]
 preview = ["frame_audit"]
 
 [dependencies]
+wayland-scanner.workspace = true
 halmasuit-introspect = { path = "../halmasuit-introspect", version = "0.1" }
 halmasuit-events = { path = "../halmasuit-events", version = "0.1" }
 # greetd-protocol server building blocks: Listener, Connection,

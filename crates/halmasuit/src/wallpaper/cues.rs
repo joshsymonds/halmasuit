@@ -75,6 +75,10 @@ impl Appearance {
         Some(state)
     }
 
+    pub fn fullscreen_on(&self, connector: &str) -> bool {
+        self.phase == Phase::Desktop && self.fullscreen.contains(connector)
+    }
+
     pub(super) fn changes(&self, next: &Self, mut send: impl FnMut(&str, Option<&str>)) {
         // Diff whole snapshots. Moving a game A -> B must never signal that
         // the last fullscreen window closed and the first one opened again.
@@ -115,6 +119,20 @@ mod tests {
         let mut result = Vec::new();
         old.changes(new, |name, _| result.push(name.to_owned()));
         result
+    }
+
+    #[test]
+    fn only_visible_fullscreen_on_the_selected_desktop_can_request_vrr() {
+        let mut desktop = Appearance::from(Phase::Desktop);
+        desktop.requested.insert("DP-3".into());
+        assert!(!desktop.fullscreen_on("DP-3"));
+        desktop.fullscreen.insert("DP-3".into());
+        assert!(desktop.fullscreen_on("DP-3"));
+        assert!(!desktop.fullscreen_on("DP-2"));
+        for phase in [Phase::Locked, Phase::Greeter, Phase::Boot, Phase::Shutdown] {
+            desktop.phase = phase;
+            assert!(!desktop.fullscreen_on("DP-3"));
+        }
     }
 
     #[test]

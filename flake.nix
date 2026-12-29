@@ -235,6 +235,19 @@
               halmasuit-layer-shell-test-client halmasuit-toplevel-test-client halmasuit-vm-client;
           };
 
+          # The live session supplies its own Niri IPC client. Keep the
+          # finite fullscreen probe out of the installed system closure.
+          frame-report = let
+            probe = self.packages.${system}.halmasuit-toplevel-test-client;
+          in pkgs.writeShellApplication {
+            name = "frame-report";
+            runtimeInputs = [ pkgs.python3 probe ];
+            text = ''
+              export HALMASUIT_PROBE_VERSION=${probe}
+              exec python3 ${./tests/hw/frame_report.py} "$@"
+            '';
+          };
+
           # Opt in only for the nested session. Standalone niri retains
           # its own backdrop and lock fallback.
           niri-hosted = self.lib.mkHostedNiri {

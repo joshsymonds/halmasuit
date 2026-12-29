@@ -91,6 +91,7 @@ repository    = "https://github.com/joshsymonds/halmasuit"
 authors       = ["Josh Symonds <veraticus@gmail.com>"]
 
 [workspace.dependencies]
+wayland-scanner = "0.31.11"
 # `thiserror` for error enums that benefit from Display derives. Used
 # by halmasuit-greetd's StateMachineError.
 thiserror          = "2"

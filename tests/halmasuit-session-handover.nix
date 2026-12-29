@@ -179,6 +179,7 @@ pkgs.testers.runNixOSTest {
       services.halmasuit = {
         enable           = true;
         multipleDesktops = true;
+        rendering.fullscreenVrr = true;
         package          = halmasuit;
         session.package  = halmasuit-session;
         greeterUid       = 999;
@@ -424,6 +425,13 @@ pkgs.testers.runNixOSTest {
         assert active["Virtual-2"]["active_window_id"] == window_id, active
         assert active["Virtual-1"]["active_window_id"] != window_id, active
         wait_for_event("halmasuit.fullscreen.entered", 1, timeout=10)
+        # Virtio has no adaptive sync. Prove that the host answered both
+        # heads and that a visible fullscreen hint cannot invent support.
+        trace = wire("niri")
+        for name, output in json.loads(machine.succeed(f"{msg} -j outputs")).items():
+            assert re.search(rf'halmasuit_refresh_v1[@#]\d+\.status\("{name}", 0, 0\)', trace), name
+            assert not output["vrr_supported"] and not output["vrr_enabled"], output
+        machine.succeed("journalctl -b -u halmasuit -o cat | grep 'fullscreen VRR request' | grep Virtual-2")
         machine.succeed(f"{msg} action close-window --id {window_id}")
         wait_for_event("halmasuit.fullscreen.left", 1, timeout=10)
         records = machine.succeed("journalctl -b -u halmasuit -o cat | grep -F 'wallpaper cue'")

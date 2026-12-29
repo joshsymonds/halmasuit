@@ -289,7 +289,7 @@
 +
 +    pub fn dispatch_frames(&mut self, niri: &mut Niri) {
 +        if let Some(host) = &mut self.host {
-+            host.dispatch(niri);
++            host.dispatch(niri, &self.ipc_outputs);
 +        }
 +    }
 +

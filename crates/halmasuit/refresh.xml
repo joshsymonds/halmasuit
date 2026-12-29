@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="halmasuit_refresh">
+  <interface name="halmasuit_refresh_v1" version="1">
+    <description summary="per-output refresh feedback for a hosted desktop">
+      This interface only reports status. The system compositor chooses
+      refresh policy. The observer is tied to the client's desktop root.
+    </description>
+    <request name="watch">
+      <description summary="observe this desktop while it owns the foreground">
+        The most recent observer for the surface receives one status per
+        connector upon activation, then updates on changes. Deactivation
+        clears enabled before retiring the observer from the foreground.
+      </description>
+      <arg name="root" type="object" interface="wl_surface"/>
+    </request>
+    <request name="destroy" type="destructor"/>
+    <event name="status">
+      <arg name="connector" type="string"/>
+      <arg name="supported" type="uint" summary="1 if seamless VRR is available under host policy"/>
+      <arg name="enabled" type="uint" summary="1 after a variable refresh flip for this desktop"/>
+    </event>
+  </interface>
+</protocol>

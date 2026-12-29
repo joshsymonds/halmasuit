@@ -69,6 +69,7 @@ mod render_sync;
 mod scanout_copy;
 mod takeover;
 mod timing;
+mod vrr;
 
 use render_sync::{PreparedFrame, RenderSync};
 
@@ -296,6 +297,8 @@ impl Redraw {
 /// VM test matrix, single-monitor laptops) degrades to a Vec of one,
 /// byte-identical to the prior single-output behavior.
 struct OutputSurface {
+    vrr: vrr::Adaptive,
+    refresh_dirty: bool,
     feed: feed::Feed,
     /// Logical output. Cloned into `HalmasuitState.outputs` (Arc bump)
     /// so the layer-shell / frame-callback / global-advertisement paths
@@ -502,6 +505,7 @@ impl Scanout {
 /// lifetime in `HalmasuitState`. Dropping this value releases master,
 /// tears down EGL, and lets the kernel reset every CRTC.
 pub struct DrmBackend {
+    refresh_listener: Option<crate::refresh::Listener>,
     /// One per connected connector — extended multi-output. The first
     /// entry is the primary (leftmost, at x=0; honors
     /// `services.halmasuit.rendering.primaryOutput`). All share the
@@ -1136,6 +1140,8 @@ where
 
         outputs.push(output.clone());
         output_surfaces.push(OutputSurface {
+            vrr: vrr::Adaptive::detect(&scanout, info.handle()),
+            refresh_dirty: false,
             feed: feed::Feed::default(),
             output,
             crtc: crtc_handle,
@@ -1228,6 +1234,7 @@ where
 
     Ok((
         DrmBackend {
+            refresh_listener: None,
             outputs: output_surfaces,
             commits: presentation::Commits::default(),
             desktop_size: crate::desktop::Desktop::new(&outputs).size,
@@ -1752,6 +1759,9 @@ impl DrmBackend {
     }
 
     pub fn set_wallpaper_appearance(&mut self, appearance: crate::wallpaper::Appearance) {
+        for head in &mut self.outputs {
+            head.request_vrr(appearance.fullscreen_on(&head.output.name()));
+        }
         if self.wallpaper.set_appearance(appearance) {
             for head in &mut self.outputs {
                 head.feed.next_sample = None;
@@ -1785,6 +1795,7 @@ impl DrmBackend {
     /// All desktop surfaces and layers have already been retired. Never
     /// carry a dissolve or an undamaged head across the lock boundary.
     pub fn begin_lock(&mut self) {
+        self.clear_vrr();
         self.discard_presentations();
         for head in &mut self.outputs {
             head.dissolve = None;
@@ -2079,6 +2090,7 @@ impl DrmBackend {
                 }
                 Ok(None) => {}
                 Err(e) => {
+                    self.outputs[i].recover_vrr();
                     self.outputs[i].desktop_damage = redraw::DesktopDamage::default();
                     error.get_or_insert(e);
                 }
@@ -2173,7 +2185,8 @@ impl DrmBackend {
         // Only the settled desktop supplies a reusable sample deadline.
         // A transition, lock or recovery must take the normal presenter
         // path, even if its pixels match the last desktop scene.
-        if next_sample.is_some()
+        if !surface.prepare_vrr()
+            && next_sample.is_some()
             && foreground.is_some()
             && matches!(repaint, Repaint::Scheduled)
             && surface.presentation.can_coalesce()
@@ -2524,6 +2537,13 @@ impl DrmBackend {
         if let Some(timing) = &mut surface.cadence {
             timing.completed(&completed);
         }
+        surface.finish_vrr(completed.as_ref().ok().copied().flatten());
+        if surface.refresh_dirty
+            && let Some(listener) = &self.refresh_listener
+        {
+            surface.report_vrr(listener, true);
+        }
+        surface.presentation.set_variable(surface.vrr.enabled);
         if !surface
             .presentation
             .completed(&surface.output, &completed, meta)
@@ -2553,6 +2573,7 @@ impl DrmBackend {
         // A failed deferred submission can strand even a static
         // transition. Try the current scene again at end of dispatch.
         if completed.is_err() {
+            surface.recover_vrr();
             surface.redraw.dirty = true;
         }
         if completed?.is_none() {
@@ -2776,6 +2797,7 @@ impl OutputSurface {
                 timing.window.replaced += 1;
             }
         }
+        self.queue_vrr(cookie);
         self.presentation.queued(feedback);
         if let Some(sync) = &mut self.camera_sync {
             if sync.in_flight.is_some() {
