@@ -1502,6 +1502,18 @@
           halmasuit-vm-client               = self.packages.x86_64-linux.halmasuit-vm-client;
           ssimulacra2-cli                   = self.packages.x86_64-linux.ssimulacra2-cli;
         };
+        # One cold greeter and one toplevel login for foreground and both
+        # revert gates. The two-login niri logout gate keeps its own boot.
+        visual-lifecycle = import ./tests/visual-lifecycle.nix {
+          system = "x86_64-linux";
+          inherit nixpkgs;
+          halmasuit                         = self.packages.x86_64-linux.halmasuit-debug;
+          halmasuit-session                 = self.packages.x86_64-linux.halmasuit-session;
+          halmasuit-layer-shell-test-client = self.packages.x86_64-linux.halmasuit-layer-shell-test-client;
+          halmasuit-toplevel-test-client    = self.packages.x86_64-linux.halmasuit-toplevel-test-client;
+          halmasuit-vm-client               = self.packages.x86_64-linux.halmasuit-vm-client;
+          ssimulacra2-cli                   = self.packages.x86_64-linux.ssimulacra2-cli;
+        };
         # Epic G-layer R2/R4: the REAL niri as the broker-launched
         # session (niri-flake pinned via halmasuit; unpatched).
         visual-niri-session = import ./tests/visual-niri-session.nix {

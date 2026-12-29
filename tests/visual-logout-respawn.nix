@@ -130,17 +130,13 @@ pkgs.testers.runNixOSTest {
     { pkgs, ... }:
     {
       imports = [
-        ../nix/module.nix
-        ./lib/test-user.nix
+        (import ./lib/lifecycle-machine.nix {
+          inherit halmasuit halmasuit-session halmasuit-vm-client;
+          snapshots = true;
+        })
       ];
 
       services.halmasuit = {
-        enable          = true;
-        package         = halmasuit;
-        session.package = halmasuit-session;
-        greeterUid      = 999;
-        greeterGroup    = "halmasuit-greeter";
-        compositorUid   = 998;
         wallpaper = { type = "image"; source = ./fixtures/wallpaper.png; };
         # Keep the configured greeter alive even if the Wayland client
         # disconnects on swap. Only lease teardown should retire the tree.
@@ -154,44 +150,16 @@ pkgs.testers.runNixOSTest {
         ''}";
       };
 
-      users.users.alice = {
-        isNormalUser = true;
-        uid          = 1001;
-        group        = "alice";
-        password     = "testpassword";
-      };
-      users.groups.alice.gid = 1001;
-
-      users.users.halmasuit-greeter = {
-        isSystemUser = true;
-        uid          = 999;
-        group        = "halmasuit-greeter";
-      };
-      users.groups.halmasuit-greeter.gid = 999;
-      users.users.halmasuit-compositor = {
-        isSystemUser = true;
-        uid          = 998;
-        group        = "halmasuit-greeter";
-      };
-
-      environment.systemPackages = [ halmasuit-vm-client ];
-
       systemd.tmpfiles.rules = [
-        "d /run/hsnap 0777 root root -"
         # niri's own XDG_RUNTIME_DIR — owned by alice for its listening
         # socket (matches visual-niri-session).
         "d /run/halmasuit-niri 0700 alice alice -"
       ];
-      systemd.services.halmasuit.serviceConfig.ReadWritePaths = [ "/run/hsnap" ];
 
       virtualisation = {
         memorySize = 4096;
         cores      = 4;
         diskSize   = 4096;
-        qemu.options = [
-          "-vga none"
-          "-device virtio-gpu-pci"
-        ];
       };
     };
 
