@@ -13,11 +13,12 @@ import tempfile
 
 def analyze(rows, meta):
     frames = meta["frames"]
-    if frames < 2 or len(rows) != frames or meta["mode_millihz"] <= 0:
+    warmup = meta.get("warmup", 0)
+    if frames < 2 or warmup < 0 or len(rows) != frames + warmup or meta["mode_millihz"] <= 0:
         raise ValueError("Incomplete capture or missing output mode")
     period = 1e12 / meta["mode_millihz"]
     samples, clocks, seq = [], [], []
-    previous = variable = 0
+    previous = last_stamp = variable = 0
     hardware = not meta.get("vm", False)
     for index, row in enumerate(rows, 1):
         if row["frame"] != index or row["submit_ns"] <= previous:
@@ -29,8 +30,12 @@ def analyze(rows, meta):
         if row["result"] != "presented" or row["output"] != meta["output"]:
             raise ValueError(f"Unexpected output or result at frame {index}")
         stamp = row["presented_ns"]
-        if not previous <= stamp <= row["received_ns"] or (clocks and stamp <= clocks[-1]):
+        if not previous <= stamp <= row["received_ns"] or stamp <= last_stamp:
             raise ValueError(f"Invalid presentation clock at frame {index}")
+        last_stamp = stamp
+        samples.append((stamp - previous) / 1e6)
+        if index <= warmup:
+            continue
         if row["refresh_ns"] == 0:
             # wp_presentation v1 has no way to distinguish variable from unknown.
             variable += 1
@@ -39,7 +44,7 @@ def analyze(rows, meta):
         hardware &= (row["flags"] & 7) == 7 and row["sequence"] > 0
         seq.append(row["sequence"])
         clocks.append(stamp)
-        samples.append((stamp - previous) / 1e6)
+    startup, samples = samples[:warmup], samples[warmup:]
 
     if len(clocks) < 2:
         raise ValueError("Need at least two presented frames")
@@ -48,7 +53,7 @@ def analyze(rows, meta):
     skipped = sum(step - 1 for step in steps) if hardware else None
     discarded = frames - len(seq)
     ordered = sorted(ms for ms in samples if ms is not None)
-    return dict(**meta, samples=samples, variable=variable, skipped=skipped, discarded=discarded,
+    return dict(**meta, startup=startup, samples=samples, variable=variable, skipped=skipped, discarded=discarded,
                 consecutive=(not discarded and not skipped) if hardware else None,
                 within=sum(ms <= period / 1e6 for ms in ordered), period_ms=period / 1e6,
                 p50_ms=ordered[math.ceil(len(seq) * .50) - 1],
@@ -57,31 +62,34 @@ def analyze(rows, meta):
 
 
 def check_mode(native, hosted):
-    for key in ("output", "mode_millihz", "size", "frames", "vm", "niri", "probe"):
+    for key in ("output", "mode_millihz", "size", "frames", "warmup", "vm", "niri", "probe"):
         if native.get(key) != hosted.get(key):
             raise ValueError(f"Unmatched {key}. Use the same monitor, build and workload.")
 
 
 def compare(native, hosted):
     check_mode(native, hosted)
-    if native["variable"] != hosted["variable"]:
-        raise ValueError("Variable or unknown refresh counts differ. Match both refresh policies.")
+    for run in (native, hosted):
+        if run["variable"] not in (0, run["frames"] - run["discarded"]):
+            raise ValueError("Refresh policy changed during measurement. Repeat with a stable refresh policy.")
+    if bool(native["variable"]) != bool(hosted["variable"]):
+        raise ValueError("Refresh policies differ or are unknown. Match both refresh policies.")
     return {k: hosted[k] - native[k] for k in ("p50_ms", "p99_ms")}
 
 
-def chart(run, scale):
+def chart(samples, scale, period, offset=0):
     width = 960
-    unit = width / run["frames"]
+    unit = width / len(samples)
     def y(ms):
         return 148 - 138 * ms / scale
     bars = []
-    for i, ms in enumerate(run["samples"]):
-        color = "#ff8793" if ms is None else "#ffce85" if ms > run["period_ms"] else "#69e6cb"
+    for i, ms in enumerate(samples):
+        color = "#ff8793" if ms is None else "#ffce85" if ms > period else "#69e6cb"
         top = y(scale if ms is None else ms)
         label = "discarded" if ms is None else f"{ms:.3f} ms"
         bars.append(f'<rect x="{i * unit:.3f}" y="{top:.3f}" width="{unit:.3f}" '
-                    f'height="{148 - top:.3f}" fill="{color}"><title>Frame {i+1} · {label}</title></rect>')
-    line = y(run["period_ms"])
+                    f'height="{148 - top:.3f}" fill="{color}"><title>Frame {offset+i+1} · {label}</title></rect>')
+    line = y(period)
     return (f'<svg viewBox="0 0 960 160" role="img" aria-label="Submission to presentation, milliseconds">'
             + ''.join(bars) + f'<path d="M0 {line}h960" stroke="#eee" stroke-dasharray="6 3"/></svg>')
 
@@ -108,19 +116,28 @@ strong{{font-size:24px;display:block}}.grid{{display:flex;gap:10px 32px;flex-wra
     for key, run in runs.items():
         title = "Niri on Halmasuit" if key == "hosted" else "Standalone Niri"
         count = run["frames"]
+        startup = run["startup"]
+        offset = len(startup)
+        period = run["period_ms"]
         skipped = run["skipped"]
         result = {True: "One presentation per consecutive refresh",
                   False: "Gaps or discarded frames",
                   None: "Consecutive refreshes unverified"}[run["consecutive"]]
-        body.append(f'<section><h2>{title}</h2><p>{result}</p><div class="grid">')
+        body.append(f'<section><h2>{title}</h2>')
+        if startup:
+            limit = max(scale, max(ms or 0 for ms in startup))
+            body.append(f'<details><summary>First {offset} frames · {startup.count(None)} discarded during startup'
+                        f' · excluded from comparison</summary>{chart(startup, limit, period)}</details>')
+            result = "Steady state · " + result
+        body.append(f'<p>{result}</p><div class="grid">')
         for value, term in [(f'{count-run["discarded"]} / {count}', "Presented"),
                             (f'{run["within"]} / {count}', "Within one period"),
                             (f'{run["p50_ms"]:.3f} ms', "Median"),
                             (f'{run["p99_ms"]:.3f} ms', "99th percentile"),
                             ("Unknown" if skipped is None else skipped, "Skipped refreshes")]:
             body.append(f'<div><strong>{value}</strong>{term}</div>')
-        body.append('</div>' + chart(run, scale))
-        body.append(f'<small>Frames 1–{count} · scale 0–{scale:.2f} ms · {run["discarded"]} discarded · '
+        body.append('</div>' + chart(run["samples"], scale, period, offset))
+        body.append(f'<small>Frames {offset+1}–{offset+count} · scale 0–{scale:.2f} ms · {run["discarded"]} discarded · '
                     f'{run["variable"]} variable or unknown refresh reports</small></section>')
     if len(runs) == 2 and not first.get("vm"):
         try:
@@ -136,7 +153,7 @@ strong{{font-size:24px;display:block}}.grid{{display:flex;gap:10px 32px;flex-wra
 Red bars indicate discarded submissions. Hover over a bar for its timing.</p>
 <p>One fullscreen client changes a 64 × 64 patch and waits for presentation feedback
 and a frame callback before submitting again. Times start just before the client commits
-and end at the reported presentation timestamp. Percentiles include every presented sample.
+and end at the reported presentation timestamp. Percentiles include every presented sample in the measurement window.
 Consecutive delivery requires hardware timestamps, hardware completion, synchronized presentation
 and advancing refresh counters. The probe measures neither input-to-photon latency nor game throughput.</p></html>""")
     return "".join(body)
@@ -150,9 +167,12 @@ def capture(directory, label, output, frames):
         raise ValueError("Capture label does not match the running Niri output")
     mode = head["modes"][head["current_mode"]]
     client = "halmasuit-toplevel-test-client"
-    metadata = dict(output=output, frames=frames, size=[mode["width"], mode["height"]],
+    # Predetermine the same startup window for both sessions before any
+    # data arrives. Keep all records, including discarded startup frames.
+    warmup = math.ceil(mode["refresh_rate"] / 1000)
+    metadata = dict(output=output, frames=frames, warmup=warmup, size=[mode["width"], mode["height"]],
                     mode_millihz=mode["refresh_rate"], vm=False,
-                    niri=subprocess.check_output(["niri", "--version"], text=True).strip(),
+                    niri=json.loads(subprocess.check_output(["niri", "msg", "-j", "version"]))["compositor"],
                     probe=os.environ.get("HALMASUIT_PROBE_VERSION", "development"))
     if (directory / "pacing.json").exists():
         raise ValueError("Choose a directory separate from VM results.")
@@ -163,7 +183,7 @@ def capture(directory, label, output, frames):
     with tempfile.TemporaryDirectory(dir=directory) as tmp:
         trace = Path(tmp) / "frames.jsonl"
         subprocess.run([client], check=True, env=dict(os.environ,
-                       HALMASUIT_TIMING_FILE=str(trace), HALMASUIT_TIMING_FRAMES=str(frames),
+                       HALMASUIT_TIMING_FILE=str(trace), HALMASUIT_TIMING_FRAMES=str(frames + warmup),
                        HALMASUIT_TIMING_EXPECT_OUTPUT=output))
         analyze(read_rows(trace), metadata)
         trace.rename(path)

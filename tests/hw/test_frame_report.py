@@ -41,6 +41,25 @@ class Frames(unittest.TestCase):
         with self.assertRaises(ValueError):
             compare(variable, run([sample(1, 1), sample(2, 2)]))
 
+    def test_fixed_startup_window_is_visible_but_separate(self):
+        rows = [dict(frame=1, result="discarded", submit_ns=10_000_000),
+                sample(2, 2, flags=0), sample(3, 4, refresh=0), sample(4, 5, refresh=0)]
+        settled = analyze(rows, dict(output="DP-3", mode_millihz=100000, frames=2,
+                                     warmup=2, size=[2560, 1440]))
+        self.assertTrue(settled["consecutive"])
+        self.assertEqual(settled["variable"], 2)
+        self.assertEqual(settled["startup"], [None, 6.0])
+        html = document({"hosted": settled})
+        self.assertIn("1 discarded during startup", html)
+        self.assertIn("Frame 4 · 6.000 ms", html)
+        with self.assertRaises(ValueError):
+            compare(settled, {**settled, "warmup": 0})
+
+    def test_mixed_refresh_cannot_establish_a_steady_comparison(self):
+        mixed = run([sample(1, 1), sample(2, 2, refresh=0)])
+        with self.assertRaises(ValueError):
+            compare(mixed, mixed)
+
     def test_bad_traces_and_mismatched_runs(self):
         for rows in ([sample(2, 4), sample(3, 5)], [sample(1, 1), sample(2, 2, -1)],
                      [sample(1, 1), sample(2, 2, refresh=33333333)]):

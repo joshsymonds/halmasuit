@@ -49,16 +49,21 @@ xdg-open ~/frame-pair/index.html
 ```
 
 The probe opens a fullscreen window and changes a 64 × 64 patch on each
-of 600 submissions. It waits for both the frame callback and presentation
+submission. The first second’s worth of frames at the nominal rate (120
+at 120 Hz) is a fixed startup window for the fullscreen animation and
+VRR transition. Expand the startup chart to inspect these frames. All
+remain in the raw trace. The next 600 submissions count toward the
+comparison. The probe waits for both the frame callback and presentation
 result before submitting again. Use `--frames 1200` for a longer run.
 Keep overlays, other monitor activity, drivers, power state and display
 settings comparable. Repeat the pair to estimate normal run-to-run variation.
 
 Raw records and metadata remain in the directory. The report checks the
-connector, dimensions, refresh, frame count, probe and Niri versions.
+connector, dimensions, refresh, frame count, probe and running Niri versions.
 Version 1 presentation feedback reports zero refresh for variable or
 unknown intervals. A mixed transition can make two captures incomparable.
-The report withholds deltas if the counts differ. To regenerate it, run
+The report withholds deltas if refresh policies differ or change during
+measurement. To regenerate it, run
 `nix run .#frame-report -- report ~/frame-pair`.
 
 ## What can we claim?
