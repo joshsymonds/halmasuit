@@ -416,6 +416,11 @@ pkgs.testers.runNixOSTest {
         assert moved["id"] == window_id, moved
         size = [right["mode_w"], right["mode_h"]]
         assert moved["layout"]["window_size"] != size, moved
+        # Niri's default opaque fullscreen backdrop covers this output
+        # even though the test client uses ARGB. The wallpaper on the
+        # other head must keep receiving callbacks throughout.
+        marker = "hosted wallpaper hidden="
+        previous = wire("niri").count(marker)
         machine.succeed(f"{msg} action fullscreen-window --id {window_id}")
         full = wait_window(msg, target, size)
         assert full["id"] == window_id and full["layout"]["tile_size"] == size, full
@@ -427,13 +432,22 @@ pkgs.testers.runNixOSTest {
         wait_for_event("halmasuit.fullscreen.entered", 1, timeout=10)
         # Virtio has no adaptive sync. Prove that the host answered both
         # heads and that a visible fullscreen hint cannot invent support.
+        machine.wait_until_succeeds(
+            f"test $(grep -cF '{marker}' {runtime}/niri.wire) -gt {previous}"
+        )
         trace = wire("niri")
+        assert trace.split(marker)[-1].splitlines()[0] == "true output=Virtual-2"
         for name, output in json.loads(machine.succeed(f"{msg} -j outputs")).items():
             assert re.search(rf'halmasuit_refresh_v1[@#]\d+\.status\("{name}", 0, 0\)', trace), name
             assert not output["vrr_supported"] and not output["vrr_enabled"], output
         machine.succeed("journalctl -b -u halmasuit -o cat | grep 'fullscreen VRR request' | grep Virtual-2")
         machine.succeed(f"{msg} action close-window --id {window_id}")
         wait_for_event("halmasuit.fullscreen.left", 1, timeout=10)
+        machine.wait_until_succeeds(
+            f"test $(grep -cF '{marker}' {runtime}/niri.wire) -ge {previous + 2}"
+        )
+        changes = [line.splitlines()[0] for line in wire("niri").split(marker)[previous + 1:]]
+        assert changes == ["true output=Virtual-2", "false output=Virtual-2"], changes
         records = machine.succeed("journalctl -b -u halmasuit -o cat | grep -F 'wallpaper cue'")
         events = [json.loads(line)["fields"] for line in records.splitlines()]
         edges = [(e["cue"], e["output"]) for e in events if ".fullscreen." in e["cue"]]

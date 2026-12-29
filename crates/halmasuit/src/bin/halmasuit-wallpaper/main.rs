@@ -3,6 +3,8 @@
 
 mod dma;
 mod provider;
+#[cfg(test)]
+mod tests;
 
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -13,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use halmasuit::wallpaper_wire::{self as wire, FRAME, RELEASE, VISIBLE};
-use nix::poll::{PollFd, PollFlags, poll};
+use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use smithay::reexports::rustix::fs::{MemfdFlags, memfd_create};
 use wayland_client::protocol::{
     wl_buffer, wl_callback, wl_compositor, wl_output, wl_region, wl_registry, wl_shm, wl_shm_pool,
@@ -151,7 +153,7 @@ fn main() -> Result<()> {
                     fds.push(PollFd::new(head.socket.as_fd(), PollFlags::POLLIN));
                 }
             }
-            poll(&mut fds, 250_u16)?;
+            poll(&mut fds, state.timeout(Instant::now()))?;
             if fds[0].any() == Some(true) {
                 guard.read()?;
             }
@@ -161,6 +163,20 @@ fn main() -> Result<()> {
 }
 
 impl State {
+    // Animated layers check for a producer on their next pull. Only a
+    // still with an unused callback needs a discovery deadline.
+    fn timeout(&self, now: Instant) -> PollTimeout {
+        self.heads
+            .iter()
+            .filter(|head| head.still && head.can_pull())
+            .filter_map(|head| head.check)
+            .min()
+            .map_or(PollTimeout::NONE, |at| {
+                let ns = at.saturating_duration_since(now).as_nanos();
+                PollTimeout::try_from(ns.div_ceil(1_000_000)).unwrap_or(PollTimeout::MAX)
+            })
+    }
+
     fn subscribe(&mut self, conn: &Connection, qh: &QueueHandle<Self>, login: &Path) -> Result<()> {
         let compositor = self
             .compositor
@@ -237,6 +253,14 @@ impl Head {
         }
     }
 
+    const fn can_pull(&self) -> bool {
+        self.ready
+            && self.pending.is_none()
+            && self.replacement.is_none()
+            && self.importing.is_none()
+            && self.outstanding.len() < wire::SLOTS
+    }
+
     fn advance(
         &mut self,
         shm: &wl_shm::WlShm,
@@ -260,11 +284,7 @@ impl Head {
             message[1..].copy_from_slice(&lease.to_le_bytes());
             self.socket.write_all(&message)?;
         }
-        if self.ready
-            && self.replacement.is_none()
-            && self.importing.is_none()
-            && self.outstanding.len() < wire::SLOTS
-        {
+        if self.can_pull() {
             if self.check.is_some_and(|time| time <= Instant::now()) {
                 self.check = Some(Instant::now() + Duration::from_millis(500));
                 if self.provider.is_none() {
@@ -280,6 +300,14 @@ impl Head {
                         self.pull(Pull::Visible)?;
                         return Ok(());
                     }
+                }
+                if self.still {
+                    // Recheck only while the compositor grants callbacks.
+                    // An empty commit preserves the current buffer and lease.
+                    let surface = &self.background.surface;
+                    surface.frame(qh, (index, surface.clone()));
+                    surface.commit();
+                    self.ready = false;
                 }
             }
             if !self.still {
@@ -488,7 +516,9 @@ impl Dispatch<layer::ZwlrLayerSurfaceV1, usize> for State {
                     head.attach(buffer, lease, qh, *index);
                     old.role.destroy();
                     old.surface.destroy();
-                } else {
+                } else if head.check.is_none() {
+                    // Only the initial configure grants a pull. Later
+                    // configures must not bypass a held frame callback.
                     head.ready = true;
                 }
             }

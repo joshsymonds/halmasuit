@@ -42,15 +42,15 @@ use smithay::backend::renderer::Color32F;
 use smithay::backend::renderer::element::memory::{
     MemoryRenderBuffer, MemoryRenderBufferRenderElement,
 };
+use smithay::backend::renderer::element::render_elements;
 use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
 use smithay::backend::renderer::element::texture::TextureRenderElement;
-use smithay::backend::renderer::element::{Element, render_elements};
 use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture};
 use smithay::output::{Mode as OutputMode, Output, OutputModeSource, PhysicalProperties, Subpixel};
 use smithay::reexports::drm::Device as BaseDrmDevice;
 use smithay::reexports::drm::control::Device as ControlDevice;
 use smithay::reexports::drm::control::{connector, crtc};
-use smithay::utils::{DeviceFd, Physical, Rectangle, Size};
+use smithay::utils::DeviceFd;
 
 use crate::wallpaper::dissolve::Dissolve;
 use crate::wallpaper::{
@@ -61,6 +61,7 @@ use crate::wallpaper::{
 mod background;
 #[cfg(feature = "seat-lab")]
 mod capture_indicator;
+mod coverage;
 pub mod feed;
 mod presentation;
 mod primary;
@@ -71,6 +72,7 @@ mod takeover;
 mod timing;
 mod vrr;
 
+use coverage::{Coverage, coverage};
 use render_sync::{PreparedFrame, RenderSync};
 
 /// The transient GL clear color, as the RGB bytes of an `#0a0014`
@@ -227,6 +229,10 @@ struct Redraw {
 }
 
 impl Redraw {
+    fn needs_tick<'a>(video: bool, mut heads: impl Iterator<Item = &'a Self>) -> bool {
+        video || heads.any(|head| !head.covered)
+    }
+
     fn work(&self, timing: Repaint, busy: bool, prepared: bool, pull: bool, now: Instant) -> Work {
         if prepared && matches!(timing, Repaint::Scheduled) {
             Work::Submit
@@ -646,6 +652,13 @@ impl DrmBackend {
             current: self.snapshot_buf.clone(),
             wallpaper_only: self.wallpaper_only_buf.clone(),
         }
+    }
+
+    /// Video drains the decoder and handles relay death even if every
+    /// display is covered. A static fallback ends that obligation.
+    pub fn wallpaper_tick_needed(&self, video: bool) -> bool {
+        self.wallpaper.wants_continuous_render()
+            && Redraw::needs_tick(video, self.outputs.iter().map(|head| &head.redraw))
     }
 
     /// Periodic tick that drives the wallpaper backend's
@@ -1786,7 +1799,7 @@ impl DrmBackend {
             let surface = &mut self.outputs[i];
             surface.redraw.covered = !transition
                 && self.shutdown_flips.is_none()
-                && wallpaper_occluded(osize.to_physical(1), elements);
+                && coverage(osize.to_physical(1), elements, &[]) == Coverage::Hidden;
             // A newly opaque scene can go straight to scanout. Leave its
             // pull for the same offscreen pass as an already covered head.
             let occluded = surface.redraw.covered && !(primary && cfg!(feature = "frame_audit"));
@@ -2745,47 +2758,6 @@ fn submit_presented(
     }
 }
 
-/// Skip preparation only. Smithay's OutputDamageTracker already subtracts
-/// opaque regions from the damage passed to PixelShaderElement::draw, so
-/// partially visible wallpaper keeps its original geometry and uniforms.
-fn wallpaper_occluded(size: Size<i32, Physical>, elements: &[impl Element]) -> bool {
-    // scene_elements has already translated each tree into this head at
-    // scale one. Opaque regions are still relative to their own element.
-    let head = Rectangle::from_size(size);
-    let scale = 1.0.into();
-    let mut opaque = elements
-        .iter()
-        .filter_map(|element| {
-            let geometry = element.geometry(scale);
-            Some((element, geometry.loc, geometry.intersection(head)?))
-        })
-        .flat_map(|(element, origin, bounds)| {
-            element
-                .opaque_regions(scale)
-                .into_iter()
-                .filter_map(move |mut region| {
-                    region.loc += origin;
-                    region.intersection(bounds)
-                })
-        });
-    // Only compute a union for multiple regions. Leave backdrop sampling
-    // to Smithay, which can expand damage under a framebuffer effect.
-    let Some(first) = opaque.next() else {
-        return false;
-    };
-    if elements.iter().any(Element::is_framebuffer_effect) {
-        return false;
-    }
-    if first == head {
-        return true;
-    }
-    let Some(second) = opaque.next() else {
-        return false;
-    };
-    head.subtract_rects([first, second].into_iter().chain(opaque))
-        .is_empty()
-}
-
 /// A failed page flip has not shown the picture. Discard both the
 /// animation and its already-built layer so the retry, recorder and
 /// frame audit all see the same wallpaper without advancing it twice.
@@ -2944,6 +2916,66 @@ impl OutputSurface {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use smithay::backend::renderer::element::Element;
+
+    fn wallpaper_occluded(
+        size: smithay::utils::Size<i32, smithay::utils::Physical>,
+        elements: &[impl Element],
+    ) -> bool {
+        coverage(size, elements, &[]) == Coverage::Hidden
+    }
+
+    #[test]
+    fn hidden_wallpaper_has_no_work_while_an_opaque_sibling_pulls() {
+        use smithay::backend::renderer::element::Kind;
+        use smithay::backend::renderer::element::solid::{
+            SolidColorBuffer, SolidColorRenderElement,
+        };
+
+        let size = (100, 40).into();
+        let panel = |x| {
+            let buffer = SolidColorBuffer::new((100, 40), [1.; 4]);
+            SolidColorRenderElement::from_buffer(&buffer, (x, 0), 1., 1., Kind::Unspecified)
+        };
+        let background = panel(0);
+        let dependencies = std::slice::from_ref(background.id());
+        let scene = |x| coverage(size, &[panel(x), background.clone()], dependencies);
+        let mut heads = [Redraw::default(), Redraw::default()];
+        let start = Instant::now();
+        for head in &mut heads {
+            head.covered = true;
+            head.rendered(start, true, Some(start + STALL));
+            head.flipped(start, Some(Duration::ZERO));
+        }
+        assert!(!Redraw::needs_tick(false, heads.iter()));
+        assert!(Redraw::needs_tick(true, heads.iter()), "decoder must drain");
+        for frame in 1..=120 {
+            let now = start + STALL * frame;
+            for (head, x) in heads.iter().zip([0, 1]) {
+                let inner = scene(x);
+                assert_ne!(inner, Coverage::Exposed);
+                let pull = inner == Coverage::Background;
+                let work = head.work(Repaint::Scheduled, false, false, pull, now);
+                assert_eq!(work, if x == 0 { Work::Idle } else { Work::Export });
+                assert_eq!(head.deadline(false, now), None);
+                assert!(!head.needs_repaint(WallpaperTickAction::RenderContinuous, now));
+            }
+        }
+
+        // One newly exposed column wakes only the affected head, even
+        // before the callback on the newly visible mirror is delivered.
+        let now = start + STALL * 121;
+        heads[0].dirty = true;
+        assert_eq!(
+            heads[0].work(Repaint::Scheduled, false, false, false, now),
+            Work::Scene
+        );
+        heads[0].covered = wallpaper_occluded(size, &[panel(1)]);
+        heads[0].rendered(now, false, Some(now + STALL));
+        assert!(Redraw::needs_tick(false, heads.iter()));
+        assert_eq!(heads[0].deadline(false, now), Some(now + STALL));
+        assert_eq!(heads[1].deadline(false, now), None);
+    }
 
     #[test]
     fn covered_pulls_export_without_a_flip_and_leave_client_damage_pending() {
@@ -3168,6 +3200,60 @@ mod tests {
         head.rendered(now, true, None);
         head.flipped(now, Some(Duration::ZERO));
         assert!(head.ready(Repaint::Scheduled, false, now));
+    }
+
+    #[test]
+    fn wallpaper_coverage_rejects_effects_and_independent_layer_alpha() {
+        use smithay::backend::renderer::element::Id;
+        use smithay::backend::renderer::utils::{CommitCounter, OpaqueRegions};
+        use smithay::utils::{Buffer, Physical, Rectangle, Scale};
+
+        struct Layer {
+            id: Id,
+            alpha: f32,
+            effect: bool,
+        }
+
+        impl Element for Layer {
+            fn id(&self) -> &Id {
+                &self.id
+            }
+            fn current_commit(&self) -> CommitCounter {
+                CommitCounter::default()
+            }
+            fn src(&self) -> Rectangle<f64, Buffer> {
+                Rectangle::from_size((100., 40.).into())
+            }
+            fn geometry(&self, _: Scale<f64>) -> Rectangle<i32, Physical> {
+                Rectangle::from_size((100, 40).into())
+            }
+            fn opaque_regions(&self, scale: Scale<f64>) -> OpaqueRegions<i32, Physical> {
+                OpaqueRegions::from_slice(&[self.geometry(scale)])
+            }
+            fn alpha(&self) -> f32 {
+                self.alpha
+            }
+            fn is_framebuffer_effect(&self) -> bool {
+                self.effect
+            }
+        }
+
+        let layer = |alpha, effect| Layer {
+            id: Id::new(),
+            alpha,
+            effect,
+        };
+        let size = (100, 40).into();
+        assert!(wallpaper_occluded(size, &[layer(1., false)]));
+        assert!(!wallpaper_occluded(size, &[layer(0.999, false)]));
+        assert!(wallpaper_occluded(
+            size,
+            &[layer(1., false), layer(0.1, true)]
+        ));
+        assert!(!wallpaper_occluded(
+            size,
+            &[layer(0.1, true), layer(1., false)]
+        ));
     }
 
     #[test]

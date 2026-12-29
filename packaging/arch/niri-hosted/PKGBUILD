@@ -24,6 +24,7 @@ prepare() {
     cd "niri-$_niri"
     local patches="$srcdir/halmasuit/nix"
     patch -Np1 --fuzz=0 < "$patches/niri-hosted.patch"
+    cp "$srcdir/halmasuit/crates/halmasuit/src/drm/coverage.rs" src/backend/coverage.rs
     cp "$patches/niri-outputs.rs" src/backend/hosted.rs
     cp "$srcdir/halmasuit/crates/halmasuit/refresh.xml" refresh.xml
     patch -d "../smithay-$_smithay" -Np1 --fuzz=0 < "$patches/smithay-hosted-buttons.patch"

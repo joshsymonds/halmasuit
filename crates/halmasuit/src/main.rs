@@ -4484,6 +4484,28 @@ fn handle_drm_event(
     }
 }
 
+// Disarm the actual calloop source while covered. Returning early from
+// the callback would still wake the event loop ten times a second.
+struct WallpaperTimer {
+    token: RegistrationToken,
+    enabled: bool,
+}
+
+impl WallpaperTimer {
+    fn set_enabled<S>(&mut self, handle: &LoopHandle<'_, S>, enabled: bool) -> io::Result<()> {
+        if enabled != self.enabled {
+            if enabled {
+                handle.enable(&self.token)
+            } else {
+                handle.disable(&self.token)
+            }
+            .map_err(io::Error::other)?;
+            self.enabled = enabled;
+        }
+        Ok(())
+    }
+}
+
 #[allow(
     clippy::too_many_lines,
     reason = "main() is the wiring point — splitting smithay+greetd+calloop \
@@ -4611,6 +4633,11 @@ fn main() -> io::Result<()> {
     let wallpaper_needs_tick = wallpaper_config
         .as_ref()
         .is_some_and(crate::wallpaper::WallpaperConfig::needs_tick);
+
+    let video_wallpaper = matches!(
+        wallpaper_config,
+        Some(wallpaper::WallpaperConfig::Video { .. })
+    );
 
     // Epic #42 R3 diagnostic: pin which wallpaper backend the compositor
     // selected + whether the tick timer will register. A gen-404 user
@@ -5339,15 +5366,15 @@ fn main() -> io::Result<()> {
     // 100 ms is the keepalive cadence: fast enough to bound
     // crash-recovery / fallback latency and to detect a vblank-loop
     // stall promptly, slow enough to stay near-idle. It does NOT set the
-    // animation rate any more. Wraps forever via `ToDuration(period)`.
-    if wallpaper_needs_tick {
+    // animation rate. Re-registering an overdue timer fires it once.
+    let mut wallpaper_timer = if wallpaper_needs_tick {
         let wallpaper_tick = calloop::timer::Timer::immediate();
         // Epic #42 R3 diagnostic: tick counter + timer-start instant for
         // the 100-tick heartbeat. Wraps in u64; production won't reach the
         // wrap point this side of decades of continuous uptime.
         let mut tick_count: u64 = 0;
         let timer_start = std::time::Instant::now();
-        loop_handle
+        let token = loop_handle
             .insert_source(
                 wallpaper_tick,
                 move |_deadline, &mut (), state: &mut HalmasuitState| {
@@ -5392,7 +5419,13 @@ fn main() -> io::Result<()> {
                 },
             )
             .map_err(|e| io::Error::other(format!("insert wallpaper tick timer: {e}")))?;
-    }
+        Some(WallpaperTimer {
+            token,
+            enabled: true,
+        })
+    } else {
+        None
+    };
 
     // Epic #71 R-honest.8: systemd watchdog ping, driven by the calloop
     // loop at WatchdogSec/2. Loop-driven on purpose — if the event loop
@@ -5538,6 +5571,11 @@ fn main() -> io::Result<()> {
             }
             pull = state.dispatch_wallpaper();
             state.repaint();
+            // Coverage is known only after composing. Pulls have their own
+            // fd and fence deadlines, so they never need the stall timer.
+            if let (Some(timer), Some(backend)) = (&mut wallpaper_timer, &state.drm_backend) {
+                timer.set_enabled(&loop_handle, backend.wallpaper_tick_needed(video_wallpaper))?;
+            }
             state
                 .display_handle
                 .flush_clients()
@@ -5604,6 +5642,28 @@ mod tests {
             swap: swap_gate::SwapGate::new(),
             desktops: desktops::Desktops::new(),
             pending: None,
+        }
+    }
+
+    #[test]
+    fn wallpaper_timer_cancels_a_due_wake_and_rearms_once_on_reveal() {
+        let mut events = EventLoop::try_new().unwrap();
+        let handle = events.handle();
+        let token = handle
+            .insert_source(Timer::immediate(), |_, (), ticks: &mut u32| {
+                *ticks += 1;
+                TimeoutAction::Drop
+            })
+            .unwrap();
+        let mut timer = WallpaperTimer {
+            token,
+            enabled: true,
+        };
+        let mut ticks = 0;
+        for enabled in [false, false, true, true] {
+            timer.set_enabled(&handle, enabled).unwrap();
+            events.dispatch(Duration::ZERO, &mut ticks).unwrap();
+            assert_eq!(ticks, u32::from(enabled));
         }
     }
 
