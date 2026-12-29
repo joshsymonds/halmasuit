@@ -1774,6 +1774,12 @@
           halmasuit-session                 = self.packages.x86_64-linux.halmasuit-session;
           halmasuit-layer-shell-test-client = self.packages.x86_64-linux.halmasuit-layer-shell-test-client;
         };
+        # One production boot for input and greeter focus. Popup uses Snapshot above.
+        halmasuit-greeter-contracts = import ./tests/halmasuit-greeter-contracts.nix {
+          system = "x86_64-linux";
+          inherit nixpkgs;
+          inherit (self.packages.x86_64-linux) halmasuit halmasuit-session halmasuit-layer-shell-test-client;
+        };
       };
     };
 }
