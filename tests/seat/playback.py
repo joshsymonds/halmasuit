@@ -13,7 +13,8 @@ from select import select
 
 libc = c.CDLL(None)
 PATH = Path("/run/seat-playback/pcm")
-SEAT = b"seat-lab"
+SEAT: bytes = b"seat-lab"
+sd: c.CDLL
 
 
 def peer_uid(sock):

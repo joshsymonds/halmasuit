@@ -28,9 +28,9 @@ pub(super) struct Playback {
 }
 
 impl Playback {
-    fn connect() -> nix::Result<OwnedFd> {
+    fn connect(path: &str) -> nix::Result<OwnedFd> {
         let fd = socket(AddressFamily::Unix, SockType::SeqPacket, FLAGS, None)?;
-        connect(fd.as_raw_fd(), &UnixAddr::new("/run/seat-playback.sock")?)?;
+        connect(fd.as_raw_fd(), &UnixAddr::new(path)?)?;
         if !matches!(super::peer_uid(&fd), Ok(0)) {
             return Err(nix::errno::Errno::EACCES);
         }
@@ -41,7 +41,7 @@ impl Playback {
     // The timer only retries delivery. It never releases a switch barrier.
     pub(super) fn reconcile(&mut self, opened: &mut [Opened]) {
         if self.reconnect_due(Instant::now())
-            && let Ok(fd) = Self::connect()
+            && let Ok(fd) = Self::connect("/run/seat-playback.sock")
         {
             self.attach(fd, opened);
         }
@@ -120,6 +120,22 @@ impl Playback {
         );
     }
 
+    // A separate, one-shot route for the VM camera. No receive path,
+    // recovery replay or hardware access. The provider can offer a
+    // latch to this presentation, but still needs separate consent.
+    fn camera(uid: u32, delivery: &OwnedFd, leader: &OwnedFd) -> Option<OwnedFd> {
+        let socket = Self::connect("/run/seat-camera.sock").ok()?;
+        let rights = [delivery.as_raw_fd(), leader.as_raw_fd()];
+        let sent = sendmsg::<()>(
+            socket.as_raw_fd(),
+            &[IoSlice::new(&uid.to_ne_bytes())],
+            &[ControlMessage::ScmRights(&rights)],
+            MsgFlags::MSG_DONTWAIT | MsgFlags::MSG_NOSIGNAL,
+            None,
+        );
+        (sent == Ok(4)).then_some(socket)
+    }
+
     // Only validated SessionOpened or fresh AuthOk for that attached
     // login. No identity or activation number supplied by the renderer.
     pub(super) fn publish(&mut self, active: &mut Active, opened: &mut [Opened]) {
@@ -150,6 +166,7 @@ impl Playback {
         // attempt. Bound even a renderer that never closes cancelled fds.
         grant.delivery.retain(|fd| !disconnected(fd));
         if grant.delivery.len() < 2 {
+            grant.camera = Self::camera(uid, &endpoint, leader);
             self.offer("offer", login.id, uid, &endpoint, leader);
             grant.delivery.push(endpoint);
         }
@@ -162,6 +179,9 @@ pub(super) struct Grant {
     pending: Option<OwnedFd>,
     pub(super) leader: Option<OwnedFd>,
     delivery: Vec<OwnedFd>,
+    // Closing the attached login or replacing the activation also
+    // retires its camera control channel. Never retain a capture latch.
+    camera: Option<OwnedFd>,
 }
 
 impl Grant {
@@ -170,6 +190,7 @@ impl Grant {
         pending: None,
         leader: None,
         delivery: Vec::new(),
+        camera: None,
     };
 
     pub(super) fn prepare(&mut self) -> Option<OwnedFd> {

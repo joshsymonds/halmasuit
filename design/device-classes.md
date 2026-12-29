@@ -41,6 +41,65 @@ Verify neither login receives the other's data, including after restart
 or node reuse. Check direct opens fail and A's late rumble requests have
 no effect. Keep unsupported classes outside the preview.
 
+## Two-login camera check
+
+`just test-vm-only lab-seat-topology` exercises camera withdrawal in the
+same two real PAM logins as the seatless playback check. This path exists
+only in the VM. The [source](../tests/seat/camera-source.c) writes synthetic
+frames containing monotonic timestamps to a V4L2 loopback device. The
+[provider](../tests/seat/camera.py) runs as a separate user with read-only
+access to that device. Only timestamps reach a session. Neither desktop
+nor the playback provider should be able to open the device directly.
+
+**Privileged boundary.** The [lab broker](../crates/halmasuit-session/src/broker/playback.rs)
+sends a four-byte native-endian UID and two descriptors on a fresh root-only
+seqpacket connection. The camera and audio providers share the ability to
+send offers to that presentation. The lab trusts both to label their own
+offers honestly and to keep their physical handles private. A production
+design should bind provider identity to each class independently. The
+broker never receives camera requests, opens hardware or parses frames.
+
+The camera provider verifies the login and leader with logind, offers
+a distinct stream socket tagged `C` and waits for presentation. The
+renderer ignores late camera offers under cover. After presentation,
+the provider checks the requester's kernel UID and logind session.
+The VM driver stands in for a consent UI. Its separate root connection
+must confirm the selected UID and echo a fresh challenge. Ending either
+connection withdraws consent. This does not implement a desktop portal
+or identify a particular application within the login.
+
+Only then does the provider open the source. It discards frames older
+than the grant, copies no pixels into the session and drops notifications
+under backpressure. On lock or switch the renderer shuts down its write
+half of the camera latch. The provider stops forwarding, closes the
+camera and retires its listener before acknowledging on that latch.
+The display may be covered immediately. Lock completion and greeter
+admission wait for acknowledgement or verified provider exit. Playback
+can continue on ordinary lock. A fresh unlock requires new consent.
+
+### Scope of the evidence
+
+The [driver checks](../tests/seat/camera_checks.py) compare timestamps
+against consent and across the A → B handoff with A's reader paused.
+They also withdraw B's consent while B remains visible. Back on A, a
+stopped provider holds its descriptor across the display cover. The
+driver requires a pending lock and no new greeter until the provider
+continues, then checks descriptor closure and continued playback.
+The normal display and keyboard assertions still run.
+
+One integrated run delivered 27, 26 and 26 timestamps across A → B → A.
+A's last frame was stamped 23.210 s on the guest monotonic clock. B
+approved at 34.816 s and first received a frame stamped 34.845 s.
+Resuming A's reader during B's capture yielded no B frames. These are
+observations from scripted waits, not camera switching latencies.
+
+This test establishes a withdrawal sequence for a single synthetic
+source. It does not exercise physical hotplug identity, hardware frame
+buffers shared with applications, portal permissions, a live camera
+indicator, real suspend or VT loss. A missing service leaves capture
+off. New capture after consent withdrawal currently needs a new
+presentation. The physical probe below covers driver handoff separately.
+
 ## Physical V4L2 handoff check
 
 [The hardware probe](../tests/hw/camera_handoff.py) exercises the Linux

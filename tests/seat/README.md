@@ -6,7 +6,14 @@ with the [same contract](../../design/seat-playback-lab.md). The ordinary
 VM suite excludes these experiments. Use the native PipeWire login
 adapter and confined Rust output service with in-process device discovery.
 The old Python bridge, service and subprocess adapter are reference code
-for the earlier experiment. Neither VM launches them.
+for the earlier experiment. Neither VM launches them for playback.
+
+The seatless candidate adds the [camera check](../../design/device-classes.md#two-login-camera-check)
+with the same login and switch sequence. It reuses the Python logind
+membership checks in a separate camera service. A loopback producer
+writes numbered synthetic frames. The driver checks direct device opens,
+a stalled reader, withdrawal of consent, lock with the camera service
+stopped and fresh consent after switching. No host camera is attached.
 
 ## Selecting a scenario
 

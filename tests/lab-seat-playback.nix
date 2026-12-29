@@ -97,6 +97,9 @@ pkgs.testers.runNixOSTest (
         ''}
         exec ${bridgeCommand}
       ) &
+      ${lib.optionalString seatless ''
+        ${pkgs.python3}/bin/python3 -I ${./seat/camera_client.py} &
+      ''}
       printf "%s" "$XDG_SESSION_ID" > "$HOME/session.id"
       while test -e /run/delay-first-paint; do ${pkgs.coreutils}/bin/sleep 0.1; done
       WAYLAND_DEBUG=client ${pkgs.wev}/bin/wev > /dev/null 2> "$HOME/desktop.wire" &
@@ -151,6 +154,7 @@ pkgs.testers.runNixOSTest (
         ../nix/module.nix
         ./lib/test-user.nix
         (if seatless then { } else ./seat/peripheral.nix)
+        (if seatless then ./seat/camera.nix else { })
       ];
 
       # Include a capture node even though the USB device only plays.
@@ -288,7 +292,12 @@ pkgs.testers.runNixOSTest (
       topology = runpy.run_path("${
         if seatless then ./seat/seatless.py else ./seat/peripheral.py
       }")["Topology"](machine)
-      run(machine, subtest, Headset(machine), topology,
+      camera = None
+      ${lib.optionalString seatless ''
+      from camera_checks import Camera
+      camera = Camera(machine, "${pkgs.python3}/bin/python3 -I ${./seat/camera_client.py}")
+      ''}
+      run(machine, subtest, Headset(machine), topology, camera=camera,
           desktop="${desktop}", return_client="${returnClient}",
           python="${pkgs.python3}/bin/python3", tone_command="${tone}",
           wpctl="${pkgs.wireplumber}/bin/wpctl",

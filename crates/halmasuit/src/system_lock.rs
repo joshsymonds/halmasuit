@@ -53,6 +53,10 @@ impl HalmasuitState {
             return None;
         }
         let lock = &self.switching.lock;
+        #[cfg(feature = "seat-lab")]
+        if lock.owner == Some(id) && self.switching.playback.capture_closing() {
+            return Some(1);
+        }
         Some(if lock.owner == Some(id) && lock.pending() {
             1
         } else {
@@ -99,6 +103,11 @@ impl HalmasuitState {
                     self.frame_pending = true;
                     self.switching.lock.retry_frame = Some(now + Duration::from_millis(250));
                 }
+                return;
+            }
+            #[cfg(feature = "seat-lab")]
+            if self.switching.lock.sleeping && self.switching.playback.closing() {
+                self.switching.lock.retry_frame = Some(now + Duration::from_millis(250));
                 return;
             }
             self.switching.lock.retry_frame = None;

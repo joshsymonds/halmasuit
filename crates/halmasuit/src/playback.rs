@@ -52,16 +52,37 @@ impl Latch {
 pub struct Playback {
     delivery: Option<(usize, RegistrationToken)>,
     latch: Option<Latch>,
+    capture: Option<Latch>,
+    covered: bool,
     opened: Option<usize>,
     pub(super) resume: Option<usize>,
 }
 
 impl Playback {
     pub(super) const fn closing(&self) -> bool {
-        self.delivery.is_none() && self.latch.is_some()
+        (self.delivery.is_none() && self.latch.is_some()) || self.capture_closing()
+    }
+
+    pub(super) const fn capture_closing(&self) -> bool {
+        self.covered && self.capture.is_some()
+    }
+
+    fn cover(&mut self) {
+        self.covered = true;
+        if let Some(camera) = &self.capture {
+            let _ = camera.gate.shutdown(Shutdown::Write);
+        }
+    }
+
+    fn released_capture(&mut self) -> bool {
+        if self.capture.as_ref().is_some_and(Latch::cutoff) {
+            self.capture = None;
+        }
+        self.capture.is_none()
     }
 
     fn withdraw(&mut self) {
+        self.cover();
         self.delivery = None;
         if let Some(latch) = &self.latch {
             let _ = latch.gate.shutdown(Shutdown::Write);
@@ -80,6 +101,17 @@ impl Playback {
         // this delivery endpoint nonblocking and close-on-exec.
         let mut byte = [0];
         let gate = halmasuit::wallpaper_wire::receive(channel, &mut byte)?;
+        if byte == *b"C" {
+            // A late offer after ordinary lock must never arm capture,
+            // even when playback still has a live delivery endpoint.
+            if !self.covered && self.capture.is_none() {
+                self.capture = Latch::present(gate.into()).ok();
+                if self.capture.is_some() {
+                    tracing::info!("camera presented");
+                }
+            }
+            return Ok(false);
+        }
         if byte != *b"?" || !self.released() {
             return Err(io::ErrorKind::InvalidData.into());
         }
@@ -137,7 +169,7 @@ impl HalmasuitState {
                 }
                 match playback.accept(channel) {
                     Ok(true) => tracing::info!(login = id, "playback presented"),
-                    Ok(false) => tracing::warn!(login = id, "playback offer unavailable"),
+                    Ok(false) => {}
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
                     Err(_) => {
                         playback.withdraw();
@@ -147,13 +179,17 @@ impl HalmasuitState {
                 Ok(PostAction::Continue)
             });
         match result {
-            Ok(token) => self.switching.playback.delivery = Some((id, token)),
+            Ok(token) => {
+                self.switching.playback.covered = false;
+                self.switching.playback.delivery = Some((id, token));
+            }
             Err(e) => tracing::error!(error = %e, "cannot watch playback offers"),
         }
     }
 
     pub(super) fn retire_playback(&mut self, switching_user: bool) {
         let playback = &mut self.switching.playback;
+        playback.cover();
         if let Some((owner, token)) = playback.delivery {
             if !switching_user && self.switching.lock.owner == Some(owner) {
                 return;
@@ -165,7 +201,13 @@ impl HalmasuitState {
 
     pub(super) fn advance_playback(&mut self) {
         let playback = &mut self.switching.playback;
-        if !playback.closing() || !playback.released() {
+        if !playback.closing() {
+            return;
+        }
+        if playback.capture_closing() && playback.released_capture() {
+            tracing::info!("camera cutoff confirmed");
+        }
+        if playback.delivery.is_some() || !playback.released() || playback.capture_closing() {
             return;
         }
         tracing::info!("playback cutoff confirmed");
@@ -206,6 +248,42 @@ mod tests {
         service.read_exact(&mut byte).unwrap();
         assert_eq!(byte, *b"+");
         service
+    }
+
+    #[test]
+    fn ordinary_lock_waits_for_camera_but_preserves_sound() {
+        let mut playback = Playback::default();
+        let mut sound = offer(&mut playback);
+        let (mut camera, gate) = UnixStream::pair().unwrap();
+        playback.capture = Some(Latch::present(gate).unwrap());
+        let mut byte = [0];
+        camera.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, *b"+");
+        playback.cover();
+        assert!(playback.capture_closing());
+        assert!(!playback.released_capture());
+        assert_eq!(camera.read(&mut byte).unwrap(), 0);
+        sound.set_nonblocking(true).unwrap();
+        assert_eq!(
+            sound.read(&mut byte).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        camera.write_all(b"-").unwrap();
+        assert!(playback.released_capture());
+        assert!(playback.latch.is_some());
+    }
+
+    #[test]
+    fn late_camera_offer_during_lock_never_arms_capture() {
+        let mut playback = Playback::default();
+        playback.cover();
+        let (broker, display) = UnixStream::pair().unwrap();
+        let (mut owner, gate) = UnixStream::pair().unwrap();
+        halmasuit::wallpaper_wire::send(&broker, b"C", &gate).unwrap();
+        drop(gate);
+        assert!(!playback.accept(&display).unwrap());
+        assert_eq!(owner.read(&mut [0]).unwrap(), 0);
+        assert!(playback.capture.is_none());
     }
 
     #[test]

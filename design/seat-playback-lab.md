@@ -34,6 +34,14 @@ together. The following changes apply to the lab fast-switch broker.
   The broker never retains a service latch. The renderer remains trusted
   for presentation and withdrawal. It cannot name a login, UID, seat,
   service, generation or device on this channel.
+* **Camera boundary in the seatless VM.** The lab broker also attempts a
+  fresh connection to the root-owned `/run/seat-camera.sock` on publication.
+  It sends the PAM UID, the presentation delivery endpoint and leader pidfd
+  to this separate provider. This is a write-only socket retained by the
+  original attached login until replacement or teardown. Failure leaves
+  capture unavailable. No camera offer is replayed on playback recovery.
+  Review the [provider trust and cutoff protocol](device-classes.md#two-login-camera-check)
+  before enabling any physical capture.
 * Only the peripheral control inserts pam_env immediately before
   pam_systemd to register `seat-lab` on the existing non-VT PAM path.
   Neither arm adds a PAM consumer, root helper, capability or polkit

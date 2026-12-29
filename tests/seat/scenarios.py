@@ -30,6 +30,7 @@ def run(
     wpctl,
     system_lock,
     scenario,
+    camera=None,
 ):
     players = {}
     foreground = []
@@ -305,6 +306,18 @@ def run(
         )
         return pid
 
+    def check_cover():
+        events = visual.introspect_events(machine)
+        # The old desktop already lost focus. The next greeter must
+        # still be withheld until every required cutoff completes.
+        assert [e["to"] for e in events if e["event"] == "foreground_changed"] == [
+            *foreground,
+            "greeter",
+        ]
+        assert sum(e["event"] == "greeter_spawned" for e in events) == foreground.count(
+            "greeter"
+        )
+
     def park(user, original, opened, *, fault=None):
         if fault:
             service = stall()
@@ -325,10 +338,7 @@ def run(
             # yield the seat merely by exceeding a deadline.
             wait_event("system lock presented", covers + 1)
             time.sleep(0.4)
-            events = visual.introspect_events(machine)
-            assert sum(
-                e["event"] == "greeter_spawned" for e in events
-            ) == foreground.count("greeter")
+            check_cover()
             assert process("seat-playback") == service
             if fault == "crash":
                 machine.succeed(
@@ -448,7 +458,12 @@ def run(
             samples("test")
             assert process("seat-playback") == service
         check_keys("test", ["enter", 30])
+        if camera:
+            camera.start("test", "first")
+            machine.succeed("kill -STOP $(cat /home/test/camera.pid)")
         park("test", first, opened=1, fault="stall")
+        if camera:
+            camera.closed()
         machine.succeed("touch /run/delay-first-paint")
         second = login("alice", "b", 48, opened=2)
         live.add(second)
@@ -456,6 +471,14 @@ def run(
         device.denied()
         samples("alice")
         reconnect("alice")
+        if camera:
+            camera.start("alice", "second")
+            machine.succeed("kill -CONT $(cat /home/test/camera.pid)")
+            camera.check("test", "first", before="second")
+            machine.succeed("systemctl stop approve-second")
+            camera.check("alice", "second")
+            camera.closed()
+            samples("alice")
         assert second.display != first.display
         both_alive()
         check_keys("test", ["enter", 30, "leave"])
@@ -511,10 +534,34 @@ def run(
         check_keys("alice", ["enter", 48, "leave"])
 
     with subtest("An ordinary lock retains output, including after hotplug"):
+        if camera:
+            camera.start("test", "returned")
+            owner = process("seat-camera")
+            covers = int(
+                machine.succeed(
+                    "journalctl -b -u halmasuit -o cat | grep -cF 'system lock presented'"
+                )
+            )
+            machine.succeed("systemctl kill --signal=STOP seat-camera")
+            camera.wait(f"grep -E '^State:[[:space:]]+T' /proc/{owner}/status")
+            machine.succeed(
+                f"systemd-run --unit=camera-lock --uid=test --setenv=HALMASUIT_DISPLAY={first.display} "
+                "$(command -v halmasuitctl) lock"
+            )
+            wait_event("system lock presented", covers + 1)
+            machine.succeed(
+                f"runuser -u test -- env HALMASUIT_DISPLAY={first.display} halmasuitctl status | grep -x pending",
+                f'test -n "$(find /proc/{owner}/fd -lname /dev/video0)"',
+            )
+            check_cover()
+            machine.succeed("systemctl kill --signal=CONT seat-camera")
         machine.succeed(
             f"runuser -u test -- env HALMASUIT_DISPLAY={first.display} halmasuitctl lock | grep -x locked"
         )
         greeter(2, 0)
+        if camera:
+            camera.check("test", "returned")
+            camera.closed()
         samples("test")
         cancel_return()
         selected("test")
@@ -523,6 +570,9 @@ def run(
         reconnect("test")
         login("test", "e", 18, opened=2, original=first)
         samples("test")
+        if camera:
+            camera.wait("tail -1 /home/test/camera.log | grep -x request")
+            camera.no_reader()
 
     with subtest("Check external seat activation and enforce cutoff"):
         # Fault injection only. No driver activation in any success path.
