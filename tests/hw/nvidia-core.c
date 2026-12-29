@@ -1,0 +1,459 @@
+/* Userspace only. Inspect NVIDIA's queued first-update methods on ordinary
+ * memory. No ioctl, DMA, successful commit or notifier completion. */
+#include "src/nvkms-modeset.c"
+/* These private names collide when the two HALs share a translation unit. */
+#define SetOLUTSurfaceAddress SetOLUTSurfaceAddress3
+#define SetCursorSurfaceAddress SetCursorSurfaceAddress3
+#define SetCrcSurfaceAddress SetCrcSurfaceAddress3
+#include "src/nvkms-evo3.c"
+#undef SetOLUTSurfaceAddress
+#undef SetCursorSurfaceAddress
+#undef SetCrcSurfaceAddress
+#undef NV_EVO5_NUM_HEAD_SET_DSC_PPS_DATA_DWORDS
+#include "src/nvkms-evo4.c"
+#include "class/clca7e.h"
+/* In the upstream release build nvEvoAttachConnector's loop index is
+ * referenced only by a debug assertion. Keep -Werror for the probe. */
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-but-set-variable"
+#include "src/nvkms-evo.c"
+#pragma GCC diagnostic pop
+/* Keep the full flip submitter out of the link. Trap if the real modeset
+ * flip pass ever tries to submit a flip for the unchanged head. */
+extern __typeof__(nvFlipEvoOneHead) unusedFlipEvoOneHead;
+#define nvFlipEvoOneHead unusedFlipEvoOneHead
+#include "src/nvkms-hw-flip.c"
+#undef nvFlipEvoOneHead
+#include "lib/nvkms-format.c"
+#include "kapi/src/nvkms-kapi.c"
+#include "nvkms-ioctl.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define CHECK(test) do { if (!(test)) { \
+    fprintf(stderr, "core:%d failed: %s\n", __LINE__, #test); exit(1); \
+} } while (0)
+
+enum { ROOT_ID = 0x2000, SOR = 1, WINDOWS = 8 };
+static NVDevEvoRec dev;
+static NVDispEvoRec disp;
+static NVConnectorEvoRec connector;
+static NVDpyEvoRec dpy;
+static NVEvoChannel core, windows[WINDOWS];
+static NVProposedModeSetHwState proposed;
+static NVModeSetWorkArea work;
+static const struct NvKmsPerOpenDev *const external = (const void *)&disp;
+static NvU32 armed[NVCA7D_HEAD_SET_TILE_MASK(0) / 4 + 1];
+#define ARMED(method) armed[NVCA7D_##method / 4]
+static NvU32 coreWords[4096], winWords[WINDOWS][256];
+static unsigned idleQueries, kicks, commands;
+
+void *nvInternalAlloc(size_t size, NvBool zero) { return zero ? calloc(1, size) : malloc(size); }
+void nvInternalFree(void *ptr) { free(ptr); }
+void *nvkms_memset(void *p, NvU8 c, size_t n) { return memset(p, c, n); }
+void *nvkms_memcpy(void *dst, const void *src, size_t n) { return memcpy(dst, src, n); }
+NvU32 nvKmsKapiGetDisplaySemaphoreOffset(NvU32 index) { abort(); }
+NvU64 nvkms_get_usec(void) { abort(); }
+void nvEvoMakeRoom(NVEvoChannelPtr ch, NvU32 count) { abort(); }
+void nvEvoLogDev(const NVDevEvoRec *d, NVEvoLogType type, const char *fmt, ...) { abort(); }
+void nvEvoLog(NVEvoLogType type, const char *fmt, ...) { CHECK(strstr(fmt, "HS-DP ")); }
+
+NvU32 nvRmApiControl(NvU32 client, NvU32 object, NvU32 cmd, void *data, NvU32 bytes)
+{
+    NVC370_CTRL_CMD_GET_CHANNEL_INFO_PARAMS *info = data;
+    CHECK(cmd == NVC370_CTRL_CMD_GET_CHANNEL_INFO && bytes == sizeof(*info));
+    CHECK(info->channelClass == NVCA7D_CORE_CHANNEL_DMA && info->channelInstance == 0);
+    info->channelState = NVC370_CTRL_GET_CHANNEL_INFO_STATE_IDLE;
+    ++idleQueries;
+    return NV_OK;
+}
+
+void nvDmaKickoffEvo(NVEvoChannelPtr ch)
+{
+    CHECK(ch == &core && !kicks);
+    ++kicks;
+}
+
+const struct NvKmsModesetPermissions *nvGetModesetPermissionsFromOpenDev(
+    const struct NvKmsPerOpenDev *open)
+{
+    static struct NvKmsModesetPermissions permissions;
+    CHECK(open == external);
+    return &permissions;
+}
+
+NvBool nvkms_ioctl_from_kapi_try_pmlock(struct nvkms_per_open *open, NvU32 cmd,
+                                       void *data, size_t size)
+{
+    const struct NvKmsSetModeParams *p = data;
+    CHECK(!commands && cmd == NVKMS_IOCTL_SET_MODE && size == sizeof(*p));
+    CHECK(p->request.disp[0].requestedHeadsBitMask == 2);
+    commands = cmd;
+    return FALSE;
+}
+
+void nvFlipEvoOneHead(NVDevEvoPtr d, NvU32 sd, NvU32 head,
+                      const NVT_HDR_STATIC_METADATA *hdr, const NVFlipEvoHwState *flip,
+                      NvBool allowFlipLock, NVEvoUpdateState *state)
+{
+    abort();
+}
+
+void nvHdmiDpEnableDisableAudio(const NVDispEvoRec *d, NvU32 head, NvBool enable)
+{
+    CHECK(d == &disp && !head && !enable);
+}
+void nvCancelSDRTransitionTimer(NVDpyEvoRec *p) { CHECK(p == &dpy); }
+void nvDisable3DVisionAegis(const NVDpyEvoRec *p) { CHECK(p == &dpy); }
+void nvkms_free_timer(nvkms_timer_handle_t *timer) { CHECK(!timer); }
+
+static void blankLut(NVDevEvoPtr d, NvU32 sd, NvU32 head, const NVFlipLutHwState *lut,
+                     NvU32 scale, NVEvoUpdateState *state, NvBool bypass)
+{
+    CHECK(!sd && !head && !lut->pLutSurfaceEvo && !bypass);
+}
+
+/* Isolate the disable path shared by nvEvoFlipC6 via EvoFlipC5Common.
+ * Omit scan direction, tone mapping and semaphore programming. */
+static void blankWindow(NVDevEvoPtr d, NVEvoChannelPtr ch, const NVFlipChannelEvoHwState *flip,
+                        NVEvoUpdateState *state, NvBool bypass)
+{
+    CHECK(!bypass && !flip->pSurfaceEvo[NVKMS_LEFT]);
+    CHECK(!EvoFlipC3Common(d, ch, flip, state));
+}
+
+/* Selected nvEvoCA slots. Observe LUT and window blanking as above. */
+static NVEvoHAL hal = {
+    .InitChannel = EvoInitChannelC9,
+    .InitWindowMapping = EvoInitWindowMappingCA,
+    .InitHwHeadMultiTileConfig = EvoInitHwHeadMultiTileConfigCA,
+    .SetMultiTileConfig = EvoSetMultiTileConfigCA,
+    .GetWindowScalingCaps = nvEvoGetWindowScalingCapsC3,
+    .SetUsageBounds = nvEvoSetUsageBoundsC5,
+    .SetNotifier = nvEvoSetNotifierC3,
+    .SetCoreNotifierSurfaceAddressAndControl = EvoSetCoreNotifierSurfaceAddressAndControlC9,
+    .Update = nvEvoUpdateC3,
+    .SetHeadControl = EvoSetHeadControlC9,
+    .HeadSetDisplayId = EvoHeadSetDisplayIdC9,
+    .ORSetControl = nvEvoORSetControlC3,
+    .SetCursorImage = EvoSetCursorImageC9,
+    .SetOutputLut = blankLut,
+    .Flip = blankWindow,
+    .SetISOSurfaceAddress = EvoSetISOSurfaceAddressC9,
+    .SetWinNotifierSurfaceAddressAndControl = EvoSetWinNotifierSurfaceAddressAndControlC9,
+};
+
+/* Keep GCC from pooling fixture pointers with unused KAPI dispatch tables
+ * (which would retain unrelated kernel entry points under --gc-sections). */
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("no-tree-slp-vectorize")))
+#endif
+static void fixture(NvBool ownerChanged)
+{
+    static NVEvoSubDeviceRec sd;
+    static NVEvoSubDevRec gpu;
+    memset(&gpu, 0, sizeof(gpu));
+    memset(&dev, 0, sizeof(dev));
+    memset(&disp, 0, sizeof(disp));
+    memset(&work, 0, sizeof(work));
+    memset(armed, 0, sizeof(armed));
+    idleQueries = kicks = 0;
+    dev.hal = &hal;
+    dev.pNvKmsOpenDev = (void *)&dev;
+    dev.modesetOwner = external;
+    dev.modesetOwnerOrSubOwnerChanged = ownerChanged;
+    dev.coreInitMethodsPending = TRUE;
+    dev.numHeads = dev.numApiHeads = 4;
+    dev.numWindows = WINDOWS;
+    dev.coreChannelDma.dmaArmedSize = sizeof(armed);
+    dev.nDispEvo = dev.numSubDevices = 1;
+    dev.gpus = &gpu;
+    dev.gpus[0].pDispEvo = dev.pDispEvo[0] = &disp;
+    dev.pSubDevices[0] = &sd;
+    sd.pCoreDma = armed;
+    dev.core = &core;
+    core = (NVEvoChannel){
+        .hwclass = NVCA7D_CORE_CHANNEL_DMA, .channelMask = 1,
+        .pb = {.buffer = coreWords, .fifo_free_count = ARRAY_LEN(coreWords)},
+    };
+    dev.coreChannelDma.coreChannelClass = core.hwclass;
+    core.notifierDma.surfaceDesc.memAperture = NV0041_CTRL_CMD_GET_SURFACE_PHYS_ATTR_APERTURE_VIDMEM;
+    for (NvU32 w = 0; w < WINDOWS; ++w) {
+        NvU32 h = w / 2;
+        windows[w] = (NVEvoChannel){
+            .instance = w, .channelMask = NVBIT64(1 + w),
+            .pb = {.buffer = winWords[w], .fifo_free_count = ARRAY_LEN(winWords[w])},
+        };
+        dev.window[w] = dev.head[h].layer[w % 2] = &windows[w];
+        dev.head[h].numLayers = dev.apiHead[h].numLayers = 2;
+        dev.headForWindow[w] = h;
+        ARMED(WINDOW_SET_CONTROL(w)) = h;
+    }
+    disp.pDevEvo = &dev;
+    nvListInit(&disp.connectorList);
+    nvListInit(&disp.dpyList);
+    nvListAdd(&dpy.dpyListEntry, &disp.dpyList);
+    dpy.pConnectorEvo = &connector;
+    connector = (NVConnectorEvoRec){
+        .displayId = nvNvU32ToDpyId(ROOT_ID), .pDispEvo = &disp,
+        .pDpLibConnector = (void *)&connector,
+        .or = {.type = NV0073_CTRL_SPECIFIC_OR_TYPE_SOR, .primary = SOR,
+               .ownerHeadMask = {[SOR] = 1}},
+    };
+    nvListAdd(&connector.connectorListEntry, &disp.connectorList);
+    dpy.id = connector.displayId;
+    disp.apiHeadState[0].activeDpys = disp.validDisplays = nvAddDpyIdToEmptyDpyIdList(dpy.id);
+    nvAssignHwHeadsMaskApiHeadState(&disp.apiHeadState[0], 1);
+    disp.headState[0].pConnectorEvo = &connector;
+    disp.headState[0].activeRmId = ROOT_ID;
+    ARMED(HEAD_SET_TILE_MASK(0)) = ARMED(WINDOW_SET_PHYSICAL(0)) = 1;
+    ARMED(WINDOW_SET_PHYSICAL(1)) = 2;
+    hal.InitHwHeadMultiTileConfig(&dev);
+}
+
+static void stageShutdown(void)
+{
+    ApplyProposedModeSetStateOneApiHeadShutDown(
+#ifdef LAB
+        proposed.disp[0].apiHead[0].changed ? "incompatible" : "main",
+#endif
+        &disp, 0, &proposed.disp[0], &work);
+}
+
+/* These paths use one data word per packet. Reject unexpected encodings,
+ * duplicate writes and missing writes, including missing zero-valued ones. */
+static unsigned countWrites(const NvU32 *p, const NVEvoChannel *ch, NvU32 method,
+                            NvU32 *value)
+{
+    unsigned count = 0;
+    while (p < ch->pb.buffer) {
+        CHECK(ch->pb.buffer - p >= 2);
+        CHECK(DRF_VAL(_UDISP, _DMA, _OPCODE, p[0]) == NV_UDISP_DMA_OPCODE_METHOD);
+        CHECK(DRF_VAL(_UDISP, _DMA, _METHOD_COUNT, p[0]) == 1);
+        if (4 * DRF_VAL(_UDISP, _DMA, _METHOD_OFFSET, p[0]) == method) {
+            if (value) *value = p[1];
+            ++count;
+        }
+        p += 2;
+    }
+    return count;
+}
+
+static NvU32 single(const NvU32 *start, const NVEvoChannel *ch, NvU32 method)
+{
+    NvU32 value = 0;
+    CHECK(countWrites(start, ch, method, &value) == 1);
+    return value;
+}
+
+#define CORE(method) single(coreWords, &core, NVCA7D_##method)
+#define ABSENT(method) CHECK(countWrites(coreWords, &core, NVCA7D_##method, NULL) == 0)
+#define FETCH(data) DRF_VAL(CA7D, _WINDOW_SET_WINDOW_USAGE_BOUNDS, _MAX_PIXELS_FETCHED_PER_LINE, data)
+
+static void dispatch(void)
+{
+    static struct NvKmsKapiDevice device;
+    static struct NvKmsKapiRequestedModeSetConfig req;
+    static struct NvKmsKapiModeSetReplyConfig reply;
+    static struct NvKmsSetModeParams raw;
+    fixture(TRUE);
+    for (unsigned commit = 0; commit < 2; ++commit) {
+        memset(&req, 0, sizeof(req));
+        commands = 0;
+        CHECK(ApplyModeSetConfig(&device, &req, &reply, commit));
+        CHECK(!commands);
+
+        /* Force only the conversion helper. This zero-head SET_MODE is
+         * hypothetical. Check structural validation and a permissions control. */
+        CHECK(NvKmsKapiRequestedModeSetConfigToKms(&device, &req, &raw, commit));
+        CHECK(raw.request.commit == commit && raw.request.requestedDispsBitMask == 1);
+        CHECK(!raw.request.disp[0].requestedHeadsBitMask);
+        CHECK(ValidateRequest(&dev, external, &raw.request, &raw.reply));
+        raw.request.disp[0].requestedHeadsBitMask = 1;
+        CHECK(ValidateRequest(&dev, external, &raw.request, &raw.reply) == !commit);
+        if (commit) {
+            CHECK(raw.reply.disp[0].head[0].status ==
+                  NVKMS_SET_MODE_ONE_HEAD_STATUS_INVALID_PERMISSIONS);
+        }
+
+        /* Independent control. A request touching only inactive API head 1
+         * can select SET_MODE while omitting the boot head. */
+        req.headsMask = 2;
+        req.headRequestedConfig[1].flags.activeChanged = TRUE;
+        CHECK(!ApplyModeSetConfig(&device, &req, &reply, commit));
+        CHECK(commands == NVKMS_IOCTL_SET_MODE && dev.coreInitMethodsPending);
+    }
+    puts("core dispatch x2: empty=success/no_ioctl raw_empty=structurally_valid other=SET_MODE");
+}
+
+static void ownerChange(void)
+{
+    fixture(TRUE);
+    InitProposedModeSetHwState(&dev, external, &proposed);
+    for (unsigned h = 0; h < dev.numApiHeads; ++h) {
+        CHECK(proposed.disp[0].apiHead[h].changed);
+        CHECK(!proposed.disp[0].apiHead[h].hwHeadsMask);
+    }
+    CHECK(nvApiHeadIsActive(&disp, 0));
+    CHECK(IsProposedModeSetStateOneApiHeadIncompatible(&disp, 0, &proposed.disp[0]));
+    hal.InitWindowMapping(&disp, &work.modesetUpdateState);
+    stageShutdown();
+    CHECK(!nvHeadIsActive(&disp, 0) && !nvApiHeadIsActive(&disp, 0));
+    CHECK(nvDpyIdIsInDpyIdList(dpy.id, work.modesetUpdateState.connectorIds));
+    CHECK(!connector.or.ownerHeadMask[SOR] && !CORE(SOR_SET_CONTROL(SOR)));
+    CHECK(!DRF_VAL(CA7D, _HEAD_SET_CONTROL_CURSOR, _ENABLE, CORE(HEAD_SET_CONTROL_CURSOR(0))));
+    CHECK(!CORE(HEAD_SET_DISPLAY_ID(0, 0)) && !CORE(HEAD_SET_TILE_MASK(0)));
+    for (unsigned w = 0; w < 2; ++w) {
+        CHECK(!CORE(WINDOW_SET_PHYSICAL(w)));
+        for (unsigned i = 0; i < NVKMS_MAX_EYES * NVKMS_MAX_PLANES_PER_SURFACE; ++i) {
+            CHECK(!single(winWords[w], &windows[w], NVCA7E_SET_SURFACE_ADDRESS_LO_ISO(i)));
+        }
+    }
+    puts("core owner_changed: omitted boot head -> blank ISO x2 SOR=0 display_id=0 tile=0 phywins=0");
+}
+
+/* Stop before the RM IS_MODE_POSSIBLE call. Include the retained head
+ * with modesetRequested=false, as in the unchanged-head IMP path. */
+static NvBool buildImp(NVC372_CTRL_IS_MODE_POSSIBLE_PARAMS *imp, NvU32 tileMask)
+{
+    NVProposedModeSetHwStateOneHead *h = &proposed.disp[0].head[0];
+    NVEvoIsModePossibleDispInput input = {0};
+    input.head[0].pTimings = &h->timings;
+    input.head[0].pUsage = &h->timings.viewPort.guaranteedUsage;
+    input.head[0].multiTileConfig = h->multiTileConfig;
+    input.head[0].multiTileConfig.tilesMask = tileMask;
+    return EvoSetCtrlIsModePossibleParamsCA(&disp, &input, imp);
+}
+
+static void inherited(void)
+{
+    static NVC372_CTRL_IS_MODE_POSSIBLE_PARAMS imp;
+    static NVDpLibIsModePossibleParamsRec dp;
+    fixture(FALSE);
+    InitProposedModeSetHwState(&dev, dev.pNvKmsOpenDev, &proposed);
+    CHECK(proposed.disp[0].apiHead[0].changed);
+    InitProposedModeSetHwState(&dev, external, &proposed);
+    CHECK(!proposed.disp[0].apiHead[0].changed);
+    CHECK(SetDpLibImpParamsOneConnectorEvo(&proposed.disp[0], &connector, &dp) == 1);
+    CHECK(dp.head[0].displayId == ROOT_ID && dp.head[0].pTimings->pixelClock == 0);
+    CHECK(!proposed.disp[0].head[0].timings.pixelClock);
+    CHECK(!buildImp(&imp, 1));
+
+    /* Grant a matching shadow, including synthetic unscaled RGB usage. */
+    static NVSurfaceEvoRec surface = {.format = NvKmsSurfaceMemoryFormatX8R8G8B8};
+    NVEvoSubDevHeadStateRec *gpu = &dev.gpus[0].headState[0];
+    dev.caps.layerCaps[0].supportedSurfaceMemoryFormats = NVBIT64(surface.format);
+    gpu->layer[0].pSurfaceEvo[NVKMS_LEFT] = &surface;
+    gpu->layer[0].sizeIn.width = gpu->layer[0].sizeOut.width = 2560;
+    gpu->layer[0].sizeIn.height = gpu->layer[0].sizeOut.height = 1440;
+    gpu->layer[0].hTaps = gpu->layer[0].vTaps = NV_EVO_SCALER_2TAPS;
+    disp.apiHeadState[0].attributes.color.format = NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_RGB;
+    disp.apiHeadState[0].attributes.color.bpc = NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_8;
+    disp.headState[0].timings = disp.apiHeadState[0].timings = (NVHwModeTimingsEvo){
+        .pixelClock = 241500, .rasterSize = {2720, 1481}, .rasterSyncEnd = {31, 4},
+        .rasterBlankStart = {2671, 1477}, .rasterBlankEnd = {111, 37},
+        .vSyncPol = TRUE, .protocol = NVKMS_PROTOCOL_SOR_DP_A,
+        .viewPort = {.hTaps = NV_EVO_SCALER_2TAPS, .vTaps = NV_EVO_SCALER_2TAPS,
+                     .in = {.width = 2560, .height = 1440},
+                     .out = {.width = 2560, .height = 1440}},
+    };
+    InitProposedModeSetHwState(&dev, external, &proposed);
+    CHECK(!proposed.disp[0].apiHead[0].changed && proposed.disp[0].apiHead[0].hwHeadsMask == 1);
+    CHECK(proposed.disp[0].head[0].multiTileConfig.tilesMask == 1);
+    CHECK(SetDpLibImpParamsOneConnectorEvo(&proposed.disp[0], &connector, &dp) == 1);
+    CHECK(dp.head[0].pTimings->pixelClock == 241500);
+
+    /* Reference words for a usable plane. No update is issued. */
+    NVFlipEvoHwState *flip = &proposed.sd[0].head[0].flip;
+    CHECK(AssignUsageBounds(&dev, 0, flip));
+    CHECK(flip->usage.layer[0].usable);
+    struct NvKmsUsageBounds empty = flip->usage;
+    empty.layer[0].supportedSurfaceMemoryFormats = 0;
+    CHECK(!ValidateUsageBounds(&dev, 0, &flip->usage, &empty));
+    CHECK(ValidateUsageBounds(&dev, 0, &flip->usage, &flip->usage));
+    NVEvoUpdateState scratch = {0};
+    CHECK(nvSetUsageBoundsEvo(&dev, 0, 0, &flip->usage, &scratch));
+    NvU32 formats = CORE(WINDOW_SET_WINDOW_FORMAT_USAGE_BOUNDS(0));
+    NvU32 bounds = CORE(WINDOW_SET_WINDOW_USAGE_BOUNDS(0));
+    CHECK(formats == DRF_DEF(CA7D, _WINDOW_SET_WINDOW_FORMAT_USAGE_BOUNDS, _RGB_PACKED4BPP, _TRUE));
+    CHECK(FETCH(bounds) == 2582);
+    ARMED(WINDOW_SET_WINDOW_FORMAT_USAGE_BOUNDS(0)) = formats;
+    ARMED(WINDOW_SET_WINDOW_USAGE_BOUNDS(0)) = bounds;
+    disp.headState[0].timings.viewPort.guaranteedUsage = gpu->usage;
+    disp.apiHeadState[0].timings.viewPort.guaranteedUsage = gpu->usage;
+    gpu->targetUsage = gpu->usage;
+    core.pb.buffer = coreWords;
+    core.pb.fifo_free_count = ARRAY_LEN(coreWords);
+    InitProposedModeSetHwState(&dev, external, &proposed);
+
+    CHECK(!buildImp(&imp, 0));
+    CHECK(buildImp(&imp, proposed.disp[0].head[0].multiTileConfig.tilesMask));
+    CHECK(imp.numHeads == 1 && imp.head[0].tileMask == 1 && imp.numWindows == 1);
+    CHECK(imp.window[0].maxPixelsFetchedPerLine == FETCH(bounds));
+    CHECK(imp.window[0].formatUsageBound == NVC372_CTRL_FORMAT_RGB_PACKED_4_BPP);
+    puts("core IMP assembly: missing_timing=fail missing_tile=fail synthetic=1_head/1_window");
+
+    /* Selected method producers, not a call to nvSetDispModeEvo. */
+    hal.InitChannel(&dev, &core);
+    CHECK(countWrites(coreWords, &core, NVCA7D_HEAD_SET_OUTPUT_SCALER_COEFF_VALUE(0), NULL) == 192);
+    CHECK(CORE(HEAD_SET_DESKTOP_COLOR_ALPHA_RED(0)) == 255);
+    CHECK(!CORE(HEAD_SET_DESKTOP_COLOR_GREEN_BLUE(0)));
+    hal.InitWindowMapping(&disp, &work.modesetUpdateState);
+    NVEvoModesetUpdateState *m = &work.modesetUpdateState;
+    CHECK(idleQueries == 1 && !m->windowMappingChanged);
+    CHECK(m->updateState.subdev[0].channelMask == core.channelMask);
+    CHECK(!m->updateState.subdev[0].noCoreInterlockMask);
+    stageShutdown();
+    ApplyProposedModeSetStateOneDispFlip(&disp, &proposed, &proposed.disp[0], &m->updateState);
+    CHECK(nvHeadIsActive(&disp, 0) && nvApiHeadIsActive(&disp, 0));
+    CHECK(nvDpyIdListIsEmpty(m->connectorIds));
+    for (unsigned w = 0; w < WINDOWS; ++w) {
+        CHECK(CORE(WINDOW_SET_CONTROL(w)) == ARMED(WINDOW_SET_CONTROL(w)));
+        CHECK(!CORE(WINDOW_SET_WINDOW_FORMAT_USAGE_BOUNDS(w)));
+        CHECK(CORE(WINDOW_SET_WINDOW_USAGE_BOUNDS(w)) == 0x10110000);
+        CHECK(!FETCH(CORE(WINDOW_SET_WINDOW_USAGE_BOUNDS(w))));
+        if (w < 2) {
+            ABSENT(WINDOW_SET_PHYSICAL(w));
+        } else {
+            CHECK(!CORE(WINDOW_SET_PHYSICAL(w)));
+        }
+    }
+    for (unsigned h = 1; h < NVCA73_SYS_CAP_HEAD_EXISTS__SIZE_1; ++h) {
+        CHECK(!CORE(HEAD_SET_TILE_MASK(h)));
+    }
+    ABSENT(HEAD_SET_TILE_MASK(0));
+    ABSENT(HEAD_SET_RASTER_SIZE(0));
+    ABSENT(HEAD_SET_DISPLAY_ID(0, 0));
+    ABSENT(SOR_SET_CONTROL(SOR));
+
+    /* Even asking for the same cached usage would elide the repair. */
+    const NvU32 *before = core.pb.buffer;
+    CHECK(!nvSetUsageBoundsEvo(&dev, 0, 0, &flip->usage, &m->updateState));
+    CHECK(core.pb.buffer == before);
+    hal.SetNotifier(&dev, TRUE, TRUE, 0, &m->updateState);
+    hal.Update(&dev, &m->updateState, TRUE);
+    CHECK(kicks == 1 && dev.coreInitMethodsPending);
+    CHECK(CORE(UPDATE) == 1);
+    CHECK(!CORE(SET_WINDOW_INTERLOCK_FLAGS) && !CORE(SET_INTERLOCK_FLAGS));
+    CHECK(DRF_VAL(CA7D, _SET_NOTIFIER_CONTROL, _NOTIFY, CORE(SET_NOTIFIER_CONTROL)));
+    CHECK(DRF_VAL(CA7D, _UPDATE, _RELEASE_ELV, CORE(UPDATE)));
+    printf("core synthetic same_owner: mapping_changed=0 core_only UPDATE=0x%x "
+           "usage=0x%x->0x%x fetch=%u->0 formats=0x%x->0 cached_repair=0\n",
+           CORE(UPDATE), bounds, CORE(WINDOW_SET_WINDOW_USAGE_BOUNDS(0)), FETCH(bounds), formats);
+}
+
+int main(void)
+{
+    dispatch();
+    ownerChange();
+    inherited();
+    fixture(FALSE);
+    ARMED(WINDOW_SET_CONTROL(0)) = 1;
+    hal.InitWindowMapping(&disp, &work.modesetUpdateState);
+    CHECK(work.modesetUpdateState.windowMappingChanged);
+    CHECK(work.modesetUpdateState.updateState.subdev[0].noCoreInterlockMask ==
+          windows[0].channelMask);
+    puts("core synthetic owner mismatch: window_mapping_changed=1 window0 excluded from interlock");
+    return 0;
+}

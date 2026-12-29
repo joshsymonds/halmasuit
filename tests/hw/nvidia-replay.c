@@ -79,7 +79,7 @@ int main(void)
     next->dpyIdList = old->activeDpys;
 
     /* Assume equal layer capacities, all free, single-head generic path.
-     * Only totals/clock were recorded on the 120 Hz proposal. */
+     * Raster edges are from the d45741a first-core trace. */
     dev.apiHead[0].numLayers = 1;
     for (unsigned i = 0; i < dev.numHeads; i++) {
         dev.head[i].numLayers = 1;
@@ -89,9 +89,16 @@ int main(void)
         return 1;
     }
     next->hwHeadsMask = NVBIT(head);
-    next->timings.rasterSize = (struct NvKmsPoint){2750, 1480};
-    next->timings.pixelClock = 488400;
-    next->timings.protocol = NVKMS_PROTOCOL_SOR_DP_A;
+    next->timings = (NVHwModeTimingsEvo){
+        .rasterSize = {2750, 1480}, .rasterSyncEnd = {31, 7},
+        .rasterBlankStart = {2701, 1453}, .rasterBlankEnd = {141, 13},
+        .pixelClock = 488400, .vSyncPol = TRUE, .protocol = NVKMS_PROTOCOL_SOR_DP_A,
+    };
+    /* The log establishes overlap, not which window. Model one shared bit. */
+    disp.headState[0].multiTileConfig.phywinsMask[0] = 1;
+    proposed.head[head].multiTileConfig.phywinsMask[0] = 1;
+    check("observed_conflicts", " reason=dplib reason=hw_remap reason=phywin_reassigned");
+    proposed.head[head].multiTileConfig.phywinsMask[0] = 0;
     check("dual_first_primary_120", " reason=dplib reason=hw_remap");
 
     /* ARMED cache in hardware coordinates, even granting a perfect match. */
@@ -104,7 +111,10 @@ int main(void)
     check("matched_primary", " reason=dplib reason=hw_remap");
     /* Best case sensitivity test, only head zero available. */
     next->hwHeadsMask = NVBIT(GetFreeHeads(&dev, 0, &dpy, 1));
+    proposed.head[0].multiTileConfig.phywinsMask[0] = 1;
     check("matched_same_head", " reason=dplib");
+    disp.headState[0].multiTileConfig.phywinsMask[0] = 0;
+    proposed.head[0].multiTileConfig.phywinsMask[0] = 0;
     connector.pDpLibConnector = NULL;
     check("non_dp_control", "");
     next->hwHeadsMask = 0;

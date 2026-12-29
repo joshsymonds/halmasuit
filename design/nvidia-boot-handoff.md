@@ -1,11 +1,16 @@
 # Where Gnomon loses the boot head
 
-**Keep dual 120 Hz. Defer a matched 60 Hz boot.** In all four saved boots
+**Keep dual 120 Hz. Defer a matched 60 Hz boot.** In all six saved boots
 the first modeset already requested only the primary. The pinned driver
 tears down a changed, active DPLib head even in the best case of identical
 raster and identical hardware head. No supported live route import for this
 path turned up in the open code. This is a driver dependency for the
 [physical handoff](firmware-handoff.md#test-the-physical-handoff-separately).
+
+**We have a place to start the transition.** The [firmware probe](firmware-handoff.md)
+found the actual logo at UKI entry and before initrd assembly. A separate
+[OVMF experiment](nvidia-early-frame.md) wrote and read back a real Hexrain still
+in that interval. Neither experiment bridges the NVIDIA takeover.
 
 ## Recorded evidence
 
@@ -20,6 +25,8 @@ and the start of the **second** NVKMS modeset, respectively.
 | 20261227T062922Z-halmasuit-desktop | 6.628825 | 6.849808 | 6.871352 |
 | 20261227T181610Z-halmasuit-production | 6.582704 | 6.803681 | 6.824769 |
 | 20261228T012535Z-halmasuit-production | 6.599506 | 6.819831 | 6.841161 |
+| 20261229T082751Z-halmasuit-production | 6.925042 | 7.146793 | 7.169255 |
+| 20261229T083418Z-halmasuit-production | 6.908080 | 7.129058 | 7.152725 |
 
 * Both DRM routes were unset. RM mapped head 0 to root 8192 (0x2000).
   The first commit had `first_core=1 internal=0 owner_changed=1 requested_mask=1`.
@@ -41,6 +48,45 @@ and the start of the **second** NVKMS modeset, respectively.
   completion was +6.919321 s. The saved optical analysis in
   `hardware-summary.txt` estimates **2.61 s dark on the left**, both dark
   about 2.16 s. No optical duration is inferred for the other runs.
+
+### Unattended December 29 measurements
+
+The signed `d45741a` and `b41515b` one-shots used camera sync, CRC off,
+no camera and no login. Both passed greeter cadence and restored generation
+935. The first firmware probe skipped twice before obtaining dimensions.
+With the revised console selector the second measured **1024×768,
+match=1 band=1** at entry (1,222 µs) and before initrd assembly (215 µs).
+The older probe did not record the reason. A footer pixel is consistent
+with a prompt but does not identify DEL or F12. No screen image was saved.
+
+On both boots the console import registered with first core pending.
+The firmware group had guessed link state with zero cached lanes. Two
+pre-commit RM readings on 8192 agreed on four lanes at 2.7 Gbit/s each
+without FEC. DPLib, head remapping and physical window reassignment all
+requested shutdown. The base path detached the last stream with no pending
+MST change and no keep-link request. The second boot recorded zero lanes
+at +6.939236 s and four at 5.4 Gbit/s at +7.145266 s. The 220.978 ms
+command interval measures driver activity. Only the earlier filmed run
+provides an optical estimate.
+
+At 8b/10b the old link carries at most 4 × 2700 × 0.8 = **8640 Mbit/s**.
+Even counting only active pixels at nominal refresh, uncompressed RGB at
+2560×1440 × 120 Hz needs **13271.040 Mbit/s** at the requested ten bits
+per channel and **10616.832** at eight. Keeping this link unchanged
+cannot deliver either. This bound leaves open an initial flip at the old
+refresh and says nothing about panel behavior during a rate change.
+The report leaves missing, inconsistent or unsupported inputs unknown.
+A result of `not_excluded` still requires driver validation.
+
+Two independent replay results constrain that first flip.
+
+* [First core](nvidia-first-core.md) blanks the boot head under the
+  observed owner change. In the synthetic inherited case, mapping still
+  zeros the active window's fetch and format allowances.
+* [SST transport](nvidia-transport.md) needs coordinated ownership.
+  Keeping the same head mask emits no attach. Keeping power through a
+  detach still removes video. Transferring only the DPLib group leaves
+  NVKMS tracking the firmware owner.
 
 ## Trace through 615.78.08
 
@@ -131,7 +177,7 @@ just lab-nvidia-replay
 just lab-selftest test_timeline.HandoffTest
 runs=$HOME/.local/state/halmasuit-lab/runs
 just lab-timeline-check "$runs/20261227T000823Z-halmasuit-production" --expect production --handoff --no-write
-just lab-timeline-check "$runs/20261228T012535Z-halmasuit-production" --expect greeter-cadence --handoff --no-write
+just lab-timeline-check "$runs/20261229T083418Z-halmasuit-production" --expect greeter-cadence --handoff --no-write
 ```
 
 The [replay](../tests/hw/nvidia-replay.c) compiles the real private
@@ -139,11 +185,12 @@ predicates twice in a disposable local copy and compares results before
 and after patching. For the generic single-head allocator, assume four
 equally capable free heads. `GetFreeHeads` searches downward and prefers
 the fewest sufficient layers (`nvkms-modeset.c:686–722`). It takes no
-timing input. The third row varies availability in memory only.
+timing input. The last row varies availability in memory only.
 
 | Offline proposal for API 0 | Hardware mask | Incompatible reasons |
 | --- | --- | --- |
-| First request of dual 120 Hz boot | 1 → 8 | dplib, hw_remap |
+| Observed overlap modeled with one shared window bit | 1 → 8 | dplib, hw_remap, phywin_reassigned |
+| First request without overlap | 1 → 8 | dplib, hw_remap |
 | Primary only, exact cached raster | 1 → 8 | dplib, hw_remap |
 | Same raster, only head 0 available | 1 → 1 | dplib |
 
@@ -245,5 +292,4 @@ active video? First establish the firmware transport and timing. Only if
 that passes, isolate enabling the second head and changing refresh. Count
 every gap through dual 120 Hz. A new powerdown or dark interval fails the
 goal. Keep the one-shot rollback, camera pulse, CRC off and normal
-validation, retraining and fallback. The traces here have only been built
-and replayed locally.
+validation, retraining and fallback. The offline probes do not modify the running driver.

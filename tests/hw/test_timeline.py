@@ -1592,6 +1592,23 @@ class HandoffTest(unittest.TestCase):
             for i, row in enumerate(events)
         ]))
 
+    def test_boot_link_excludes_native_refresh_even_at_eight_bits(self):
+        # Gnomon boot 313caa10. Precommit readback and the first proposal.
+        link = "rm_link connector=8192 status=0 lanes=4 rate_10mbps=270 fec=0"
+        rows = self.FIRST_DP.copy()
+        rows[5] += " bpc=10 color_format=0 dsc_type=0 doublescan=0 yuv420_mode=0"
+        out = self.dp_report([link, *rows])
+        self.assertIn("payload_ceiling_mbps=8640 active_rgb_mbps=13271.040", out)
+        self.assertIn("requested=exceeds rgb8=exceeds", out)
+        faster = link.replace("=270", "=540")
+        self.assertIn("requested=not_excluded rgb8=not_excluded", self.dp_report([faster, *rows]))
+        # On ambiguous transports and compressed modes this bound is inapplicable.
+        for bad in ([link, faster], [link.replace("=270", "=1000")], [],
+                    [link.replace("status=0", "status=1")]):
+            self.assertIn("boot DP payload=unknown", self.dp_report([*bad, *rows]))
+        rows[5] = rows[5].replace("dsc_type=0", "dsc_type=3")
+        self.assertIn("boot DP payload=unknown", self.dp_report([link, *rows]))
+
     def test_first_dp_commit_separates_inference_and_link_requests(self):
         out = self.dp_report(self.FIRST_DP + [
             "link_train_start connector=2048 reason=powerdown lanes=0 fake=0 skip_hw=0",

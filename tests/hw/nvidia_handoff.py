@@ -48,6 +48,37 @@ def raster_summary(armed: dict[str, str], proposed: dict[str, str]) -> str:
     return f"cached_hz={cached} proposed_hz={requested} raster={result}"
 
 
+def payload_summary(samples, proposed):
+    """Rule out a fixed link at nominal refresh. Never certify that a mode fits."""
+    unknown = "payload=unknown"
+    # Only the four classic 8b/10b rates. Even ignoring blanking, audio,
+    # guard bands, packets and any FEC, active pixels must fit this ceiling.
+    readings = {tuple(number(row, key) for key in ("status", "lanes", "rate_10mbps"))
+                for row in samples}
+    if len(readings) != 1:
+        return unknown
+    status, lanes, rate = readings.pop()
+    if status != 0 or lanes not in (1, 2, 4) or rate not in (162, 270, 540, 810):
+        return unknown
+    if (number(proposed, "protocol") != 3
+            or any(number(proposed, key) != 0 for key in
+                   ("color_format", "dsc_type", "doublescan", "yuv420_mode"))):
+        return unknown
+    width, height, ht, vt, clock, bpc = (number(proposed, key) for key in (
+        "width", "height", "htotal", "vtotal", "pixel_khz", "bpc"))
+    if (not all((width, height, ht, vt, clock)) or width > ht or height > vt
+            or bpc not in (6, 8, 10, 12, 16)):
+        return unknown
+    ceiling = lanes * rate * 8
+    rgb = Fraction(width * height * clock * 3, ht * vt * 1000)
+
+    def bound(bits):
+        return "exceeds" if bits * rgb > ceiling else "not_excluded"
+
+    return (f"payload_ceiling_mbps={ceiling} active_rgb_mbps={float(rgb * bpc):.3f} "
+            f"requested={bound(bpc)} rgb8={bound(8)}")
+
+
 def boot_dp_summary(markers):
     """Join a single firmware root to its first commit, never by DRM name or list order."""
     events = [e for e in markers if e["source"] == "kernel"]
@@ -132,6 +163,7 @@ def boot_dp_summary(markers):
         f"rate_10mbps={field(link, 'rate_10mbps')} fec={field(link, 'fec')} "
         f"detach_path={field(detach, 'path')} guessed={field(detach, 'guessed')} "
         f"keep_link={field(detach, 'keep_link')}",
+        f"boot DP {payload_summary(samples, proposed)}",
         f"boot DP hardware requests earlier_powerdown_us={requests(events[:start], 'powerdown')} "
         f"powerdown_us={requests(commit, 'powerdown')} "
         f"train_us={requests(commit, 'train')} later_powerdown_us={requests(events[end:], 'powerdown')}",
