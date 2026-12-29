@@ -92,7 +92,6 @@ impl HalmasuitState {
         clear_selections(&self.display_handle, &seat);
 
         self.overlay = None;
-        self.overlay_journal.clear();
         if let Some(backend) = &mut self.drm_backend {
             backend.set_overlay(None);
         }

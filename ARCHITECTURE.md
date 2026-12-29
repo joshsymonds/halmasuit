@@ -974,11 +974,13 @@ Outbound service (halmasuit-as-server):
   a diagnostic surface that can be driven to report false state is a
   security anti-pattern, so the read-only contract is pinned by a unit
   test that parses the generated introspection XML and asserts exactly
-  those five methods. Readable by any local client — this is a
-  single-seat system compositor and the data is pure observability;
-  every reported window PID is `SO_PEERCRED`-attested, never
-  client-asserted. The `halmasuit` CLI (see IPC layer) is the
-  first-class consumer.
+  those five methods. Phase, uptime, frame counter and broker status
+  are public. For each `ListWindows` call, the D-Bus worker asks the
+  system bus for the Unix UID of the message's unique sender. Only
+  UID 0 receives foreground window PIDs, taken from Wayland socket
+  `SO_PEERCRED`. Other callers and failed lookups get an empty array,
+  hiding even the window count. The reply remains `a(uss)` with empty
+  app ID and title fields for every row.
 - System locking leaves this interface read-only. The login owns its
   lock and status sockets. Only the authenticated greeter path can resume.
 
@@ -994,8 +996,9 @@ separate control socket:
 
 - `halmasuit status` — phase, uptime, frame counter, broker connection
   state
-- `halmasuit windows` — the nested-surface list (pid, app_id, title)
-- `halmasuit logs [-f]` — the compositor's journal
+- `halmasuit windows` — foreground PIDs for root, an empty list otherwise
+- `halmasuit logs [-f]` — the compositor's journal under the caller's
+  journal permissions
 
 With `systemLock`, `halmasuitctl lock` connects once to the login's
 `.lock` socket and waits using `.status`. Either socket replies with one
@@ -1075,15 +1078,15 @@ hung-but-alive case).
 
 ### Diagnostic overlay
 
-`Ctrl+Alt+Shift+Esc` (the Linux SAK chord) toggles an in-compositor
-diagnostic overlay; `Esc` dismisses it. It renders four live fields —
-current phase, broker connection state, the nested-window list, and the
-last lines of halmasuit's journal — as text through an embedded ~KB
-public-domain bitmap console font (no heavy font stack). The phase /
-broker / window data is read from the same `Arc<CompositorObservability>`
-the `Compositor1` surface exposes (one source of truth, the overlay and
-`halmasuit status` can never disagree); the journal tail is fetched by a
-one-shot worker thread on open, never on the render/calloop thread.
+`Ctrl+Alt+Shift+Esc` toggles the diagnostic overlay. `Esc` dismisses it.
+Anyone at the keyboard can open it. It shows only the lifecycle phase
+and broker reachability sampled on open from the same stores as
+`halmasuit status`. The overlay never reads the journal or window list.
+
+Foreground handoffs clear the open panel, its text and its cached bitmap.
+A nested lock can take effect without any outer transition, so the same
+restricted text applies even on the desktop. Use a recovery VT to sign
+in and inspect the journal or run `halmasuit windows` as root.
 
 ### Kernel log window
 
@@ -1142,7 +1145,7 @@ Attackers, in order of likelihood:
 | 6 | Bug in the privileged broker → privilege escalation | The broker owns PAM and privileged child setup. Changes to either require review. Review the hand-written PAM ABI, conversation trampoline, child process code and descriptor transfer together. |
 | 7 | Credential material lingers in halmasuit memory after auth | Owned response and transport buffers are wiped on release. PAM owns successful C replies. This does not guarantee erasure of copies internal to parsers, input libraries or PAM modules. |
 | 8 | DRM master takeover by another process | The kernel enforces single-master-per-DRM-node: once halmasuit calls `DRM_IOCTL_SET_MASTER`, any other process's `SET_MASTER` returns `EACCES` until halmasuit closes the fd or calls `DROP_MASTER`. logind, if it tries to broker the device for another caller post-boot, will be denied the same way. Halmasuit takes master directly (no logind brokerage) — confirmed by [`RESEARCH.md`](RESEARCH.md). |
-| 9 | Unauthorized D-Bus diagnostics | Compositor1 is read-only. Public ListWindows retains attested PIDs and returns empty metadata strings. Only root may call the separate debug destination. |
+| 9 | Unauthorized D-Bus diagnostics | Compositor1 is read-only. Only root can list foreground PIDs or call the separate debug destination. Window metadata strings stay empty for everyone. |
 | 10 | Lock-screen bypass | The default nested locker protects one desktop. Optional system locking parks every desktop of the login. Logind can request locking. Its Unlock signal has no authority to resume a parked login. |
 | 11 | Compromised halmasuit asks the broker to start a session as uid 0 / a system uid / `(uid_t)-1` | **UID floor**: the broker independently re-derives identity from PAM (`pam_get_user` → pwent) and refuses any `uid`/`gid < UID_MIN` (typically 1000), rejecting `(uid_t)-1`/negative/overflow (CVE-2019-14287 class) and a pwent (uid,gid,user) mismatch — *before* the group/uid drop. It never trusts a compositor-asserted "PAM succeeded for uid N" (`SO_PEERCRED` authenticates the peer, never authorizes the action). Worst case bounded to a session as a legitimate non-system user. **This is the load-bearing security property of the privilege split** — without it, the split is theater. |
 | 12 | Renderer sends signals to another account | The renderer has zero capabilities. Closing its lease releases the corresponding greeter service. PID 1 owns cgroup cleanup. |

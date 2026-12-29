@@ -4,7 +4,7 @@
 # diagnostic overlay through halmasuit's REAL input layer (QEMU evdev
 # → libinput → dispatch_libinput chord filter), that the overlay
 # composes its mandated content from the live observability store
-# (phase / broker / windows / journal), and that bare Esc closes it.
+# (phase and broker status only), and that bare Esc closes it.
 #
 # Headless virtio-gpu paints black (CLAUDE.md rendering gotcha), so
 # this asserts the journal MARKERS the open/close path logs — NOT
@@ -120,13 +120,13 @@ pkgs.testers.runNixOSTest {
         timeout=30,
     )
 
-    # content_len > 0 proves compose_overlay_text ran with REAL data
-    # (phase + broker + window-count header lines), not an empty stub.
+    # Pin the length of the complete allowed text at this idle greeter.
     journal = machine.succeed("journalctl -u halmasuit -o cat")
     lens = [int(m) for m in re.findall(r'content_len[\\":=]+(\d+)', journal)]
     assert lens, f"no content_len logged with OVERLAY_OPEN; journal tail:\n{journal[-1500:]}"
     assert max(lens) > 0, f"overlay content was empty (lens={lens}) — composer produced nothing"
-    print(f"overlay content_len(s): {lens}")
+    expected = "halmasuit diagnostic overlay\n(esc to close)\n\nphase:  scanout_active\nbroker: not_connected\n"
+    assert lens == [len(expected)], lens
 
     # ── Close the overlay with bare Esc ──
     # The single chord above left the overlay open; bare Esc (no

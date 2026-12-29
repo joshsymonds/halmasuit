@@ -166,8 +166,13 @@ world-readable Nix store. Only public test data belongs in its replacement
 
 ## Console shortcuts
 
-**Ctrl+Alt+Shift+Esc** shows Halmasuit diagnostics. **Ctrl+Alt+K** toggles
-a [live kernel log window](PLAN.md#live-kernel-output) when
+**Ctrl+Alt+Shift+Esc** shows the compositor phase and broker status.
+This shortcut works even while locked. For more detail, switch to a
+recovery VT with `Ctrl+Alt+F<n>` and sign in. `halmasuit logs` uses
+your journal permissions. `halmasuit windows` shows foreground PIDs
+only to root and returns an empty list to other users.
+
+**Ctrl+Alt+K** toggles a [live kernel log window](PLAN.md#live-kernel-output) when
 `services.halmasuit.diagnostic.kernelLog = true;`. **Esc** closes either
 view. Kernel output is off by default because anyone at the keyboard
 can see it before login and while locked.

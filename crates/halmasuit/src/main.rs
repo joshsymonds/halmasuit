@@ -341,17 +341,6 @@ struct HalmasuitState {
     intercepted_keys: std::collections::HashSet<smithay::backend::input::Keycode>,
     overlay: Option<Overlay>,
     kernel_log: Option<kernel_log::KernelLog>,
-    /// Epic #71 R-honest.6: last journal tail fetched off-thread for
-    /// the diagnostic overlay (the last 20 `halmasuit.service` lines).
-    /// Populated by the overlay-journal calloop channel; read by
-    /// `compose_overlay_text`. Empty until the first fetch lands.
-    overlay_journal: String,
-    /// Epic #71 R-honest.6: sender for the overlay-journal calloop
-    /// channel. On overlay-open, a detached worker runs `journalctl`
-    /// and sends the tail here; the channel handler recomposes +
-    /// re-renders. `None` only if the channel failed to register
-    /// (the overlay then shows an empty journal section).
-    journal_tx: Option<calloop::channel::Sender<String>>,
     /// The controlling VT and its saved kernel keyboard mode.
     vt: Option<vt_switch::VtController>,
     vt_released: bool,
@@ -762,7 +751,7 @@ impl HalmasuitState {
         if self.overlay == Some(Overlay::Kernel) {
             self.refresh_kernel_log(true);
         } else if self.overlay == Some(Overlay::Diagnostics) {
-            let text = self.compose_overlay_text();
+            let text = diagnostic::overlay_text();
             // Marker for the VM test: headless renders black, so the
             // gate asserts THIS (overlay opened + real content built),
             // not pixels. `content_len` proves the composer ran with
@@ -774,45 +763,10 @@ impl HalmasuitState {
             if let Some(backend) = self.drm_backend.as_mut() {
                 backend.set_overlay_text(text);
             }
-            // Off-thread journal fetch; its calloop-channel handler
-            // recomposes + re-renders with the journal tail.
-            if let Some(tx) = self.journal_tx.clone() {
-                spawn_overlay_journal_fetch(tx);
-            }
         } else {
             tracing::info!("OVERLAY_CLOSE: diagnostic overlay hidden");
         }
         self.frame_pending = true;
-    }
-
-    /// Epic #71 R-honest.6: compose the diagnostic-overlay text from
-    /// the live observability store (phase / broker / windows — the
-    /// SAME values `org.halmasuit.Compositor1` exposes, so the overlay
-    /// and `halmasuit status` can never disagree) plus the last-known
-    /// journal tail fetched off-thread. Pure read; no IO.
-    fn compose_overlay_text(&self) -> String {
-        use std::fmt::Write as _;
-        let phase = dbus_compositor1::current_phase_name();
-        let broker = dbus_compositor1::broker_state_name();
-        let windows = self
-            .dbus_state
-            .windows
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default();
-
-        let mut s = String::new();
-        s.push_str("halmasuit diagnostic overlay\n");
-        s.push_str("(esc to close)\n\n");
-        let _ = writeln!(s, "phase:  {phase}");
-        let _ = writeln!(s, "broker: {broker}");
-        let _ = writeln!(s, "windows: {}", windows.len());
-        for (pid, app_id, title) in &windows {
-            let _ = writeln!(s, "  [{pid}] {app_id} {title}");
-        }
-        s.push_str("\n--- journal (last 20) ---\n");
-        s.push_str(&self.overlay_journal);
-        s
     }
 
     /// Epic #71 R-honest.7 (home-VT model): request a switch to
@@ -1821,10 +1775,6 @@ impl HalmasuitState {
             tracing::info!("FOREGROUND_TOPLEVEL_KEYBOARD_FOCUSED");
         }
         self.set_keyboard_focus(Some(surface.clone()));
-        // A toplevel with a buffer + foreground focus has set its
-        // title/app_id by now (clients set those before their
-        // first commit). Refresh the window snapshot so
-        // Compositor1.ListWindows reflects the live metadata.
         self.refresh_window_snapshot();
     }
 
@@ -1837,9 +1787,6 @@ impl HalmasuitState {
     /// client-asserted. Called on every window-set change
     /// (toplevel mapped/focused/destroyed, layer mapped/destroyed).
     fn refresh_window_snapshot(&self) {
-        use smithay::wayland::compositor::with_states;
-        use smithay::wayland::shell::xdg::XdgToplevelSurfaceData;
-
         let surface_pid = |surface: &WlSurface| -> u32 {
             surface
                 .client()
@@ -1847,46 +1794,22 @@ impl HalmasuitState {
                 .unwrap_or(0)
         };
 
-        let mut windows: Vec<(u32, String, String)> = Vec::new();
-
+        let mut pids = Vec::new();
         for toplevel in self.xdg_shell_state.toplevel_surfaces() {
             let surface = toplevel.wl_surface();
-            if !self.active_surface(surface) {
-                continue;
+            if self.active_surface(surface) {
+                pids.push(surface_pid(surface));
             }
-            let (app_id, title) = with_states(surface, |states| {
-                states
-                    .data_map
-                    .get::<XdgToplevelSurfaceData>()
-                    .map(|d| {
-                        let d = d.lock().unwrap();
-                        (
-                            d.app_id.clone().unwrap_or_default(),
-                            d.title.clone().unwrap_or_default(),
-                        )
-                    })
-                    .unwrap_or_default()
-            });
-            windows.push((surface_pid(surface), app_id, title));
         }
-
-        // Layer-shell surfaces have no title/app_id — their namespace
-        // is the closest identity. Reported as app_id with empty title.
-        // Enumerate every output's layer map (extended multi-output);
-        // each per-iteration guard drops at scope end.
         for output in &self.outputs {
             let map = layer_map_for_output(output);
             for layer in map.layers() {
-                windows.push((
-                    surface_pid(layer.wl_surface()),
-                    layer.namespace().to_owned(),
-                    String::new(),
-                ));
+                pids.push(surface_pid(layer.wl_surface()));
             }
         }
 
-        if let Ok(mut slot) = self.dbus_state.windows.lock() {
-            *slot = windows;
+        if let Ok(mut slot) = self.dbus_state.window_pids.lock() {
+            *slot = pids;
         }
     }
 
@@ -2080,9 +2003,6 @@ impl XdgShellHandler for HalmasuitState {
             output.enter(surface.wl_surface());
         }
         self.foreground_toplevel = Some(surface);
-        // R-honest.4: a new toplevel exists (title/app_id may still be
-        // unset until first commit; the focus path re-snapshots once
-        // the buffer + metadata arrive).
         self.refresh_window_snapshot();
     }
 
@@ -4000,85 +3920,6 @@ fn write_kmsg(line: &str) {
     let _ = stdout.flush();
 }
 
-/// Epic #71 R-honest.6: register the overlay-journal calloop channel.
-/// A detached `journalctl` worker (spawned on overlay-open) sends the
-/// last-20-lines tail here; the handler stores it and — if the
-/// overlay is still open — recomposes the diagnostic text and
-/// re-renders. Keeps the `journalctl` shell-out OFF the render/calloop
-/// thread (the worker runs it; the handler only stores the result).
-/// Returns the `Sender` to stash on `HalmasuitState`, or `None` if
-/// registration failed.
-fn setup_overlay_journal_channel(
-    loop_handle: &LoopHandle<'static, HalmasuitState>,
-) -> Option<calloop::channel::Sender<String>> {
-    let (tx, channel) = calloop::channel::channel::<String>();
-    if let Err(e) = loop_handle.insert_source(channel, |event, (), state: &mut HalmasuitState| {
-        let calloop::channel::Event::Msg(journal) = event else {
-            return;
-        };
-        state.overlay_journal = journal;
-        if state.overlay != Some(Overlay::Diagnostics) {
-            return; // overlay closed before the fetch landed; just cache.
-        }
-        let text = state.compose_overlay_text();
-        let fg = state
-            .foreground_toplevel
-            .as_ref()
-            .map(|t| t.wl_surface().clone());
-        if let Some(backend) = state.drm_backend.as_mut() {
-            backend.set_overlay_text(text);
-            if let Err(e) = backend.render_layer_elements(fg.as_ref(), HALMASUIT_BRAND_CLEAR) {
-                tracing::warn!(error = %e, "render on overlay-journal update failed");
-            }
-        }
-    }) {
-        tracing::error!(error = %e, "insert overlay-journal calloop channel failed");
-        return None;
-    }
-    Some(tx)
-}
-
-/// Epic #71 R-honest.6: detached worker that fetches the last 20
-/// `halmasuit.service` journal lines and posts them to the overlay-
-/// journal channel. Runs `journalctl` on its OWN thread so the
-/// render/calloop thread never blocks on the shell-out. One-shot:
-/// spawned per overlay-open, exits after sending.
-fn spawn_overlay_journal_fetch(tx: calloop::channel::Sender<String>) {
-    let spawn = std::thread::Builder::new()
-        .name("overlay-journal".to_owned())
-        .spawn(move || {
-            use nix::sys::signal::{SigSet, SigmaskHow, sigprocmask};
-            use std::os::unix::process::CommandExt as _;
-            let mut journal = std::process::Command::new("journalctl");
-            // SAFETY: in the child, only reset the inherited signalfd mask.
-            // sigprocmask is async-signal-safe and no state is allocated.
-            #[expect(unsafe_code, reason = "pre_exec resets the child mask before exec")]
-            unsafe {
-                journal.pre_exec(|| {
-                    sigprocmask(SigmaskHow::SIG_SETMASK, Some(&SigSet::empty()), None)
-                        .map_err(io::Error::from)
-                });
-            }
-            let text = match journal
-                .args(["-u", "halmasuit", "-n", "20", "--output=cat"])
-                .output()
-            {
-                Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
-                Ok(o) => format!(
-                    "(journalctl exited {}): {}",
-                    o.status,
-                    String::from_utf8_lossy(&o.stderr)
-                ),
-                Err(e) => format!("(journalctl failed: {e})"),
-            };
-            // Receiver gone (compositor shutting down) → drop silently.
-            let _ = tx.send(text);
-        });
-    if let Err(e) = spawn {
-        tracing::warn!(error = %e, "spawn overlay-journal worker failed");
-    }
-}
-
 enum ShutdownMessage {
     Inhibitor(std::os::fd::OwnedFd),
     Prepare(bool),
@@ -4555,7 +4396,7 @@ fn main() -> io::Result<()> {
 
     // Block the calloop-consumed signals process-wide BEFORE anything
     // spawns a thread (Mesa/EGL driver threads start during DRM init;
-    // the DBus + journal + watcher threads later). New threads inherit
+    // the DBus and watcher threads later). New threads inherit
     // this mask, so the kernel can only deliver these process-directed
     // signals to the main thread's signalfd — never to a worker thread
     // that would default-terminate the compositor. calloop's `Signals`
@@ -5185,10 +5026,6 @@ fn main() -> io::Result<()> {
     // early as possible (earlier lifecycle events are not replayed).
     spawn_wallpaper_event_consumer(&loop_handle);
 
-    // Epic #71 R-honest.6: overlay-journal channel (registered before
-    // state construction; the Sender is stashed on HalmasuitState).
-    let journal_tx = setup_overlay_journal_channel(&loop_handle);
-
     // greetd socket setup. Production: NixOS module sets
     // HALMASUIT_GREETD_SOCKET to `/run/halmasuit/greetd.sock` and
     // HALMASUIT_GREETER_UID to the greeter system user's uid.
@@ -5258,9 +5095,6 @@ fn main() -> io::Result<()> {
         intercepted_keys: std::collections::HashSet::new(),
         overlay: None,
         kernel_log,
-        // Epic #71 R-honest.6: overlay journal cache + channel sender.
-        overlay_journal: String::new(),
-        journal_tx,
         vt,
         // Epic #71 R3.3: DBus state anchored at startup; the
         // background thread reads from this via Arc clone.
@@ -5280,8 +5114,8 @@ fn main() -> io::Result<()> {
     };
 
     // Epic #71 R-honest.1: share the Compositor1 observability frame
-    // counter into the render backend so `GetFrameCounter` (DBus) and
-    // the diagnostic overlay observe the LIVE render count — one Arc,
+    // counter into the render backend so `GetFrameCounter` (DBus)
+    // observes the live render count — one Arc,
     // no second copy. Done here (after state construction, before the
     // initial render below) so the backend's own bootstrap counter is
     // never incremented.

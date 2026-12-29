@@ -139,7 +139,7 @@ render_elements! {
     /// (R8b-render; prepended at INDEX 0, topmost) AND the Epic #71
     /// diagnostic overlay (R3.2/R-honest.6): a full-output buffer with
     /// a semitransparent dark backdrop + the diagnostic text (phase,
-    /// broker, window list, journal tail) rasterized via the
+    /// broker status) rasterized via the
     /// console-font blitter, composited above every surface but BELOW
     /// the cursor. The two share one variant because they're the same
     /// inner type (the `render_elements!` macro requires distinct
@@ -545,8 +545,8 @@ pub struct DrmBackend {
     /// as `Event::FrameRendered.frame_id` for the `frame_audit` stream.
     ///
     /// Epic #71 R-honest.1: this is an `Arc<AtomicU64>` — the SAME
-    /// counter the Compositor1 DBus surface (`GetFrameCounter`) and
-    /// the diagnostic overlay read. `main` swaps in the shared
+    /// counter the Compositor1 DBus surface (`GetFrameCounter`)
+    /// reads. `main` swaps in the shared
     /// `CompositorObservability::frame_counter` clone via
     /// `set_frame_counter` before the render loop starts, so there is
     /// exactly ONE counter (epic anti-pattern: no second copy).
@@ -555,10 +555,8 @@ pub struct DrmBackend {
     /// completions separately from frames queued by the render loop.
     shutdown_flips: Option<u64>,
     overlay: Option<crate::Overlay>,
-    /// Epic #71 R-honest.6: the diagnostic text the overlay renders
-    /// (phase / broker / windows / journal tail), composed on the
-    /// calloop thread from the shared observability store + the
-    /// off-thread journal fetch. Set via `set_overlay_text`.
+    /// Operational status or the separately enabled kernel log.
+    /// Switching panels clears both the text and its rasterized buffer.
     overlay_text: String,
     /// Cached rasterized overlay buffer (semitransparent dark backdrop
     /// plus the text blitted via the console font). A value of `None`
@@ -1335,9 +1333,7 @@ impl DrmBackend {
 
     /// Epic #71 R-honest.6: set the diagnostic text the overlay
     /// renders and invalidate the cached buffer so the next composite
-    /// rebuilds the panel with the fresh content. Called from the
-    /// calloop thread (chord-open recompose + the off-thread journal
-    /// fetch's calloop-channel handler).
+    /// rebuilds the panel with the fresh content.
     pub fn set_overlay_text(&mut self, text: String) {
         if self.overlay_text != text {
             self.overlay_text = text;
@@ -1825,8 +1821,7 @@ impl DrmBackend {
 
     /// Epic #71 R-honest.6: build the diagnostic-overlay render
     /// element — a full-output memory buffer holding a semitransparent
-    /// dark backdrop with the diagnostic text (phase / broker /
-    /// windows / journal tail) rasterized on top via the console-font
+    /// dark backdrop with diagnostic text rasterized via the console-font
     /// blitter. The buffer is cached (`overlay_buffer`) and rebuilt
     /// only when `set_overlay_text` invalidates it, so a steady
     /// open overlay costs one upload, not one per frame. Returns

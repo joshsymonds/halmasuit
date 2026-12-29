@@ -119,6 +119,7 @@ pkgs.testers.runNixOSTest {
     };
 
   testScript = ''
+    import json
     import re
 
     def compositor1_u64(method):
@@ -259,10 +260,19 @@ pkgs.testers.runNixOSTest {
     assert broker == "not_connected", f"unexpected broker state {broker!r}"
     machine.fail("systemctl is-active --quiet halmasuit-session.service")
 
-    # Query as a regular user, distinct from the greeter that owns
-    # the mapped toplevel. Only the PID should be public.
+    # Public callers retain the method and signature, but learn neither
+    # PIDs nor the number of windows. Check while a real window is mapped.
+    public = (
+        "runuser -u test -- busctl --system --json=short call org.halmasuit.Compositor1 "
+        "/org/halmasuit/Compositor1 org.halmasuit.Compositor1 "
+    )
+    assert json.loads(machine.succeed(public + "GetPhase"))["data"] == [phase]
+    windows = json.loads(machine.succeed(public + "ListWindows"))
+    assert windows["type"] == "a(uss)" and windows["data"] == [[]], windows
+
+    # Root still gets the real PID with both metadata fields redacted.
     windows_raw = machine.succeed(
-        "runuser -u test -- gdbus call --system --dest org.halmasuit.Compositor1 "
+        "gdbus call --system --dest org.halmasuit.Compositor1 "
         "--object-path /org/halmasuit/Compositor1 "
         "--method org.halmasuit.Compositor1.ListWindows"
     ).strip()
