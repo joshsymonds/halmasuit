@@ -819,9 +819,14 @@ specialized to a process-continuous system compositor. Three tiers:
   when no connection is open (PID 1's retained socket re-activates it
   losslessly). The compositor connects on the first greeter request.
   The broker limits pending connections and authorizes the relay by
-  `SO_PEERCRED`. A new login may evict an authentication attempt. From
-  `StartSession` until worker exit the slot is reserved, even on relay
-  disconnect. The worker stays with the session to run PAM teardown.
+  `SO_PEERCRED`. A new login may evict an authentication attempt until
+  the broker forwards `StartSession`. The broker uses nonblocking writes
+  to the relay and worker. A full queue ends the relay without retaining
+  answers or descriptors for retry. Before start the broker cancels
+  and reaps the worker. After start the worker stays with the session
+  through PAM teardown, even on relay disconnect. With system locking
+  or fast switching, `SessionOpened` moves the worker out of the auth
+  slot so a new authentication can proceed.
 - **(A) Session leader — fork-then-drop in a non-setuid child.** After
   `pam_open_session` the root broker `fork`s once; the child becomes
   the leader and drops privileges in-process (the sequence in "Process
@@ -862,19 +867,22 @@ to a running session that bypasses a real
 `pam_authenticate`+`pam_acct_mgmt` success. Property tests exercise
 the transitions; cargo-fuzz fuzzes the wire decoder.
 
-**Teardown / reaping.** The broker's slot owns the worker's
-`WorkerHandle{pid,pidfd}`; kill is via `pidfd_send_signal` (`ESRCH`
-treated as benign), reap is a synchronous `waitpid` at every
-connection-terminal point — success, auth-fail, greeter-cancel,
-out-of-phase, and the transport-error path (worker died mid-relay) —
-so no transient zombie lingers. The pure `#![forbid(unsafe_code)]`
-protocol crate stays pid-unaware; there is no `Drop`-based reaping and
-no second `waitid(P_PIDFD)` reaper. The earlier design's
-"extend-the-compositor's-SIGCHLD-reaper" idea is **superseded** by
-this out-of-process slot-owned reaping and no longer applies — it went
-away with the deleted in-compositor PAM path (R9, Amendment A4). The
-compositor reaps only its own greeter child; the session leader is the
-broker's child, broker-reaped.
+**Child ownership.** The broker reaps its PAM workers. Each worker
+reaps its own session leader. At both forks the child waits on a private
+pipe until the parent has opened a pidfd. If setup fails, closing the
+pipe makes the child exit before authentication or leader setup. The
+parent reaps it before reporting failure. Cancellation uses
+`pidfd_send_signal`. Each parent retries interrupted `waitpid` calls.
+There is no reaping in `Drop`. The compositor can only poll its copy of
+the leader pidfd. PID 1 manages the greeter service separately.
+
+**PAM cleanup.** The worker waits for a live leader even if sending
+`SessionOpened` fails. The original PAM handle tracks each successful
+acquisition. On normal logout and on error it attempts to close any
+opened session, then delete any established credentials, then end the
+transaction. A close error still permits credential deletion. Each
+cleanup step runs at most once. The original error takes precedence
+and the worker logs failures to close sessions or delete credentials.
 
 Credential material (challenge strings, password responses) is
 `Zeroize`d the moment PAM completes; nothing sensitive outlives the
