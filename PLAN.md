@@ -1,6 +1,10 @@
 # Halmasuit recovery plan
 
-## What we want to see
+The [desktop profile](README.md#continuity-on-nixos) starts continuity at
+the first Halmasuit frame. Earlier firmware continuity remains a hardware
+experiment.
+
+## What we want to see in the lab
 
 The firmware logo dissolves in place into an animated shader. Disk unlock,
 login, desktop, logout and shutdown all use the same display. One halmasuit

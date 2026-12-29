@@ -790,6 +790,7 @@
       # NixOS modules halmasuit exports. Consumers (a user's nix-config, the
       # gnomon host config, VM tests) import these.
       nixosModules.halmasuit = ./nix/module.nix;
+      nixosModules.continuity = import ./nix/continuity.nix { inherit self dms; };
 
       # Adapt the caller's Niri package, including its source and build options.
       lib.mkHostedNiri = import ./nix/niri-hosted.nix;
@@ -1637,6 +1638,10 @@
           halmasuit         = self.packages.x86_64-linux.halmasuit-debug;
           halmasuit-session = self.packages.x86_64-linux.halmasuit-session;
           ssimulacra2-cli   = self.packages.x86_64-linux.ssimulacra2-cli;
+        };
+        continuity = import ./tests/continuity.nix {
+          inherit nixpkgs;
+          module = self.nixosModules.continuity;
         };
         # Epic #35 R2: real-DMS + real-pam_u2f gen-400 regression gate.
         # Reproduces the user's gnomon PAM stack (pam_u2f sufficient +

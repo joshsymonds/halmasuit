@@ -337,6 +337,7 @@ test-vm jobs="" *only:
         # DankGreeter → broker → real pam_unix → session_opened.
         visual-dankgreeter-auth
         halmasuit-live-signin
+        continuity
         # Convergence epic R2: wl_surface.frame callbacks (no Mesa-EGL wedge).
         visual-frame-callbacks
         # R3–R5 share one boot with fresh compositor and greeter invocations.

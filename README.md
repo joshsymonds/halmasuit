@@ -5,19 +5,40 @@ the initramfs and keep rendering through shutdown. The greeter and the
 user's desktop compositor (niri) are both clients, so signing in does
 not require handing the display from one server to another.
 
-## Status
+## Continuity on NixOS
 
-Start with the [recovery plan](PLAN.md). Gnomon's NVIDIA desktop trial
-reached a dual-monitor niri session and accepted typing in a Wayland
-terminal. The trial used a different niri revision from the installed
-desktop. The resulting fallback bindings and missing application paths
-made it unsuitable for daily use.
+The desktop profile starts Halmasuit in the initramfs. One renderer owns
+the display from its first Linux frame through graphical disk unlock,
+sign-in, lock, logout and shutdown. The firmware handoff happens earlier.
+A GPU driver can still retrain the link and blank a monitor before that
+first frame. See the [NVIDIA measurements](design/nvidia-boot-handoff.md).
+
+With Halmasuit as a flake input, add the profile to the host's modules
+and disable any existing display manager.
+
+```nix
+{ inputs, ... }: {
+  imports = [ inputs.halmasuit.nixosModules.continuity ];
+}
+```
+
+This selects Mesa, Hexrain, the hosted DMS greeter, hosted Niri and the
+system lock. Configure the host's early GPU drivers and encrypted volumes
+as usual. For NVIDIA, set `services.halmasuit.rendering.backend = "nvidia"`
+and configure the host driver and any required initrd EGL plugins.
+The profile includes no experimental firmware or driver patches.
+Use `nixosModules.halmasuit` for a custom desktop or rootfs-only setup.
+
+Before the first boot, check that the login account's UID and primary GID
+are both at least 1000. The broker rejects lower IDs. Keep the last working
+generation in the boot menu and stage this change with `nixos-rebuild boot`.
+A running desktop cannot switch to an initramfs renderer in place.
+
+## Display layout
 
 Halmasuit places the outputs side by side and draws one continuous
 wallpaper. The hosted DMS greeter displays one login panel. Hosted niri
 provides separate workspaces and fullscreen windows on each monitor.
-Select the flake's `niri-hosted` package for
-`services.halmasuit.niriSession.package` to use this backend.
 
 The nested session uses one transparent parent window for input and
 one Wayland subsurface per monitor for rendering. The first commit
