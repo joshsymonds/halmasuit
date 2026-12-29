@@ -71,6 +71,15 @@ before enabling it. Reboot to enter or leave this configuration.
 The [desktop reference](design/desktop-reference.md) covers display layout,
 wallpaper transport, additional sessions, lock behavior and console shortcuts.
 
+## Fullscreen gaming
+
+The continuity profile enables adaptive sync independently on each
+eligible head while hosted Niri shows a fullscreen window. Use
+`nix run .#frame-report -- capture hosted DP-3 ~/frame-pair` inside
+Niri to chart frame delivery and submission-to-presentation timings.
+See [fullscreen refresh and frame delivery](design/frame-delivery.md)
+for the matched standalone run, hardware checks and measurement limits.
+
 ## Explore
 
 - [Try a backdrop](design/backdrops.md) or study [Aurora](backdrops/aurora/)

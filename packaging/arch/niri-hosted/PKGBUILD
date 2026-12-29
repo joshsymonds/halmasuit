@@ -25,6 +25,7 @@ prepare() {
     local patches="$srcdir/halmasuit/nix"
     patch -Np1 --fuzz=0 < "$patches/niri-hosted.patch"
     cp "$patches/niri-outputs.rs" src/backend/hosted.rs
+    cp "$srcdir/halmasuit/crates/halmasuit/refresh.xml" refresh.xml
     patch -d "../smithay-$_smithay" -Np1 --fuzz=0 < "$patches/smithay-hosted-buttons.patch"
     python ../halmasuit/packaging/arch/niri-hosted/lock.py "$_smithay"
     cargo fetch --locked --target x86_64-unknown-linux-gnu

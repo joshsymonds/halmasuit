@@ -57,6 +57,7 @@ mod playback;
 mod preview;
 #[cfg(feature = "frame_audit")]
 mod recorder;
+mod refresh;
 mod session_endpoint;
 mod session_env;
 #[cfg(any(feature = "preview", feature = "backdrop"))]
@@ -1286,6 +1287,12 @@ impl HalmasuitState {
     /// Wayland destruction callbacks may run later, so remove layers
     /// synchronously and only promote this login's pending layers.
     fn switch_layers(&mut self) {
+        self.select_refresh_observer();
+        if self.session.foreground() != Foreground::Session
+            && let Some(drm) = &mut self.drm_backend
+        {
+            drm.clear_vrr();
+        }
         for output in &self.outputs {
             let mut map = layer_map_for_output(output);
             let layers: Vec<_> = map.layers().cloned().collect();
@@ -2037,10 +2044,15 @@ impl XdgShellHandler for HalmasuitState {
     }
 
     fn title_changed(&mut self, surface: ToplevelSurface) {
-        if self.foreground_toplevel.as_ref() == Some(&surface)
-            && let Some(hint) = self.hosted_appearance()
-            && let Some(backend) = &mut self.drm_backend
-        {
+        if self.foreground_toplevel.as_ref() == Some(&surface) {
+            let hint = self.hosted_appearance();
+            let Some(backend) = &mut self.drm_backend else {
+                return;
+            };
+            let Some(hint) = hint else {
+                backend.clear_vrr();
+                return;
+            };
             if backend.wallpaper_phase() != hint.phase {
                 let locked = matches!(hint.phase, wallpaper::Phase::Locked);
                 tracing::info!(locked, "hosted wallpaper hint");
@@ -2132,6 +2144,10 @@ impl XdgShellHandler for HalmasuitState {
         }
         if self.foreground_toplevel.as_ref() == Some(&surface) {
             self.foreground_toplevel = None;
+            self.select_refresh_observer();
+            if let Some(drm) = &mut self.drm_backend {
+                drm.clear_vrr();
+            }
             // The foreground is gone — clear keyboard focus and
             // re-composite so the layers beneath (splash) reappear
             // immediately (no stale/black frame; req 11/17).
@@ -4829,6 +4845,7 @@ fn main() -> io::Result<()> {
     smithay::wayland::pointer_warp::PointerWarpManager::new::<HalmasuitState>(&display_handle);
 
     // DRM timestamps and the fallback clock share this absolute epoch.
+    refresh::register(&display_handle);
     let presentation_state = smithay::wayland::presentation::PresentationState::new::<HalmasuitState>(
         &display_handle,
         presentation_clock_id(),

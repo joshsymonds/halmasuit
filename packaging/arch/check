@@ -27,6 +27,11 @@ for name in ["halmasuit", "niri-hosted", "dms-hosted", "halmasuit-system"]:
     if name in ("halmasuit", "niri-hosted"):
         assert smithay in recipe and "--frozen" in recipe
 
+# The hosted backend generates the refresh observer from the crate-root XML.
+protocol = repo / "crates/halmasuit/refresh.xml"
+assert ET.parse(protocol).find("interface[@name='halmasuit_refresh_v1']") is not None
+assert 'cp "$srcdir/halmasuit/crates/halmasuit/refresh.xml" refresh.xml' in Path("niri-hosted/PKGBUILD").read_text()
+
 system = Path("halmasuit-system")
 ET.parse(system / "org.halmasuit.conf")
 pam = (system / "pam").read_text()

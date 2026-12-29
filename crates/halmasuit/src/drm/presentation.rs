@@ -200,6 +200,14 @@ impl Presentation {
         }
     }
 
+    pub(super) const fn set_variable(&mut self, variable: bool) {
+        match (self.refresh, variable) {
+            (Refresh::Fixed(d), true) => self.refresh = Refresh::Variable(d),
+            (Refresh::Variable(d), false) => self.refresh = Refresh::Fixed(d),
+            _ => {}
+        }
+    }
+
     // Called after withdrawing the entire outgoing scene. Every frame
     // queued from this cookie until end_lock contains only trusted pixels.
     pub(super) const fn begin_lock(&mut self) {

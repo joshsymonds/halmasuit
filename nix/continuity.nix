@@ -38,6 +38,7 @@ in
     session.package = lib.mkDefault packages.halmasuit-session;
     luks.package = lib.mkDefault packages.halmasuit-luks;
     decoder.package = lib.mkDefault packages.halmasuit-decoder;
+    rendering.fullscreenVrr = lib.mkDefault true;
     rendering.backend = lib.mkDefault "mesa";
     greeterCommand = lib.mkDefault (toString greeter);
     niriSession.enable = true;

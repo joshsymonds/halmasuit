@@ -36,6 +36,18 @@ use crate::backend::{tty, RenderResult};
 use crate::niri::{Hosted, Niri, RedrawState};
 use niri_config::OutputName;
 
+mod refresh {
+    use wayland_client;
+    use wayland_client::protocol::wl_surface;
+    pub mod __interfaces {
+        use wayland_client::protocol::__interfaces::{WL_SURFACE_INTERFACE, wl_surface_interface};
+        wayland_scanner::generate_interfaces!("refresh.xml");
+    }
+    use self::__interfaces::*;
+    wayland_scanner::generate_client_code!("refresh.xml");
+}
+use refresh::halmasuit_refresh_v1::{self, HalmasuitRefreshV1};
+
 type Graphics = WinitGraphicsBackend<GlesRenderer>;
 
 pub(super) const DESKTOP_TITLE: &str = "niri (hosted desktop)";
@@ -104,6 +116,9 @@ impl Host {
         let warp = globals.bind(&qh, 1..=1, ()).ok();
         if warp.is_some() {
             let _: wl_seat::WlSeat = globals.bind(&qh, 3..=7, parent.clone())?;
+        }
+        if let Ok(observer) = globals.bind::<HalmasuitRefreshV1, _, _>(&qh, 1..=1, ()) {
+            observer.watch(&parent);
         }
         let empty = compositor.create_region(&qh, ());
         // Winit seeds its list from the registry and can also append the
@@ -401,7 +416,11 @@ impl Host {
 
     // Winit pumps the shared Wayland socket. Only dispatch events on our
     // private queue here, never register a second reader for the same fd.
-    pub fn dispatch(&mut self, niri: &mut Niri) {
+    pub fn dispatch(
+        &mut self,
+        niri: &mut Niri,
+        ipc: &std::sync::Mutex<super::IpcOutputMap>,
+    ) {
         // Winit may dispatch the shared backend during its final pre-sleep
         // pump. Arm the Rust queue's waker as part of draining it.
         let waker = self
@@ -414,6 +433,17 @@ impl Host {
             error!("host event dispatch failed: {err}");
             niri.stop_signal.stop();
             return;
+        }
+        for (name, (supported, enabled)) in self.events.refresh.drain() {
+            let Some(output) = niri.output_state.keys().find(|o| o.name() == name).cloned() else {
+                continue;
+            };
+            niri.output_state.get_mut(&output).unwrap().frame_clock.set_vrr(enabled);
+            if let Some(head) = ipc.lock().unwrap().values_mut().find(|o| o.name == name) {
+                head.vrr_supported = supported;
+                head.vrr_enabled = enabled;
+                niri.ipc_outputs_changed = true;
+            }
         }
         for (output, time) in self.events.presented.drain(..) {
             let state = niri.output_state.get_mut(&output).unwrap();
@@ -509,6 +539,7 @@ struct OutputFeedback {
     frame: Option<ObjectId>,
     pending: HashMap<ObjectId, OutputPresentationFeedback>,
     latest: Duration,
+    variable: bool,
 }
 
 #[derive(Default)]
@@ -516,6 +547,7 @@ struct Events {
     pointer: Option<wl_pointer::WlPointer>,
     enter: Option<(WlSurface, u32)>,
     ready: Vec<Output>,
+    refresh: HashMap<String, (bool, bool)>,
     presented: Vec<(Output, Duration)>,
     clock_id: Option<u32>,
     outputs: HashMap<Output, OutputFeedback>,
@@ -607,6 +639,28 @@ impl Dispatch<wl_callback::WlCallback, Output> for Events {
     }
 }
 
+impl Dispatch<HalmasuitRefreshV1, ()> for Events {
+    fn event(
+        state: &mut Self,
+        _: &HalmasuitRefreshV1,
+        event: halmasuit_refresh_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let halmasuit_refresh_v1::Event::Status { connector, supported, enabled } = event;
+        let variable = supported == 1 && enabled == 1;
+        // The host queues status before presentation on the same connection.
+        // Apply in wire order even if several flips drain in one dispatch.
+        for (output, head) in &mut state.outputs {
+            if output.name() == connector {
+                head.variable = variable;
+            }
+        }
+        state.refresh.insert(connector, (supported == 1, variable));
+    }
+}
+
 impl Dispatch<wp_presentation::WpPresentation, ()> for Events {
     fn event(
         state: &mut Self,
@@ -665,6 +719,7 @@ impl Dispatch<wp_presentation_feedback::WpPresentationFeedback, Output> for Even
                 let time = Duration::new(seconds, tv_nsec);
                 let refresh = match refresh {
                     0 => Refresh::Unknown,
+                    ns if head.variable => Refresh::Variable(Duration::from_nanos(u64::from(ns))),
                     ns => Refresh::Fixed(Duration::from_nanos(u64::from(ns))),
                 };
                 // GLES composited the client buffers even if the host scanned
