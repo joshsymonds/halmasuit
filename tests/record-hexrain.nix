@@ -58,6 +58,8 @@ pkgs.testers.runNixOSTest {
     boot.initrd.kernelModules = [ "9p" "9pnet_virtio" ];
     boot.initrd.systemd.storePaths = [ "${pkgs.util-linux}/bin/mount" ];
     boot.initrd.systemd.services.halmasuit = {
+      # The recording checks post-pivot liveness on the VM serial console.
+      serviceConfig.StandardOutput = lib.mkForce "file:/dev/kmsg";
       environment = {
         HALMASUIT_LIVENESS_INTERVAL_MS = "25";
         HALMASUIT_FIRMWARE_CAPTURE = "/run/hsrec/firmware";

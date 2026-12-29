@@ -147,6 +147,7 @@ pkgs.testers.runNixOSTest {
     os.environ["PATH"] = "${ssimulacra2-cli}/bin:" + os.environ.get("PATH", "")
     os.environ.setdefault("GOLDENS_DIR", "${./goldens}")
 
+    import shutdown_testscript
     import visual
 
     machine.start()
@@ -182,6 +183,7 @@ pkgs.testers.runNixOSTest {
         "systemctl show -p MainPID --value halmasuit.service"
     ).strip()
     print(f"PASS: halmasuit pid {halmasuit_pid} with niri session up")
+    shutdown_testscript.assert_no_kernel_log(machine, halmasuit_pid)
 
     # No-flash invariant over the OPERATION arc (boot → greeter →
     # session), while halmasuit is still running and serving Snapshot().

@@ -1020,7 +1020,7 @@ reports changes. No control socket accepts an unlock request.
 Logging and tracing via the `tracing` ecosystem:
 
 - `tracing` for span/event macros throughout the codebase
-- `tracing-subscriber` for default sink (JSON to stdout, captured by
+- `tracing-subscriber` for default sink (JSON to stderr, captured by
   systemd → journald)
 - `tracing-journald` for direct journald structured fields
 - Per-frame spans: frame_id, output_id, presentation timing
@@ -1110,8 +1110,18 @@ With `services.halmasuit.diagnostic.kernelLog` enabled, PID 1 opens
 `/dev/kmsg` read-only via `OpenFile=`. The launcher moves that descriptor
 to stdin and execs Halmasuit. The compositor checks the device and access
 mode, sets close-on-exec and uses bounded nonblocking reads. Startup
-can continue without a reader. The shutdown heartbeat keeps its separate
-write-only stdout. The broker and session receive no kernel log handle.
+can continue without a reader. The broker and session receive no kernel
+log handle.
+
+In both boot modes systemd sends renderer stdout to `/dev/null`. Shutdown
+painting needs no writable kernel log. Tracing tolerates losing the journal
+on stderr. Production loses the single shutdown-entry marker in dmesg
+and has no periodic heartbeat. Only the shutdown and recording VM fixtures
+route stdout directly to `/dev/kmsg` to observe the same PID and frame
+counts after journald exits and the shutdown pivot completes. They sample
+every 25 ms and disable kernel write throttling. This grants unrestricted
+log writes for the life of the renderer in those guests. The timer cadence
+cannot limit a compromised process.
 
 `Ctrl+Alt+K` toggles a read-only panel over the scene. It follows kernel
 records while visible and ignores userspace writes. The panel keeps the
@@ -1192,12 +1202,32 @@ the descriptor before libinput calls its synchronous open callback.
 
 `halmasuit-greeter@` is an unprivileged service per connection. The
 greeter uses the stable Wayland socket and the greetd socket. A setgid
-runtime directory supplies their group. Each login has a separate
-`/run/halmasuit/session-<32 hex digits>` listener. Admission requires both
-the authenticated UID and the current login ID. The broker validates
-the display path before registering it with PAM. Dropping the login
-removes the listener and revokes its clients. Processes sharing the same
-UID can still connect to a fresh socket for that account.
+runtime directory supplies their group. Each greetd episode reserves a
+public `/run/halmasuit/session-<32 hex digits>` Wayland listener (0666).
+The broker validates the display path before registering it with PAM.
+The random name keeps addresses distinct. Knowing it grants no authority.
+
+At accept time the renderer matches the listener's internal episode ID
+and the peer's `SO_PEERCRED` UID to the starting or visible login. A
+successful `connect` alone can mean the peer is still queued. Admission
+can precede `SessionOpened`. Any admitted client can supply the first
+nonempty desktop toplevel, and visibility still requires both swap keys.
+The renderer records the peer PID without checking process ancestry,
+cgroup or membership in the PAM session.
+
+**Same-account trust boundary.** All processes with the admitted UID
+share this authority, including user services and processes surviving
+an earlier logout. This lets a second compositor join the same login.
+Parking preserves existing clients and excludes fresh Wayland admission
+while parked. Logout unlinks the listener and disconnects its clients.
+An old connection cannot follow the UID into a new login. The same process
+can open a fresh connection to the next listener for that UID, as tested
+by [visual-logout-respawn](tests/visual-logout-respawn.nix).
+
+**Owner review needed.** Retain this account-wide trust model for desktop
+integration or require per-login process isolation. The latter needs a
+separate design for authorizing user services and additional desktops
+that run outside the session leader's process tree.
 
 The renderer remains trusted for visible content and keystrokes. A
 password agent sends the disk secret to the requestor. The compositor

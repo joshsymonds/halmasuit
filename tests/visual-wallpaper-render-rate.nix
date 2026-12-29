@@ -25,7 +25,7 @@ pkgs.testers.runNixOSTest {
   skipTypeCheck = true;
 
   nodes.machine =
-    { pkgs, ... }:
+    { pkgs, lib, ... }:
     {
       imports = [
         ../nix/module.nix
@@ -49,11 +49,10 @@ pkgs.testers.runNixOSTest {
         ''}";
       };
 
-      # The render-counter liveness line (→ kmsg); devkmsg=on lifts the
-      # kmsg ratelimit so every line lands.
+      # This gate measures live rendering while journald is still running.
+      systemd.services.halmasuit.serviceConfig.StandardOutput = lib.mkForce "journal";
       systemd.services.halmasuit.environment.HALMASUIT_LIVENESS_INTERVAL_MS = "100";
       systemd.services.halmasuit.environment.HALMASUIT_LAB_FLIP_TIMING = "1";
-      boot.kernelParams = [ "printk.devkmsg=on" ];
 
       virtualisation.qemu.options = [
         "-vga none"
@@ -81,9 +80,11 @@ pkgs.testers.runNixOSTest {
         "journalctl -u halmasuit -o cat | grep -qF scanout_active", timeout=120
     )
 
+    samples = "journalctl -b -u halmasuit -o cat --no-pager -g halmasuit-shutdown-liveness"
+
     def latest_frames():
         out = machine.succeed(
-            "dmesg | grep -oE 'halmasuit-shutdown-liveness pid=[0-9]+ frames=[0-9]+' "
+            f"{samples} | grep -oE 'halmasuit-shutdown-liveness pid=[0-9]+ frames=[0-9]+' "
             "| tail -1 || true"
         )
         m = re.search(r"frames=(\d+)", out)
@@ -92,7 +93,7 @@ pkgs.testers.runNixOSTest {
     # Let the animated wallpaper render, then measure frame_counter
     # advancement over a 5s wall-clock window.
     machine.wait_until_succeeds(
-        "dmesg | grep -q halmasuit-shutdown-liveness", timeout=30
+        f"{samples} | grep -q halmasuit-shutdown-liveness", timeout=30
     )
     f0 = latest_frames()
     time.sleep(5)
