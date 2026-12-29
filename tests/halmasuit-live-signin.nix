@@ -41,6 +41,7 @@
   halmasuit-session,
   halmasuit-audio,
   halmasuit-output,
+  halmasuit-layer-shell-test-client,
   ssimulacra2-cli,
 }:
 
@@ -386,20 +387,38 @@ pkgs.testers.runNixOSTest {
         msg = f"{run} --pipe --wait ${niri-hosted}/bin/niri msg"
         mirror = msg + " layers | grep -F halmasuit-wallpaper-mirror"
         machine.wait_until_succeeds(mirror, timeout=30)
-        shot = "/run/user/1001/mirror.png"
-        machine.succeed(f"{msg} action screenshot-screen --path {shot}")
-        machine.wait_until_succeeds(f"tail -c8 {shot} | head -c4 | grep -q IEND")
-        machine.copy_from_vm(shot)
-
         def edges(path):
             with Image.open(path) as frame:
                 sample = frame.convert("RGB").resize((64, 48), Image.Resampling.NEAREST)
                 return [sample.getpixel((x, y)) for x in (3, 5, 58, 60) for y in range(8, 44)]
 
-        inside = edges(machine.out_dir / "mirror.png")
+        def desktop_edges(name):
+            shot = f"/run/user/1001/{name}.png"
+            machine.succeed(f"{msg} action screenshot-screen --path {shot}")
+            machine.wait_until_succeeds(f"tail -c8 {shot} | head -c4 | grep -q IEND")
+            machine.copy_from_vm(shot)
+            return edges(machine.out_dir / f"{name}.png")
+
+        inside = desktop_edges("mirror")
         system = edges(visual.capture(machine, "host-mirror", "wallpaper-only"))
         matches = sum(max(abs(a - b) for a, b in zip(x, y)) <= 2 for x, y in zip(inside, system))
         assert matches >= 110, f"host wallpaper missing from Niri screenshot ({matches}/144)"
+
+        # Force the copy to disagree with the host, just as a stale
+        # pre-lock frame would. The marker must be visible only in capture.
+        machine.succeed(
+            f"{run} --unit=stale-mirror --setenv=HALMASUIT_TESTCLIENT_NAMESPACE=halmasuit-wallpaper-mirror "
+            "${halmasuit-layer-shell-test-client}/bin/halmasuit-layer-shell-test-client"
+        )
+        machine.wait_until_succeeds(
+            f"test $({msg} layers | grep -c halmasuit-wallpaper-mirror) -eq 2", timeout=30
+        )
+        green = (22, 196, 78)
+        stale = desktop_edges("stale")
+        assert stale.count(green) >= 110, "test mirror missing from Niri capture"
+        shown = edges(visual.capture(machine, "host-with-stale-copy"))
+        assert green not in shown, "stale mirror leaked to hosted output"
+        machine.succeed(f"{manager} stop stale-mirror.service")
 
         # Leave the provider alive. Locking must retire its pixels on the
         # actual output, and resuming the same login must bring them back.

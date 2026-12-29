@@ -117,6 +117,7 @@ fn main() -> anyhow::Result<()> {
     // Test fixture parametrisation (all optional; defaults reproduce
     // the original fullscreen-green BACKGROUND client):
     //   HALMASUIT_TESTCLIENT_LAYER  background|bottom|top|overlay
+    //   HALMASUIT_TESTCLIENT_NAMESPACE  layer-shell namespace
     //   HALMASUIT_TESTCLIENT_COLOR  #RRGGBB
     //   HALMASUIT_TESTCLIENT_SIZE   WxH  (omitted ⇒ fullscreen, anchored)
     //   HALMASUIT_TESTCLIENT_CONTINUOUS  set ⇒ repaint on every frame callback
@@ -157,11 +158,13 @@ fn main() -> anyhow::Result<()> {
     let shm = Shm::bind(&globals, &qh)?;
 
     let surface = compositor.create_surface(&qh);
+    let namespace = std::env::var("HALMASUIT_TESTCLIENT_NAMESPACE")
+        .unwrap_or_else(|_| "halmasuit-layer-shell-test-client".to_owned());
     let layer_surface = layer_shell.create_layer_surface(
         &qh,
         surface,
         layer,
-        Some("halmasuit-layer-shell-test-client"),
+        Some(namespace),
         None, // any output
     );
     if let Some((w, h)) = fixed_size {

@@ -15,10 +15,10 @@ FILM_DIR=$(realpath -- "$1")
 here=$(realpath tests/film)
 nix build --offline --impure --out-link "$FILM_DIR/tools" --expr \
   '(import ./tests/film { flake = builtins.getFlake (toString ./.); }).tools'
-cd "$FILM_DIR"
 export XDG_RUNTIME_DIR="$FILM_DIR" DISPLAY=
 unset WAYLAND_DISPLAY QEMU_OPTS
-tools/dbus/bin/dbus-run-session -- bash -eu <<'RUN'
+bash tests/lib/vm-batch "$FILM_DIR/tools/dbus/bin/dbus-run-session" -- bash -eu <<'RUN'
+cd "$FILM_DIR"
 tools/listener >frames.tsv 2>listener.log &
 listener=$!
 trap 'kill "$listener" 2>/dev/null || true' EXIT
@@ -26,6 +26,7 @@ tools/driver/bin/nixos-test-driver >driver.log 2>&1
 wait "$listener"
 trap - EXIT
 RUN
+cd "$FILM_DIR"
 tools/python/bin/python "$here/encode.py" . >report.json
 cat report.json
 if [[ "$FILM_MODE" != login ]]; then
