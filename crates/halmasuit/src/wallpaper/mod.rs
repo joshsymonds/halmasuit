@@ -120,6 +120,14 @@ impl WallpaperEngine {
         self.backend.as_ref().is_some_and(|b| b.caches_viewports())
     }
 
+    pub(crate) fn retained(
+        &self,
+        viewport: Rectangle<i32, Logical>,
+        canvas: Size<i32, Logical>,
+    ) -> Option<backend::Retained> {
+        self.backend.as_ref()?.retained(viewport, canvas)
+    }
+
     pub fn begin_frame(&mut self) -> Option<Instant> {
         self.backend.as_mut().and_then(|b| b.begin_frame())
     }
@@ -157,7 +165,7 @@ impl WallpaperEngine {
             return Ok(None);
         };
         if occluded {
-            backend.occluded();
+            backend.occluded(viewport);
             return Ok(None);
         }
         backend

@@ -1716,13 +1716,18 @@ impl DrmBackend {
                 surface.background = background::Background::default();
             }
         }
-        let Some(mut element) = self.wallpaper.render_element(
+        let mut element = if pass == feed::Pass::Export
+            && let Some(image) = surface.background.export_source()
+        {
+            image
+        } else if let Some(image) = self.wallpaper.render_element(
             &mut self.renderer,
             viewport,
             self.desktop_size,
             occluded,
-        )?
-        else {
+        )? {
+            image
+        } else {
             return Ok(None);
         };
         let export = surface.feed.requested
@@ -1734,10 +1739,13 @@ impl DrmBackend {
         }
         if surface.background.requested {
             let size = [viewport.size.w, viewport.size.h];
-            match surface
-                .background
-                .stage(&mut self.renderer, size, &element, next)
-            {
+            match surface.background.stage(
+                &mut self.renderer,
+                size,
+                &element,
+                next,
+                self.wallpaper.retained(viewport, self.desktop_size),
+            ) {
                 Ok(Some(first)) => element = first,
                 Ok(None) => {}
                 Err(error) => tracing::warn!(%error, "dropped wallpaper sample"),
@@ -1782,7 +1790,7 @@ impl DrmBackend {
             // A newly opaque scene can go straight to scanout. Leave its
             // pull for the same offscreen pass as an already covered head.
             let occluded = surface.redraw.covered && !(primary && cfg!(feature = "frame_audit"));
-            if occluded && surface.feed.requested {
+            if occluded && (surface.feed.requested || surface.feed.subscribed()) {
                 surface.background = background::Background::default();
                 return Ok(false);
             }

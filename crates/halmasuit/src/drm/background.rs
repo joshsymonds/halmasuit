@@ -5,15 +5,14 @@
 use std::io;
 use std::time::{Duration, Instant};
 
-use smithay::backend::renderer::element::Kind;
+use smithay::backend::egl::fence::EGLFence;
 use smithay::backend::renderer::element::texture::TextureBuffer;
 use smithay::backend::renderer::sync::SyncPoint;
 use smithay::backend::renderer::{Bind, Offscreen};
 use smithay::utils::{Rectangle, Transform};
 
-use super::{
-    Fourcc, GlesRenderer, GlesTexture, SceneElement, TextureRenderElement, feed, render_sync,
-};
+use super::{Fourcc, GlesRenderer, GlesTexture, SceneElement, feed, render_sync};
+use crate::wallpaper::backend::Retained;
 
 struct Latest<T> {
     current: Option<T>,
@@ -48,8 +47,9 @@ impl<T> Latest<T> {
 }
 
 struct Sample {
-    texture: GlesTexture,
-    buffer: TextureBuffer<GlesTexture>,
+    // Only shaders without their own backing texture need a copy.
+    spare: Option<GlesTexture>,
+    image: Retained,
     fence: SyncPoint,
 }
 
@@ -76,7 +76,7 @@ impl Background {
             .images
             .poll(|sample| render_sync::reached(&sample.fence))
         {
-            Ok(Some(old)) => self.spare = Some(old.texture),
+            Ok(Some(old)) => self.spare = old.spare,
             Ok(None) => {}
             Err(error) => tracing::warn!(%error, "discarding wallpaper fence"),
         }
@@ -85,17 +85,14 @@ impl Background {
     }
 
     fn element(&self) -> Option<SceneElement> {
-        let current = self.images.current.as_ref()?;
-        Some(SceneElement::Wallpaper(
-            TextureRenderElement::from_texture_buffer(
-                (0., 0.),
-                &current.buffer,
-                None,
-                None,
-                None,
-                Kind::Unspecified,
-            ),
-        ))
+        Some(self.images.current.as_ref()?.image.element())
+    }
+
+    /// A feed pull during a slow draw may copy its result in GLES
+    /// command order. Never allocate a third target or expose the
+    /// retained texture itself to a subscriber.
+    pub(super) fn export_source(&self) -> Option<SceneElement> {
+        Some(self.images.pending.as_ref()?.image.element())
     }
 
     /// Initial draw seeds the cache. Subsequent draws run after the
@@ -106,8 +103,35 @@ impl Background {
         size: [i32; 2],
         source: &SceneElement,
         next: Option<Instant>,
+        retained: Option<Retained>,
     ) -> io::Result<Option<SceneElement>> {
         self.requested = false;
+        let sample = if let Some(image) = retained
+            && let Some(fence) = producer_fence(renderer)
+        {
+            Sample {
+                image,
+                spare: None,
+                fence,
+            }
+        } else {
+            self.copy(renderer, size, source)?
+        };
+        self.due = next;
+        if self.images.current.is_none() {
+            self.images.current = Some(sample);
+            return Ok(self.element());
+        }
+        self.images.pending = Some(sample);
+        Ok(None)
+    }
+
+    fn copy(
+        &mut self,
+        renderer: &mut GlesRenderer,
+        size: [i32; 2],
+        source: &SceneElement,
+    ) -> io::Result<Sample> {
         let [w, h] = size;
         let mut texture = match self.spare.take() {
             Some(texture) => texture,
@@ -125,21 +149,25 @@ impl Background {
             Transform::Normal,
             Some(vec![Rectangle::from_size((w, h).into())]),
         );
-        let sample = Sample {
-            texture,
-            buffer,
+        Ok(Sample {
+            spare: Some(texture),
+            image: Retained::full(buffer, (w, h).into()),
             fence,
-        };
-        self.due = next;
-        // The first desktop composite already needs the wallpaper.
-        // Consume that draw in GLES command order without a CPU wait.
-        if self.images.current.is_none() {
-            self.images.current = Some(sample);
-            return Ok(self.element());
-        }
-        self.images.pending = Some(sample);
-        Ok(None)
+        })
     }
+}
+
+/// Flush the producer's current GLES queue without a CPU wait. On
+/// renderers without EGL sync, retain the existing renderer-fenced draw.
+fn producer_fence(renderer: &mut GlesRenderer) -> Option<SyncPoint> {
+    let display = renderer.egl_context().display().clone();
+    renderer
+        .with_context(|_| {
+            let fence = EGLFence::create(&display).ok()?;
+            fence.client_wait(Some(Duration::ZERO), true).ok()?;
+            Some(SyncPoint::from(fence))
+        })
+        .ok()?
 }
 
 #[cfg(test)]

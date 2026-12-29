@@ -14,6 +14,7 @@
 
 use std::io;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
 use smithay::backend::renderer::element::Kind;
@@ -31,6 +32,31 @@ use crate::drm::SceneElement;
 pub enum FallbackKind {
     /// Construct an `ImageBackend` against this path and swap.
     Image(PathBuf),
+}
+
+/// A compositor-owned image that the producer will never overwrite
+/// while retained. Preserve both damage identity and viewport cropping.
+#[derive(Clone)]
+pub struct Retained {
+    pub(super) buffer: Arc<TextureBuffer<GlesTexture>>,
+    pub(super) pixels: Size<i32, Logical>,
+    pub(super) viewport: Rectangle<i32, Logical>,
+    pub(super) canvas: Size<i32, Logical>,
+}
+
+impl Retained {
+    pub(crate) fn full(buffer: TextureBuffer<GlesTexture>, size: Size<i32, Logical>) -> Self {
+        Self {
+            buffer: Arc::new(buffer),
+            pixels: size,
+            viewport: Rectangle::from_size(size),
+            canvas: size,
+        }
+    }
+
+    pub(crate) fn element(&self) -> SceneElement {
+        texture_element(&self.buffer, self.pixels, self.viewport, self.canvas)
+    }
 }
 
 /// One wallpaper backend. All GLES calls run on the compositor's render
@@ -68,9 +94,19 @@ pub trait WallpaperBackend: Send {
         desktop_size: Size<i32, Logical>,
     ) -> io::Result<SceneElement>;
 
+    /// Optional zero-copy reference to the last successful draw of this
+    /// viewport. Procedural sources without a private image return None.
+    fn retained(
+        &self,
+        _viewport: Rectangle<i32, Logical>,
+        _canvas: Size<i32, Logical>,
+    ) -> Option<Retained> {
+        None
+    }
+
     /// Advance a fully covered head without preparing a draw. Keep draining
     /// video frames so the latest one is ready for upload on reveal.
-    fn occluded(&mut self) {
+    fn occluded(&mut self, _viewport: Rectangle<i32, Logical>) {
         self.poll_pending();
     }
 

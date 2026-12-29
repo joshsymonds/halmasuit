@@ -53,6 +53,10 @@ pub(super) enum Pass {
 }
 
 impl Feed {
+    pub(super) fn subscribed(&self) -> bool {
+        self.owner.strong_count() != 0
+    }
+
     // Keep the request and its private target until all ready displays
     // have submitted their work. Only a backend retaining this exact
     // sample can serve a second visit without another draw.
