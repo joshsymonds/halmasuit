@@ -1,0 +1,24 @@
+[package]
+name = "halmasuit-audio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Unprivileged private PipeWire playback adapter for the seat lab"
+
+[lints]
+workspace = true
+
+[features]
+seat-lab = ["dep:pipewire", "dep:rustix", "dep:zbus"]
+
+[[bin]]
+name = "halmasuit-audio"
+required-features = ["seat-lab"]
+
+[dependencies]
+pipewire = { workspace = true, optional = true }
+rustix = { workspace = true, optional = true, features = ["event", "fs", "net", "process"] }
+zbus = { workspace = true, optional = true }

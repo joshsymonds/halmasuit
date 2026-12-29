@@ -12,6 +12,19 @@ Gnomon is a daily development and gaming machine. Develop on Vermissian and
 disposable machines. Reserve a scheduled Gnomon boot for a specific candidate
 and a physical question that remains after the other checks.
 
+## Boot and device routing after `71ebe9a`
+
+* [Firmware capture](design/firmware-handoff.md) and [NVIDIA handoff](design/nvidia-boot-handoff.md).
+  The captured bitmap omits the DEL/F12 prompt. Replaying the pinned driver
+  found a separate link teardown even with matching timings. Keep dual
+  120 Hz while investigating live route preservation.
+* [USB playback](design/seat-playback-lab.md) passed the [two seat configurations](design/seat-topology.md)
+  with two live players, service loss and a renumbered headset. Continue
+  with seatless logins and the [native output owner](design/seat-playback-lab.md#native-output-path).
+  Keep the peripheral seat as a control. The [release plan](design/device-routing.md)
+  still needs broker review, desktop device policy and physical measurements.
+  [Capture and controllers](design/device-classes.md) need separate grants.
+
 ## Desktop and login continuity
 
 Gnomon trial `20261227T181610Z-halmasuit-production` reached the desktop

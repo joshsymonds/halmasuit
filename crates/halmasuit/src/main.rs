@@ -49,6 +49,8 @@ mod kernel_log;
 mod layer_focus;
 #[cfg(feature = "frame_audit")]
 mod offscreen;
+#[cfg(feature = "seat-lab")]
+mod playback;
 #[cfg(feature = "preview")]
 mod preview;
 #[cfg(feature = "frame_audit")]
@@ -709,7 +711,11 @@ impl HalmasuitState {
         }
         match action {
             ChordAction::Release => {}
-            ChordAction::SwitchUser => self.park_login(),
+            ChordAction::SwitchUser => {
+                #[cfg(feature = "seat-lab")]
+                self.retire_playback(true);
+                self.park_login();
+            }
             ChordAction::VtSwitch(vt) => self.trigger_vt_switch(vt),
             ChordAction::OverlayToggle(kind) => {
                 self.overlay = (self.overlay != Some(kind)).then_some(kind);
@@ -1336,6 +1342,8 @@ impl HalmasuitState {
                 emit(&Event::ForegroundChanged {
                     to: self.session.foreground(),
                 });
+                #[cfg(feature = "seat-lab")]
+                self.present_playback();
                 let focus = self
                     .foreground_toplevel
                     .as_ref()
@@ -1349,6 +1357,8 @@ impl HalmasuitState {
                 self.set_keyboard_focus(focus);
             }
             swap_gate::SwapAction::Revert => {
+                #[cfg(feature = "seat-lab")]
+                self.retire_playback(false);
                 if let Some(backend) = &mut self.drm_backend {
                     backend.retire_wallpaper_feed();
                 }
@@ -2494,6 +2504,8 @@ struct ConnState {
     /// episode now, even if the greeter never reads its final reply.
     spawned: bool,
     resume_after_reply: Option<usize>,
+    #[cfg(feature = "seat-lab")]
+    presentation: Option<UnixStream>,
     /// Amendment A5.6: the SOLE owner of the poll-only leader pidfd the
     /// broker passed via SCM_RIGHTS on `SessionOpened`. Its `close(2)`
     /// is this `OwnedFd`'s drop (at `ConnState` teardown); a SECOND
@@ -2692,6 +2704,9 @@ fn apply_episode_outcome(id: usize, out: EpisodeOutcome, state: &mut HalmasuitSt
     const LIMIT: usize = halmasuit_greetd::MAX_MESSAGE_SIZE as usize + size_of::<u32>();
 
     if let Some(spawn) = &out.spawned {
+        // A new user can also authenticate from the ordinary lock UI.
+        #[cfg(feature = "seat-lab")]
+        state.retire_playback(true);
         // Identity only. Visibility still needs both swap keys.
         let Some(cs) = state.connections.get_mut(&id) else {
             return;
@@ -2724,6 +2739,13 @@ fn apply_episode_outcome(id: usize, out: EpisodeOutcome, state: &mut HalmasuitSt
         }
     }
     if let Some(cs) = state.connections.get_mut(&id) {
+        #[cfg(feature = "seat-lab")]
+        if out.spawned.is_some() || out.resumed.is_some() {
+            cs.presentation = cs
+                .episode
+                .as_mut()
+                .and_then(|episode| episode.presentation.take());
+        }
         if out.resumed.is_some() {
             cs.resume_after_reply = out.resumed;
         }
@@ -2816,6 +2838,10 @@ fn handle_listener_ready(
 /// Connect lazily and check again before forwarding any bytes. A
 /// Wayland revert can precede actual broker cleanup.
 fn begin_episode(id: usize, state: &mut HalmasuitState) -> io::Result<&mut BrokerEpisode> {
+    #[cfg(feature = "seat-lab")]
+    if state.switching.playback.closing() {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
     if state.shutting_down
         || state.should_exit
         || state.session.is_some()
@@ -2980,8 +3006,25 @@ fn sync_connection(id: usize, state: &mut HalmasuitState) {
         cs.unregister_broker(&state.loop_handle);
         if cs.write_buf.is_empty() {
             let resume = cs.resume_after_reply;
+            #[cfg(feature = "seat-lab")]
+            if resume.is_some() {
+                state.retire_playback(true);
+                if state.switching.playback.closing() {
+                    // Keep the reply and its latch scoped to this attempt.
+                    // Suspend can still cancel it via remove_greeter.
+                    state.switching.playback.resume = Some(id);
+                    return;
+                }
+            }
+            #[cfg(feature = "seat-lab")]
+            let presentation = state.connections.remove(&id).and_then(|cs| cs.presentation);
+            #[cfg(not(feature = "seat-lab"))]
             state.connections.remove(&id);
             if let Some(original) = resume {
+                #[cfg(feature = "seat-lab")]
+                if let Some(login) = state.connections.get_mut(&original) {
+                    login.presentation = presentation;
+                }
                 state.resume_login(original);
             }
         }
@@ -3032,6 +3075,9 @@ fn handle_broker_ready(id: usize, readiness: calloop::Readiness, state: &mut Hal
         {
             backend.set_wallpaper_phase(wallpaper::Phase::Desktop);
         }
+        #[cfg(feature = "seat-lab")]
+        let a = state.switching.playback.opened(id, &mut session.swap);
+        #[cfg(not(feature = "seat-lab"))]
         let a = session.swap.session_opened();
         state.apply_swap_action(a);
         // A5.6: arm the poll-only leader-pidfd liveness backstop the
@@ -5488,6 +5534,12 @@ fn main() -> io::Result<()> {
                 state
                     .lock_retry()
                     .map(|at| at.saturating_duration_since(now)),
+                #[cfg(feature = "seat-lab")]
+                state
+                    .switching
+                    .playback
+                    .closing()
+                    .then_some(Duration::from_millis(20)),
                 pull.map(|at: Instant| at.saturating_duration_since(now)),
                 closing
                     .as_ref()
@@ -5500,6 +5552,8 @@ fn main() -> io::Result<()> {
             event_loop
                 .dispatch(timeout, &mut state)
                 .map_err(io::Error::other)?;
+            #[cfg(feature = "seat-lab")]
+            state.advance_playback();
             state.advance_lock();
             if state.overlay == Some(Overlay::Kernel) {
                 state.refresh_kernel_log(false);

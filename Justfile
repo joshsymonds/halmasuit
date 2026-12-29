@@ -316,6 +316,9 @@ test-vm jobs="" *only:
     )
     if (( $# )); then
         declare -A batch=()
+        # Explicit lab target only. It uses a separate broker build.
+        batch[lab-seat-playback]=parallel
+        batch[lab-seat-topology]=parallel
         for name in "${gates[@]}"; do batch[$name]=parallel; done
         for name in "${solo[@]}"; do batch[$name]=solo; done
         gates=()

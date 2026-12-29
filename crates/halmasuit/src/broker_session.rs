@@ -461,6 +461,9 @@ pub struct BrokerEpisode {
     unlock_uid: Option<u32>,
     relay: Option<BrokerRelay>,
     conn: Connection,
+    /// Delivery endpoint for fresh lab presentation latches, attached to Success.
+    #[cfg(feature = "seat-lab")]
+    pub(super) presentation: Option<std::os::unix::net::UnixStream>,
     /// Amendment A5.6: the poll-only leader pidfd the broker attached
     /// to `SessionOpened` via SCM_RIGHTS, stashed here (not in
     /// `EpisodeOutcome`, which is `PartialEq`) until the calloop layer
@@ -511,6 +514,8 @@ impl BrokerEpisode {
             unlock_uid: None,
             relay: None,
             conn,
+            #[cfg(feature = "seat-lab")]
+            presentation: None,
             leader_pidfd: None,
             pending_challenges: VecDeque::new(),
             greetd_ready_for_challenge: false,
@@ -631,6 +636,13 @@ impl BrokerEpisode {
                 }
             }
             other => other,
+        };
+        #[cfg(feature = "seat-lab")]
+        let leader_pidfd = if matches!(frame, BrokerToCompositor::Success { .. }) {
+            self.presentation = leader_pidfd.map(Into::into);
+            None
+        } else {
+            leader_pidfd
         };
         let ev = self.relay.as_mut().unwrap().on_broker_frame(frame);
         match ev {

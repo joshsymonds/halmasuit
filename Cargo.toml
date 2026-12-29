@@ -2,6 +2,9 @@
 resolver = "3"
 members = [
     "crates/halmasuit",
+    "crates/halmasuit-audio",
+    "crates/halmasuit-devices",
+    "crates/halmasuit-output",
     "crates/halmasuit-protocols",
     "crates/halmasuit-introspect",
     # Wallpaper-facing projection of halmasuit-introspect events: maps
@@ -199,6 +202,8 @@ rsmpeg             = { version = "0.18.0", default-features = false, features = 
 # slice. No fd, no positional state shared with anything outside the
 # decoder process.
 memmap2            = "0.9"
+pipewire           = "0.10.1"
+rustix             = "1.1"
 
 # Vendored `[patch.crates-io]` override (Epic #12): the dev-deps-only
 # pam-sys audit lever (halmasuit-session/tests/pam_ffi_parity.rs)

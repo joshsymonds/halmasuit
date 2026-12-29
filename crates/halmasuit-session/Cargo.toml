@@ -18,6 +18,9 @@ workspace = true
 name = "halmasuit-session"
 path = "src/bin/halmasuit-session.rs"
 
+[features]
+seat-lab = ["nix/poll"]
+
 [dependencies]
 # The frozen wire contract this transport carries.
 halmasuit-session-ipc = { path = "../halmasuit-session-ipc", version = "0.1" }

@@ -133,6 +133,10 @@ enum Update {
 
 impl HalmasuitState {
     pub(super) fn spawn_greeter(&mut self, announce_foreground: bool) -> io::Result<()> {
+        #[cfg(feature = "seat-lab")]
+        if self.switching.playback.closing() {
+            return Ok(());
+        }
         // The optional command is only an enable switch here. The
         // supervisor reads its own configured program and environment.
         if std::env::var_os("HALMASUIT_GREETER_COMMAND").is_none_or(|s| s.is_empty()) {

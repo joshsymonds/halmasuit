@@ -16,6 +16,8 @@ pub struct Switching {
     pub parked: HashMap<usize, ActiveSession>,
     pub multiple_desktops: bool,
     pub fast_users: bool,
+    #[cfg(feature = "seat-lab")]
+    pub playback: crate::playback::Playback,
     pub lock: crate::system_lock::SystemLock,
 }
 

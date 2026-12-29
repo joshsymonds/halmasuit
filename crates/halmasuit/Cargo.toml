@@ -12,6 +12,7 @@ authors.workspace      = true
 workspace = true
 
 [features]
+seat-lab = []
 # Test-only in-process frame analysis. Gates the per-frame GPU
 # readback + `analyze()` + `Event::FrameRendered` emission + (next
 # task) the `Snapshot()` D-Bus method. NOT in `default`: the readback

@@ -190,6 +190,10 @@
               # libinput.pc for smithay's backend_libinput (input-sys)
               # under the same feature.
               libinput
+              # Opt-in seat-lab adapter under --all-features.
+              pipewire
+              alsa-lib
+              systemd
               # Match the checked-in bindings and rsmpeg ffmpeg8 feature.
               # FFmpeg headers + libs for the halmasuit-decoder
               # subsystem (Epic #12). rsmpeg's link_system_ffmpeg
@@ -202,7 +206,7 @@
               ffmpeg_8-headless
             ];
 
-            # libclang is required ONLY by the dev-deps-only pam-sys
+            # libclang supports the optional PipeWire bindings and the pam-sys
             # parity audit lever (`crates/halmasuit-session/tests/pam_ffi_parity.rs`,
             # Epic #5): pam-sys lives in [dev-dependencies] of
             # halmasuit-session and runs bindgen at build time when
@@ -210,7 +214,7 @@
             # hand-rolled `halmasuit_session::pam_sys` FFI module — they
             # link `-lpam` directly with zero bindgen / clang-sys /
             # libclang involvement (and the production Nix packages
-            # below DO NOT include libclang in their nativeBuildInputs).
+            # for the compositor and broker do not include libclang).
             #
             # pkg-config is needed by smithay-client-toolkit (and
             # transitively xkbcommon-sys) at build time to find
@@ -407,6 +411,64 @@
               description = "Phase B systemd password-agent Wayland client for halmasuit";
               license     = pkgs.lib.licenses.asl20;
               mainProgram = "halmasuit-luks";
+            };
+          };
+
+          # Lab-only metadata monitor. No access to login or playback descriptors.
+          seat-devices = rustPlatform.buildRustPackage {
+            pname = "seat-devices";
+            version = "0.1.0";
+            src = rustSrc;
+            cargoLock = {
+              lockFile = ./Cargo.lock;
+              allowBuiltinFetchGit = true;
+            };
+            cargoBuildFlags = [ "-p" "halmasuit-devices" ];
+            cargoTestFlags = [ "-p" "halmasuit-devices" ];
+            nativeBuildInputs = [ pkgs.pkg-config ];
+            buildInputs = [ pkgs.udev ];
+            env.RUSTFLAGS = "--remap-path-prefix=${rustToolchainFor pkgs}/lib/rustlib/src/rust=/rustc";
+            disallowedReferences = [ (rustToolchainFor pkgs) ];
+          };
+
+          # No default deployment. Hardware ownership is confined to the lab unit.
+          halmasuit-output = rustPlatform.buildRustPackage {
+            pname = "halmasuit-output";
+            version = "0.1.0";
+            src = rustSrc;
+            cargoLock = {
+              lockFile = ./Cargo.lock;
+              allowBuiltinFetchGit = true;
+            };
+            cargoBuildFlags = [ "-p" "halmasuit-output" "--features" "seat-lab" ];
+            cargoTestFlags = [ "-p" "halmasuit-output" "--features" "seat-lab" ];
+            nativeBuildInputs = [ pkgs.pkg-config ];
+            buildInputs = [ pkgs.udev pkgs.systemd pkgs.alsa-lib ];
+            env.RUSTFLAGS = "--remap-path-prefix=${rustToolchainFor pkgs}/lib/rustlib/src/rust=/rustc";
+            disallowedReferences = [ (rustToolchainFor pkgs) ];
+          };
+
+          # Standalone lab login helper. No module option or default install.
+          halmasuit-audio = rustPlatform.buildRustPackage {
+            pname = "halmasuit-audio";
+            version = "0.1.0";
+            src = rustSrc;
+            cargoLock = {
+              lockFile = ./Cargo.lock;
+              allowBuiltinFetchGit = true;
+            };
+            cargoBuildFlags = [ "-p" "halmasuit-audio" "--features" "seat-lab" ];
+            cargoTestFlags = [ "-p" "halmasuit-audio" "--features" "seat-lab" ];
+            nativeBuildInputs = [ pkgs.pkg-config pkgs.rustPlatform.bindgenHook ];
+            buildInputs = [ pkgs.pipewire ];
+            # Keep std source paths in panic locations from retaining the
+            # entire Rust toolchain in this helper's runtime closure.
+            env.RUSTFLAGS = "--remap-path-prefix=${rustToolchainFor pkgs}/lib/rustlib/src/rust=/rustc";
+            disallowedReferences = [ (rustToolchainFor pkgs) ];
+            meta = {
+              description = "Unprivileged PipeWire login adapter for the seat playback lab";
+              license = with pkgs.lib.licenses; [ mit asl20 ];
+              mainProgram = "halmasuit-audio";
             };
           };
 
@@ -1673,6 +1735,22 @@
           inherit nixpkgs;
           inherit (self.packages.x86_64-linux) halmasuit-session halmasuit-layer-shell-test-client halmasuit-vm-client;
           halmasuit = self.packages.x86_64-linux.halmasuit-debug;
+        };
+        lab-seat-topology = import ./tests/lab-seat-topology.nix {
+          base = self.checks.x86_64-linux.lab-seat-playback;
+        };
+        lab-seat-playback = import ./tests/lab-seat-playback.nix {
+          inherit (self.packages.x86_64-linux) halmasuit-audio halmasuit-output;
+          systemLock = true;
+          system = "x86_64-linux";
+          inherit nixpkgs;
+          inherit (self.packages.x86_64-linux) halmasuit-layer-shell-test-client halmasuit-vm-client;
+          halmasuit = self.packages.x86_64-linux.halmasuit-debug.overrideAttrs (old: {
+            cargoBuildFlags = old.cargoBuildFlags ++ [ "--features" "seat-lab" ];
+          });
+          halmasuit-session = self.packages.x86_64-linux.halmasuit-session.overrideAttrs (old: {
+            cargoBuildFlags = old.cargoBuildFlags ++ [ "--features" "seat-lab" ];
+          });
         };
         halmasuit-fast-switch-lock = import ./tests/halmasuit-fast-switch.nix {
           systemLock = true;

@@ -72,6 +72,10 @@ impl HalmasuitState {
         if self.greeter.is_some() || self.session.is_some() || lock.sleeping {
             return None;
         }
+        #[cfg(feature = "seat-lab")]
+        if self.switching.playback.closing() {
+            return None;
+        }
         lock.retry_ui
     }
 
@@ -116,6 +120,10 @@ impl HalmasuitState {
             .retry_ui
             .is_some_and(|deadline| now < deadline)
         {
+            return;
+        }
+        #[cfg(feature = "seat-lab")]
+        if self.switching.playback.closing() {
             return;
         }
         self.switching.lock.retry_ui = Some(now + Duration::from_secs(2));

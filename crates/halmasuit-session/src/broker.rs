@@ -79,6 +79,9 @@
 //! scripted worker child (process/relay testing is not a PAM mock).
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "seat-lab")]
+mod playback;
+
 use std::collections::VecDeque;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
@@ -179,6 +182,8 @@ pub(crate) struct Relay {
     phase: RelayPhase,
     authenticated_uid: Option<u32>,
     session_started: bool,
+    #[cfg(feature = "seat-lab")]
+    grant: playback::Grant,
 }
 
 impl Relay {
@@ -187,6 +192,8 @@ impl Relay {
             phase: RelayPhase::AwaitWorker,
             authenticated_uid: None,
             session_started: false,
+            #[cfg(feature = "seat-lab")]
+            grant: playback::Grant::DISABLED,
         }
     }
 
@@ -224,8 +231,8 @@ impl Relay {
         // pidfd the worker attaches to `SessionOpened` survives the
         // worker→broker hop. For every other frame `leader_pidfd` is
         // `None`; if it is `Some` it is closed at end of scope unless
-        // the SessionOpened arm forwards it (the broker keeps no copy —
-        // the WORKER owns the reaping pidfd; R9).
+        // the SessionOpened arm forwards it. Only the lab retains a
+        // poll-only copy. The worker owns the reaping pidfd (R9).
         let (pm, leader_pidfd): (ParentMessage, Option<OwnedFd>) =
             recv_frame_with_fd(worker.channel())?;
         match pm {
@@ -258,6 +265,11 @@ impl Relay {
                 self.authenticated_uid = Some(uid);
                 let frame = BrokerToCompositor::Success { username, uid, gid };
                 wire_trace::emit(wire_trace::Direction::Send, &frame);
+                #[cfg(feature = "seat-lab")]
+                let gate = self.grant.prepare();
+                #[cfg(feature = "seat-lab")]
+                send_frame_with_fd(compositor, &frame, gate.as_ref().map(AsFd::as_fd))?;
+                #[cfg(not(feature = "seat-lab"))]
                 compositor.send(&frame)?;
                 self.phase = RelayPhase::AwaitGreeterStartSession;
                 Ok(RelayStep::Continue)
@@ -270,9 +282,8 @@ impl Relay {
             // session-client frame (#34), not here.
             //
             // Amendment A5.6: relay the worker-attached leader pidfd to
-            // the compositor by SCM_RIGHTS on the SAME frame. The
-            // broker forwards a kernel-dup and keeps NO copy (its
-            // `leader_pidfd` drops/closes after this); the worker
+            // the compositor by SCM_RIGHTS on the SAME frame. Only the lab
+            // keeps a copy for the attached login's lifetime. The worker
             // remains the sole reaper/signaller (R9). The compositor's
             // copy is strictly poll-only. If the worker attached no fd
             // (older path / error) SessionOpened still goes — the
@@ -289,6 +300,10 @@ impl Relay {
                     &BrokerToCompositor::SessionOpened,
                     leader_pidfd.as_ref().map(AsFd::as_fd),
                 )?;
+                #[cfg(feature = "seat-lab")]
+                if self.grant.enabled {
+                    self.grant.leader = leader_pidfd;
+                }
                 Ok(RelayStep::Continue)
             }
             ParentMessage::Outcome(WorkerOutcome::SessionEnded { outcome }) => {
@@ -482,6 +497,8 @@ struct BrokerLoop {
     active: Option<Active>,
     policy: LoginPolicy,
     opened: Vec<Opened>,
+    #[cfg(feature = "seat-lab")]
+    playback: playback::Playback,
     /// Admitted connections whose first frame has not arrived yet,
     /// oldest first. See [`Pending`].
     pending: VecDeque<Pending>,
@@ -566,6 +583,8 @@ impl BrokerLoop {
             active: None,
             policy: LoginPolicy::Exclusive,
             opened: Vec::new(),
+            #[cfg(feature = "seat-lab")]
+            playback: playback::Playback::default(),
             pending: VecDeque::new(),
             next_id: 0,
             idle_since: Some(Instant::now()),
@@ -587,6 +606,10 @@ impl BrokerLoop {
     /// give every started worker EOF before waiting for any one of them.
     /// Their PAM handles must survive until the leaders have exited.
     fn shutdown(&mut self) {
+        #[cfg(feature = "seat-lab")]
+        {
+            self.playback = playback::Playback::default();
+        }
         let started = self
             .active
             .as_ref()
@@ -683,11 +706,16 @@ impl BrokerLoop {
 
     fn step_opened(&mut self, pos: usize, worker_side: bool) {
         let session = &mut self.opened[pos];
-        if session
+        let finished = session
             .active
             .step(&self.loop_handle, &session.worker, worker_side, false)
-            .is_some()
-        {
+            .is_some();
+        #[cfg(feature = "seat-lab")]
+        if finished || session.active.compositor.is_none() {
+            self.playback.end(session.active.id);
+            session.active.relay.grant = playback::Grant::DISABLED;
+        }
+        if finished {
             let session = self.opened.swap_remove(pos);
             session.active.unregister(&self.loop_handle);
             if let Err(e) = session.worker.reap() {
@@ -709,7 +737,12 @@ impl BrokerLoop {
         let start_denied = self.opened.iter().any(|s| {
             self.policy != LoginPolicy::FastSwitch || Some(s.uid) == active.relay.authenticated_uid
         });
-        if let Some(reap) = active.step(&self.loop_handle, worker, worker_side, start_denied) {
+        let result = active.step(&self.loop_handle, worker, worker_side, start_denied);
+        #[cfg(feature = "seat-lab")]
+        if result.is_none() && worker_side && active.compositor.is_some() {
+            self.playback.publish(&mut active, &mut self.opened);
+        }
+        if let Some(reap) = result {
             active.unregister(&self.loop_handle);
             reap.finish(&mut self.slot);
             self.arm_idle_if_quiet();
@@ -847,6 +880,13 @@ fn admit_one(bl: &mut BrokerLoop) -> io::Result<bool> {
         bl.refusal_log.record_refusal(puid, relay_uid);
         return Ok(true);
     }
+    // accept4 does not inherit O_NONBLOCK. In the lab, even a relay
+    // that stops draining Success with its latch cannot stall revocation.
+    #[cfg(feature = "seat-lab")]
+    if bl.policy == LoginPolicy::FastSwitch {
+        use nix::fcntl::{FcntlArg, OFlag, fcntl};
+        fcntl(compositor.as_fd(), FcntlArg::F_SETFL(OFlag::O_NONBLOCK))?;
+    }
     if bl.pending.len() >= MAX_PENDING
         && let Some(old) = bl.pending.pop_front()
     {
@@ -932,6 +972,10 @@ fn activate_with(
                 // our inherited owners. Removing registrations here would
                 // mutate the parent's shared epoll instance.
                 bl.opened.clear();
+                #[cfg(feature = "seat-lab")]
+                {
+                    bl.playback = playback::Playback::default();
+                }
                 bl.pending.clear();
                 drop(compositor.take());
                 child_main(chan, &bl.pam_service);
@@ -993,7 +1037,11 @@ fn register_relay(bl: &mut BrokerLoop, compositor: SeqpacketChannel) -> io::Resu
     bl.active = Some(Active {
         id,
         compositor: Some((compositor, compositor_token)),
-        relay: Relay::new(),
+        relay: Relay {
+            #[cfg(feature = "seat-lab")]
+            grant: bl.playback.begin(bl.policy == LoginPolicy::FastSwitch),
+            ..Relay::new()
+        },
         worker_token,
     });
     Ok(())
@@ -1099,6 +1147,10 @@ fn run_broker_loop(
 
     bl.policy = policy;
     let result = loop {
+        #[cfg(feature = "seat-lab")]
+        if policy == LoginPolicy::FastSwitch {
+            bl.playback.reconcile(&mut bl.opened);
+        }
         if let Err(e) = event_loop.dispatch(Some(Duration::from_secs(1)), &mut bl) {
             break Err(io::Error::other(e));
         }
@@ -1615,6 +1667,15 @@ mod tests {
     }
 
     fn begin_scripted(bl: &mut BrokerLoop, uid: u32) -> (SeqpacketChannel, u32) {
+        let (relay, pid, _) = begin_with_delivery(bl, uid, false);
+        (relay, pid)
+    }
+
+    fn begin_with_delivery(
+        bl: &mut BrokerLoop,
+        uid: u32,
+        with_leader: bool,
+    ) -> (SeqpacketChannel, u32, Option<OwnedFd>) {
         let (relay, broker) = pair();
         let mut relay = Some(relay);
         activate_with(bl, broker, RELAY_UID, |w, _| {
@@ -1628,12 +1689,15 @@ mod tests {
             })
             .unwrap();
             if let Ok(CompositorToBroker::StartSession { .. }) = w.recv() {
-                w.send(&WorkerOutcome::SessionOpened {
+                let opened = WorkerOutcome::SessionOpened {
                     username: uid.to_string(),
                     uid,
                     gid: uid,
-                })
-                .unwrap();
+                };
+                let leader = with_leader.then(|| {
+                    nix::sys::socket::getsockopt(&w, nix::sys::socket::sockopt::PeerPidfd).unwrap()
+                });
+                send_frame_with_fd(&w, &opened, leader.as_ref().map(AsFd::as_fd)).unwrap();
                 let _ = w.recv::<CompositorToBroker>();
                 w.send(&WorkerOutcome::SessionEnded {
                     outcome: SessionOutcome::Exited { code: 0 },
@@ -1645,9 +1709,9 @@ mod tests {
         let pid = bl.slot.current().unwrap().pid;
         let relay = relay.unwrap();
         bl.step(true);
-        assert!(matches!(relay.recv::<BrokerToCompositor>().unwrap(),
-                         BrokerToCompositor::Success { uid: got, .. } if got == uid));
-        (relay, pid)
+        let (success, delivery) = recv_frame_with_fd::<BrokerToCompositor>(&relay).unwrap();
+        assert!(matches!(success, BrokerToCompositor::Success { uid: got, .. } if got == uid));
+        (relay, pid, delivery)
     }
 
     fn start(relay: &SeqpacketChannel) {
@@ -1687,6 +1751,105 @@ mod tests {
             BrokerToCompositor::SessionOpened
         );
         (relay, pid)
+    }
+
+    #[cfg(feature = "seat-lab")]
+    fn service(bl: &mut BrokerLoop) -> impl Fn() -> Option<String> + use<> {
+        use nix::sys::socket::{MsgFlags, recv};
+        let (tx, rx) = socketpair(
+            AddressFamily::Unix,
+            SockType::SeqPacket,
+            None,
+            SockFlag::SOCK_NONBLOCK,
+        )
+        .unwrap();
+        bl.playback.attach(tx, &mut bl.opened);
+        move || {
+            let mut buf = [0; 64];
+            let n = recv(rx.as_raw_fd(), &mut buf, MsgFlags::MSG_DONTWAIT).ok()?;
+            Some(String::from_utf8(buf[..n].to_vec()).unwrap())
+        }
+    }
+
+    #[cfg(feature = "seat-lab")]
+    #[test]
+    fn playback_return_requires_the_original_attached_login() {
+        let (mut events, mut bl) = switching_broker();
+        let record = service(&mut bl);
+        let (original, _) = open_scripted(&mut events, &mut bl, 1000);
+        let id = bl.opened[0].active.id;
+        // No leader pidfd on this scripted login. Even fresh AuthOk
+        // cannot authorize a return without a verifiable original.
+        assert_eq!(record().as_deref(), Some("begin"));
+        assert_eq!(record(), None);
+        let (fresh, _) = begin_scripted(&mut bl, 1000);
+        assert_eq!(record().as_deref(), Some("begin"));
+        assert_eq!(record(), None);
+        fresh.send(&CompositorToBroker::Cancel).unwrap();
+        bl.step(false);
+        drop(original);
+        bl.step_opened(0, false);
+        assert_eq!(record(), Some(format!("end {id}")));
+        let (_stale, _) = begin_scripted(&mut bl, 1000);
+        assert_eq!(record().as_deref(), Some("begin"));
+        assert_eq!(record(), None);
+        bl.shutdown();
+    }
+
+    #[cfg(feature = "seat-lab")]
+    #[test]
+    fn playback_reconnect_with_two_logins_offers_only_attached_activations() {
+        let (mut events, mut bl) = switching_broker();
+        let record = service(&mut bl);
+        let open = |events: &mut EventLoop<'_, BrokerLoop>, bl: &mut BrokerLoop, uid| {
+            let (relay, pid, display) = begin_with_delivery(bl, uid, true);
+            start(&relay);
+            dispatch(events, bl);
+            dispatch(events, bl);
+            assert_eq!(
+                relay.recv::<BrokerToCompositor>().unwrap(),
+                BrokerToCompositor::SessionOpened
+            );
+            assert_eq!(record().as_deref(), Some("begin"));
+            (
+                relay,
+                pid,
+                display.unwrap(),
+                bl.opened.last().unwrap().active.id,
+            )
+        };
+        let (_alice, a, old, first) = open(&mut events, &mut bl, 1000);
+        assert_eq!(record(), Some(format!("offer 1 {first} 1000")));
+        drop(old); // park before the second login
+        let (_bob, b, display, second) = open(&mut events, &mut bl, 1001);
+        assert_eq!(record(), Some(format!("offer 2 {second} 1001")));
+        drop(record);
+        let restarted = service(&mut bl);
+        assert_eq!(restarted(), Some(format!("recover 3 {second} 1001")));
+        assert_eq!(restarted(), None);
+        drop(display);
+
+        let (fresh, _, returned) = begin_with_delivery(&mut bl, 1000, false);
+        assert_eq!(restarted().as_deref(), Some("begin"));
+        assert_eq!(restarted(), Some(format!("offer 4 {first} 1000")));
+        fresh.send(&CompositorToBroker::Cancel).unwrap();
+        bl.step(false);
+        drop(restarted);
+        let again = service(&mut bl);
+        assert_eq!(again(), Some(format!("recover 5 {first} 1000")));
+        assert_eq!(again(), None);
+
+        // Even a retained delivery socket and a live worker cannot
+        // authorize recovery once the original relay is detached.
+        bl.opened[0].active.detach_compositor(&bl.loop_handle);
+        drop(again);
+        let detached = service(&mut bl);
+        assert_eq!(detached(), None);
+        drop(returned);
+        assert_eq!(bl.opened.len(), 2);
+        bl.shutdown();
+        assert_reaped(a);
+        assert_reaped(b);
     }
 
     #[test]

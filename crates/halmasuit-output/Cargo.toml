@@ -1,0 +1,25 @@
+[package]
+name = "halmasuit-output"
+description = "Confined hardware playback provider for the Halmasuit seat lab"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+seat-lab = []
+
+[[bin]]
+name = "halmasuit-output"
+required-features = ["seat-lab"]
+
+[dependencies]
+halmasuit-devices = { path = "../halmasuit-devices", version = "0.1" }
+libc.workspace = true
+nix = { workspace = true, features = ["poll", "socket", "user", "uio", "fs"] }
+rustix = { workspace = true, features = ["net", "process"] }
