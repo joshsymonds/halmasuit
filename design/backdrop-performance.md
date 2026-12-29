@@ -1,0 +1,101 @@
+# Gallery rendering and GPU cost
+
+Run from the repository root as a desktop user with a populated Cargo cache.
+Use a render node you can access directly. Neither tool takes the seat or
+connects to a running compositor. Only render trusted local shaders.
+
+```sh
+nix develop --offline
+export HALMASUIT_PREVIEW_RENDER_NODE=/dev/dri/renderD128
+export LD_LIBRARY_PATH="$(pkg-config --variable=libdir egl)${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+cargo build --release --locked --offline -p halmasuit --bin halmasuit --features preview,backdrop
+python3 -B -m unittest discover -s tools/backdrops
+```
+
+## Measure a full desktop redraw
+
+Use an idle GPU. Run each backdrop separately from media capture.
+
+```sh
+python3 tools/backdrops/measure.py backdrops/aurora > target/aurora.json
+python3 tools/backdrops/measure.py backdrops/horizon > target/horizon.json
+jq '{backdrop, device, sha256, gpu_ms_per_pair, median_gpu_ms_per_pair}' target/{aurora,horizon}.json
+```
+
+[measure.py](../tools/backdrops/measure.py) uses the existing
+[wallpaper profiler](../tests/hw/wallpaper-profile.md). Its desktop mode
+advances the scene clock without sending events. The tool copies the
+original GLSL and seeds each track in a temporary manifest with its
+settled `halmasuit.visual.desktop` target. Horizon's shutdown-only track
+stays at its initial value. The shader and its automatic uniforms remain
+live. The script rejects bindings that would require more cue history.
+
+A pair draws both 2560 × 1440 heads at one scene time, with origins 0 and
+2560 on a 5120 × 1440 canvas. Each round warms four pairs, drains the GPU
+and draws 120 pairs with full damage into two persistent ABGR8888 targets.
+The scene advances by 1/120 s per pair starting at zero. Submission is
+unpaced. Divide each round's `gl_elapsed_ns` by 120 million for milliseconds
+per pair. The script rejects software or unidentified devices, invalid
+timer queries and skipped draws. It preserves the raw samples in the JSON.
+
+One `GL_EXT_disjoint_timer_query` covers the round, including any gaps
+between submissions. This measures offscreen throughput including Smithay
+composition. It excludes PNG readback, video encoding, foreground clients,
+the wallpaper feed and scanout. Transition cost, flip cadence and power
+require separate measurements.
+
+### Vermissian, 2026-12-29
+
+The AMD Ryzen 9 9955HX integrated GPU used radeonsi (raphael_mendocino,
+ACO), OpenGL ES 3.2 Mesa 26.3.0 on `/dev/dri/renderD128`. The host was
+shared. The driver reported a 64-bit timer and `mesa_software=false`.
+All six rounds submitted 240 head draws with no disjoint results.
+
+| Backdrop | Round 1 (ns) | Round 2 (ns) | Round 3 (ns) | Median GPU ms per pair |
+| --- | ---: | ---: | ---: | ---: |
+| Aurora | 1,790,642,800 | 1,785,433,640 | 1,786,784,800 | 14.89 |
+| Horizon | 1,967,484,600 | 2,035,319,840 | 2,047,061,280 | 16.96 |
+
+At 60 Hz a refresh takes 16.67 ms. Aurora used most of that interval
+and Horizon exceeded it in two rounds. Both exceeded the 8.33 ms
+interval at 120 Hz. These numbers apply to redrawing both heads in full
+on this GPU. They do not predict a live desktop's frame rate.
+
+Input SHA-256 sums for these runs and the gallery renders follow.
+
+```text
+994d0463af941ed21c0715edab497d7a6ee8c94eac1b33193ed91450a6b39c64  backdrops/aurora/wallpaper.json
+757c6b56d61c7da31dbfb8f77572f5e885769feffebc65a9c87f1076eb6d11f1  backdrops/aurora/main.glsl
+ee9c3908917de4a5772ce12f2afc964da38e0dd846997ac2458bdb66726bf687  backdrops/horizon/wallpaper.json
+badb8a18b47b9d9cf89823333c38605a814d0a36fae0dc5ea2010f325f122336  backdrops/horizon/main.glsl
+```
+
+## Rebuild the gallery
+
+Choose a fresh output directory. The dev shell includes FFmpeg and
+ffprobe. The gallery needs the `backdrop` feature only. For an installed
+authoring CLI on PATH, omit `--binary`.
+
+```sh
+python3 tools/backdrops/gallery.py backdrops/aurora target/gallery --binary target/release/halmasuit
+python3 tools/backdrops/gallery.py backdrops/horizon target/gallery --binary target/release/halmasuit
+```
+
+[gallery.py](../tools/backdrops/gallery.py) snapshots each shader and
+manifest, logs their SHA-256 hashes, then uses `halmasuit backdrop render`
+for every frame. It samples 0 through 12,483 ms at 60 fps, rounding each
+timestamp to the nearest millisecond. The CLI replays the seven cues,
+including both desktop events, at their original times. Both shots end
+at black. A 350 ms fade up from black closes the loop without moving a
+cue. Each movie lasts 12.5 seconds.
+
+| Movie | Poster from original PNG | Time |
+| --- | --- | ---: |
+| `aurora.mp4` | `aurora.webp` | 3400 ms |
+| `horizon-lifecycle.mp4` | `horizon-lifecycle.webp` | 3000 ms |
+
+All four assets are 1152 × 648. The MP4s use silent H.264, 4:2:0 BT.709
+and fast start. The tool checks stream metadata before installing the
+files and refuses to overwrite existing assets. Temporary PNGs live under
+the output directory until encoding finishes. Rendering and compression
+can vary with the driver and FFmpeg build.
