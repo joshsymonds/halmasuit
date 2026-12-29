@@ -39,6 +39,8 @@
   dank-greeter,
   halmasuit,
   halmasuit-session,
+  halmasuit-audio,
+  halmasuit-output,
   ssimulacra2-cli,
 }:
 
@@ -120,6 +122,8 @@ pkgs.testers.runNixOSTest {
         enable           = true;
         systemLock       = true;
         fastUserSwitching = true;
+        seatDevices.audioPackage = halmasuit-audio;
+        seatDevices.outputPackage = halmasuit-output;
         package          = halmasuit;
         session.package  = halmasuit-session;
         greeterUid       = 999;

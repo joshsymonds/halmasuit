@@ -302,7 +302,7 @@ impl SeqpacketChannel {
         result
     }
 
-    fn received_fd(
+    pub(super) fn received_fd(
         r: &nix::sys::socket::RecvMsg<'_, '_, ()>,
     ) -> Result<Option<OwnedFd>, WireError> {
         // Adopt every received fd into an OwnedFd IMMEDIATELY (before
@@ -461,7 +461,7 @@ pub struct BrokerEpisode {
     unlock_uid: Option<u32>,
     relay: Option<BrokerRelay>,
     conn: Connection,
-    /// Delivery endpoint for fresh lab presentation latches, attached to Success.
+    /// Delivery endpoint for fresh presentation latches, attached to Success.
     #[cfg(feature = "seat-lab")]
     pub(super) presentation: Option<std::os::unix::net::UnixStream>,
     /// Amendment A5.6: the poll-only leader pidfd the broker attached
@@ -639,7 +639,9 @@ impl BrokerEpisode {
         };
         #[cfg(feature = "seat-lab")]
         let leader_pidfd = if matches!(frame, BrokerToCompositor::Success { .. }) {
-            self.presentation = leader_pidfd.map(Into::into);
+            // Enable sender credentials immediately. Offers can arrive
+            // well before the scene is eligible for presentation.
+            self.presentation = leader_pidfd.and_then(crate::playback::prepare_delivery);
             None
         } else {
             leader_pidfd
@@ -777,7 +779,13 @@ impl BrokerEpisode {
                     return;
                 }
                 let env = merge_session_env(&spawn.env, &self.session_env);
-                let frame = relay.start_session(spawn.cmd.clone(), &env);
+                let mut command = spawn.cmd.clone();
+                // After path resolution, only for a new login. The broker
+                // execs this wrapper under the authenticated user's UID.
+                if let Ok(launcher) = std::env::var("HALMASUIT_AUDIO_SESSION") {
+                    command.insert(0, launcher);
+                }
+                let frame = relay.start_session(command, &env);
                 match frame {
                     Ok(f) => {
                         if self.chan.send(&f).is_err() {

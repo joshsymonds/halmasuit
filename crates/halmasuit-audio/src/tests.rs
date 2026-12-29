@@ -18,6 +18,28 @@ fn receive(fd: &OwnedFd) -> rustix::io::Result<Vec<u8>> {
 }
 
 #[test]
+fn lab_invocation_and_sink_are_stable() {
+    assert_eq!(Login::parse(std::iter::empty()).unwrap(), Login::Lab);
+    assert_eq!(playback_monitor().sink, "lab-sink");
+    assert!(Login::parse(["--other".into()].into_iter()).is_err());
+    assert!(Login::parse(["--seatless".into(), "extra".into()].into_iter()).is_err());
+}
+
+#[test]
+fn seatless_login_only_confirms_without_activation() {
+    let login = Login::parse(["--seatless".into()].into_iter()).unwrap();
+    assert_eq!(login, Login::Seatless);
+    let (client, server) = pair();
+    let (parent, _alive) = pair();
+    net::send(&server, b"+", SendFlags::empty()).unwrap();
+    assert!(confirm(&client, &parent, || login.select()).is_err());
+    assert_eq!(receive(&server), Err(Errno::AGAIN));
+    net::send(&server, b"=", SendFlags::empty()).unwrap();
+    assert!(confirm(&client, &parent, || login.select()).unwrap());
+    assert_eq!(receive(&server).unwrap(), b"+");
+}
+
+#[test]
 fn only_an_exact_greeting_can_trigger_selection() {
     let (client, server) = pair();
     let (parent, _alive) = pair();

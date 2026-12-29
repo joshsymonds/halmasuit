@@ -150,6 +150,13 @@ pkgs.testers.runNixOSTest (
     };
 
     nodes.machine = { config, ... }: {
+      # This comparison supplies its own emulated seat, consent fixture
+      # and fault-injected adapters. The fast-switch VM uses the installed units.
+      disabledModules = [
+        ../nix/seat-devices.nix
+        ../nix/seat-services.nix
+        ../nix/seat-audio.nix
+      ];
       imports = [
         ../nix/module.nix
         ./lib/test-user.nix

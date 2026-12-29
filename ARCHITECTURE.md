@@ -385,15 +385,30 @@ and [activates sessions by switching VTs](https://github.com/systemd/systemd/blo
 Neither PAM registration nor `ActivateSession` can follow Halmasuit's
 choice of nested desktop on that VT.
 
-A future multi-user design would need a separately reviewed authority
-to mediate devices. It would bind the PAM-resolved UID to a live login
-generation, wait for `SessionOpened` and the first nonempty frame on
-first entry and require fresh same-UID authentication on return.
-It would need to stop the previous user's access before handing off
-and fail closed on stale requests or disconnects. Removing a device
-ACL restricts future opens. It cannot revoke an already open ALSA
-descriptor. Sensitive streams would need enforceable revocation or a
-trusted proxy that retains the device.
+The NixOS fast-switch configuration therefore keeps hardware descriptors
+outside the login. It installs restrictive media rules from the initrd.
+Stage 2 gives dedicated accounts access to seat0 playback and V4L2
+capture respectively. A boot boundary matters because withdrawing an ACL
+does nothing to an open device. The ordinary single-login policy is unchanged.
+
+**Privileged broker boundary.** The fast-switch build enables the
+`seat-lab` feature in both the renderer and broker. The broker binds a
+fresh delivery socket to successful PAM authentication and enables
+`SO_PASSCRED` before publishing it. It supplies the providers with the
+PAM-resolved UID, the original leader pidfd and the delivery endpoint.
+It never takes a hardware descriptor, parses media or waits for a provider
+reply. See the [broker channel](design/seat-playback-lab.md#privileged-boundary-for-independent-review).
+
+Only a visible promotion can accept a route. The renderer checks kernel
+sender credentials against the dedicated account for each class and the
+peer of the offered socket, and pins that peer by pidfd. Providers check
+the original logind session and the connecting client's membership.
+The renderer withdraws both routes on switching away, and camera alone
+on ordinary lock. A new promotion waits asynchronously for authenticated
+cutoff or observed provider exit. A hung provider can delay switching.
+Resumption requires fresh authentication. Camera also requires fresh
+approval. The [P9 deployment notes](design/seat-topology.md#p9-device-access-across-user-switches)
+describe support limits and evidence.
 
 Two invariants hold across every transition:
 

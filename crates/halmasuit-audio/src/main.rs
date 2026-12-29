@@ -1,6 +1,7 @@
-//! VM-only login adapter. The output service admits the connecting process
-//! and independently verifies the selected login. This process has no grant
-//! authority and opens no hardware devices.
+//! One adapter per login, started before the leader execs the desktop.
+//! The output service admits the connecting process and independently
+//! verifies the selected login. This process has no grant authority and
+//! opens no hardware devices.
 
 mod monitor;
 #[cfg(test)]
@@ -8,6 +9,7 @@ mod tests;
 
 use std::{
     env,
+    ffi::OsString,
     os::{
         fd::{AsFd, OwnedFd},
         unix::fs::MetadataExt,
@@ -45,7 +47,32 @@ const RETRY: Timespec = Timespec {
 const FRAME: usize = 4;
 const PACKET: usize = 480 * FRAME;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Login {
+    Seatless,
+    // Preserve the no-argument lab ABI, including peripheral activation.
+    Lab,
+}
+
+impl Login {
+    fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Self> {
+        match (args.next(), args.next()) {
+            (None, None) => Ok(Self::Lab),
+            (Some(arg), None) if arg == "--seatless" => Ok(Self::Seatless),
+            _ => Err("usage: halmasuit-audio [--seatless]".into()),
+        }
+    }
+
+    fn select(self) -> Result<()> {
+        match self {
+            Self::Seatless => Err("unexpected seat activation request for seatless login".into()),
+            Self::Lab => activate(),
+        }
+    }
+}
+
 fn main() -> Result<()> {
+    let login = Login::parse(env::args_os().skip(1))?;
     let parent = getppid().ok_or("missing login parent")?;
     let leader = pidfd_open(parent, PidfdFlags::empty())?;
     if getppid() != Some(parent) || parent.is_init() {
@@ -85,8 +112,8 @@ fn main() -> Result<()> {
         sockopt::set_socket_send_buffer_size(&socket, 4 * PACKET)?;
         let retry = match net::connect(&socket, &address) {
             Ok(()) => {
-                if let Err(error) = play(socket, &leader) {
-                    eprintln!("seat-lab playback stopped ({error})");
+                if let Err(error) = play(socket, &leader, login) {
+                    eprintln!("halmasuit-audio: playback stopped ({error})");
                 }
                 None
             }
@@ -198,8 +225,8 @@ fn confirm(
     Ok(net::send(socket, b"+", SendFlags::NOSIGNAL)? == 1)
 }
 
-fn play(socket: OwnedFd, leader: &OwnedFd) -> Result<()> {
-    if !confirm(&socket, leader, activate)? {
+fn play(socket: OwnedFd, leader: &OwnedFd, login: Login) -> Result<()> {
+    if !confirm(&socket, leader, || login.select())? {
         return Ok(());
     }
 
@@ -218,12 +245,12 @@ fn play(socket: OwnedFd, leader: &OwnedFd) -> Result<()> {
         .loop_()
         .add_io(socket.as_fd(), events, move |_| stop.quit());
     let output = socket.clone();
-    lab_monitor().run(&event_loop, graph, move |samples| {
+    playback_monitor().run(&event_loop, graph, move |samples| {
         send_pcm(&output, samples)
     })
 }
 
-fn lab_monitor() -> monitor::Monitor<'static> {
+fn playback_monitor() -> monitor::Monitor<'static> {
     let mut format = AudioInfoRaw::new();
     format.set_format(AudioFormat::S16LE);
     format.set_rate(48_000);
@@ -232,6 +259,7 @@ fn lab_monitor() -> monitor::Monitor<'static> {
     position[..2].copy_from_slice(&[sys::SPA_AUDIO_CHANNEL_FL, sys::SPA_AUDIO_CHANNEL_FR]);
     format.set_position(position);
     monitor::Monitor {
+        // Stable target shared with nix/seat-audio.nix and the lab fixtures.
         sink: "lab-sink",
         format,
         stride: 4,

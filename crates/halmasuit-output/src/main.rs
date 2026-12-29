@@ -1,6 +1,7 @@
-//! Socket-activated, unprivileged playback service for the two-login lab.
+//! Socket-activated, unprivileged device providers for concurrent logins.
 //! A single thread owns the control connection, every latch and the PCM.
 //! A switch may proceed only after explicit cutoff or this process's exit.
+mod camera;
 mod changes;
 mod control;
 mod login;
@@ -41,8 +42,13 @@ fn listener() -> io::Result<OwnedFd> {
 
 fn main() -> io::Result<()> {
     let listener = listener()?;
-    let seat = std::env::args()
-        .nth(1)
+    let mut args = std::env::args().skip(1);
+    let mode = args.next();
+    if mode.as_deref() == Some("camera") {
+        let device = args.next().ok_or(io::ErrorKind::InvalidInput)?;
+        return camera::run(&listener, &device);
+    }
+    let seat = mode
         .filter(|seat| matches!(seat.as_str(), "seat0" | "seat-lab"))
         .ok_or_else(|| io::Error::other("expected seat0 or seat-lab"))?;
     route::unlink()?;

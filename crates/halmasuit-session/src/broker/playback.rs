@@ -1,4 +1,4 @@
-//! VM only. Write-only broker control. Retain the leader and the *delivery*
+//! Concurrent logins only. Write-only broker control. Retain the leader and the *delivery*
 //! endpoint for each attached login, never a presentation or cutoff latch.
 use std::io::IoSlice;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
@@ -120,7 +120,7 @@ impl Playback {
         );
     }
 
-    // A separate, one-shot route for the VM camera. No receive path,
+    // A separate, one-shot route for camera capture. No receive path,
     // recovery replay or hardware access. The provider can offer a
     // latch to this presentation, but still needs separate consent.
     fn camera(uid: u32, delivery: &OwnedFd, leader: &OwnedFd) -> Option<OwnedFd> {
@@ -199,6 +199,9 @@ impl Grant {
         }
         let (endpoint, display) =
             socketpair(AddressFamily::Unix, SockType::SeqPacket, None, FLAGS).ok()?;
+        // Providers may send a latch before the unprivileged renderer
+        // receives Success. Ask the kernel for sender credentials now.
+        nix::sys::socket::setsockopt(&display, nix::sys::socket::sockopt::PassCred, &true).ok()?;
         self.pending = Some(endpoint);
         Some(display)
     }
@@ -220,7 +223,10 @@ mod tests {
         drop(rx);
         assert!(playback.reconnect_due(later));
         assert!(!playback.reconnect_due(later));
-        assert!(playback.begin(true).prepare().is_some());
+        let display = playback.begin(true).prepare().unwrap();
+        assert!(
+            nix::sys::socket::getsockopt(&display, nix::sys::socket::sockopt::PassCred).unwrap()
+        );
         assert!(playback.begin(false).prepare().is_none());
     }
 }

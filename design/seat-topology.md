@@ -21,28 +21,58 @@ a polkit rule, group grant to a user, capability or PAM consumer.
 
 ## P9 Device access across user switches
 
-**Open · Medium · Privilege and session audit at `dff6b38`.** In production,
-`fastUserSwitching` parks the desktop and redirects input. Concurrent
-logins [have no logind seat or VT](../tests/halmasuit-fast-switch.nix).
-Selecting a desktop neither grants that user physical device access nor
-guarantees that the parked user's existing audio or camera streams stop.
-The audit did not demonstrate access to another UID's Wayland session.
-See “Seat devices on one VT” in [the architecture guide](../ARCHITECTURE.md).
+At `dff6b38`, parking a desktop withdrew input but could leave the old
+login using a previously opened audio or camera descriptor. The finding
+concerned device lifetime. No cross-UID Wayland access was demonstrated.
 
-The [playback VMs](seat-playback-lab.md#recovery-validation) check audio
-handoff on emulated hardware. The [camera VM](device-classes.md#two-login-camera-check)
-checks withdrawal using synthetic frames and a test consent mechanism.
-Enabling fast switching installs neither provider. Single-login tests on
-seat0 and standalone physical device probes cannot establish isolation
-between concurrent logins.
+**Installation.** With `services.halmasuit.fastUserSwitching` enabled,
+the NixOS module installs the provider accounts, boot-time restrictions
+and per-login playback adapter. Use `nixos-rebuild boot` and reboot to
+enter or leave this configuration. A live permission change cannot close
+existing descriptors. The module checks for stage-one rules and requires a reboot
+when the installed udev rule set changes. Older generations may lack the guard, so reboot when
+rolling back too. Keep the supplied udev policy in both boot stages.
+An independent privileged device proxy or local rules that restore
+private access to hardware would need equivalent enforcement.
 
-Keep P9 open until production device mediation has been independently
-reviewed and verified across user handoff. For each supported device class,
-demonstrate that the outgoing login loses access, including through open
-handles and queued data, before the next login gets access. Cover stalled
-clients, provider loss and device reconnect. If cutoff cannot be confirmed,
-keep the device unavailable. Apply the [cutoff and recovery criteria](device-classes.md#cutoff-and-recovery)
-to playback and capture separately.
+* Playback uses a private PipeWire sink in each login. With one eligible
+  output no configuration is needed. To pin an output, set
+  `services.halmasuit.seatDevices.playback` to `serial:` followed by
+  the sound card's udev `ID_ID` when it has a serial number, otherwise
+  `port:` followed by `ID_PATH`. An ambiguous or absent selection stays
+  silent. The provider accepts stereo 48 kHz S16_LE. Ordinary system lock
+  preserves playback. Switching users or logging out retires it.
+* Camera delivery defaults off. Set
+  `services.halmasuit.seatDevices.cameraDevice` to a V4L2 path, preferably
+  under `/dev/v4l/by-id/`. The first supported format is single-plane
+  640×480 packed YUYV. Run `halmasuit-camera` from the original PAM
+  session. From a separate trusted administrator terminal, run
+  `halmasuit-camera --approve UID` as root with the numeric UID shown.
+  Keep that command open while sharing. The requesting process publishes
+  the stream to that user's PipeWire graph. Approval covers that login,
+  not one application. Ctrl+C, client loss, ordinary lock, switching or
+  logout ends capture. Fresh presentation and approval are required for
+  a new stream. This is a manual workflow, without desktop portal consent.
+* The policy restricts raw sound, V4L2 and media USB access system-wide,
+  even with audio/video group membership. Microphones and direct ALSA
+  applications have no mediated route. It does not isolate unrelated
+  device classes or independent privileged services. Bytes already
+  delivered to the former user cannot be recalled. Withdrawing playback
+  drops the old PCM queue and attempts to advance silence on the same
+  hardware. A physical device can still have an audible tail.
+
+**Verification scope.** The installed-module
+[fast-switch VM](../tests/halmasuit-fast-switch.nix) exercises two real
+PAM logins, direct opens and numbered synthetic frames. It stops the
+outgoing login's audio adapter and camera reader with their sockets
+open until the incoming desktop is live. The lock variant uses a custom
+PAM service, switches away from the home VT and back, and separately
+stops the camera owner during withdrawal. The greeter must wait for
+that process to exit. The [paired lab runs](seat-playback-lab.md#recovery-validation)
+use different device rules for hotplug and failure injection. Lab evidence
+alone cannot establish production cutoff or physical device behavior.
+Review the [broker channel](seat-playback-lab.md#privileged-boundary-for-independent-review)
+and [cutoff criteria](device-classes.md#cutoff-and-recovery) for each class.
 
 ## Evidence and support boundary
 
@@ -66,7 +96,7 @@ presentation and withdrawal signals are essential to route selection.
 | Concurrent logins on the same occupied VT or one VT per login | Occupied VT rejected for ordinary users. Activating another VT involves console handoff. | Excluded for seamless nested switching. Keep console recovery separate. |
 | Non-VT peripheral seat with direct user grants | New opens follow selection. Existing handles can survive. | Reject for isolation, including cooperative release by a user daemon. |
 | Non-VT peripheral seat with mediated output | Local sessions, one selected. No raw sound grant. | VM control only. Retain for comparison. |
-| Seatless with mediated output, no active seat0 session | Both logins active, neither local to polkit. No raw sound grant. | Candidate for playback only. No desktop parity claim. |
+| Seatless with mediated output, no active seat0 session | Both logins active, neither local to polkit. No raw sound grant. | The installed fast-switch configuration also supports explicitly approved camera capture. No desktop parity claim. |
 | Another active seat0 login, additional physical seats, unverified permissions or missing session/peer APIs | Exclusivity or binding unproven. | Outside preview. Offer single login before enabling. During use retire routes and stay silent on conflict. |
 
 Both mediated arms target x86_64 NixOS, two distinct UIDs, one login each,
@@ -149,12 +179,12 @@ support also affect `CanSuspend`. With system lock enabled the existing
 [watcher](../crates/halmasuit/src/system_lock.rs) verifies login1 signals,
 parks on sleep, cancels stale conversations and uses a delay inhibitor for
 display protection. [Delay is bounded](https://github.com/systemd/systemd/blob/v262/src/login/logind-dbus.c#L2050-L2076).
-The [lab's ordinary lock exception](../crates/halmasuit/src/playback.rs)
-is insufficient proof of audio cutoff on sleep. Treat sleep and VT loss
-as withdrawals even from lock. Flush, invalidate the activation, then
-reconcile on wake or reacquire. Require fresh authorization and presentation
-before restarting. Exercise real suspend from visible, locked and parked
-states, including device change while asleep and lost inhibitor. Check
+Fast switching also watches for sleep when system lock is off.
+Sleep and VT loss invalidate both routes even from ordinary lock. The
+renderer defers VT release asynchronously during cutoff. Resume requires
+fresh authentication and presentation. Hardware validation still needs
+real suspend from visible, locked and parked states, including device
+change while asleep and lost inhibitor. Check
 protected first scanout, key delivery, silence and no stale grant on resume.
 
 ### Input and media backends

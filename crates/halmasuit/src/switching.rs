@@ -77,13 +77,34 @@ pub fn activate(root: &ToplevelSurface, active: bool) {
 }
 
 impl HalmasuitState {
+    /// A first frame can finish after wake or VT reacquisition. A login
+    /// started before the interruption must still reauthenticate.
+    pub(super) fn promotion_interrupted(&mut self) -> bool {
+        #[cfg(feature = "seat-lab")]
+        {
+            let interrupted = self.switching.playback.interrupted.take();
+            if self.media_seat_away()
+                || matches!(&self.session, SessionState::Visible(login) if interrupted == Some(login.connection))
+            {
+                return true;
+            }
+        }
+        self.switching.lock.sleeping
+    }
+
     pub(super) fn park_login(&mut self) {
+        if !self.switching.lock.enabled && !self.foreground_toplevel.as_ref().is_some_and(mapped) {
+            return;
+        }
+        self.park_for_absence();
+    }
+
+    // Sleep and VT loss must also cover an unmapped desktop.
+    pub(super) fn park_for_absence(&mut self) {
         if !(self.switching.fast_users || self.switching.lock.enabled)
             || self.shutting_down
             || self.should_exit
             || !matches!(self.session, SessionState::Visible(_))
-            || (!self.switching.lock.enabled
-                && !self.foreground_toplevel.as_ref().is_some_and(mapped))
         {
             return;
         }

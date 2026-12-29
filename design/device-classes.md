@@ -1,12 +1,12 @@
 # Device ownership beyond playback
 
-**Implemented in the [seat lab](seat-playback-lab.md).** The login adapter
+**Playback in the module and [seat lab](seat-playback-lab.md).** The login adapter
 monitors its own private PipeWire sink to send playback to the output
 service. The service has no microphone access. The
 [`Resolver`](../crates/halmasuit-devices/src/lib.rs) tracks playback
 selection continuity. Its token carries no authorization.
 
-**Proposed for fast switching.** Extend [device routing](device-routing.md)
+**Other device classes.** Extend [device routing](device-routing.md)
 with separate grants per class, direction and source. Bind each to the
 physical seat, live broker login, visible unlocked activation and current
 connection. Require consent for each capture source. Keep physical handles
@@ -41,6 +41,25 @@ Verify neither login receives the other's data, including after restart
 or node reuse. Check direct opens fail and A's late rumble requests have
 no effect. Keep unsupported classes outside the preview.
 
+## Installed fast-switch camera provider
+
+The [native service](../crates/halmasuit-output/src/camera.rs) has its
+own UID and a V4L2 device policy. The renderer checks sender credentials
+against that class's local account on each offer, binds the offered
+socket to the same peer and retains its pidfd until withdrawal. The
+service checks client membership in the broker's original login. A
+separate root connection must approve this UID and a single-use
+challenge. The physical camera stays closed until approval.
+
+The service binds the path to a device before requesting approval and
+checks the opened node again. Only complete packed YUYV frames with
+monotonic V4L2 timestamps after approval and no later than dequeue can
+pass. The service checks withdrawal between chunks, abandons slow writes
+and tears down streaming, mappings and the descriptor before acknowledging
+cutoff. The renderer cannot treat EOF or timeout as success. An interrupted
+frame is discarded by the login client. Nothing reconnects a former reader
+or renews its consent. See [installation](seat-topology.md#p9-device-access-across-user-switches).
+
 ## Two-login camera check
 
 `just test-vm-only lab-seat-topology` exercises camera withdrawal in the
@@ -54,9 +73,9 @@ nor the playback provider should be able to open the device directly.
 **Privileged boundary.** The [lab broker](../crates/halmasuit-session/src/broker/playback.rs)
 sends a four-byte native-endian UID and two descriptors on a fresh root-only
 seqpacket connection. The camera and audio providers share the ability to
-send offers to that presentation. The lab trusts both to label their own
-offers honestly and to keep their physical handles private. A production
-design should bind provider identity to each class independently. The
+send offers to that presentation. The renderer verifies provider
+credentials independently for each class. Both services must keep
+their physical handles private. The
 broker never receives camera requests, opens hardware or parses frames.
 
 The camera provider verifies the login and leader with logind, offers

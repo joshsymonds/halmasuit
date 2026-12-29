@@ -86,6 +86,13 @@ impl HalmasuitState {
     /// Called once per dispatch. Static scenes also need a retry after
     /// transient KMS failure. Never credit a timeout or synthetic output.
     pub(super) fn advance_lock(&mut self) {
+        if self.switching.lock.sleeping && !self.switching.lock.pending() {
+            #[cfg(feature = "seat-lab")]
+            if self.switching.playback.closing() {
+                return;
+            }
+            self.switching.lock.inhibitor = None;
+        }
         let Some(id) = self.switching.lock.owner else {
             return;
         };
@@ -149,8 +156,30 @@ enum LoginEvent {
 }
 
 impl HalmasuitState {
+    /// Cancel in-flight authentication and invalidate any media grant.
+    /// An ordinary lock may keep audio. Physical absence never does.
+    pub(super) fn leave_seat(&mut self) {
+        #[cfg(feature = "seat-lab")]
+        {
+            self.retire_playback(true);
+            self.switching.playback.resume = None;
+            if let SessionState::Starting(login) = &self.session {
+                self.switching.playback.interrupted = Some(login.connection);
+            }
+        }
+        self.park_for_absence();
+        let stale: Vec<_> = self
+            .connections
+            .iter()
+            .filter_map(|(&id, cs)| (!cs.spawned).then_some(id))
+            .collect();
+        for id in stale {
+            crate::remove_greeter(id, self);
+        }
+    }
+
     pub(super) fn watch_system_lock(&self) {
-        if !self.switching.lock.enabled {
+        if !self.switching.lock.enabled && !self.switching.fast_users {
             return;
         }
         let (tx, rx) = calloop::channel::channel();
@@ -158,7 +187,8 @@ impl HalmasuitState {
             use calloop::channel::Event::{Closed, Msg};
             match event {
                 Msg(LoginEvent::Lock(uid)) => {
-                    if let SessionState::Visible(login) = &state.session
+                    if state.switching.lock.enabled
+                        && let SessionState::Visible(login) = &state.session
                         && login.uid == uid
                     {
                         state.park_login();
@@ -168,19 +198,7 @@ impl HalmasuitState {
                 Msg(LoginEvent::Sleep(sleeping)) => {
                     state.switching.lock.sleeping = sleeping;
                     if sleeping {
-                        state.park_login();
-                        // An existing conversation must not complete across suspend.
-                        let stale: Vec<_> = state
-                            .connections
-                            .iter()
-                            .filter_map(|(&id, cs)| (!cs.spawned).then_some(id))
-                            .collect();
-                        for id in stale {
-                            crate::remove_greeter(id, state);
-                        }
-                        if !state.switching.lock.pending() {
-                            state.switching.lock.inhibitor = None;
-                        }
+                        state.leave_seat();
                     }
                 }
                 Closed => state.switching.lock.inhibitor = None,

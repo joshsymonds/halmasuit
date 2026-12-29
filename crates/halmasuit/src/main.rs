@@ -859,6 +859,17 @@ impl HalmasuitState {
     /// the RELEASE arg so the kernel completes the switch to the
     /// incoming VT. No-ops with a log if we hold no VT controller fd.
     fn handle_vt_relsig(&mut self) {
+        #[cfg(feature = "seat-lab")]
+        if self.switching.fast_users && self.vt.is_some() && !self.in_initramfs {
+            self.switching.playback.release_vt = true;
+            self.leave_seat();
+            // Finish asynchronously after the media providers close.
+            return;
+        }
+        self.release_home_vt();
+    }
+
+    fn release_home_vt(&mut self) {
         use std::os::fd::AsFd as _;
         let Some(vt) = self.vt.as_mut() else {
             tracing::warn!("VT relsig with no home VT fd; ignoring");
@@ -1335,8 +1346,8 @@ impl HalmasuitState {
                     switching::activate(root, true);
                 }
                 self.retire_greeter();
-                if self.switching.lock.sleeping {
-                    self.park_login();
+                if self.promotion_interrupted() {
+                    self.park_for_absence();
                     return;
                 }
                 emit(&Event::ForegroundChanged {
@@ -2839,7 +2850,7 @@ fn handle_listener_ready(
 /// Wayland revert can precede actual broker cleanup.
 fn begin_episode(id: usize, state: &mut HalmasuitState) -> io::Result<&mut BrokerEpisode> {
     #[cfg(feature = "seat-lab")]
-    if state.switching.playback.closing() {
+    if state.switching.playback.closing() || state.media_seat_away() {
         return Err(io::ErrorKind::AlreadyExists.into());
     }
     if state.shutting_down
@@ -3361,6 +3372,8 @@ fn run_post_pivot_setup(state: &mut HalmasuitState, compositor_uid: Option<u32>)
     )?;
     emit_phase(Phase::RootfsReady);
     state.in_initramfs = false;
+    #[cfg(feature = "seat-lab")]
+    state.switching.playback.load_providers();
     state.check_vt_keyboard("rootfs");
     state.show_greeter_wallpaper();
     if let Some(backend) = state.drm_backend.as_mut() {
@@ -5454,6 +5467,8 @@ fn main() -> io::Result<()> {
     }
 
     if !in_initramfs {
+        #[cfg(feature = "seat-lab")]
+        state.switching.playback.load_providers();
         state.show_greeter_wallpaper();
         if let Err(e) = state.spawn_greeter(true) {
             tracing::error!(error = %e, "could not request initial greeter");
@@ -5553,7 +5568,13 @@ fn main() -> io::Result<()> {
                 .dispatch(timeout, &mut state)
                 .map_err(io::Error::other)?;
             #[cfg(feature = "seat-lab")]
-            state.advance_playback();
+            {
+                state.advance_playback();
+                if state.switching.playback.release_vt && !state.switching.playback.closing() {
+                    state.switching.playback.release_vt = false;
+                    state.release_home_vt();
+                }
+            }
             state.advance_lock();
             if state.overlay == Some(Overlay::Kernel) {
                 state.refresh_kernel_log(false);

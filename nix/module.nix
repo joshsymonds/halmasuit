@@ -14,6 +14,15 @@
 let
   cfg = config.services.halmasuit;
 
+  # Both ends must agree on the broker's delivery descriptor. Keep the
+  # additional broker code out of single-login builds and the initrd by default.
+  withSeatDevices = package:
+    if !cfg.fastUserSwitching || lib.elem "seat-lab" (package.cargoBuildFlags or [])
+    then package
+    else package.overrideAttrs (old: {
+      cargoBuildFlags = old.cargoBuildFlags ++ [ "--features" "seat-lab" ];
+    });
+
   unlockFile =
     if cfg.luks.insecureTestPassphraseFile != null
     then "/run/halmasuit-luks-test-key"
@@ -467,6 +476,9 @@ let
 in
 {
   imports = [
+    ./seat-devices.nix
+    ./seat-audio.nix
+    ./seat-services.nix
     (lib.mkRemovedOptionModule [ "services" "halmasuit" "luks" "passphraseFile" ] ''
       For real keys use passphraseRuntimePath and provision the file during boot.
       For public VM fixtures use insecureTestPassphraseFile.
@@ -503,12 +515,18 @@ in
     fastUserSwitching = lib.mkEnableOption ''
       switching between concurrent user sessions.
 
-      **Device isolation is not guaranteed.** Halmasuit switches the visible
-      desktop and input focus. Concurrent logins have no logind seat or VT,
-      so the selected user may lack access to physical devices. Applications
-      in a parked login may keep using audio devices or cameras they already
-      opened. Leave this disabled if users need device isolation. Multiple
-      desktops within one login do not require this option'';
+      Concurrent logins are seatless. Enabling or disabling the media
+      policy requires a reboot because permission changes cannot revoke
+      existing device handles. On seat0 a dedicated service owns ALSA
+      playback. Camera delivery requires seatDevices.cameraDevice and
+      approval for each stream. Switching away withdraws both routes.
+      Ordinary lock withdraws camera access but keeps playback.
+
+      This changes device access system-wide, including for members of
+      audio and video groups. Direct ALSA, microphone capture, raw V4L2
+      and USB access to media devices are restricted. Other device classes,
+      previously delivered data and independent privileged services are
+      outside this policy. Multiple desktops in one login do not need it'';
 
     multipleDesktops = lib.mkEnableOption ''
       multiple nested desktops in one login. Use `halmasuit-desktop run COMMAND [ARGS...]`
@@ -534,6 +552,7 @@ in
     package = lib.mkOption {
       type        = lib.types.package;
       default     = pkgs.halmasuit;
+      apply       = withSeatDevices;
       defaultText = lib.literalExpression "pkgs.halmasuit";
       description = ''
         halmasuit package to use. Override with a flake-built derivation
@@ -912,6 +931,7 @@ in
       package = lib.mkOption {
         type        = lib.types.package;
         default     = pkgs.halmasuit-session;
+        apply       = withSeatDevices;
         defaultText = lib.literalExpression "pkgs.halmasuit-session";
         description = ''
           The `halmasuit-session` broker package. Override with a
@@ -1821,9 +1841,10 @@ in
        };
      };
 
-     # No assertions: `greeterUid` and `compositorUid` are
-     # always non-null now (typed `ints.unsigned`, with defaults
-     # 999/998 created by the shared user-creation block above).
+     assertions = [{
+       assertion = !cfg.fastUserSwitching || cfg.enable || cfg.fromInitrd.enable;
+       message = "Halmasuit fast switching needs a compositor to confirm device cutoff before presenting a login.";
+     }];
    })
 
    # Phase B: boot-from-initrd deployment. halmasuit registered as an

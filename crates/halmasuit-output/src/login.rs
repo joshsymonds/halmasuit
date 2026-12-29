@@ -12,6 +12,7 @@ pub struct Login {
     uid: u32,
     leader: OwnedFd,
     sid: CString,
+    service: CString,
     seat: &'static CStr,
 }
 
@@ -29,7 +30,10 @@ impl Login {
             _ => return Err(io::ErrorKind::InvalidInput.into()),
         };
         let sid = Query::Session(leader.as_fd()).read()?;
+        let service =
+            std::env::var_os("HALMASUIT_PAM_SERVICE").unwrap_or_else(|| "halmasuit".into());
         let login = Self {
+            service: CString::new(service.into_encoded_bytes())?,
             uid,
             leader,
             sid,
@@ -51,9 +55,7 @@ impl Login {
         status == 0
             && uid == self.uid
             && self.placed(Query::Seat(sid).read())
-            && Query::Service(sid)
-                .read()
-                .is_ok_and(|s| s.as_c_str() == c"halmasuit")
+            && Query::Service(sid).read().is_ok_and(|s| s == self.service)
             && Query::State(sid)
                 .read()
                 .is_ok_and(|s| matches!(s.as_bytes(), b"online" | b"active"))
@@ -183,6 +185,7 @@ mod tests {
             uid: 1000,
             leader: socket.into(),
             sid: c"42".to_owned(),
+            service: c"halmasuit".to_owned(),
             seat,
         };
         (login, peer)

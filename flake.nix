@@ -431,7 +431,7 @@
             disallowedReferences = [ (rustToolchainFor pkgs) ];
           };
 
-          # No default deployment. Hardware ownership is confined to the lab unit.
+          # Confined device owner for concurrent logins.
           halmasuit-output = rustPlatform.buildRustPackage {
             pname = "halmasuit-output";
             version = "0.1.0";
@@ -448,7 +448,7 @@
             disallowedReferences = [ (rustToolchainFor pkgs) ];
           };
 
-          # Standalone lab login helper. No module option or default install.
+          # Private PipeWire sink monitor in the login.
           halmasuit-audio = rustPlatform.buildRustPackage {
             pname = "halmasuit-audio";
             version = "0.1.0";
@@ -466,7 +466,7 @@
             env.RUSTFLAGS = "--remap-path-prefix=${rustToolchainFor pkgs}/lib/rustlib/src/rust=/rustc";
             disallowedReferences = [ (rustToolchainFor pkgs) ];
             meta = {
-              description = "Unprivileged PipeWire login adapter for the seat playback lab";
+              description = "Unprivileged PipeWire login adapter for concurrent sessions";
               license = with pkgs.lib.licenses; [ mit asl20 ];
               mainProgram = "halmasuit-audio";
             };
@@ -867,6 +867,8 @@
       # (`nixpkgs.overlays = [ halmasuit.overlays.default ];`) and then
       # `services.halmasuit.enable = true` works without further wiring.
       overlays.default = final: _prev: {
+        halmasuit-audio = self.packages.${final.stdenv.hostPlatform.system}.halmasuit-audio;
+        halmasuit-output = self.packages.${final.stdenv.hostPlatform.system}.halmasuit-output;
         halmasuit         = self.packages.${final.stdenv.hostPlatform.system}.halmasuit;
         halmasuit-session = self.packages.${final.stdenv.hostPlatform.system}.halmasuit-session;
         # Phase B / video-wallpaper deployments default these
@@ -1626,6 +1628,7 @@
         # greeter, no libEGL warnings, and a retry through hosted niri
         # after real PAM rejection with U2F enabled.
         halmasuit-live-signin = import ./tests/halmasuit-live-signin.nix {
+          inherit (self.packages.x86_64-linux) halmasuit-audio halmasuit-output;
           inherit (self.packages.x86_64-linux) niri-hosted;
           dmsShell = self.packages.x86_64-linux.dms-hosted;
           system = "x86_64-linux";
@@ -1753,6 +1756,7 @@
           });
         };
         halmasuit-fast-switch-lock = import ./tests/halmasuit-fast-switch.nix {
+          inherit (self.packages.x86_64-linux) halmasuit-audio halmasuit-output;
           systemLock = true;
           system = "x86_64-linux";
           inherit nixpkgs;
@@ -1760,6 +1764,7 @@
           halmasuit = self.packages.x86_64-linux.halmasuit-debug;
         };
         halmasuit-fast-switch = import ./tests/halmasuit-fast-switch.nix {
+          inherit (self.packages.x86_64-linux) halmasuit-audio halmasuit-output;
           system = "x86_64-linux";
           inherit nixpkgs;
           inherit (self.packages.x86_64-linux) halmasuit-session halmasuit-layer-shell-test-client halmasuit-vm-client;

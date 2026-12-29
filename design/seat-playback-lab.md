@@ -4,13 +4,15 @@ Run `just test-vm-only lab-seat-playback lab-seat-topology` for the
 peripheral control and seatless candidate. Both use the `seat-lab` Cargo
 feature, VM device rules, a confined output service and a native login
 adapter. The [topology comparison](seat-topology.md) explains the choice.
-There is no workstation option.
+The NixOS fast-switch option now uses the seatless protocol with its own
+[production device policy](seat-topology.md#p9-device-access-across-user-switches).
+The lab keeps its synthetic hardware, rules and fault injection.
 
 ## Privileged boundary for independent review
 
 Review [the broker relay](../crates/halmasuit-session/src/broker.rs)
 and [its new output channel](../crates/halmasuit-session/src/broker/playback.rs)
-together. The following changes apply to the lab fast-switch broker.
+together. The following changes apply to both the lab and installed fast-switch broker.
 
 * The broker maintains one nonblocking SOCK_SEQPACKET connection to the
   fixed PID 1 listener `/run/seat-playback.sock` (root, 0600). Both ends check
@@ -31,10 +33,14 @@ together. The following changes apply to the lab fast-switch broker.
   At most two delivery endpoints can coexist per login during an ordinary
   lock and a new authentication. Peer hangup prunes closed endpoints on
   publication or reconnect. Detach and teardown discard all of them.
+  The broker enables kernel sender credentials on the receiving end
+  before it publishes the delivery descriptor. Each renderer offer must
+  match the dedicated account for its class and the peer credentials
+  of its attached socket. Cutoff replies must come from that same peer.
   The broker never retains a service latch. The renderer remains trusted
   for presentation and withdrawal. It cannot name a login, UID, seat,
   service, generation or device on this channel.
-* **Camera boundary in the seatless VM.** The lab broker also attempts a
+* **Camera boundary.** The fast-switch broker also attempts a
   fresh connection to the root-owned `/run/seat-camera.sock` on publication.
   It sends the PAM UID, the presentation delivery endpoint and leader pidfd
   to this separate provider. This is a write-only socket retained by the

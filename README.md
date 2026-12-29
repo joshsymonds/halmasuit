@@ -104,16 +104,19 @@ A missing flip or untracked active CRTC prevents acknowledgment.
 login still running. This takes the place of the VT12 shortcut when
 enabled. Sign in as another account for a separate desktop or sign back
 in as yourself to return to the same windows. If you locked the nested
-desktop first, its lock remains in place. Parked applications can keep
-running and playing audio. Save work before logging out or powering off.
+desktop first, its lock remains in place. Parked applications keep running.
+Save work before logging out or powering off.
 
-**Device privacy when switching users.** Concurrent logins have no logind
-seat or VT. The new user may lack access to sound or camera devices, while
-an application in the parked login may continue recording through a device
-it already opened. Leave `fastUserSwitching` off if you need device isolation
-between users. You can still use `multipleDesktops` and `systemLock`.
-The [playback and camera experiments](design/seat-topology.md#p9-device-access-across-user-switches)
-are confined to the lab.
+**Media when switching users.** Enable or disable fast switching with a
+boot generation and reboot. The policy changes physical device permissions
+system-wide. Concurrent logins use private PipeWire graphs. Only the selected
+login can feed the seat0 playback provider. Ordinary lock keeps playback
+and stops camera delivery. Switching users withdraws both. Microphone
+capture is unavailable. Camera sharing is off by default and requires
+explicit operator approval when configured. See the
+[device settings and limitations](design/seat-topology.md#p9-device-access-across-user-switches).
+For normal logind device access, leave `fastUserSwitching` off.
+`multipleDesktops` and `systemLock` work independently.
 
 ## Architecture
 

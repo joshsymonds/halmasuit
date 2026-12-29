@@ -7,7 +7,7 @@ use std::os::fd::{AsFd, BorrowedFd};
 use std::ptr::NonNull;
 use std::time::{Duration, Instant};
 
-use halmasuit_devices::alsa::Monitor;
+use halmasuit_devices::alsa::{Identity, Monitor};
 use halmasuit_devices::{Preference, Token};
 
 const FRAME: usize = 4; // S16_LE stereo
@@ -16,6 +16,7 @@ const CAPACITY: usize = 2 * BLOCK;
 
 pub struct Output {
     monitor: Monitor,
+    preference: Preference<Identity>,
     stream: Option<Stream>,
     retry: Instant,
 }
@@ -26,10 +27,28 @@ impl AsFd for Output {
     }
 }
 
+fn preference(value: &str) -> io::Result<Preference<Identity>> {
+    let (kind, id) = value.split_once(':').ok_or(io::ErrorKind::InvalidInput)?;
+    let identity = match kind {
+        "serial" if !id.is_empty() => Identity::Serial(id.to_owned()),
+        "port" if !id.is_empty() => Identity::Port(id.to_owned()),
+        _ => return Err(io::ErrorKind::InvalidInput.into()),
+    };
+    Ok(Preference::Pinned {
+        identity,
+        profile: None,
+    })
+}
+
 impl Output {
     pub fn new(seat: &str) -> io::Result<Self> {
         let mut output = Self {
             monitor: Monitor::new(seat)?,
+            preference: match std::env::var("HALMASUIT_PLAYBACK") {
+                Ok(value) => preference(&value)?,
+                Err(std::env::VarError::NotPresent) => Preference::Only,
+                Err(_) => return Err(io::ErrorKind::InvalidInput.into()),
+            },
             stream: None,
             retry: Instant::now(),
         };
@@ -38,7 +57,7 @@ impl Output {
     }
 
     pub fn refresh(&mut self) {
-        if self.monitor.refresh(&Preference::Only).is_err()
+        if self.monitor.refresh(&self.preference).is_err()
             || self
                 .stream
                 .as_ref()
@@ -58,10 +77,10 @@ impl Output {
         }
         let token = old.token.clone();
         drop(old);
-        if self.monitor.refresh(&Preference::Only).is_err() || !self.monitor.is_current(&token) {
+        if self.monitor.refresh(&self.preference).is_err() || !self.monitor.is_current(&token) {
             return;
         }
-        let Some(silent) = Stream::open(&mut self.monitor) else {
+        let Some(silent) = Stream::open(&mut self.monitor, &self.preference) else {
             eprintln!("PCM unavailable for silence");
             return;
         };
@@ -84,7 +103,7 @@ impl Output {
                 return;
             }
             self.retry = now + Duration::from_millis(250);
-            self.stream = Stream::open(&mut self.monitor);
+            self.stream = Stream::open(&mut self.monitor, &self.preference);
         }
         let Some(stream) = &mut self.stream else {
             return;
@@ -104,7 +123,7 @@ struct Stream {
 }
 
 impl Stream {
-    fn open(monitor: &mut Monitor) -> Option<Self> {
+    fn open(monitor: &mut Monitor, preference: &Preference<Identity>) -> Option<Self> {
         let target = monitor.current().ok()?;
         let name = CString::new(target.endpoint.node.hardware_name()).ok()?;
         let mut pcm = std::ptr::null_mut();
@@ -124,7 +143,7 @@ impl Stream {
             played: false,
         };
         if !monitor
-            .validate_open(&Preference::Only, &stream.token, stream.hardware_fd()?)
+            .validate_open(preference, &stream.token, stream.hardware_fd()?)
             .ok()?
         {
             return None;
@@ -140,7 +159,7 @@ impl Stream {
             return None;
         }
         // The caller checks the token against this fresh scan before writing.
-        monitor.refresh(&Preference::Only).ok()?;
+        monitor.refresh(preference).ok()?;
         Some(stream)
     }
 
@@ -345,6 +364,17 @@ unsafe extern "C" {
 #[cfg(test)]
 mod tests {
     use super::{BLOCK, CAPACITY, FRAME, c_long, submit};
+
+    #[test]
+    fn invalid_selection_never_falls_back_to_another_card() {
+        for input in ["", "card:0", "serial:", "port:"] {
+            assert!(super::preference(input).is_err());
+        }
+        assert!(matches!(
+            super::preference("port:pci-a:0"),
+            Ok(super::Preference::Pinned { identity: super::Identity::Port(id), .. }) if id == "pci-a:0"
+        ));
+    }
 
     #[test]
     fn silence_requires_a_whole_buffer_of_progress_even_with_short_writes() {
