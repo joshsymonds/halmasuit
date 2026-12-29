@@ -32,24 +32,14 @@ let
           ];
     };
 
-  # Cargo needs targets to resolve every member, even with -p. Only the
-  # default roots and explicitly declared targets are needed for these
-  # builds. Extra auto-discovered binaries are built from real sources only.
+  # Reuse the target inventory used to filter the workspace. Omitted
+  # members still need their target paths for Cargo manifest discovery.
   stubTargets = src:
-    let
-      stubMember = member:
-        let
-          dir = "${src}/${member}";
-          toml = manifest dir;
-          roots = lib.filter (file: builtins.pathExists "${dir}/${file}") [
-            "src/lib.rs" "src/main.rs"
-          ];
-          bins = map (bin: bin.path or "src/main.rs") (toml.bin or [ ]);
-          examples = map (ex: ex.path or "examples/${ex.name}.rs") (toml.example or [ ]);
-        in map (file: "${member}/${file}") (lib.unique (roots ++ bins ++ examples));
-      files = lib.concatMap stubMember (manifest src).workspace.members;
+    let files = src.workspaceTargets;
     in ''
       for file in ${lib.escapeShellArgs files}; do
+        # Preserve real build scripts and any vendored path patches.
+        if test -e "$file"; then continue; fi
         mkdir -p "$(dirname "$file")"
         case "$file" in
           */lib.rs) touch "$file" ;;
@@ -65,7 +55,7 @@ let
       # cache handoff here to avoid a dependency on the artifacts themselves.
       artifacts = final.finalPackage.overrideAttrs (old: {
         pname = "${old.pname}-deps";
-        src = dependencySource old.src;
+        src = dependencySource old.src.filteredSource;
         preBuild = stubTargets old.src;
         installPhase = ''
           runHook preInstall
@@ -109,10 +99,14 @@ let
       inherit (cached) halmasuit halmasuit-debug;
       key = p: p.cargoArtifacts.drvPath;
       without = file: halmasuit.overrideAttrs (old: {
-        src = builtins.path {
-          name = "source";
-          path = old.src;
-          filter = path: _: path != "${old.src}/${file}";
+        src = rec {
+          inherit (old.src) workspaceTargets;
+          filteredSource = builtins.path {
+            name = "source";
+            path = old.src.filteredSource;
+            filter = path: _: path != "${old.src.filteredSource}/${file}";
+          };
+          outPath = filteredSource;
         };
       });
       edited = without "crates/halmasuit/src/bin";
@@ -136,10 +130,10 @@ let
           && lib.elem deps.drvPath (builtins.attrNames (builtins.getContext result.preBuild));
       sameManifest = member:
         let hash = src: builtins.hashFile "sha256" "${src}/${member}/Cargo.toml";
-        in hash halmasuit.src == hash halmasuit.cargoArtifacts.src;
+        in hash halmasuit.src.filteredSource == hash halmasuit.cargoArtifacts.src;
     in
     assert lib.all sameInputs (builtins.attrNames cached);
-    assert lib.all sameManifest ([ "." ] ++ (manifest halmasuit.src).workspace.members);
+    assert lib.all sameManifest ([ "." ] ++ (manifest halmasuit.src.filteredSource).workspace.members);
     assert edited.drvPath != halmasuit.drvPath;
     assert key edited == key halmasuit;
     assert key (without "Cargo.lock") != key halmasuit;

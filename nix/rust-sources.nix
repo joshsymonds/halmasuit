@@ -83,7 +83,14 @@ let
   };
   stubs = lib.concatMap (pkg: pkg.targets) (builtins.attrValues omitted);
 in
-pkgs.runCommandLocal "source" {} ''
+pkgs.runCommandLocal "source" {
+  # The optional dependency build must be evaluable without first
+  # realizing a derivation, including when targeting another architecture.
+  passthru = {
+    filteredSource = src;
+    workspaceTargets = lib.concatMap (pkg: pkg.targets) (builtins.attrValues packages);
+  };
+} ''
   cp -R ${src} "$out"
   chmod -R u+w "$out"
   for target in ${lib.escapeShellArgs stubs}; do
