@@ -5,6 +5,8 @@ over the same wallpaper you saw at disk unlock. One Wayland server owns
 the display while the greeter and desktop take turns in the foreground.
 There is no display server restart at login.
 
+[Watch the demo](https://halmasuit.dev/#boot) · [Explore the backdrops](https://halmasuit.dev/backdrops/) · [Make your own](design/backdrops.md)
+
 ## Continuity on NixOS
 
 **Technical preview for NixOS flake users.** Start with a spare machine
@@ -60,6 +62,9 @@ This option changes device access system-wide. Read the
 before enabling it. Reboot to enter or leave this configuration.
 
 </details>
+
+The [desktop reference](design/desktop-reference.md) covers display layout,
+wallpaper transport, additional sessions, lock behavior and console shortcuts.
 
 ## Explore
 
