@@ -987,6 +987,7 @@
           labExperiments = self.lib.labExperiments;
           labPatches = self.lib.labPatches;
         };
+        lab-selftest = nixpkgs.legacyPackages.x86_64-linux.callPackage ./tests/lab-selftest.nix { };
         # Lab vkms CRC sampler (halmasuit.lab.vkmsCrc, interface I2): real vkms,
         # stage 1 and rootfs units, black and lit frame CRCs.
         lab-vkms-crc = import ./tests/lab-vkms-crc.nix {
