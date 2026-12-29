@@ -462,7 +462,7 @@ impl CopyScanout {
         drop(target);
         self.rendered = true;
         if let Some(timing) = timing {
-            timing.drawn();
+            timing.drawn(super::timing::Primary::Copy);
             timing.queue(super::render_sync::RenderSync::Copy);
         }
         let result = match self.scheduler.frame_rendered(damaged.then_some(cookie)) {

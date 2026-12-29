@@ -8,6 +8,7 @@ use smithay::output::Output;
 use smithay::utils::{Clock, Monotonic};
 
 use super::FlipWindow;
+use super::primary::Fallback;
 use super::render_sync::RenderSync;
 
 mod turn;
@@ -16,8 +17,51 @@ pub(super) fn now_us() -> u64 {
     Clock::<Monotonic>::new().now().as_micros()
 }
 
+// The selected primary and how its fence was handled are independent.
+// In particular a swapchain slot can have no fence or be reused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Primary {
+    Direct,
+    Gpu(Fallback),
+    Copy,
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+pub(super) struct Paths {
+    direct: u64,
+    copy: u64,
+    scene: u64,
+    buffer: u64,
+    format: u64,
+    rejected: u64,
+    other: u64,
+    unattributed: u64,
+}
+
+impl Paths {
+    const fn gpu(&self) -> u64 {
+        self.scene + self.buffer + self.format + self.rejected + self.other
+    }
+
+    const fn record(&mut self, primary: Option<Primary>) {
+        match primary {
+            Some(Primary::Direct) => self.direct += 1,
+            Some(Primary::Copy) => self.copy += 1,
+            Some(Primary::Gpu(reason)) => match reason {
+                Fallback::Scene => self.scene += 1,
+                Fallback::Buffer => self.buffer += 1,
+                Fallback::Format => self.format += 1,
+                Fallback::Rejected => self.rejected += 1,
+                Fallback::Other => self.other += 1,
+            },
+            None => self.unattributed += 1,
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 struct Frame {
+    primary: Option<Primary>,
     cookie: u64,
     scene_start: u64,
     render_start: u64,
@@ -117,7 +161,8 @@ impl Timing {
         self.building.render_start = now_us();
     }
 
-    pub(super) fn drawn(&mut self) {
+    pub(super) fn drawn(&mut self, primary: Primary) {
+        self.building.primary = Some(primary);
         self.building.draw_end = now_us();
     }
 
@@ -176,6 +221,11 @@ impl Timing {
                 dispatch: self.dispatch,
                 frame: self.finished.take(),
             };
+            // Count the matched flip ending each interval, including the
+            // last one before the window rolls. The shared anchor is free.
+            self.window
+                .paths
+                .record(gap.frame.as_ref().and_then(|f| f.primary));
             if let Some(trace) = &self.trace {
                 trace.record(&gap);
             }
@@ -224,6 +274,15 @@ impl Gap {
             wallpaper_pulls = sample.map(|s| s.wallpaper_pulls),
             feed_ready_total_us = sample.map(|s| s.feed_ready_total_us),
             renders = sample.map(|s| s.renders), replaced = sample.map(|s| s.replaced),
+            direct_primary = sample.map(|s| s.paths.direct),
+            gpu_composed = sample.map(|s| s.paths.gpu()),
+            cpu_copy = sample.map(|s| s.paths.copy),
+            unattributed = sample.map(|s| s.paths.unattributed),
+            gpu_scene = sample.map(|s| s.paths.scene),
+            gpu_buffer = sample.map(|s| s.paths.buffer),
+            gpu_format = sample.map(|s| s.paths.format),
+            gpu_rejected = sample.map(|s| s.paths.rejected),
+            gpu_other = sample.map(|s| s.paths.other),
             max_gap_us = sample.map(|s| s.max_gap_us),
             gap_start_us = self.start, gap_end_us = self.end, gap_us = self.end - self.start,
             prev_dispatch_us = self.interval.dispatch.checked_sub(self.start),
@@ -243,6 +302,140 @@ impl Gap {
             submitted_us = frame.map(|f| f.submitted),
             deferred_submit_us = frame.and_then(|f| f.deferred_submit_us),
             kms_us = frame.and_then(|f| self.end.checked_sub(f.submitted)),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read as _;
+    use std::sync::Arc;
+
+    use smithay::output::{PhysicalProperties, Subpixel};
+
+    use super::*;
+
+    fn output() -> Output {
+        Output::new(
+            "DP-1".to_owned(),
+            PhysicalProperties {
+                size: (0, 0).into(),
+                subpixel: Subpixel::Unknown,
+                make: String::new(),
+                model: String::new(),
+                serial_number: String::new(),
+            },
+        )
+    }
+
+    fn queued(head: &mut Timing, cookie: u64, primary: Primary) {
+        head.scene();
+        head.render();
+        head.drawn(primary);
+        head.queue(match primary {
+            Primary::Direct => RenderSync::Direct,
+            Primary::Copy => RenderSync::Copy,
+            Primary::Gpu(_) => RenderSync::NoFence,
+        });
+        head.queued(cookie, head.in_flight.is_some());
+    }
+
+    fn flip(head: &mut Timing, cookie: u64, time: u64) {
+        head.dispatch();
+        head.completed(&Ok(Some(cookie)));
+        head.observe(&output(), Some(time));
+    }
+
+    #[test]
+    fn primary_counts_follow_completed_cookies_across_windows_and_replacements() {
+        let mut head = Timing::default();
+        let mut sibling = Timing::default();
+        for h in [&mut head, &mut sibling] {
+            queued(h, 0, Primary::Copy);
+            flip(h, 0, 1);
+            queued(h, 1, Primary::Direct);
+        }
+        queued(&mut head, 2, Primary::Copy);
+        queued(&mut head, 3, Primary::Gpu(Fallback::Scene));
+        assert_eq!(head.window.paths, Paths::default());
+        flip(&mut head, 1, 2);
+        assert_eq!(head.window.paths.direct, 1);
+        assert_eq!(sibling.window.paths.direct, 0);
+        queued(&mut head, 4, Primary::Copy);
+        let (mut reader, writer) = std::io::pipe().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_writer(Arc::new(writer))
+            .finish();
+        let output = output();
+        head.dispatch();
+        head.completed(&Ok(Some(3)));
+        tracing::subscriber::with_default(subscriber, || head.observe(&output, Some(1_000_001)));
+        let mut line = String::new();
+        reader.read_to_string(&mut line).unwrap();
+        let event: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(event["target"], "halmasuit::drm");
+        let fields = &event["fields"];
+        assert_eq!(fields["message"], "flip cadence");
+        assert_eq!(fields["connector"], "DP-1");
+        assert_eq!(fields["intervals"], 2);
+        assert_eq!(fields["direct_primary"], 1);
+        assert_eq!(fields["gpu_composed"], 1);
+        assert_eq!(fields["gpu_scene"], 1);
+        assert_eq!(fields["cpu_copy"], 0);
+        assert_eq!(fields["unattributed"], 0);
+        assert_eq!(head.window.paths, Paths::default());
+        flip(&mut head, 4, 1_000_002);
+        assert_eq!(head.window.paths.copy, 1);
+        assert_eq!(head.window.intervals, 1);
+    }
+
+    #[test]
+    fn pending_fence_needs_queue_acceptance_and_its_own_flip() {
+        let mut head = Timing::default();
+        head.window.observe(Some(1));
+        head.scene();
+        head.drawn(Primary::Gpu(Fallback::Other));
+        assert!(head.in_flight.is_none());
+        head.queue(RenderSync::Pending);
+        head.queued(0, false);
+        assert_eq!(head.window.paths.gpu(), 0);
+        flip(&mut head, 0, 2);
+        assert_eq!(head.window.paths.gpu(), 1);
+        flip(&mut head, 0, 3);
+        assert_eq!(head.window.paths.gpu(), 1);
+        assert_eq!(head.window.paths.unattributed, 1);
+    }
+
+    #[test]
+    fn no_credit_for_failed_unqueued_missing_or_mismatched_frames() {
+        let mut h = Timing::default();
+        h.window.observe(Some(1));
+        h.drawn(Primary::Direct);
+        h.queue(RenderSync::Direct);
+        // Queue rejected. Retry the same cookie with an unfenced swapchain.
+        h.drawn(Primary::Gpu(Fallback::Rejected));
+        h.queue(RenderSync::NoFence);
+        h.queued(1, false);
+        flip(&mut h, 1, 2);
+        assert_eq!(h.window.paths.rejected, 1);
+        queued(&mut h, 2, Primary::Direct);
+        flip(&mut h, 3, 3);
+        queued(&mut h, 4, Primary::Direct);
+        queued(&mut h, 5, Primary::Copy);
+        h.completed(&Err(std::io::Error::other("deferred submit failed")));
+        h.observe(&output(), Some(4));
+        flip(&mut h, 5, 5);
+        queued(&mut h, 6, Primary::Direct);
+        h.completed(&Ok(None));
+        flip(&mut h, 6, 6);
+        assert_eq!(
+            h.window.paths,
+            Paths {
+                rejected: 1,
+                unattributed: 4,
+                ..Paths::default()
+            }
         );
     }
 }

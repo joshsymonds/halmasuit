@@ -362,3 +362,41 @@ sampling the wallpaper helper's `/proc/PID/io` character counters over
 the same interval as the cadence counters. A SHM feed at 30 Hz on two
 2560×1440 heads reads and writes 884,736,000 bytes per second each.
 These counters describe logical I/O, independent of disk activity.
+
+## Desktop texture residency
+
+The desktop can retain a private image from its wallpaper producer while
+the GPU finishes the next one. Hexrain keeps the displayed color target
+and one replacement per visible head. Video can share the same upload
+across heads with separate source rectangles. A procedural shader still
+needs private storage. A desktop subscriber always gets a separate export.
+
+On two 2560×1440 outputs, removing one RGBA8 allocation per head saves
+28.125 MiB of pixel storage before driver overhead. At 30 samples per
+second it also eliminates 60 full-size copies per second. Physical memory
+traffic depends on caches, tiling and compression.
+
+A local offscreen comparison on AMD Radeon integrated graphics with
+Mesa radeonsi gave the following results. Each path ran in five fresh
+processes. The control passed no retained image to `Background::stage`
+to exercise the private copy path. The other passed the image returned
+by Hexrain. Both ran the same settled scene with two adjacent viewports.
+
+| Measurement | Copy | Retain |
+| --- | ---: | ---: |
+| Resident VRAM per process | 146.30 MiB | 116.18 MiB |
+| Resident GTT per process | 22.07 MiB | 22.07 MiB |
+| Median graphics engine time per pair | 38.99 ms | 37.69 ms |
+
+The probe used 16 samples starting at 1000 ms in 34 ms steps. It staged
+both outputs before polling for completion. RGBA readbacks on both heads
+at sample indices 0, 1, 9 and 15 matched byte for byte. The timing includes
+two pairs of readbacks. It uses the change in `drm-engine-gfx` between the
+ends of samples 5 and 15 divided by ten. Read `drm-resident-vram` and
+`drm-resident-gtt` from the same render node's `/proc/self/fdinfo`
+at both points, counting each `drm-client-id` once. On an integrated GPU
+the driver can account for system memory as VRAM.
+
+These figures cover the offscreen process. To assess client performance,
+compare matched fullscreen presentation traces on the same hardware with
+identical VRR settings, client workload and refresh rates.

@@ -23,6 +23,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use smithay::backend::allocator::Fourcc;
@@ -31,7 +32,7 @@ use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture};
 use smithay::utils::{Logical, Rectangle, Size, Transform};
 use tracing::{debug, error, info, warn};
 
-use super::backend::{FallbackKind, WallpaperBackend, texture_element};
+use super::backend::{FallbackKind, Retained, WallpaperBackend, texture_element};
 use super::config::VideoCue;
 use super::decoder_relay::{DecoderRelay, IpcError, RelayError};
 use crate::drm::SceneElement;
@@ -58,7 +59,7 @@ pub struct VideoBackend {
     /// Currently-uploaded GLES texture. Initially a 1×1 black
     /// placeholder so frame-0 has something to paint; replaced with
     /// each new decoded frame.
-    current_buffer: TextureBuffer<GlesTexture>,
+    current_buffer: Arc<TextureBuffer<GlesTexture>>,
     /// Logical size of the current buffer (its texel extent). The
     /// `TextureRenderElement` needs an explicit `src` rect; passing
     /// `None` would default to the destination size and smear the
@@ -110,7 +111,7 @@ impl VideoBackend {
             cues,
             pending: None,
             fallback,
-            current_buffer: buffer,
+            current_buffer: Arc::new(buffer),
             current_size: Size::from((1, 1)),
             last_uploaded_idx: None,
         })
@@ -219,6 +220,19 @@ impl WallpaperBackend for VideoBackend {
         }
     }
 
+    fn retained(
+        &self,
+        viewport: Rectangle<i32, Logical>,
+        canvas: Size<i32, Logical>,
+    ) -> Option<Retained> {
+        Some(Retained {
+            buffer: Arc::clone(&self.current_buffer),
+            pixels: self.current_size,
+            viewport,
+            canvas,
+        })
+    }
+
     fn render_element(
         &mut self,
         renderer: &mut GlesRenderer,
@@ -277,7 +291,7 @@ impl WallpaperBackend for VideoBackend {
                 })
             });
         if let Some((idx, w_i32, h_i32, buffer)) = upload {
-            self.current_buffer = buffer;
+            self.current_buffer = Arc::new(buffer);
             self.current_size = Size::from((w_i32, h_i32));
             self.last_uploaded_idx = Some(idx);
             debug!(

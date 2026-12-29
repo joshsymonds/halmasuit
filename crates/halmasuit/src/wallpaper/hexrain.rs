@@ -4,6 +4,7 @@
 mod motion;
 mod pipeline;
 mod scene;
+mod targets;
 
 use std::collections::HashMap;
 use std::io;
@@ -16,7 +17,7 @@ use smithay::backend::renderer::element::texture::TextureBuffer;
 use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture};
 use smithay::utils::{Logical, Rectangle, Size, Transform};
 
-use super::backend::{WallpaperBackend, texture_element};
+use super::backend::{Retained, WallpaperBackend};
 use crate::drm::SceneElement;
 
 type Uniforms = HashMap<String, Vec<f32>>;
@@ -27,7 +28,18 @@ struct Prepared {
     frame: scene::Frame,
     // Smithay tracks damage by buffer identity. Only a successful new
     // color pass earns a new identity for this viewport.
-    buffers: HashMap<[i32; 4], TextureBuffer<GlesTexture>>,
+    buffers: HashMap<[i32; 4], Retained>,
+}
+
+type ColorTargets = targets::Targets<GlesTexture, TextureBuffer<GlesTexture>>;
+
+const fn extent_of(viewport: Rectangle<i32, Logical>) -> [i32; 4] {
+    [
+        viewport.loc.x,
+        viewport.loc.y,
+        viewport.size.w,
+        viewport.size.h,
+    ]
 }
 
 pub struct Hexrain {
@@ -40,8 +52,7 @@ pub struct Hexrain {
     prepared: Option<Prepared>,
     // Retain separate textures even for identically-sized outputs. Frame
     // audit and presentation can use the first head after drawing the next.
-    // Keep both sizes warm across stage changes.
-    targets: HashMap<([i32; 4], u16), GlesTexture>,
+    targets: HashMap<[i32; 4], (u16, ColorTargets)>,
 }
 
 // Only the color pass changes resolution. The cell grid, lights, and
@@ -108,11 +119,8 @@ impl Hexrain {
         at: Duration,
     ) -> io::Result<SceneElement> {
         let size = viewport.size;
-        let extent = [viewport.loc.x, viewport.loc.y, size.w, size.h];
+        let extent = extent_of(viewport);
         let (pixels, pitch) = color_target(size, self.stage, self.pipeline.scaled_turns);
-        let element = |buffer: &TextureBuffer<_>| {
-            texture_element(buffer, pixels, Rectangle::from_size(size), size)
-        };
         let prepared = match &mut self.prepared {
             Some(p) if p.canvas == canvas => {
                 if p.at != at {
@@ -120,7 +128,7 @@ impl Hexrain {
                     p.at = at;
                     p.buffers.clear();
                 } else if let Some(buffer) = p.buffers.get(&extent) {
-                    return Ok(element(buffer));
+                    return Ok(buffer.element());
                 }
                 p
             }
@@ -156,21 +164,24 @@ impl Hexrain {
             .get_mut("windowGeom")
             .expect("scene supplies windowGeom")
             .copy_from_slice(&geometry);
-        let target = match self.targets.entry((extent, pitch)) {
-            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::hash_map::Entry::Vacant(entry) => entry.insert(
-                Offscreen::<GlesTexture>::create_buffer(
-                    renderer,
-                    Fourcc::Abgr8888,
-                    (pixels.w, pixels.h).into(),
-                )
-                .map_err(io::Error::other)?,
-            ),
+        let (old_pitch, targets) = self.targets.entry(extent).or_default();
+        if *old_pitch != pitch {
+            *old_pitch = pitch;
+            *targets = ColorTargets::default();
+        }
+        let target = match targets.take() {
+            Some(target) => target,
+            None => Offscreen::<GlesTexture>::create_buffer(
+                renderer,
+                Fourcc::Abgr8888,
+                (pixels.w, pixels.h).into(),
+            )
+            .map_err(io::Error::other)?,
         };
         // If a sibling failed to allocate its target, the first successful
         // draw still needs to build the shared grid and light field.
         let update = prepared.buffers.is_empty();
-        if let Err(error) = self.pipeline.draw(renderer, frame, target, update) {
+        if let Err(error) = self.pipeline.draw(renderer, frame, &target, update) {
             self.prepared = None;
             return Err(error);
         }
@@ -181,13 +192,39 @@ impl Hexrain {
             Transform::Normal,
             Some(vec![Rectangle::from_size((pixels.w, pixels.h).into())]),
         );
-        let drawn = element(&buffer);
-        prepared.buffers.insert(extent, buffer);
+        let image = Retained {
+            viewport: Rectangle::from_size(size),
+            canvas: size,
+            ..Retained::full(buffer, pixels)
+        };
+        targets.store(target, &image.buffer);
+        let drawn = image.element();
+        prepared.buffers.insert(extent, image);
         Ok(drawn)
     }
 }
 
 impl WallpaperBackend for Hexrain {
+    fn retained(
+        &self,
+        viewport: Rectangle<i32, Logical>,
+        _canvas: Size<i32, Logical>,
+    ) -> Option<Retained> {
+        self.prepared
+            .as_ref()?
+            .buffers
+            .get(&extent_of(viewport))
+            .cloned()
+    }
+
+    fn occluded(&mut self, viewport: Rectangle<i32, Logical>) {
+        let extent = extent_of(viewport);
+        self.targets.remove(&extent);
+        if let Some(prepared) = &mut self.prepared {
+            prepared.buffers.remove(&extent);
+        }
+    }
+
     fn caches_viewports(&self) -> bool {
         // Prepared::buffers retains each head until the next sample.
         true
