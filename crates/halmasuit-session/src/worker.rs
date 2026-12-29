@@ -317,7 +317,12 @@ fn child_exit(code: i32) -> ! {
 /// Any errno from `accept4(2)`.
 pub fn accept_seqpacket(listener_fd: std::os::fd::RawFd) -> io::Result<SeqpacketChannel> {
     use nix::sys::socket::{SockFlag, accept4};
-    let accepted = accept4(listener_fd, SockFlag::SOCK_CLOEXEC).map_err(io::Error::from)?;
+    // accept4 does not inherit O_NONBLOCK. Both send and sendmsg
+    // (including SCM_RIGHTS) must fail immediately on a full relay.
+    let accepted = accept4(
+        listener_fd,
+        SockFlag::SOCK_CLOEXEC | SockFlag::SOCK_NONBLOCK,
+    )?;
     // SAFETY: `accepted` is a fresh fd just returned by accept4(2);
     // nothing else owns it. Adopting it into OwnedFd gives it RAII
     // close — the same idiom as the pidfd adoption above.
