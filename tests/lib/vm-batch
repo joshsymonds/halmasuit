@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Cooperate across linked checkouts. Release between batches so another
+# worktree's focused test need not wait behind an entire sweep.
+set -euo pipefail
+common=$(git rev-parse --path-format=absolute --git-common-dir)
+exec 9>>"$common/halmasuit-vm.lock"
+if ! flock -n 9; then
+    echo "Waiting for the current Halmasuit VM batch in another checkout or terminal" >&2
+    flock 9
+fi
+waited=$SECONDS
+rc=0
+"$@" 9>&- || rc=$?
+echo "VM batch took $((SECONDS - waited))s after ${waited}s waiting (exit $rc)" >&2
+exit "$rc"

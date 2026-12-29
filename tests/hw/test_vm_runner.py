@@ -22,7 +22,7 @@ SHARED = {
 }
 
 
-def parallel(*names, jobs=4):
+def parallel(*names, jobs=2):
     args = ["build", "--keep-going", "--max-jobs", str(jobs), "--no-link", "-L"]
     return args + [CHECK + name for name in names]
 
@@ -35,9 +35,14 @@ class VmRunnerTest(unittest.TestCase):
     def invoke(self, *args, size=None, fail="", status=0):
         with tempfile.TemporaryDirectory() as tmp:
             # Never fall through to the real nix, even if the stub cannot run.
-            for tool in ("just", "sh", "bash"):
+            for tool in ("just", "sh", "bash", "git", "flock"):
                 (Path(tmp) / tool).symlink_to(shutil.which(tool))
-            # 13 CPUs should round up to four jobs regardless of batch size.
+            # Keep fake invocations separate from real worktrees waiting for KVM.
+            repo = Path(tmp) / "fixture"
+            subprocess.run(["git", "init", "-q", repo], check=True)
+            shutil.copyfile(ROOT / "Justfile", repo / "Justfile")
+            (repo / "tests").symlink_to(ROOT / "tests")
+            # Even with 13 CPUs the default caps VM concurrency at two.
             nproc = Path(tmp) / "nproc"
             nproc.write_text("#!/usr/bin/env sh\necho 13\n")
             nproc.chmod(0o755)
@@ -56,7 +61,7 @@ done
             if size is not None:
                 env["HALMASUIT_VM_BATCH_SIZE"] = size
             run = subprocess.run(
-                ["just", *args], cwd=ROOT, env=env, capture_output=True, text=True, timeout=10
+                ["just", *args], cwd=repo, env=env, capture_output=True, text=True, timeout=10
             )
             self.assertEqual(run.returncode, status, run.stderr)
             return [call.splitlines() for call in log.read_text().split("\n\n") if call]

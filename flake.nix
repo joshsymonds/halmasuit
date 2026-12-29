@@ -135,6 +135,7 @@
 
               # NixOS VM test substrate (used by `just test-vm` once the test crate lands).
               qemu_kvm
+              util-linux # flock for linked worktrees running VM batches
 
               # General CLI niceties used by recipes.
               jq
