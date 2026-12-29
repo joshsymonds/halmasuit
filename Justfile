@@ -69,6 +69,11 @@ lab-gop-test:
 lab-gop-ovmf:
     nix build --impure --no-link --builders "" -j 1 --cores 2 -L -f tests/hw/gop ovmf
 
+# OVMF only. Supply a 1024x768 BGR0 Hexrain still (design/nvidia-early-frame.md).
+[positional-arguments]
+lab-gop-frame frame:
+    nix build --impure --no-link --builders "" -j 1 --cores 2 -L --argstr frame "$(realpath "$1")" -f tests/hw/gop ovmf
+
 # Offline only. Replay boot import and first-flip decisions before and after lab patches.
 [positional-arguments]
 lab-nvidia-replay source="":

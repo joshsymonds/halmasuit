@@ -1,4 +1,5 @@
 # Separate opt-in checks, outside the VM sweep.
+{ frame ? null }:
 let
   pkgs = (builtins.getFlake (toString ../../..)).inputs.nixpkgs.legacyPackages.x86_64-linux;
   fixture = import ../../lib/firmware-fixture.nix { inherit pkgs; };
@@ -8,7 +9,8 @@ let
   painted = stub.overrideAttrs (old: {
     pname = "synthetic-gop-stub";
     postPatch = old.postPatch + ''
-      bash ${./paint.sh} ${./.} ${fixture}
+      bash ${./paint.sh} ${./.} ${fixture} ${pkgs.lib.optionalString (frame != null)
+        (builtins.path { path = /. + frame; name = "early.bgr0"; })}
     '';
   });
 in
@@ -36,6 +38,10 @@ in
     busybox = "${pkgs.pkgsStatic.busybox}/bin/busybox";
   } ''
     bash ${./boot.sh}
+    ${pkgs.lib.optionalString (frame != null) ''
+      mkdir early
+      (cd early && bash ${./boot.sh} early)
+    ''}
     touch "$out"
   '';
 }

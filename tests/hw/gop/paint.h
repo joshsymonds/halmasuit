@@ -18,7 +18,7 @@ static void fixture_sample(GopSample *sample, uint32_t stage) {
                     gop->Blt(gop, &gold, EfiBltVideoFill, 0, 0, 300, 175, 125, 150, 0) ||
                     gop->Blt(gop, &blue, EfiBltVideoFill, 0, 0, 425, 175, 125, 75, 0))
                         return;
-        } else if (gop->Blt(gop, &gold, EfiBltVideoFill, 0, 0, 100, h - 20, 200, 4, 0))
+        } else if (w == 800 && gop->Blt(gop, &gold, EfiBltVideoFill, 0, 0, 100, h - 20, 200, 4, 0))
                 return;
 
         Fixture *f;
