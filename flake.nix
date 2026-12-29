@@ -815,6 +815,13 @@
       # Adapt the caller's Niri package, including its source and build options.
       lib.mkHostedNiri = import ./nix/niri-hosted.nix;
 
+      # Opt in with e.g. nix build .#lib.rustDeps.x86_64-linux.halmasuit-debug.
+      # Keep packages and VM gates on their existing builds during validation.
+      lib.rustDeps = forEachSystem (system: import ./nix/rust-deps.nix {
+        inherit (nixpkgs) lib;
+        packages = self.packages.${system};
+      });
+
       # Use the caller's pinned DMS source. Only the generated GLES shaders
       # and scene data enter the initrd, never Qt or its compilation tools.
       lib.mkHexrain = { pkgs ? nixpkgs.legacyPackages.x86_64-linux, dmsSource }:
