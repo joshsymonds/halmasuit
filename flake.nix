@@ -1699,6 +1699,17 @@
           halmasuit-popup-test-client = self.packages.x86_64-linux.halmasuit-popup-test-client;
           ssimulacra2-cli            = self.packages.x86_64-linux.ssimulacra2-cli;
         };
+        # Same three named protocol gates, sharing one VM boot.
+        visual-protocols = import ./tests/visual-protocols.nix {
+          system = "x86_64-linux";
+          inherit nixpkgs;
+          halmasuit = self.packages.x86_64-linux.halmasuit-debug;
+          inherit (self.packages.x86_64-linux)
+            halmasuit-session ssimulacra2-cli
+            halmasuit-subsurface-test-client
+            halmasuit-deferred-configure-test-client
+            halmasuit-popup-test-client;
+        };
         # Amendment A5.6: poll-only leader pidfd backstop — SCM_RIGHTS
         # worker→broker→compositor armed + fires on leader exit.
         visual-pidfd-revert = import ./tests/visual-pidfd-revert.nix {
