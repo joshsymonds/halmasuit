@@ -1,7 +1,7 @@
 //! Epic #71 R-honest.5 — Tier-1 bitmap console font + glyph blitter.
 //!
 //! The diagnostic overlay (R-honest.6) renders its text — current
-//! phase, broker state, window list, journal tail — with this. A
+//! phase and broker state — with this. A
 //! crisp 8x8 console bitmap is the *right* aesthetic for a display
 //! server's emergency diagnostic surface (it reads as "the machine
 //! talking to you", the fbcon / kernel-panic vocabulary), and it
@@ -25,7 +25,7 @@ pub const GLYPH_H: i32 = 8;
 
 /// The 8 row-bytes for `ch`. ASCII (0x00–0x7F) indexes the table
 /// directly; anything else falls back to `'?'` (0x3F) so arbitrary
-/// journal text never panics or renders an out-of-range cell.
+/// text never panics or renders an out-of-range cell.
 #[must_use]
 pub const fn glyph(ch: char) -> [u8; 8] {
     let code = ch as u32;

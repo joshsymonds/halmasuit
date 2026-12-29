@@ -1505,9 +1505,9 @@ in
            <policy context="default">
              <deny send_destination="org.halmasuit"/>
              <allow receive_sender="org.halmasuit"/>
-             <!-- Compositor1 read methods are unauthenticated per
-                  Epic #71 (no Set*/Force*/Inject*/Override*; the
-                  read/write split is enforced in code). -->
+             <!-- Public read-only interface. ListWindows checks the
+                  sender UID on the system bus and returns an empty
+                  array unless the sender is root. -->
              <allow send_destination="org.halmasuit.Compositor1"/>
              <allow receive_sender="org.halmasuit.Compositor1"/>
            </policy>

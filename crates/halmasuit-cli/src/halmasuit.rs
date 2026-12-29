@@ -2,8 +2,7 @@
 //!
 //! Thin unprivileged shim over the `org.halmasuit.Compositor1`
 //! system-bus interface defined by R3.3. Runs as the invoking user;
-//! does NOT need root (read methods are unauthenticated per Epic
-//! #71's read/write split).
+//! status is public and only root can see foreground PIDs.
 //!
 //! ## Subcommands
 //!
@@ -75,7 +74,8 @@ SUBCOMMANDS:
                 and broker connection state. Connects to
                 org.halmasuit.Compositor1 on the system bus.
 
-  windows       List nested-compositor windows (pid, app_id, title).
+  windows       List foreground window PIDs as root. Other callers get
+                an empty list. App IDs and titles are always blank.
 
   logs [-f]     Tail halmasuit.service journal lines. `-f` follows the
                 journal indefinitely (like `journalctl -f`).
