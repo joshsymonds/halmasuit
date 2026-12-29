@@ -181,6 +181,12 @@ enum Coverage {
     Presented,
 }
 
+pub(super) enum Completion {
+    Invalid,
+    Unobserved,
+    Client,
+}
+
 pub(super) struct Presentation {
     coverage: Coverage,
     flips: Flips<SurfacePresentationFeedback>,
@@ -241,13 +247,25 @@ impl Presentation {
         Some(frame)
     }
 
+    /// VRR's nominal period is the fastest allowed rate.
+    pub(super) const fn period(&self) -> Option<Duration> {
+        match self.refresh {
+            Refresh::Fixed(period) | Refresh::Variable(period) => Some(period),
+            Refresh::Unknown => None,
+        }
+    }
+
     /// Leave at least three quarters of the mode period for composition.
     /// A commit wakes dispatch immediately, even during this grace period.
     pub(super) fn callback_wait(&self) -> Duration {
-        match self.refresh {
-            Refresh::Fixed(period) => (period / 4).min(Duration::from_millis(2)),
-            _ => Duration::ZERO,
-        }
+        (self.period().unwrap_or_default() / 4).min(Duration::from_millis(2))
+    }
+
+    /// Fold a due sample into a client's next frame, leaving a quarter
+    /// period for the fallback draw if the client goes idle.
+    pub(super) fn reply_window(&self) -> Duration {
+        let period = self.period().unwrap_or_default();
+        period.saturating_sub(period / 4)
     }
 
     pub(super) const fn in_flight(&self) -> bool {
@@ -281,24 +299,32 @@ impl Presentation {
         }
     }
 
-    /// Return true only when the last draw can remain the reference
-    /// scene. Even if feedback survived a failed deferred submission,
-    /// that successor never reached scanout.
+    /// Only feedback delivered by this flip starts a new reply window.
+    /// A spanning commit may have already been answered on another head.
+    /// Invalidate the reference scene after a failed deferred submission.
     pub(super) fn completed(
         &mut self,
         output: &Output,
         result: &std::io::Result<Option<u64>>,
         meta: Option<DrmEventMetadata>,
-    ) -> bool {
+    ) -> Completion {
         let Some(frame) = self.finish_flip(result) else {
-            return false;
+            return Completion::Invalid;
+        };
+        let mut completion = if result.is_ok() {
+            Completion::Unobserved
+        } else {
+            Completion::Invalid
         };
         if frame.is_empty() {
-            return result.is_ok();
+            return completion;
         }
         let (time, seq, flags) = timing(meta, || Clock::<Monotonic>::new().now().into());
         for (feedback, kind) in frame {
             if let Some(mut feedback) = feedback.take() {
+                if result.is_ok() {
+                    completion = Completion::Client;
+                }
                 feedback.presented(
                     output,
                     crate::presentation_clock_id(),
@@ -309,7 +335,7 @@ impl Presentation {
                 );
             }
         }
-        result.is_ok()
+        completion
     }
 }
 

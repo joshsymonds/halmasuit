@@ -12,7 +12,7 @@ use super::{OutputSurface, Scanout, SceneElement, presentation};
 // particular a KHR-only EGL fence has no fd to register for readiness.
 pub(super) const RECHECK: Duration = Duration::from_millis(1);
 
-fn reached(point: &SyncPoint) -> io::Result<bool> {
+pub(super) fn reached(point: &SyncPoint) -> io::Result<bool> {
     // Smithay flushes GLES when creating the point. Surface EGL errors
     // here instead of treating them as a permanently unsignalled fence.
     if let Some(fence) = point.get::<EGLFence>() {

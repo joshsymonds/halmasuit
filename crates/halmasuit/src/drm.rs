@@ -60,6 +60,7 @@ use crate::wallpaper::{
     wallpaper_slot,
 };
 
+mod background;
 #[cfg(feature = "seat-lab")]
 mod capture_indicator;
 pub mod feed;
@@ -202,6 +203,17 @@ enum Work {
     Export,
 }
 
+impl Work {
+    const fn priority(&self, dirty: bool) -> u8 {
+        match self {
+            Self::Submit => 0,
+            Self::Scene if dirty => 1,
+            Self::Scene => 2,
+            Self::Export | Self::Idle => 3,
+        }
+    }
+}
+
 /// One request per head, checked before scene construction. A dirty
 /// scene takes priority over an animation deadline. The scanout cookie
 /// queue is the authority on whether a flip is still outstanding.
@@ -221,9 +233,9 @@ impl Redraw {
             Work::Submit
         } else if self.ready(timing, busy, now) {
             Work::Scene
-        } else if pull && self.covered {
-            // The feed has its own target. An occupied scanout slot
-            // needn't hold up a pull or lose damage waiting for the flip.
+        } else if pull && (self.covered || self.animation.is_some()) {
+            // Export to the feed's own target. Never let a pull advance a
+            // scheduled wallpaper flip or consume pending client damage.
             Work::Export
         } else if pull && !busy {
             Work::Scene
@@ -268,6 +280,16 @@ impl Redraw {
         self.animation = animation_wait.map(|wait| if self.had_update { now + wait } else { now });
     }
 
+    /// An overdue animation would otherwise take the very next scanout
+    /// slot before the client can answer its presentation event. Delay
+    /// only that wakeup. Scene damage still wins immediately, and drawing
+    /// the scene samples the current wallpaper time, not the deferred one.
+    fn defer_wallpaper(&mut self, until: Instant) {
+        if let Some(due) = &mut self.animation {
+            *due = (*due).max(until);
+        }
+    }
+
     fn needs_repaint(&self, action: WallpaperTickAction, now: Instant) -> bool {
         match action {
             WallpaperTickAction::Idle => false,
@@ -300,6 +322,7 @@ struct OutputSurface {
     vrr: vrr::Adaptive,
     refresh_dirty: bool,
     feed: feed::Feed,
+    background: background::Background,
     /// Logical output. Cloned into `HalmasuitState.outputs` (Arc bump)
     /// so the layer-shell / frame-callback / global-advertisement paths
     /// share the same underlying output (LayerMap is keyed by the
@@ -1144,6 +1167,7 @@ where
             vrr: vrr::Adaptive::detect(&scanout, info.handle()),
             refresh_dirty: false,
             feed: feed::Feed::default(),
+            background: background::Background::default(),
             output,
             crtc: crtc_handle,
             scanout,
@@ -1673,11 +1697,28 @@ impl DrmBackend {
         i: usize,
         occluded: bool,
         pass: feed::Pass,
+        next: Option<Instant>,
     ) -> io::Result<Option<SceneElement>> {
         let surface = &mut self.outputs[i];
-        let Some(element) = self.wallpaper.render_element(
+        let viewport = crate::desktop::viewport(&surface.output);
+        let paced = !occluded
+            && self.wallpaper.phase() == crate::wallpaper::Phase::Desktop
+            && self.wallpaper.wants_continuous_render()
+            && surface.presentation.can_coalesce()
+            && surface.camera_sync.is_none()
+            && surface.dissolve.is_none();
+        if pass == feed::Pass::Scene {
+            if paced {
+                if let Some(image) = surface.background.latest() {
+                    return Ok(Some(image));
+                }
+            } else {
+                surface.background = background::Background::default();
+            }
+        }
+        let Some(mut element) = self.wallpaper.render_element(
             &mut self.renderer,
-            crate::desktop::viewport(&surface.output),
+            viewport,
             self.desktop_size,
             occluded,
         )?
@@ -1690,6 +1731,17 @@ impl DrmBackend {
                 .take_sample(pass, self.wallpaper.caches_viewports());
         if let Some(timing) = &mut surface.cadence {
             timing.wallpaper(&element, export);
+        }
+        if surface.background.requested {
+            let size = [viewport.size.w, viewport.size.h];
+            match surface
+                .background
+                .stage(&mut self.renderer, size, &element, next)
+            {
+                Ok(Some(first)) => element = first,
+                Ok(None) => {}
+                Err(error) => tracing::warn!(%error, "dropped wallpaper sample"),
+            }
         }
         if !export {
             return Ok(Some(element));
@@ -1731,9 +1783,10 @@ impl DrmBackend {
             // pull for the same offscreen pass as an already covered head.
             let occluded = surface.redraw.covered && !(primary && cfg!(feature = "frame_audit"));
             if occluded && surface.feed.requested {
+                surface.background = background::Background::default();
                 return Ok(false);
             }
-            if let Some(element) = self.wallpaper_element(i, occluded, feed::Pass::Scene)? {
+            if let Some(element) = self.wallpaper_element(i, occluded, feed::Pass::Scene, None)? {
                 // Keep clients (including the LUKS prompt) above the dissolve.
                 // The wallpaper itself remains the final, full-screen layer.
                 if primary && let Some(dissolve) = &self.outputs[0].dissolve {
@@ -1778,6 +1831,7 @@ impl DrmBackend {
         if self.wallpaper.set_appearance(appearance) {
             for head in &mut self.outputs {
                 head.feed.next_sample = None;
+                head.background = background::Background::default();
                 if !head.redraw.covered {
                     head.redraw.dirty = true;
                 }
@@ -2040,6 +2094,30 @@ impl DrmBackend {
             .min()
     }
 
+    /// A timer on the first connector must not run before a client
+    /// frame on the last. Preserve connector order for transitions.
+    fn render_order(&self, timing: Repaint, now: Instant) -> Vec<(usize, Work)> {
+        let mut order: Vec<_> = self
+            .outputs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, head)| {
+                let work = head.redraw.work(
+                    timing,
+                    head.presentation.in_flight(),
+                    head.prepared.is_some(),
+                    head.feed.requested,
+                    now,
+                );
+                (work != Work::Idle).then_some((i, work))
+            })
+            .collect();
+        if matches!(timing, Repaint::Scheduled) {
+            order.sort_by_key(|(i, work)| work.priority(self.outputs[*i].redraw.dirty));
+        }
+        order
+    }
+
     /// Render ready heads together at the end of dispatch. Initial
     /// scanout and explicit scene transitions may also queue a successor
     /// behind an outstanding flip. Count one batch and audit the primary
@@ -2060,15 +2138,8 @@ impl DrmBackend {
         #[cfg(feature = "frame_audit")]
         let mut primary_audit: Option<(Output, Vec<SceneElement>)> = None;
 
-        for i in 0..self.outputs.len() {
+        for (i, work) in self.render_order(timing, now) {
             let surface = &mut self.outputs[i];
-            let work = surface.redraw.work(
-                timing,
-                surface.presentation.in_flight(),
-                surface.prepared.is_some(),
-                surface.feed.requested,
-                now,
-            );
             let result = match work {
                 Work::Idle => continue,
                 Work::Export => {
@@ -2083,7 +2154,9 @@ impl DrmBackend {
                     let head = &self.outputs[i];
                     // A covered head skipped its wallpaper. A visible cached
                     // head left the same sample ready for a private copy.
-                    if head.feed.requested && (head.redraw.covered || drawn.is_ok()) {
+                    if (head.feed.requested || head.background.requested)
+                        && (head.redraw.covered || drawn.is_ok())
+                    {
                         exports.push(i);
                     }
                     drawn
@@ -2115,10 +2188,12 @@ impl DrmBackend {
         // Give ready scanouts priority over offscreen work. Both passes
         // share the same timeline, even on a dispatch with only pulls.
         for i in exports {
-            self.outputs[i].feed.next_sample =
-                *sample.get_or_insert_with(|| self.wallpaper.begin_frame());
-            if let Err(e) = self.wallpaper_element(i, false, feed::Pass::Export) {
-                error.get_or_insert(e);
+            let next = *sample.get_or_insert_with(|| self.wallpaper.begin_frame());
+            if self.outputs[i].feed.requested {
+                self.outputs[i].feed.next_sample = next;
+            }
+            if let Err(error) = self.wallpaper_element(i, false, feed::Pass::Export, next) {
+                tracing::warn!(%error, "dropped wallpaper sample");
             }
         }
 
@@ -2173,6 +2248,13 @@ impl DrmBackend {
             None
         } else if surface.dissolve.is_some() {
             None
+        } else if surface.prepared.is_none()
+            && !surface.presentation.in_flight()
+            && let Some(retry) = surface
+                .background
+                .retry(Instant::now(), surface.presentation.period())
+        {
+            Some(next_sample.map_or(retry, |due| due.min(retry)))
         } else {
             next_sample
         };
@@ -2559,10 +2641,10 @@ impl DrmBackend {
             surface.report_vrr(listener, true);
         }
         surface.presentation.set_variable(surface.vrr.enabled);
-        if !surface
+        let completion = surface
             .presentation
-            .completed(&surface.output, &completed, meta)
-        {
+            .completed(&surface.output, &completed, meta);
+        if matches!(completion, presentation::Completion::Invalid) {
             surface.desktop_damage = redraw::DesktopDamage::default();
         }
         if let Some(timing) = &mut surface.cadence {
@@ -2611,7 +2693,12 @@ impl DrmBackend {
         let presentation = &self.outputs[i].presentation;
         let animate = self.wallpaper_wants_continuous(&output) && !presentation.in_flight();
         let wait = animate.then(|| presentation.callback_wait());
-        self.outputs[i].redraw.flipped(now, wait);
+        let reply = presentation.reply_window();
+        let redraw = &mut self.outputs[i].redraw;
+        redraw.flipped(now, wait);
+        if animate && matches!(completion, presentation::Completion::Client) {
+            redraw.defer_wallpaper(now + reply);
+        }
         Ok(Some(output))
     }
 }
@@ -2856,6 +2943,98 @@ mod tests {
         head.covered = false;
         assert_eq!(pull(&head, false), Work::Scene);
         assert_eq!(pull(&head, true), Work::Idle);
+    }
+
+    #[test]
+    fn all_connectors_submit_before_animated_or_offscreen_work() {
+        let mut heads = [
+            (Work::Scene, false, 0),
+            (Work::Export, false, 1),
+            (Work::Scene, true, 2),
+            (Work::Submit, false, 3),
+            (Work::Scene, true, 4),
+        ];
+        heads.sort_by_key(|(work, dirty, _)| work.priority(*dirty));
+        assert_eq!(heads.map(|(_, _, i)| i), [3, 2, 4, 0, 1]);
+    }
+
+    #[test]
+    fn variable_refresh_keeps_the_nominal_callback_budget() {
+        let mut output = presentation::Presentation::new(120_000);
+        let fixed = output.callback_wait();
+        output.set_variable(true);
+        assert_eq!(output.callback_wait(), fixed);
+        output.set_variable(false);
+        assert_eq!(output.callback_wait(), fixed);
+    }
+
+    #[test]
+    fn early_wallpaper_pull_cannot_advance_a_scheduled_flip() {
+        let now = Instant::now();
+        let due = now + Duration::from_millis(5);
+        let head = Redraw {
+            animation: Some(due),
+            ..Redraw::default()
+        };
+        assert_eq!(
+            head.work(Repaint::Scheduled, false, false, true, now),
+            Work::Export
+        );
+        assert_eq!(
+            head.work(Repaint::Scheduled, false, false, true, due),
+            Work::Scene
+        );
+    }
+
+    #[test]
+    fn paced_desktop_does_not_lose_every_fourth_slot_to_wallpaper() {
+        let start = Instant::now();
+        for rate in [60_000, 120_000, 144_000, 240_000] {
+            for variable in [false, true] {
+                let mut output = presentation::Presentation::new(rate);
+                output.set_variable(variable);
+                let window = output.reply_window();
+                let period = Duration::from_secs(1) / u32::try_from(rate / 1000).unwrap();
+                let sample = Duration::from_secs(1) / 30;
+                let mut head = Redraw::default();
+                let mut due = start + sample;
+                for frame in 1..=600 {
+                    let flip = start + period * frame;
+                    head.dirty = true;
+                    head.rendered(start + period * (frame - 1), true, Some(due));
+                    head.flipped(flip, Some(output.callback_wait()));
+                    head.defer_wallpaper(flip + window);
+                    let reply = flip + period / 2;
+                    assert!(!head.ready(Repaint::Scheduled, false, reply));
+                    assert!(head.ready(Repaint::Immediate, false, flip));
+                    head.dirty = true;
+                    assert!(head.ready(Repaint::Scheduled, false, reply));
+                    if reply >= due {
+                        due += sample;
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn idle_client_cannot_freeze_the_wallpaper_or_rearm_an_earlier_tick() {
+        let now = Instant::now();
+        let window = presentation::Presentation::new(120_000).reply_window();
+        assert_eq!(window, Duration::from_micros(6250));
+        for remaining in [Duration::ZERO, window / 2, window * 3] {
+            let mut head = Redraw {
+                animation: Some(now + remaining),
+                ..Redraw::default()
+            };
+            head.defer_wallpaper(now + window);
+            let due = now + remaining.max(window);
+            assert_eq!(head.deadline(false, now), Some(due));
+            assert!(head.ready(Repaint::Scheduled, false, due));
+            head.rendered(due, false, None);
+            head.defer_wallpaper(due + window);
+            assert_eq!(head.deadline(false, due), None);
+        }
     }
 
     #[test]
