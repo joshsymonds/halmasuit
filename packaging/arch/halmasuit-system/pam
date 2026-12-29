@@ -1,0 +1,13 @@
+#%PAM-1.0
+# Arch local password login, without system-auth's nullok.
+auth      required                    pam_shells.so
+auth      requisite                   pam_nologin.so
+auth      required                    pam_faillock.so preauth
+auth      [success=1 default=bad]      pam_unix.so try_first_pass
+auth      [default=die]                pam_faillock.so authfail
+auth      required                    pam_env.so
+auth      required                    pam_faillock.so authsucc
+
+account   include                     system-local-login
+password  include                     system-local-login
+session   include                     system-local-login

@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=Niri
+Comment=Niri nested in Halmasuit
+Exec=/usr/bin/halmasuit-niri-session
+Type=Application
+DesktopNames=niri

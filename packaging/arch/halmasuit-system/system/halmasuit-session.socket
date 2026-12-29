@@ -1,0 +1,11 @@
+[Unit]
+Description=Halmasuit privileged PAM broker socket
+Requires=halmasuit-identities.service
+After=halmasuit-identities.service
+
+[Socket]
+ListenSequentialPacket=/run/halmasuit-session.sock
+SocketUser=halmasuit-compositor
+SocketMode=0600
+RemoveOnStop=yes
+Accept=no

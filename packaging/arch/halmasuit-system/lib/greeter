@@ -1,0 +1,9 @@
+#!/usr/bin/bash
+set -eu
+export PATH=/usr/lib/halmasuit/bin:/usr/bin
+export HOME=/run/halmasuit-greeter XDG_RUNTIME_DIR=/run/halmasuit-greeter
+export XDG_CACHE_HOME="$HOME/.cache"
+export DMS_RUN_GREETER=1 DMS_GREET_CFG_DIR=/usr/share/halmasuit DMS_GREET_REMEMBER_LAST_USER=0
+export QT_QPA_PLATFORM=wayland QT_WAYLAND_DISABLE_WINDOWDECORATION=1
+mkdir -p "$XDG_CACHE_HOME/dms-greeter"
+exec /usr/bin/quickshell -p /usr/share/halmasuit/dms

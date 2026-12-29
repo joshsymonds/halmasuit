@@ -1,0 +1,15 @@
+[Unit]
+Description=Halmasuit PAM and session broker
+Requires=halmasuit-session.socket
+After=halmasuit-session.socket systemd-user-sessions.service
+
+[Service]
+EnvironmentFile=/run/halmasuit-ids
+Environment=RUST_LOG=info HALMASUIT_PAM_SERVICE=halmasuit HALMASUIT_PAM_TTY=tty1
+Environment=HALMASUIT_GREETER_NAME=halmasuit-greeter HALMASUIT_SYSTEM_LOCK=1
+ExecStart=/usr/bin/halmasuit-session
+Restart=no
+RuntimeMaxSec=infinity
+StandardOutput=null
+StandardError=journal
+LimitCORE=0

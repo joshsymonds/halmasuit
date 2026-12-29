@@ -1,0 +1,47 @@
+pkgname=halmasuit
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='System Wayland compositor, login broker and boot clients'
+arch=(x86_64)
+url=https://github.com/joshsymonds/halmasuit
+license=('MIT OR Apache-2.0')
+depends=(glibc libgcc libinput libxkbcommon libglvnd mesa libdrm wayland pam systemd-libs)
+makedepends=('rust>=1.95')
+options=(!debug !lto)
+_smithay=8a270232f1bfc416c781273c98a3f52a812a0bba
+source=("halmasuit-@REV@.tar"
+        "$_smithay.tar.gz::https://codeload.github.com/Smithay/smithay/tar.gz/$_smithay")
+sha256sums=('@SHA256@'
+            '3c49f63df8665c8639bae0dabb36705be921c9619f1ebe08bad20fdda34fb558')
+
+prepare() {
+    cd halmasuit
+    # Substitute the checksummed local copy of exactly the locked git source.
+    grep -Fq "rev = \"$_smithay\"" Cargo.toml
+    sed -i "/^smithay /s|git = .*, rev = \"$_smithay\"|path = \"../smithay-$_smithay\"|" Cargo.toml
+    sed -i "/^source = \"git+.*#$_smithay\"$/d" Cargo.lock
+    cargo fetch --locked --target x86_64-unknown-linux-gnu
+}
+
+build() {
+    export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$srcdir=/usr/src/$pkgname --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/usr/src/cargo"
+    cd halmasuit
+    cargo build --frozen --release -p halmasuit -p halmasuit-session -p halmasuit-luks --bins
+}
+
+check() {
+    export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$srcdir=/usr/src/$pkgname --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/usr/src/cargo"
+    cd halmasuit
+    cargo test --frozen --release -p halmasuit-greetd --lib
+    readelf -d target/release/halmasuit-session | grep -F 'libpam.so'
+    for exe in halmasuit halmasuit-{bootstrap,greeter-supervisor,input,wallpaper,luks,tty-graphics} halmasuitctl; do
+        readelf -d "target/release/$exe" > "$srcdir/needed"
+        if grep -F 'libpam.so' "$srcdir/needed"; then return 1; fi
+    done
+}
+
+package() {
+    cd halmasuit
+    install -Dm755 -t "$pkgdir/usr/bin" target/release/halmasuit{,-bootstrap,-session,-input,-greeter-supervisor,-wallpaper,-tty-graphics,-luks,ctl}
+    install -Dm644 -t "$pkgdir/usr/share/licenses/$pkgname" LICENSE-{MIT,APACHE}
+}

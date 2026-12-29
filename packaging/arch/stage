@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Turn a single Git snapshot into portable, checksummed makepkg source trees.
+set -euo pipefail
+out=${1:?usage: stage NEW-DIRECTORY [COMMIT]}
+mkdir -- "$out"
+out=$(realpath "$out")
+cd "$(dirname "$0")/../.."
+rev=$(git rev-parse --verify "${2:-HEAD}^{commit}")
+git archive --prefix=halmasuit/ "$rev" > "$out/halmasuit-$rev.tar"
+digest=$(sha256sum < "$out/halmasuit-$rev.tar")
+for pkg in halmasuit niri-hosted dms-hosted halmasuit-system; do
+    mkdir "$out/$pkg"
+    ln "$out/halmasuit-$rev.tar" "$out/$pkg/"
+    git show "$rev:packaging/arch/$pkg/PKGBUILD" |
+        sed -e "s/@REV@/$rev/g" -e "s/@SHA256@/${digest%% *}/g" > "$out/$pkg/PKGBUILD"
+done
+git show -s --format=%ct "$rev" > "$out/SOURCE_DATE_EPOCH"

@@ -1,0 +1,21 @@
+[Unit]
+Description=Halmasuit greeter for %i
+CollectMode=inactive-or-failed
+After=systemd-user-sessions.service
+
+[Service]
+User=halmasuit-greeter
+Group=halmasuit-greeter
+EnvironmentFile=/run/halmasuit-ids
+Environment=HALMASUIT_GREETER_COMMAND=/usr/lib/halmasuit/greeter
+Environment=HALMASUIT_GREETER_NAME=halmasuit-greeter HALMASUIT_GREETER_HOME=/run/halmasuit-greeter
+Environment=HALMASUIT_SYSTEM_LOCK=1
+ExecStart=/usr/bin/halmasuit-greeter-supervisor
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+LimitCORE=0
+StandardInput=socket
+StandardOutput=null
+StandardError=journal
+KillMode=control-group
+KillSignal=SIGKILL

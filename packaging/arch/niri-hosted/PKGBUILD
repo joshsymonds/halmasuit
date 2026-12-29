@@ -1,0 +1,58 @@
+pkgname=niri-hosted
+pkgver=26.4.0.rbbf72b4
+pkgrel=1
+pkgdesc='Hosted Niri with per-output Wayland windows for Halmasuit'
+arch=(x86_64)
+url=https://github.com/joshsymonds/niri
+license=(GPL-3.0-or-later MIT)
+depends=(glibc libgcc libinput libxkbcommon mesa libglvnd libdrm wayland
+         pango cairo glib2 pixman seatd libpipewire systemd-libs)
+makedepends=(rust clang python meson hwdata)
+options=(!debug !lto)
+_niri=bbf72b4cc967bea412bd37b4e528013a41aee388
+_smithay=8a270232f1bfc416c781273c98a3f52a812a0bba
+source=("halmasuit-@REV@.tar"
+        "$_niri.tar.gz::https://codeload.github.com/joshsymonds/niri/tar.gz/$_niri"
+        "$_smithay.tar.gz::https://codeload.github.com/Smithay/smithay/tar.gz/$_smithay"
+        'https://gitlab.freedesktop.org/emersion/libdisplay-info/-/archive/0.3.0/libdisplay-info-0.3.0.tar.gz')
+sha256sums=('@SHA256@'
+            '27c9f12915adff9736440411a356d34a03c7f983d8834bea9857a368c6781770'
+            '3c49f63df8665c8639bae0dabb36705be921c9619f1ebe08bad20fdda34fb558'
+            '2b467e3336aec63819d6aca28d7310d3dc7415b2b3a3c3a5aec9d3727053c078')
+
+prepare() {
+    cd "niri-$_niri"
+    local patches="$srcdir/halmasuit/nix"
+    patch -Np1 --fuzz=0 < "$patches/niri-hosted.patch"
+    cp "$patches/niri-outputs.rs" src/backend/hosted.rs
+    patch -d "../smithay-$_smithay" -Np1 --fuzz=0 < "$patches/smithay-hosted-buttons.patch"
+    python ../halmasuit/packaging/arch/niri-hosted/lock.py "$_smithay"
+    cargo fetch --locked --target x86_64-unknown-linux-gnu
+}
+
+build() {
+    export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$srcdir=/usr/src/$pkgname --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/usr/src/cargo"
+    # The pinned Rust bindings target ABI 3. Keep it private on ABI 4 hosts.
+    meson setup di-build libdisplay-info-0.3.0 --prefix="$srcdir/di" --libdir=lib \
+        --default-library=static --buildtype=release
+    meson install -C di-build
+    export PKG_CONFIG_PATH="$srcdir/di/lib/pkgconfig"
+    export SYSTEM_DEPS_LIBDISPLAY_INFO_LINK=static
+    cd "niri-$_niri"
+    cargo build --release --frozen --bin niri
+}
+
+check() {
+    cd "niri-$_niri"
+    readelf -d target/release/niri > "$srcdir/needed"
+    if grep -F 'libdisplay-info.so' "$srcdir/needed"; then return 1; fi
+    target/release/niri --version
+    target/release/niri validate -c resources/default-config.kdl
+}
+
+package() {
+    cd "niri-$_niri"
+    install -Dm644 ../libdisplay-info-0.3.0/LICENSE "$pkgdir/usr/share/licenses/$pkgname/libdisplay-info"
+    install -Dm755 target/release/niri "$pkgdir/usr/lib/halmasuit/bin/niri"
+    install -Dm644 resources/niri-shutdown.target "$pkgdir/usr/lib/systemd/user/halmasuit-niri-shutdown.target"
+}

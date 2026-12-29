@@ -1,0 +1,45 @@
+pkgname=halmasuit-system
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Opt-in systemd seat, Arch PAM policy and hosted desktop for Halmasuit'
+arch=(any)
+url=https://github.com/joshsymonds/halmasuit
+license=('MIT OR Apache-2.0')
+depends=('halmasuit=0.1.0' 'niri-hosted=26.4.0.rbbf72b4' 'dms-hosted=2.0.0.r2009c53'
+         bash coreutils diffutils dbus systemd pam pambase polkit xkeyboard-config)
+makedepends=(python)
+optdepends=('mkinitcpio: opt-in early Mesa renderer and LUKS prompt'
+            'alacritty: terminal in the default Niri key bindings'
+            'fuzzel: launcher in the default Niri key bindings'
+            'xdg-desktop-portal-gtk: file chooser')
+backup=(etc/pam.d/halmasuit)
+source=("halmasuit-@REV@.tar")
+sha256sums=('@SHA256@')
+
+check() {
+    bash halmasuit/packaging/arch/check
+}
+
+package() {
+    local lib="$pkgdir/usr/lib" data="$pkgdir/usr/share"
+    install -Dm644 -t "$data/licenses/$pkgname" halmasuit/LICENSE-{MIT,APACHE}
+    python halmasuit/packaging/arch/halmasuit-system/backdrops.py halmasuit/backdrops "$pkgdir"
+    cd halmasuit/packaging/arch
+    install -Dm644 README.md "$data/doc/halmasuit/arch.md"
+    cd halmasuit-system
+    install -Dm644 pam "$pkgdir/etc/pam.d/halmasuit"
+    install -Dm644 sysusers.conf "$lib/sysusers.d/halmasuit.conf"
+    install -Dm644 tmpfiles.conf "$lib/tmpfiles.d/halmasuit.conf"
+    install -Dm644 org.halmasuit.conf "$data/dbus-1/system.d/org.halmasuit.conf"
+    install -Dm644 -t "$lib/systemd/system" system/*
+    install -Dm644 -t "$lib/systemd/user" user/*
+    install -Dm755 -t "$lib/halmasuit" lib/*
+    install -Dm755 -t "$pkgdir/usr/bin" halmasuit-niri-session
+    install -Dm644 -t "$data/halmasuit" settings.json wallpaper.json renderer.env
+    install -Dm644 -t "$data/halmasuit/wayland-sessions" halmasuit-niri.desktop
+    install -Dm644 -t "$lib/halmasuit/initrd" initrd/*.service
+    install -Dm644 initrd/install "$lib/halmasuit/initrd/halmasuit"
+    # Keep Arch's system-wide initramfs rebuild trigger dormant on installation.
+    install -d "$pkgdir/etc/initcpio/install"
+    ln -s /usr/lib/halmasuit/initrd/halmasuit "$pkgdir/etc/initcpio/install/halmasuit"
+}

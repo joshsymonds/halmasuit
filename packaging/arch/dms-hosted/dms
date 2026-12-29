@@ -1,0 +1,2 @@
+#!/bin/sh
+exec /usr/lib/halmasuit/dms -c /usr/share/halmasuit/dms "$@"

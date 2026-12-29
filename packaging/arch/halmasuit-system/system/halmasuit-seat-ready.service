@@ -1,0 +1,12 @@
+[Unit]
+Description=Announce rootfs login services to the early Halmasuit renderer
+Requires=halmasuit-input.socket halmasuit-greeter.socket halmasuit-session.socket dbus.socket
+After=halmasuit-input.socket halmasuit-greeter.socket halmasuit-session.socket dbus.socket systemd-user-sessions.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/touch /run/halmasuit-seat-ready
+RemainAfterExit=yes
+
+[Install]
+WantedBy=graphical.target

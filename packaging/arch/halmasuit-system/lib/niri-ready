@@ -1,0 +1,10 @@
+#!/usr/bin/bash
+set -eu
+: "${NIRI_SOCKET:?}" "${WAYLAND_DISPLAY:?}"
+[[ $WAYLAND_DISPLAY != "$HALMASUIT_DISPLAY" ]]
+vars=(WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE NIRI_SOCKET)
+if [[ -n ${DISPLAY-} ]]; then vars+=(DISPLAY); fi
+dbus-update-activation-environment --systemd "${vars[@]}"
+touch "$XDG_RUNTIME_DIR/halmasuit-niri.ready"
+unset WAYLAND_DEBUG
+exec /usr/bin/halmasuit-wallpaper

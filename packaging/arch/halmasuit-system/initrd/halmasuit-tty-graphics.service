@@ -1,0 +1,11 @@
+[Unit]
+Description=Set tty1 to graphics mode for Halmasuit
+ConditionKernelCommandLine=halmasuit.early=1
+DefaultDependencies=no
+IgnoreOnIsolate=yes
+Before=systemd-modules-load.service halmasuit.service initrd-switch-root.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/halmasuit-tty-graphics

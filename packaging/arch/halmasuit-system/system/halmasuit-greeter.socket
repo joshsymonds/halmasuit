@@ -1,0 +1,12 @@
+[Unit]
+Description=Halmasuit greeter lifetime socket
+Requires=halmasuit-identities.service
+After=halmasuit-identities.service
+
+[Socket]
+ListenStream=/run/halmasuit-greeter.sock
+SocketUser=halmasuit-compositor
+SocketMode=0600
+RemoveOnStop=yes
+Accept=yes
+MaxConnections=2

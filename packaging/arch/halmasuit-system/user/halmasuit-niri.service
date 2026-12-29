@@ -1,0 +1,14 @@
+[Unit]
+Description=Niri nested in Halmasuit
+BindsTo=graphical-session.target
+Before=graphical-session.target xdg-desktop-autostart.target
+Wants=graphical-session-pre.target xdg-desktop-autostart.target halmasuit-dms.service
+After=graphical-session-pre.target
+
+[Service]
+Slice=session.slice
+Environment=HALMASUIT_HOSTED=1 HALMASUIT_SYSTEM_LOCK=1
+Environment=XDG_CURRENT_DESKTOP=niri XDG_SESSION_TYPE=wayland
+ExecStartPre=/usr/bin/rm -f %t/halmasuit-niri.ready
+ExecStart=/usr/lib/halmasuit/bin/niri -- /usr/lib/halmasuit/niri-ready
+ExecStartPost=/usr/lib/halmasuit/await-niri

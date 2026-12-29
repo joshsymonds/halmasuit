@@ -1,0 +1,7 @@
+[Unit]
+Description=Hosted DMS on Niri
+PartOf=halmasuit-niri.service
+After=halmasuit-niri.service
+
+[Service]
+ExecStart=/usr/lib/halmasuit/bin/dms run --session

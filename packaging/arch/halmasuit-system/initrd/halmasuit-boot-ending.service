@@ -1,0 +1,10 @@
+[Unit]
+Description=Announce the end of early boot to Halmasuit
+ConditionKernelCommandLine=halmasuit.early=1
+DefaultDependencies=no
+After=initrd-cleanup.service initrd-fs.target
+Before=initrd-switch-root.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/touch /run/halmasuit-boot-ending
