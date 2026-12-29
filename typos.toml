@@ -2,10 +2,16 @@
 # https://github.com/crate-ci/typos
 
 [default]
+# Git patch index lines contain object IDs, not prose.
+extend-ignore-re = ['(?m)^index [0-9a-f]+\.\.[0-9a-f]+( [0-7]+)?$']
 # typos parses "PNGs" as the identifier "PN" + "Gs", so the `PN → ON`
 # rule mis-fires. Same story for "OTPs" (split into "OT" + "Ps"). Match
 # the full token.
 extend-ignore-identifiers-re = ["^PNGs$", "^OTPs$"]
+
+[default.extend-identifiers]
+# Exact pipewire-rs Buffer API for mapped planes.
+datas_mut = "datas_mut"
 
 [default.extend-words]
 # Project-specific allow list grows here when typos misfires.

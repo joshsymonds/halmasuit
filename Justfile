@@ -62,6 +62,11 @@ vis-selftest:
 lab-run +experiments:
     python3 -B tests/hw/lab.py {{experiments}}
 
+# Offline only. Compile the pinned NVKMS predicates before and after lab patches.
+[positional-arguments]
+lab-nvidia-replay source="/nix/store/cxd077nd2p5bj0sani78s07kd2dh5s3s-source":
+    bash tests/hw/nvidia-replay.sh "$1"
+
 # Build the camera experiment on Gnomon without signing, installing or rebooting.
 lab-build-handoff:
     bash tests/hw/build-handoff.sh . "$(git rev-parse HEAD)"

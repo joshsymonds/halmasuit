@@ -156,6 +156,8 @@ from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
+from nvidia_handoff import boot_dp_summary
+
 Timeline = dict[str, Any]
 Profile = Callable[[Timeline], list[str]]
 
@@ -1208,6 +1210,7 @@ def handoff_report(timeline: Timeline, entries: list[JournalEntry]) -> list[str]
     markers = [e for e in timeline["events"] if e["kind"] == "handoff" and e["mono_us"] is not None]
     if not any(e["source"] == "kernel" for e in markers):
         lines.append("No HS-DP driver trace recorded")
+    lines.extend(boot_dp_summary(markers))
     for event in markers:
         if event["detail"] == OUTPUT_BOUND:
             continue  # Already printed with the firmware mode comparison.

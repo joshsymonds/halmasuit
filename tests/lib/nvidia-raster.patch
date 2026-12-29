@@ -10,7 +10,7 @@ diff --git a/src/nvidia-modeset/src/nvkms-evo3.c b/src/nvidia-modeset/src/nvkms-
 
  #include <ctrl/ctrlc370/ctrlc370chnc.h>
  #include <ctrl/ctrlc370/ctrlc370rg.h>
-@@ -1353,6 +1355,84 @@
+@@ -1353,6 +1355,85 @@
      return pDevEvo->headForWindow[win];
  }
 
@@ -73,7 +73,7 @@ diff --git a/src/nvidia-modeset/src/nvkms-evo3.c b/src/nvidia-modeset/src/nvkms-
 +                 "raster_width=%u raster_height=%u sync_end_x=%u sync_end_y=%u "
 +                 "blank_start_x=%u blank_start_y=%u blank_end_x=%u blank_end_y=%u "
 +                 "pixel_clock_hz_lo=%u pixel_clock_hz_hi=%u adj1000div1001=%u "
-+                 "hsync_polarity=%u vsync_polarity=%u",
++                 "hsync_polarity=%u vsync_polarity=%u pixel_depth_code=%u",
 +                 device, dma->coreChannelClass, head,
 +                 nvDpyIdToNvU32(pState->pConnectorEvo->displayId), pState->activeRmId,
 +                 DRF_VAL(C97D, _HEAD_SET_RASTER_SIZE, _WIDTH, size),
@@ -88,14 +88,15 @@ diff --git a/src/nvidia-modeset/src/nvkms-evo3.c b/src/nvidia-modeset/src/nvkms-
 +                 DRF_VAL(C97D, _HEAD_SET_PIXEL_CLOCK_FREQUENCY_HI, _HERTZ, clockHi),
 +                 DRF_VAL(C97D, _HEAD_SET_PIXEL_CLOCK_FREQUENCY, _ADJ1000DIV1001, clockLo),
 +                 DRF_VAL(C97D, _HEAD_SET_CONTROL_OUTPUT_RESOURCE, _HSYNC_POLARITY, output),
-+                 DRF_VAL(C97D, _HEAD_SET_CONTROL_OUTPUT_RESOURCE, _VSYNC_POLARITY, output));
++                 DRF_VAL(C97D, _HEAD_SET_CONTROL_OUTPUT_RESOURCE, _VSYNC_POLARITY, output),
++                 DRF_VAL(C97D, _HEAD_SET_CONTROL_OUTPUT_RESOURCE, _PIXEL_DEPTH, output));
 +    }
 +}
 +
  static void EvoInitWindowMapping3(NVDevEvoPtr pDevEvo,
                                    NVEvoModesetUpdateState *pModesetUpdateState)
  {
-@@ -1368,6 +1448,7 @@
+@@ -1368,6 +1449,7 @@
       */
      const NvU32 timeout = 100000;
      NvU64 startTime = 0;
@@ -103,7 +104,7 @@ diff --git a/src/nvidia-modeset/src/nvkms-evo3.c b/src/nvidia-modeset/src/nvkms-
 
      nvUpdateUpdateState(pDevEvo, updateState, pChannel);
 
-@@ -1382,7 +1463,7 @@
+@@ -1382,7 +1464,7 @@
 
      /* This core channel must be idle before reading state cache */
      do {
@@ -112,7 +113,7 @@ diff --git a/src/nvidia-modeset/src/nvkms-evo3.c b/src/nvidia-modeset/src/nvkms-
          if (!nvEvoIsChannelIdleC3(pDevEvo, pChannel, 0, &isIdle)) {
              nvEvoLogDevDebug(pDevEvo, EVO_LOG_ERROR, "nvEvoIsChannelIdleC3() failed!");
          }
-@@ -1395,6 +1476,8 @@
+@@ -1395,6 +1477,8 @@
              break;
          }
      } while (TRUE);

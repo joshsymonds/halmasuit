@@ -1552,6 +1552,98 @@ class HandoffTest(unittest.TestCase):
             self.assertEqual(saved.read_text(), "original")
             return out
 
+    # Selected kernel records from 20261227T000823Z. The first modeset
+    # of the dual-output boot actually requested only API head zero.
+    EDGES = ("sync_end_x=31 sync_end_y=4 blank_start_x=2671 blank_start_y=1477 "
+             "blank_end_x=111 blank_end_y=37 hsync_polarity=0 vsync_polarity=1")
+    FIRST_DP = [
+        "firmware_head connector=8192 display=8192 head=0 dynamic=0 handoff=0",
+        "modeset_begin gpu=0 sd=0 first_core=1 internal=0 owner_changed=1 requested_mask=1",
+        "boot_head gpu=0 sd=0 head=0 vbios_dpys=8192 connector=8192 rm_id=8192",
+        "armed_raster device=0 core_class=0xca7d head=0 connector_id=0x2000 display_id=0x2000 "
+        "raster_width=2720 raster_height=1481 pixel_clock_hz_lo=241500000 pixel_clock_hz_hi=0 "
+        "adj1000div1001=0 " + EDGES,
+        "head_change gpu=0 sd=0 api_head=0 active=1 new_active=1 connector=8192 new_connector=8192 "
+        "hw_mask=1 new_hw_mask=8",
+        "proposed_mode gpu=0 sd=0 api_head=0 protocol=3 width=2560 height=1440 htotal=2750 "
+        "vtotal=1480 pixel_khz=488400",
+        "shutdown_reason gpu=0 sd=0 api_head=0 reason=dplib",
+        "shutdown_stage gpu=0 sd=0 api_head=0 hw_mask=1 phase=incompatible",
+    ]
+
+    def dp_report(self, events):
+        return self.report(attended_files(extra=[
+            journal_line("nvidia-modeset: HS-DP event=" + row, transport="kernel", mono=1000 + i)
+            for i, row in enumerate(events)
+        ]))
+
+    def test_first_dp_commit_separates_inference_and_link_requests(self):
+        out = self.dp_report(self.FIRST_DP + [
+            "link_train_start connector=2048 reason=powerdown lanes=0 fake=0 skip_hw=0",
+            "link_train_start connector=8192 reason=powerdown lanes=0 fake=0 skip_hw=0",
+            "link_train_start connector=8192 reason=powerdown lanes=0 fake=1 skip_hw=0",
+            "link_train_start connector=8192 reason=powerdown lanes=0 fake=0 skip_hw=1",
+            "link_train_start connector=8192 reason=train lanes=4 fake=0 skip_hw=0",
+            "update_commit gpu=0 sd=0 phase=main",
+            "modeset_begin gpu=0 sd=0 first_core=0 requested_mask=2",
+            "shutdown_reason gpu=0 sd=0 api_head=0 reason=ddc_partner",
+            "link_train_start connector=8192 reason=powerdown lanes=0 fake=0 skip_hw=0",
+        ])
+        self.assertIn("cached_hz=59.951 proposed_hz=120.000 raster=different", out)
+        self.assertIn("logged=dplib mask_implies=hw_remap", out)
+        self.assertIn("powerdown_us=1009 train_us=1012 later_powerdown_us=1016", out)
+        self.assertNotIn("logged=dplib,ddc_partner", out)
+
+    def test_matched_raster_does_not_override_detach(self):
+        rows = self.FIRST_DP.copy()
+        rows[4] = rows[4].replace("new_hw_mask=8", "new_hw_mask=1")
+        rows[5] = ("proposed_mode gpu=0 sd=0 api_head=0 protocol=3 width=2560 height=1440 "
+                   "htotal=2720 vtotal=1481 pixel_khz=241500")
+        self.assertIn("raster=unknown", self.dp_report(rows))
+        rows[5] += " " + self.EDGES
+        rows += [
+            "head_detach gpu=0 sd=0 head=0 connector=8192 shadow_pixel_khz=0",
+            "detach_end connector=8192 head=0 path=base last=1 keep_link=0 guessed=1",
+        ]
+        out = self.dp_report(rows)
+        self.assertIn("detach_path=base guessed=1 keep_link=0", out)
+        self.assertIn("raster=match", out)
+        self.assertIn("logged=dplib mask_implies=none", out)
+        self.assertIn(" powerdown_us=unknown", out)
+        rows[5] = rows[5].replace("sync_end_x=31", "sync_end_x=32")
+        self.assertIn("raster=different", self.dp_report(rows))
+
+    def test_rm_sample_and_delayed_powerdown_stay_in_their_own_windows(self):
+        sample = "rm_link connector=8192 status=0 lanes=2 rate_10mbps=540 fec=0"
+        rows = [sample, *self.FIRST_DP, "update_commit gpu=0 sd=0 phase=main",
+                "link_train_start connector=8192 reason=powerdown lanes=0 fake=0 skip_hw=0",
+                sample.replace("lanes=2", "lanes=4")]
+        out = self.dp_report(rows)
+        self.assertIn("precommit_rm_lanes=2 rate_10mbps=540", out)
+        self.assertIn(" powerdown_us=unknown train_us=unknown later_powerdown_us=1010", out)
+        rows.insert(1, sample.replace("status=0", "status=1"))
+        self.assertIn("precommit_rm_lanes=unknown", self.dp_report(rows))
+
+    def test_fractional_clock_and_high_word_are_not_rounded_to_a_match(self):
+        rows = self.FIRST_DP.copy()
+        rows[5] = ("proposed_mode gpu=0 sd=0 api_head=0 width=2560 height=1440 "
+                   "htotal=2720 vtotal=1481 pixel_khz=241500 " + self.EDGES)
+        rows[3] = rows[3].replace("adj1000div1001=0", "adj1000div1001=1")
+        self.assertIn("cached_hz=59.891 proposed_hz=59.951 raster=different", self.dp_report(rows))
+        rows[3] = self.FIRST_DP[3].replace("pixel_clock_hz_hi=0", "pixel_clock_hz_hi=1")
+        self.assertIn("raster=different", self.dp_report(rows))
+
+    def test_early_force_all_and_missing_or_ambiguous_data(self):
+        rows = ["shutdown_force_all gpu=0 sd=0 requested_mask=15", *self.FIRST_DP]
+        rows[2] = "modeset_begin gpu=0 sd=0 first_core=1 internal=1 owner_changed=0 requested_mask=15"
+        rows[4] = rows[4].replace("pixel_clock_hz_lo=241500000", "pixel_clock_hz_lo=?")
+        rows.insert(-1, "shutdown_reason gpu=0 sd=0 api_head=0 reason=hw_remap")
+        out = self.dp_report(rows)
+        self.assertIn("force_all_seen=1", out)
+        self.assertIn("logged=dplib,hw_remap mask_implies=hw_remap", out)
+        self.assertIn("cached_hz=unknown", out)
+        self.assertIn("boot DP unresolved", self.dp_report([*rows, rows[3]]))
+
     def test_first_binding_per_connector_and_transition_times(self):
         def output(name, width, height, mono, unit=HALMASUIT_UNIT):
             fields = {

@@ -1,5 +1,5 @@
 diff --git a/src/nvidia-modeset/src/nvkms-modeset.c b/src/nvidia-modeset/src/nvkms-modeset.c
-index f51f97b..a3dd054 100644
+index f51f97b..10fc888 100644
 --- a/src/nvidia-modeset/src/nvkms-modeset.c
 +++ b/src/nvidia-modeset/src/nvkms-modeset.c
 @@ -2382,6 +2382,14 @@ KickoffModesetUpdateState(
@@ -17,23 +17,55 @@ index f51f97b..a3dd054 100644
  /*
   * The hardware does not allow changing the tile/phywin ownership in a single
   * update. NVKMS first needs to detach the tile/phywin from its existing owner
-@@ -2421,6 +2429,7 @@ static NvBool IsCurrentMultiTileConfigOneApiHeadIncompatible(
+@@ -2401,6 +2409,7 @@ static NvBool IsCurrentMultiTileConfigOneApiHeadIncompatible(
+     const NVDispApiHeadStateEvoRec *pApiHeadState =
+         &pDispEvo->apiHeadState[apiHead];
+     NvU32 head;
++    NvBool tileMoved = FALSE, phywinMoved = FALSE;
+
+     FOR_EACH_EVO_HW_HEAD_IN_MASK(pApiHeadState->hwHeadsMask, head) {
+         const NVHwHeadMultiTileConfigRec *pMultiTileConfig =
+@@ -2421,20 +2430,26 @@ static NvBool IsCurrentMultiTileConfigOneApiHeadIncompatible(
              }
 
              if ((pTmpMultiTileConfig->tilesMask & tilesMask) != 0x0) {
-+                LogShutdownReason(pDispEvo, apiHead, "tile_reassigned");
-                 return TRUE;
+-                return TRUE;
++                tileMoved = TRUE;
              }
 
-@@ -2428,6 +2437,7 @@ static NvBool IsCurrentMultiTileConfigOneApiHeadIncompatible(
+             for (NvU32 layer = 0;
                      layer < pDevEvo->head[tmpHead].numLayers; layer++) {
                  if ((pTmpMultiTileConfig->phywinsMask[layer] &
                          phywinsMask) != 0x0) {
-+                    LogShutdownReason(pDispEvo, apiHead, "phywin_reassigned");
-                     return TRUE;
+-                    return TRUE;
++                    phywinMoved = TRUE;
                  }
              }
-@@ -2480,10 +2490,18 @@ IsProposedModeSetStateOneApiHeadIncompatible(
+         }
+     }
+
+-    return FALSE;
++    if (tileMoved) {
++        LogShutdownReason(pDispEvo, apiHead, "tile_reassigned");
++    }
++    if (phywinMoved) {
++        LogShutdownReason(pDispEvo, apiHead, "phywin_reassigned");
++    }
++    return tileMoved || phywinMoved;
+ }
+
+ /*!
+@@ -2459,6 +2474,9 @@ IsProposedModeSetStateOneApiHeadIncompatible(
+         (nvPopCount32(pApiHeadState->hwHeadsMask) > 1);
+     const NvBool bProposed2Heads1Or =
+         (nvPopCount32(pProposedApiHead->hwHeadsMask) > 1);
++    /* Lab only: accumulate the same OR over validated, read-only state.
++     * An early DP hit would hide independent resource conflicts. */
++    NvBool incompatible = FALSE;
+     nvAssert(pDpyEvo != NULL);
+
+     /*
+@@ -2480,11 +2498,22 @@ IsProposedModeSetStateOneApiHeadIncompatible(
       * NVKMS.
       */
 
@@ -41,46 +73,69 @@ index f51f97b..a3dd054 100644
 -            ((pProposedApiHead->hwHeadsMask != 0x0) &&
 -             (pProposedApiHead->hwHeadsMask != pApiHeadState->hwHeadsMask)) ||
 -            bCurrent2Heads1Or || bProposed2Heads1Or) {
+-        return TRUE;
 +    if (nvConnectorUsesDPLib(pDpyEvo->pConnectorEvo)) {
 +        LogShutdownReason(pDispEvo, apiHead, "dplib");
-+        return TRUE;
++        incompatible = TRUE;
 +    }
 +    if ((pProposedApiHead->hwHeadsMask != 0x0) &&
 +        (pProposedApiHead->hwHeadsMask != pApiHeadState->hwHeadsMask)) {
 +        LogShutdownReason(pDispEvo, apiHead, "hw_remap");
-+        return TRUE;
++        incompatible = TRUE;
 +    }
-+    if (bCurrent2Heads1Or || bProposed2Heads1Or) {
-+        LogShutdownReason(pDispEvo, apiHead,
-+                          bCurrent2Heads1Or ? "old_2heads1or" : "new_2heads1or");
-         return TRUE;
++    if (bCurrent2Heads1Or) {
++        LogShutdownReason(pDispEvo, apiHead, "old_2heads1or");
++        incompatible = TRUE;
++    }
++    if (bProposed2Heads1Or) {
++        LogShutdownReason(pDispEvo, apiHead, "new_2heads1or");
++        incompatible = TRUE;
      }
 
-@@ -2505,6 +2523,7 @@ IsProposedModeSetStateOneApiHeadIncompatible(
+     for (NvU32 tmpApiHead = 0; tmpApiHead < pDevEvo->numApiHeads; tmpApiHead++) {
+@@ -2505,7 +2534,8 @@ IsProposedModeSetStateOneApiHeadIncompatible(
          if ((pDpyEvoTmp != NULL) &&
              nvDpyIdIsInDpyIdList(pDpyEvoTmp->pConnectorEvo->displayId,
                                   pDpyEvo->pConnectorEvo->ddcPartnerDpyIdsList)) {
+-            return TRUE;
 +            LogShutdownReason(pDispEvo, apiHead, "ddc_partner");
-             return TRUE;
++            incompatible = TRUE;
          }
 
-@@ -2522,6 +2541,7 @@ IsProposedModeSetStateOneApiHeadIncompatible(
+         /*
+@@ -2522,7 +2552,8 @@ IsProposedModeSetStateOneApiHeadIncompatible(
           */
          if ((pTmpProposedApiHead->hwHeadsMask &
               pApiHeadState->hwHeadsMask) != 0x0) {
+-            return TRUE;
 +            LogShutdownReason(pDispEvo, apiHead, "hw_reassigned");
-             return TRUE;
++            incompatible = TRUE;
          }
 
-@@ -2532,6 +2552,7 @@ IsProposedModeSetStateOneApiHeadIncompatible(
+         /*
+@@ -2532,17 +2563,18 @@ IsProposedModeSetStateOneApiHeadIncompatible(
          dpyIdList = nvIntersectDpyIdListAndDpyIdList(pTmpProposedApiHead->dpyIdList,
                                                       pApiHeadState->activeDpys);
          if (!nvDpyIdListIsEmpty(dpyIdList)) {
+-            return TRUE;
 +            LogShutdownReason(pDispEvo, apiHead, "dpy_reassigned");
-             return TRUE;
++            incompatible = TRUE;
          }
      }
-@@ -2630,6 +2651,7 @@ ApplyProposedModeSetHwStateOneHeadShutDown(
+
+     if (IsCurrentMultiTileConfigOneApiHeadIncompatible(pDispEvo,
+                                                        apiHead,
+                                                        pProposedDisp)) {
+-        return TRUE;
++        incompatible = TRUE;
+     }
+
+-    return FALSE;
++    return incompatible;
+ }
+
+ static void DisableActiveCoreRGSyncObjects(NVDispEvoRec *pDispEvo,
+@@ -2630,6 +2662,7 @@ ApplyProposedModeSetHwStateOneHeadShutDown(
  /*!
   * Send methods to shut down a api-head
   *
@@ -88,7 +143,7 @@ index f51f97b..a3dd054 100644
   * \param[in,out]  pDispEvo       The disp of the head.
   * \param[in]      apiHead        The api head to consider.
   * \param[in]      pProposedDisp  The requested configuration of the display
-@@ -2638,6 +2660,7 @@ ApplyProposedModeSetHwStateOneHeadShutDown(
+@@ -2638,6 +2671,7 @@ ApplyProposedModeSetHwStateOneHeadShutDown(
   */
  static void
  ApplyProposedModeSetStateOneApiHeadShutDown(
@@ -96,7 +151,7 @@ index f51f97b..a3dd054 100644
      NVDispEvoPtr pDispEvo,
      NvU32 apiHead,
      const
-@@ -2670,6 +2693,12 @@ ApplyProposedModeSetStateOneApiHeadShutDown(
+@@ -2670,6 +2704,12 @@ ApplyProposedModeSetStateOneApiHeadShutDown(
          return;
      }
 
@@ -109,7 +164,7 @@ index f51f97b..a3dd054 100644
      nvAssert(pWorkArea->sd[pDispEvo->displayOwner].
                          apiHead[apiHead].oldActiveRmId == 0);
 
-@@ -3359,6 +3388,40 @@ KickoffProposedModeSetStateIncompatibleApiHeadsShutDown(
+@@ -3359,6 +3399,50 @@ KickoffProposedModeSetStateIncompatibleApiHeadsShutDown(
                  pProposedDpyEvo->pConnectorEvo->displayId :
                  nvInvalidDpyId();
 
@@ -139,18 +194,28 @@ index f51f97b..a3dd054 100644
 +                nvEvoLog(EVO_LOG_INFO,
 +                         "HS-DP event=proposed_mode gpu=%u sd=%u api_head=%u "
 +                         "protocol=%u width=%u height=%u htotal=%u vtotal=%u "
-+                         "pixel_khz=%u",
++                         "pixel_khz=%u sync_end_x=%u sync_end_y=%u "
++                         "blank_start_x=%u blank_start_y=%u blank_end_x=%u blank_end_y=%u "
++                         "hsync_polarity=%u vsync_polarity=%u doublescan=%u "
++                         "yuv420_mode=%u vrr=%u bpc=%u color_format=%u dsc_type=%u",
 +                         pDispEvo->gpuLogIndex, pDispEvo->displayOwner, apiHead,
 +                         (NvU32)t->protocol, nvEvoVisibleWidth(t),
 +                         nvEvoVisibleHeight(t), t->rasterSize.x,
-+                         t->rasterSize.y, t->pixelClock);
++                         t->rasterSize.y, t->pixelClock,
++                         t->rasterSyncEnd.x, t->rasterSyncEnd.y,
++                         t->rasterBlankStart.x, t->rasterBlankStart.y,
++                         t->rasterBlankEnd.x, t->rasterBlankEnd.y,
++                         (NvU32)t->hSyncPol, (NvU32)t->vSyncPol,
++                         (NvU32)t->doubleScan, (NvU32)t->yuv420Mode,
++                         (NvU32)t->vrr.type, (NvU32)pNew->attributes.color.bpc,
++                         (NvU32)pNew->attributes.color.format, (NvU32)pNew->dscInfo.type);
 +            }
 +        }
 +
          currActiveConnectorsList =
              nvAddDpyIdToDpyIdList(activeConnectorId,
                                    currActiveConnectorsList);
-@@ -3411,12 +3474,14 @@ KickoffProposedModeSetStateIncompatibleApiHeadsShutDown(
+@@ -3411,12 +3495,14 @@ KickoffProposedModeSetStateIncompatibleApiHeadsShutDown(
              pDispEvo->pDevEvo->numHeads &&
              nvDpyIdIsInDpyIdList(pCurrConnectorEvo->displayId,
                                   proposedInactiveConnectorList)) {
@@ -165,7 +230,7 @@ index f51f97b..a3dd054 100644
              thisHeadIncompatible = TRUE;
          }
 
-@@ -3425,6 +3490,7 @@ KickoffProposedModeSetStateIncompatibleApiHeadsShutDown(
+@@ -3425,6 +3511,7 @@ KickoffProposedModeSetStateIncompatibleApiHeadsShutDown(
          if (pDispEvo->apiHeadState[apiHead].timings.protocol ==
                  NVKMS_PROTOCOL_SOR_HDMI_FRL) {
              NvU32 head;
@@ -173,7 +238,7 @@ index f51f97b..a3dd054 100644
              thisHeadIncompatible = TRUE;
              /* cache the activeRmId since it will be cleared below, but
               * we don't want to actually call into the HDMI library until
-@@ -3453,6 +3519,7 @@ KickoffProposedModeSetStateIncompatibleApiHeadsShutDown(
+@@ -3453,6 +3540,7 @@ KickoffProposedModeSetStateIncompatibleApiHeadsShutDown(
          }
 
          ApplyProposedModeSetStateOneApiHeadShutDown(
@@ -181,7 +246,7 @@ index f51f97b..a3dd054 100644
              pDispEvo,
              apiHead,
              pProposedDisp,
-@@ -3464,6 +3531,9 @@ KickoffProposedModeSetStateIncompatibleApiHeadsShutDown(
+@@ -3464,6 +3552,9 @@ KickoffProposedModeSetStateIncompatibleApiHeadsShutDown(
      /* Submit UPDATE method and kick off, to shut down incompatible heads. */
      if (foundIncompatibleHead) {
          KickoffModesetUpdateState(pDispEvo, &pWorkArea->modesetUpdateState);
@@ -191,7 +256,7 @@ index f51f97b..a3dd054 100644
          for (NvU32 apiHead = 0; apiHead < pDevEvo->numHeads; apiHead++) {
              if (clearHdmiFrlActiveRmId[apiHead] == 0) {
                  continue;
-@@ -3500,6 +3570,7 @@ KickoffProposedModeSetHwState(
+@@ -3500,6 +3591,7 @@ KickoffProposedModeSetHwState(
      /* Send methods to shut down any other unused heads, but don't update yet. */
      for (NvU32 apiHead = 0; apiHead < pDevEvo->numApiHeads; apiHead++) {
          ApplyProposedModeSetStateOneApiHeadShutDown(
@@ -199,7 +264,7 @@ index f51f97b..a3dd054 100644
              pDispEvo,
              apiHead,
              pProposedDisp,
-@@ -3529,6 +3600,9 @@ KickoffProposedModeSetHwState(
+@@ -3529,6 +3621,9 @@ KickoffProposedModeSetHwState(
      /* Submit UPDATE method and kick off. */
      KickoffModesetUpdateState(pDispEvo,
                                pModesetUpdateState);
@@ -209,7 +274,7 @@ index f51f97b..a3dd054 100644
 
      if (decoupleFlipUpdates) {
          NVEvoUpdateState flipUpdateState = { };
-@@ -3640,6 +3714,23 @@ ApplyProposedModeSetHwStateOneDisp(
+@@ -3640,6 +3735,23 @@ ApplyProposedModeSetHwStateOneDisp(
      }
 
      if (updateCoreFirst) {
@@ -233,22 +298,23 @@ index f51f97b..a3dd054 100644
          /* If this is the first core update, initialize the window -> head
           * mapping.
           *
-@@ -4305,6 +4396,14 @@ NvBool nvSetDispModeEvo(NVDevEvoPtr pDevEvo,
+@@ -4305,6 +4417,15 @@ NvBool nvSetDispModeEvo(NVDevEvoPtr pDevEvo,
      pDevEvo->coreInitMethodsPending = FALSE;
 
      FOR_ALL_EVO_DISPLAYS(pDispEvo, dispIndex, pDevEvo) {
 +        nvEvoLog(EVO_LOG_INFO,
 +                 "HS-DP event=modeset_begin gpu=%u sd=%u first_core=%d "
-+                 "internal=%d owner_changed=%d requested_mask=%u",
++                 "internal=%d owner_changed=%d inherit=%d requested_mask=%u",
 +                 pDispEvo->gpuLogIndex, dispIndex, updateCoreFirst,
 +                 pOpenDev == pDevEvo->pNvKmsOpenDev,
 +                 pDevEvo->modesetOwnerOrSubOwnerChanged,
++                 InheritPreviousModesetState(pDevEvo, pOpenDev),
 +                 (pRequest->requestedDispsBitMask & NVBIT(dispIndex)) ?
 +                     pRequest->disp[dispIndex].requestedHeadsBitMask : 0);
          ApplyProposedModeSetHwStateOneDisp(pDispEvo,
                                             pProposed,
                                             &pProposed->disp[dispIndex],
-@@ -4610,6 +4709,14 @@ void nvShutDownApiHeads(NVDevEvoPtr pDevEvo,
+@@ -4610,6 +4731,14 @@ void nvShutDownApiHeads(NVDevEvoPtr pDevEvo,
                  dirty = TRUE;
                  req->disp[dispIndex].requestedHeadsBitMask |= NVBIT(apiHead);
              }
@@ -263,7 +329,7 @@ index f51f97b..a3dd054 100644
          }
 
          if (dirty) {
-@@ -4633,12 +4740,21 @@ void nvShutDownApiHeads(NVDevEvoPtr pDevEvo,
+@@ -4633,12 +4762,21 @@ void nvShutDownApiHeads(NVDevEvoPtr pDevEvo,
                  FOR_ALL_EVO_DISPLAYS(pDispEvo, dispIndex, pDevEvo) {
                      req->disp[dispIndex].requestedHeadsBitMask |=
                          NVBIT(pDevEvo->numApiHeads) - 1;
@@ -288,3 +354,37 @@ index f51f97b..a3dd054 100644
          }
 
          nvPreallocRelease(pDevEvo, PREALLOC_TYPE_SHUT_DOWN_HEADS_SET_MODE);
+diff --git a/src/nvidia-modeset/kapi/src/nvkms-kapi.c b/src/nvidia-modeset/kapi/src/nvkms-kapi.c
+index 91b619e..653946a 100644
+--- a/src/nvidia-modeset/kapi/src/nvkms-kapi.c
++++ b/src/nvidia-modeset/kapi/src/nvkms-kapi.c
+@@ -27,6 +27,7 @@
+
+ #include "nvkms-api.h"
+ #include "nvkms-sync.h"
++#include "nvkms-utils.h"
+ #include "nvkms-rmapi.h"
+ #include "nvkms-vrr.h"
+
+@@ -3828,6 +3829,21 @@ static NvBool ApplyModeSetConfig(
+         }
+
+         if (bRequiredModeset) {
++            /* Only committed modeset requests, never TEST_ONLY or flips. */
++            if (commit) {
++                nvEvoLog(EVO_LOG_INFO,
++                         "HS-DP event=kapi_modeset requested_mask=%u trigger_head=%u "
++                         "active_changed=%u displays_changed=%u mode_changed=%u "
++                         "sync_infoframes=%u hdr_changed=%u colorimetry_changed=%u vsif_changed=%u",
++                         requestedConfig->headsMask, head,
++                         (NvU32)headRequestedConfig->flags.activeChanged,
++                         (NvU32)headRequestedConfig->flags.displaysChanged,
++                         (NvU32)headRequestedConfig->flags.modeChanged,
++                         (NvU32)device->caps.supportsFlipSynchronizedInfoframes,
++                         (NvU32)headRequestedConfig->flags.hdrInfoFrameChanged,
++                         (NvU32)headRequestedConfig->flags.colorimetryChanged,
++                         (NvU32)headRequestedConfig->flags.hdmiVsifMetadataChanged);
++            }
+             break;
+         }
+     }

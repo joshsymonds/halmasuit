@@ -1,8 +1,21 @@
 diff --git a/src/nvidia-modeset/src/nvkms-evo.c b/src/nvidia-modeset/src/nvkms-evo.c
-index 600003f..0d15897 100644
+index a5ae44a..bbce820 100644
 --- a/src/nvidia-modeset/src/nvkms-evo.c
 +++ b/src/nvidia-modeset/src/nvkms-evo.c
-@@ -960,6 +960,19 @@ void nvEvoSetTimings(NVDispEvoPtr pDispEvo,
+@@ -306,6 +306,12 @@ void nvEvoDetachConnector(NVConnectorEvoRec *pConnectorEvo, const NvU32 head,
+         return;
+     }
+
++    nvEvoLog(EVO_LOG_INFO,
++             "HS-DP event=head_detach gpu=%u sd=%u head=%u connector=%u "
++             "rm_id=%u or_index=%u owner_mask=%u shadow_pixel_khz=%u",
++             pDispEvo->gpuLogIndex, pDispEvo->displayOwner, head,
++             nvDpyIdToNvU32(pConnectorEvo->displayId), pHeadState->activeRmId,
++             orIndex, pConnectorEvo->or.ownerHeadMask[orIndex], pTimings->pixelClock);
+     pConnectorEvo->or.ownerHeadMask[orIndex] &= ~NVBIT(head);
+
+     /* Disable the palette, cursor, and ISO ctxDma on this head. */
+@@ -960,6 +966,19 @@ void nvEvoSetTimings(NVDispEvoPtr pDispEvo,
                                    pTimings, pHeadState->mergeHeadSection,
                                    pDscInfo, &overscanColor, updateState);
 
@@ -22,8 +35,34 @@ index 600003f..0d15897 100644
      // Set the head parameters
      pDevEvo->gpus[pDispEvo->displayOwner].headControl[head].hdmi3D =
          pTimings->hdmi3D;
+@@ -4905,6 +4924,14 @@ static NvBool InitApiHeadStateOneDisp(NVDispEvoRec *pDispEvo)
+                 NVBIT(head));
+             pDispEvo->apiHeadState[apiHead].activeDpys =
+                 nvAddDpyIdToEmptyDpyIdList(pConnectorEvo->displayId);
++            nvEvoLog(EVO_LOG_INFO,
++                     "HS-DP event=boot_api_head gpu=%u sd=%u api_head=%u "
++                     "connector=%u hw_mask=%u layers=%u shadow_pixel_khz=%u",
++                     pDispEvo->gpuLogIndex, pDispEvo->displayOwner, apiHead,
++                     nvDpyIdToNvU32(pConnectorEvo->displayId),
++                     pDispEvo->apiHeadState[apiHead].hwHeadsMask,
++                     pDevEvo->apiHead[apiHead].numLayers,
++                     pDispEvo->apiHeadState[apiHead].timings.pixelClock);
+         }
+     }
+
+@@ -9037,6 +9064,10 @@ NVDevEvoPtr nvAllocDevEvo(const struct NvKmsAllocDeviceRequest *pRequest,
+      * as a surface we can flip to.
+      */
+     nvRmImportFbConsoleMemory(pDevEvo);
++    nvEvoLog(EVO_LOG_INFO,
++             "HS-DP event=console_import gpu=%u registered=%d first_core=%d",
++             pDevEvo->gpuLogIndex, pDevEvo->fbConsoleSurfaceHandle != 0,
++             pDevEvo->coreInitMethodsPending);
+
+     /*
+      * This check must be placed after nvAllocCoreChannelEvo() since it depends
 diff --git a/src/nvidia-modeset/src/nvkms-rm.c b/src/nvidia-modeset/src/nvkms-rm.c
-index 7ad713b..66deca0 100644
+index 7ad713b..f7eceef 100644
 --- a/src/nvidia-modeset/src/nvkms-rm.c
 +++ b/src/nvidia-modeset/src/nvkms-rm.c
 @@ -1251,6 +1251,9 @@ static void MarkConnectorBootHeadActive(NVDispEvoPtr pDispEvo, NvU32 head)
@@ -82,7 +121,8 @@ index 7ad713b..66deca0 100644
      }
  }
 
-@@ -4772,5 +4800,12 @@ NvBool nvRmGetVTFBInfo(NVDevEvoPtr pDevEvo)
+@@ -4771,8 +4799,15 @@ NvBool nvRmGetVTFBInfo(NVDevEvoPtr pDevEvo)
+     if (ret != NVOS_STATUS_SUCCESS) {
          return FALSE;
      }
 
@@ -95,3 +135,5 @@ index 7ad713b..66deca0 100644
 +
      return TRUE;
  }
+
+ /*!
