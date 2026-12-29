@@ -641,13 +641,10 @@ impl DrmBackend {
         }
     }
 
-    /// Forward a fired system event to the wallpaper backend; returns
-    /// the GLSL uniform names updated (empty if the backend has no
-    /// binding for `event_name`). The continuous wallpaper tick picks
-    /// up the mutated uniform values on its next fire — no explicit
-    /// redraw needed. See [`WallpaperEngine::notify_event`].
-    pub fn notify_wallpaper_event(&mut self, event_name: &str, value: f32) -> Vec<String> {
-        self.wallpaper.notify_event(event_name, value)
+    /// Forward a lifecycle cue. The wallpaper tick picks up the
+    /// scheduled animation or clip on its next dispatch.
+    pub fn notify_wallpaper_event(&mut self, event_name: &str, value: f32) {
+        self.wallpaper.notify_event(event_name, value);
     }
 }
 
@@ -1184,8 +1181,8 @@ where
                 WallpaperConfig::Image { source } => {
                     Box::new(ImageBackend::new(&mut renderer, &source)?)
                 }
-                WallpaperConfig::Hexrain { source } => Box::new(
-                    crate::wallpaper::hexrain::Hexrain::new(&mut renderer, &source)?,
+                WallpaperConfig::Hexrain { source, uniforms } => Box::new(
+                    crate::wallpaper::hexrain::Hexrain::new(&mut renderer, &source, uniforms)?,
                 ),
                 WallpaperConfig::Shader { source, uniforms } => {
                     Box::new(ShaderBackend::new(&mut renderer, &source, uniforms)?)
@@ -1193,11 +1190,13 @@ where
                 WallpaperConfig::Video {
                     source,
                     loop_playback,
+                    cues,
                     fallback,
                 } => Box::new(VideoBackend::new(
                     &mut renderer,
                     &source,
                     loop_playback,
+                    cues,
                     fallback,
                 )?),
             };
@@ -1749,7 +1748,11 @@ impl DrmBackend {
     }
 
     pub fn set_wallpaper_phase(&mut self, phase: crate::wallpaper::Phase) {
-        if self.wallpaper.set_phase(phase) {
+        self.set_wallpaper_appearance(phase.into());
+    }
+
+    pub fn set_wallpaper_appearance(&mut self, appearance: crate::wallpaper::Appearance) {
+        if self.wallpaper.set_appearance(appearance) {
             for head in &mut self.outputs {
                 head.feed.next_sample = None;
                 if !head.redraw.covered {
@@ -1757,6 +1760,10 @@ impl DrmBackend {
                 }
             }
         }
+    }
+
+    pub const fn wallpaper_phase(&self) -> crate::wallpaper::Phase {
+        self.wallpaper.phase()
     }
 
     pub fn mark_desktop_swap(&mut self) {
@@ -2409,9 +2416,8 @@ impl DrmBackend {
         //
         // We REUSE the wallpaper element the live render already
         // built — do NOT call `self.wallpaper.render_element` again.
-        // Re-calling would advance per-frame state in
-        // `ShaderBackend` / `VideoBackend` (frame_counter, last_frame,
-        // texture upload), so the live render's NEXT frame would see
+        // Re-calling could consume another decoded video frame
+        // and upload a texture, so the live render's NEXT frame would see
         // mid-frame state drift. Best-effort: a failure logs and
         // skips the publish so the main snapshot path keeps working.
         if let Err(e) = self.audit_wallpaper_only(output, elements, clear_color) {
@@ -2425,10 +2431,7 @@ impl DrmBackend {
     /// and publish the bytes to `wallpaper_only_buf`.
     ///
     /// Reuses the already-built wallpaper element from the live
-    /// composition's `elements` slice rather than calling
-    /// `WallpaperBackend::render_element` again — the shader + video
-    /// backends mutate per-frame timing state on every call and a
-    /// second call would corrupt the live render's next frame. If no
+    /// composition's `elements` slice to avoid advancing playback. If no
     /// wallpaper element is in the list (legacy-clear path), returns
     /// Ok without publishing.
     #[cfg(feature = "frame_audit")]

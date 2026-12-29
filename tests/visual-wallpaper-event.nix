@@ -138,6 +138,13 @@ pkgs.testers.runNixOSTest {
           type   = "shader";
           source = ./fixtures/wallpaper-event-shader.glsl;
           uniforms = {
+            uStage = {
+              kind = "event_track";
+              targets = {
+                "halmasuit.visual.boot" = { value = 0.1; duration_ms = 300; };
+                "halmasuit.visual.desktop" = { value = 1.0; delay_ms = 40; duration_ms = 250; };
+              };
+            };
             uLoginTime = {
               kind  = "event_time";
               event = "halmasuit.session.opened";
@@ -209,7 +216,7 @@ pkgs.testers.runNixOSTest {
     # emits wallpaper_uniform_applied. Wait for that marker.
     machine.wait_until_succeeds(
         "journalctl -b -u halmasuit --output=cat --no-pager "
-        "| grep -qF '\\\"event\\\":\\\"wallpaper_uniform_applied\\\"'",
+        "| grep -F uLoginTime | grep -qF '\\\"event\\\":\\\"wallpaper_uniform_applied\\\"'",
         timeout=60,
     )
 
@@ -234,6 +241,9 @@ pkgs.testers.runNixOSTest {
         f"({len(applied)} marker(s))"
     )
 
+    transitions = [e["event_name"] for e in visual.introspect_events(machine)
+                   if e["event"] == "wallpaper_uniform_applied" and e["uniform"] == "uStage"]
+    assert transitions == ["halmasuit.visual.boot", "halmasuit.visual.desktop"], transitions
     runtime = "/run/user/1000"
     machine.wait_until_succeeds(f"test -s {runtime}/inner-display", timeout=60)
     samples = set()

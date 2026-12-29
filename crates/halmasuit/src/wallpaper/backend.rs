@@ -1,6 +1,6 @@
 // halmasuit/src/wallpaper/backend.rs — the WallpaperBackend trait.
 //
-// Three backends (image / shader / video) share one shape: each
+// Image, shader, Hexrain and video share one shape. Each
 // produces a [`SceneElement`] per frame and is opaque-by-default
 // (the no-flash test fixture is opaque; production wallpapers'
 // opacity is the user's choice). Each backend's constructor is
@@ -49,12 +49,6 @@ pub trait WallpaperBackend: Send {
         false
     }
 
-    /// An appearance cue. Only backends with lifecycle animation consume it.
-    /// A changed target wakes visible heads even between samples.
-    fn set_phase(&mut self, _phase: super::Phase) -> bool {
-        false
-    }
-
     /// Render this output's viewport of the shared desktop wallpaper.
     /// The returned element covers the output starting at its local (0, 0).
     ///
@@ -84,7 +78,7 @@ pub trait WallpaperBackend: Send {
     /// surface commits forcing new vblanks). The render path's
     /// `render_element` ALSO calls `poll_frames` when it runs; this
     /// hook is the keepalive that doesn't rely on the render loop.
-    fn poll_pending(&self) {}
+    fn poll_pending(&mut self) {}
 
     /// Has this backend hit a terminal failure and want the engine
     /// to swap in a fallback? Default `None` (no fallback requested).
@@ -110,7 +104,7 @@ pub trait WallpaperBackend: Send {
     ///
     /// [`super::ShaderBackend`] and [`super::VideoBackend`] override this
     /// to `true`: a shader's `iTime` uniform advances every
-    /// `render_element` call (so cadence == animation rate), and a video
+    /// `begin_frame` call (so cadence == animation rate), and a video
     /// backend's decoder produces frames asynchronously that the render
     /// path must consume on every tick. Without this, the wallpaper-tick
     /// timer in `main.rs` would only call `render_one_frame` when a
@@ -128,8 +122,7 @@ pub trait WallpaperBackend: Send {
     /// names it updated, so the caller can emit one
     /// `WallpaperUniformApplied` marker per uniform. Default: no
     /// event-bound uniforms, so nothing is updated.
-    /// [`super::ImageBackend`] and the video backend keep the default;
-    /// [`super::ShaderBackend`] overrides it.
+    /// Video cues schedule a clip switch without writing uniforms.
     fn notify_event(&mut self, event_name: &str, value: f32) -> Vec<String> {
         let _ = (event_name, value);
         Vec::new()

@@ -992,6 +992,10 @@
           inherit nixpkgs;
           labModule = self.nixosModules.gnomon-lab;
         };
+        wallpaper-config = import ./tests/wallpaper-config.nix {
+          system = "x86_64-linux";
+          inherit nixpkgs;
+        };
         # NVIDIA-EGL env shape regression gate. Cannot replicate the
         # actual NVIDIA failure in CI (no single-GPU passthrough on
         # consumer Blackwell); asserts the UNIT shape — that

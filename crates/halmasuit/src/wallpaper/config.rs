@@ -36,6 +36,9 @@ pub enum WallpaperConfig {
     Hexrain {
         /// Directory containing scene.json and the three compiled GLSL sources.
         source: PathBuf,
+        /// Hexrain exposes the stage coordinate as a standard event track.
+        #[serde(default)]
+        uniforms: HashMap<String, UniformBinding>,
     },
     /// GLSL ES 100 fragment shader with a declared-uniforms
     /// pipeline.
@@ -43,9 +46,6 @@ pub enum WallpaperConfig {
         /// Absolute path to the `.frag` / `.glsl` file.
         source: PathBuf,
         /// Named uniforms the shader declares and the engine binds.
-        /// Phase-A: only `auto-*` and static-typed kinds fire; the
-        /// `event-*` kinds parse cleanly and warn that no bus is
-        /// connected (the bus-event epic wires them).
         #[serde(default)]
         uniforms: HashMap<String, UniformBinding>,
     },
@@ -61,6 +61,9 @@ pub enum WallpaperConfig {
         /// wallpaper use.
         #[serde(default = "default_loop", rename = "loop")]
         loop_playback: bool,
+        /// Event names select only files supplied by the system configuration.
+        #[serde(default)]
+        cues: HashMap<String, VideoCue>,
         /// Absolute path to a static image to swap the wallpaper to
         /// when the decoder's restart budget exhausts (Epic #12 Req
         /// #4/#10). `None` keeps the last-good-frame / placeholder
@@ -71,6 +74,16 @@ pub enum WallpaperConfig {
         #[serde(default)]
         fallback: Option<PathBuf>,
     },
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VideoCue {
+    pub source: PathBuf,
+    #[serde(default)]
+    pub delay_ms: u32,
+    #[serde(default = "default_loop", rename = "loop")]
+    pub loop_playback: bool,
 }
 
 impl WallpaperConfig {
@@ -107,12 +120,8 @@ const fn default_loop() -> bool {
 
 /// What feeds a named uniform in a shader wallpaper.
 ///
-/// All four kinds are live: `Auto*` and `Static` are computed each
-/// frame; `EventTime` / `EventValue` are driven by the lifecycle bus —
-/// when an `Event` whose canonical name matches the binding's `event`
-/// fires, the wallpaper records the fire time / value (see
-/// `ShaderBackend::notify_event`) and `current_uniforms` binds it,
-/// reading the `-1.0` / `0.0` "not fired yet" sentinel until then.
+/// Automatic values and constants are evaluated per frame. Event
+/// bindings retain a timestamp, a latched scalar or a timed track.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum UniformBinding {
@@ -139,15 +148,18 @@ pub enum UniformBinding {
         /// The constant value.
         value: StaticValue,
     },
-    /// Phase-B: write `current_time` into this uniform when the
-    /// named bus event fires. Phase-A: parses, warns "no bus
-    /// connected", never writes.
+    /// Seconds since wallpaper startup at the last matching cue.
     EventTime {
         /// The bus event name to listen for.
         event: String,
     },
-    /// Phase-B: write the bus event's payload into this uniform.
-    /// Phase-A: parses, warns "no bus connected", never writes.
+    /// A scalar timeline. Later cues replace a pending target.
+    EventTrack {
+        #[serde(default)]
+        initial: f32,
+        targets: HashMap<String, super::track::Target>,
+    },
+    /// The latest scalar payload for an event.
     EventValue {
         /// The bus event name to listen for.
         event: String,
@@ -238,6 +250,7 @@ pub fn infer_from_path(path: PathBuf) -> WallpaperConfig {
         Some("mp4" | "webm" | "mkv") => WallpaperConfig::Video {
             source: path,
             loop_playback: true,
+            cues: HashMap::new(),
             fallback: None,
         },
         // The image decoder accepts PNG and BMP, regardless of extension.
@@ -278,6 +291,20 @@ pub fn default_shadertoy_bindings() -> &'static HashMap<String, UniformBinding> 
 mod tests {
     use super::*;
 
+    #[test]
+    fn timed_targets_accept_both_intent_and_confirmed_cues() {
+        let binding = serde_json::from_str::<UniformBinding>(
+            r#"{
+            "kind":"event_track", "initial":0.5,
+            "targets":{
+                "halmasuit.fullscreen.requested":{"value":0,"duration_ms":450},
+                "halmasuit.fullscreen.left":{"value":1,"delay_ms":100,"duration_ms":800}
+            }
+        }"#,
+        );
+        assert!(binding.is_ok(), "{binding:?}");
+    }
+
     /// Pins `WallpaperConfig::needs_tick` to stay in sync with each
     /// backend's runtime `WallpaperBackend::wants_continuous_render`
     /// decision. The `match` on every variant means a future
@@ -300,6 +327,7 @@ mod tests {
         let video = WallpaperConfig::Video {
             source: PathBuf::from("/dev/null"),
             loop_playback: true,
+            cues: HashMap::new(),
             fallback: None,
         };
         // Image: static frame, no per-tick work — tick MUST NOT
@@ -462,6 +490,7 @@ mod tests {
                 source,
                 loop_playback,
                 fallback,
+                ..
             } => {
                 assert_eq!(source, PathBuf::from("/x.mp4"));
                 assert!(!loop_playback);

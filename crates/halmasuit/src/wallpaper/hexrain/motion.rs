@@ -1,12 +1,18 @@
 //! Absolute position along Black → Boot → Locked → Desktop. The shader
 //! turns a slab by half a revolution per unit. A new target begins at the
 //! current angle, including when login overtakes the first greeter frame.
-use super::super::Phase;
+use super::super::{
+    Phase,
+    config::UniformBinding,
+    track::{Target, Track},
+};
+use std::collections::HashMap;
+use std::io;
 use std::time::Duration;
 
 pub(super) struct Motion {
-    start: Duration,
-    from: f32,
+    track: Track,
+    targets: HashMap<String, Target>,
     target: Phase,
     timeout: Option<Duration>,
     last_activity: Duration,
@@ -14,9 +20,11 @@ pub(super) struct Motion {
 
 impl Default for Motion {
     fn default() -> Self {
+        let mut track = Track::new(0.);
+        track.retarget(Duration::ZERO, 1., Duration::ZERO, Duration::from_secs(3));
         Self {
-            start: Duration::ZERO,
-            from: 0.,
+            track,
+            targets: HashMap::new(),
             target: Phase::Boot,
             timeout: None,
             last_activity: Duration::ZERO,
@@ -32,6 +40,48 @@ impl Motion {
         }
     }
 
+    pub(super) fn configure(
+        &mut self,
+        mut bindings: HashMap<String, UniformBinding>,
+    ) -> io::Result<()> {
+        if bindings.is_empty() {
+            return Ok(());
+        }
+        let Some(UniformBinding::EventTrack { initial, targets }) = bindings.remove("stage") else {
+            return Err(io::Error::other(
+                "Hexrain expects an event_track named stage",
+            ));
+        };
+        if !bindings.is_empty()
+            || !(0.0..=3.0).contains(&initial)
+            || targets.values().any(|t| !(0.0..=3.0).contains(&t.value))
+        {
+            return Err(io::Error::other(
+                "Hexrain supports only stage values from 0 to 3",
+            ));
+        }
+        self.track = Track::new(initial);
+        self.turn_to(Duration::ZERO, Phase::Boot);
+        self.targets = targets;
+        Ok(())
+    }
+
+    pub(super) fn cue(&mut self, at: Duration, name: &str) -> bool {
+        if self.target == Phase::Shutdown {
+            return false;
+        }
+        let phase = Phase::for_event(name);
+        if let Some(target) = self.targets.get(name) {
+            self.track.schedule(at, *target);
+            if let Some(phase) = phase {
+                self.target = phase;
+            }
+            self.activity(at);
+            return true;
+        }
+        phase.is_some_and(|phase| self.retarget(at, phase))
+    }
+
     pub(super) const fn activity(&mut self, at: Duration) {
         self.last_activity = at;
     }
@@ -41,7 +91,7 @@ impl Motion {
             return None;
         }
         let deadline = self.last_activity.checked_add(self.timeout?)?;
-        Some(deadline.max(self.start + Duration::from_secs_f32(self.turn().1)))
+        Some(deadline.max(self.track.end()))
     }
 
     pub(super) fn idle(&self, at: Duration) -> bool {
@@ -52,15 +102,14 @@ impl Motion {
         if self.target == target || self.target == Phase::Shutdown {
             return false;
         }
-        self.from = self.position(at);
-        self.start = at;
+        self.turn_to(at, target);
         self.target = target;
         self.activity(at);
         true
     }
 
-    fn turn(&self) -> (f32, f32) {
-        let to: f32 = match self.target {
+    fn turn_to(&mut self, at: Duration, target: Phase) {
+        let to: f32 = match target {
             Phase::Boot => 1.,
             Phase::Greeter | Phase::Locked => 2.,
             Phase::Desktop => 3.,
@@ -68,13 +117,9 @@ impl Motion {
         };
         // Keep the same turn speed even if login overtakes the greeter.
         // Power-off gets a shorter window and never waits for animation.
-        let seconds_per_turn = if self.target == Phase::Shutdown {
-            1.5
-        } else {
-            3.0
-        };
-        let delta = to - self.from;
-        (to, delta.abs() * seconds_per_turn)
+        let seconds_per_turn = if target == Phase::Shutdown { 1.5 } else { 3.0 };
+        let duration = Duration::from_secs_f32((to - self.position(at)).abs() * seconds_per_turn);
+        self.track.retarget(at, to, Duration::ZERO, duration);
     }
 
     /// Sample the shared timeline at display rate through the last turn.
@@ -89,7 +134,7 @@ impl Motion {
                 None,
             );
         }
-        let settled = self.start + Duration::from_secs_f32(self.turn().1);
+        let settled = self.track.end();
         let Some(elapsed) = at.checked_sub(settled) else {
             return (at, None);
         };
@@ -101,20 +146,40 @@ impl Motion {
     }
 
     pub(super) fn position(&self, at: Duration) -> f32 {
-        let (to, duration) = self.turn();
-        let delta = to - self.from;
-        let elapsed = at.saturating_sub(self.start).as_secs_f32();
-        if elapsed >= duration {
-            to
-        } else {
-            delta.mul_add(elapsed / duration, self.from)
-        }
+        self.track.sample(at)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{Duration, Motion, Phase};
+
+    #[test]
+    fn configurable_fullscreen_track_reverses_and_lock_supersedes_it() {
+        let ms = Duration::from_millis;
+        let mut m = Motion::default();
+        let config = serde_json::from_str(
+            r#"{
+            "stage": { "kind": "event_track", "targets": {
+                "halmasuit.fullscreen.entered": { "value": 2, "duration_ms": 500, "delay_ms": 100 },
+                "halmasuit.fullscreen.left": { "value": 3, "duration_ms": 1000 }
+            }}
+        }"#,
+        )
+        .unwrap();
+        m.configure(config).unwrap();
+        m.retarget(ms(0), Phase::Desktop);
+        assert!(m.cue(ms(10000), "halmasuit.fullscreen.entered"));
+        assert_eq!(m.position(ms(10100)), 3.);
+        assert_eq!(m.position(ms(10350)), 2.5);
+        assert!(m.cue(ms(10350), "halmasuit.fullscreen.left"));
+        assert_eq!(m.position(ms(10850)), 2.75);
+        assert!(m.cue(ms(10850), "halmasuit.visual.locked"));
+        assert_eq!(m.position(ms(15000)), 2.);
+        assert!(m.cue(ms(15000), "halmasuit.visual.shutdown"));
+        assert!(!m.cue(ms(15001), "halmasuit.fullscreen.left"));
+        assert_eq!(m.position(ms(19000)), 0.);
+    }
 
     #[test]
     fn only_settled_desktop_shares_thirty_samples_per_second() {

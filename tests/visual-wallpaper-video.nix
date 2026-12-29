@@ -83,6 +83,13 @@ let
     test -s $out
   '';
 
+  # A non-looping prologue. Rewinds below can only come from the
+  # second file loaded by the session cue into this same decoder.
+  intro = pkgs.runCommand "intro.mp4" { nativeBuildInputs = [ pkgs.ffmpeg ]; } ''
+    ffmpeg -v error -f lavfi -i 'color=c=navy:size=320x240:rate=30:duration=1' \
+      -c:v libx264 -pix_fmt yuv420p -profile:v baseline -tune zerolatency "$out"
+  '';
+
   # Fallback image (PNG) the WallpaperEngine should swap in once the
   # decoder relay's restart budget exhausts. Solid blue so a future
   # visual-frame-capture gate can pixel-distinguish the swap; today
@@ -204,8 +211,12 @@ pkgs.testers.runNixOSTest {
         # configured against a real h264 fixture, looping.
         wallpaper = {
           type     = "video";
-          source   = videoFixture;
-          loop     = true;
+          source   = intro;
+          loop     = false;
+          cues."halmasuit.session.opened" = {
+            source = videoFixture;
+            delay_ms = 150;
+          };
           fallback = fallbackFixture;
         };
 
@@ -415,6 +426,11 @@ pkgs.testers.runNixOSTest {
         f"GATE 4 PASS: halmasuit pid {halmasuit_pid_before} continuous "
         "across greeter→session with video wallpaper — no flash"
     )
+
+    machine.wait_until_succeeds(
+        "journalctl -b -u halmasuit -o cat | grep 'video wallpaper: switched clip' "
+        "| grep -F 'halmasuit.session.opened' | grep -F '${videoFixture}'", timeout=20)
+    machine.succeed(f"kill -0 {initial_decoder_pid}")
 
     # ── Gate 5: loop-on-EOF ──
     # The 2-second fixture has ~60 frames at 30 fps. After the

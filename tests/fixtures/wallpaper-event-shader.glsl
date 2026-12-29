@@ -14,6 +14,7 @@
 // `iTime - uLoginTime` is a valid since-login elapsed time.
 
 uniform float uLoginTime;
+uniform float uStage;
 
 void mainImage(out vec4 fragColor, in vec2 fragCoord) {
     vec2 uv = fragCoord.xy / iResolution.xy;
@@ -21,6 +22,6 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {
     float hue = 0.5 + 0.25 * sin(iTime * 6.2831 / 8.0);
     // Gate the green channel on whether login has fired yet.
     float lit = uLoginTime >= 0.0 ? 1.0 : 0.0;
-    vec3 col = vec3(uv.x, mix(hue, 1.0, lit), hue);
+    vec3 col = vec3(uv.x * (0.5 + 0.5 * uStage), mix(hue, 1.0, lit), hue);
     fragColor = vec4(col, 1.0);
 }

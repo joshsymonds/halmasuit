@@ -326,6 +326,7 @@ pub struct DecoderRelay {
     /// Wallpaper source path, kept so [`Self::respawn`] can re-open
     /// the file and re-send `LoadFile` after a decoder failure.
     source: PathBuf,
+    loop_playback: bool,
     /// Reusable RGBA payload buffer for the recv path. On a
     /// successful frame recv, `recv_one` fills this in place
     /// (clear + extend_from_slice into preserved capacity); then
@@ -352,15 +353,16 @@ pub struct DecoderRelay {
 
 impl DecoderRelay {
     /// Spawn the decoder, send LoadFile + wallpaper fd, return relay.
-    pub fn spawn(wallpaper_path: &Path) -> Result<Self, RelayError> {
-        let session = spawn_decoder_session(wallpaper_path)?;
-        Ok(Self::new(wallpaper_path, session))
+    pub fn spawn(wallpaper_path: &Path, loop_playback: bool) -> Result<Self, RelayError> {
+        let session = spawn_decoder_session(wallpaper_path, loop_playback)?;
+        Ok(Self::new(wallpaper_path, session, loop_playback))
     }
 
-    fn new(wallpaper_path: &Path, session: DecoderSession) -> Self {
+    fn new(wallpaper_path: &Path, session: DecoderSession, loop_playback: bool) -> Self {
         Self {
             session: RefCell::new(Some(session)),
             source: wallpaper_path.to_path_buf(),
+            loop_playback,
             payload_scratch: RefCell::new(Vec::new()),
             latest_frame: RefCell::new(None),
             next_frame_idx: Cell::new(0),
@@ -369,9 +371,24 @@ impl DecoderRelay {
         }
     }
 
+    /// Retarget the same sandbox. Only advance the restart configuration
+    /// after a successful non-blocking send. The old frame remains drawable.
+    pub fn switch(
+        &mut self,
+        source: &Path,
+        file: &File,
+        loop_playback: bool,
+    ) -> Result<(), IpcError> {
+        let session = self.session.get_mut().as_ref().ok_or(IpcError::Closed)?;
+        session.chan.send_load_file(loop_playback, file.as_fd())?;
+        source.clone_into(&mut self.source);
+        self.loop_playback = loop_playback;
+        Ok(())
+    }
+
     /// Start a fresh handshake, retaining the last good frame.
     fn respawn(&self) -> Result<(), RelayError> {
-        let session = spawn_decoder_session(&self.source)?;
+        let session = spawn_decoder_session(&self.source, self.loop_playback)?;
         *self.session.borrow_mut() = Some(session);
         *self.ready.borrow_mut() = false;
         info!("wallpaper: decoder respawned in-place");
@@ -505,7 +522,10 @@ const fn decoder_identity_ready(uid: ResUid, gid: ResGid) -> bool {
 
 /// Shared by the initial launch and every respawn. Check before even
 /// opening the wallpaper, as ticks can run throughout the initrd.
-fn spawn_decoder_session(wallpaper_path: &Path) -> Result<DecoderSession, RelayError> {
+fn spawn_decoder_session(
+    wallpaper_path: &Path,
+    loop_playback: bool,
+) -> Result<DecoderSession, RelayError> {
     if !decoder_identity_ready(
         getresuid().map_err(RelayError::Identity)?,
         getresgid().map_err(RelayError::Identity)?,
@@ -545,7 +565,9 @@ fn spawn_decoder_session(wallpaper_path: &Path) -> Result<DecoderSession, RelayE
         pidfd: None,
     };
     session.pidfd = Some(pidfd_open(child_pid)?);
-    session.chan.send_load_file(true, wallpaper_file.as_fd())?;
+    session
+        .chan
+        .send_load_file(loop_playback, wallpaper_file.as_fd())?;
     // `wallpaper_file` drops here; the kernel-dup'd copy in the
     // decoder process keeps the underlying inode open.
 
@@ -696,7 +718,7 @@ mod tests {
             pidfd: None,
         };
         // Opening an empty path fails before any attempt to fork.
-        (DecoderRelay::new(Path::new(""), session), child)
+        (DecoderRelay::new(Path::new(""), session, true), child)
     }
 
     #[test]

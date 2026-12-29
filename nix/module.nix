@@ -249,17 +249,21 @@ let
     let
       wp = cfg.wallpaper;
       jsonContent =
-        if wp.type == "image" || wp.type == "hexrain" then {
+        if wp.type == "image" then {
           type   = wp.type;
           source = "${wp.source}";
-        } else if wp.type == "shader" then {
-          type     = "shader";
+        } else if wp.type == "shader" || wp.type == "hexrain" then {
+          type     = wp.type;
           source   = "${wp.source}";
           uniforms = builtins.mapAttrs (_: wrapUniformValue) wp.uniforms;
         } else {
           type   = "video";
           source = "${wp.source}";
           "loop" = wp.loop;
+          cues = builtins.mapAttrs (_: cue: {
+            source = "${cue.source}";
+            inherit (cue) loop delay_ms;
+          }) wp.cues;
         } // lib.optionalAttrs (wp.fallback != null) {
           fallback = "${wp.fallback}";
         };
@@ -672,12 +676,9 @@ in
             type        = lib.types.attrsOf lib.types.anything;
             default     = {};
             description = ''
-              Named GLSL uniforms for `type = "shader"'. Phase-A: not
-              yet wired (the shader-uniforms task lands the parser).
-              The schema admits four uniform kinds — auto-*
-              (engine-driven time/resolution/frame/delta/mouse),
-              static-typed (float/vec2/vec3/vec4/int/bool),
-              event-time and event-value (bus-driven, Phase-B).
+              Bind GLSL uniforms to automatic values, constants or wallpaper
+              events. See design/wallpaper-events.md for event_time,
+              event_value and event_track examples.
             '';
           };
           loop = lib.mkOption {
@@ -687,6 +688,17 @@ in
               Whether `type = "video"' wallpapers loop. Defaults to
               true for wallpaper use.
             '';
+          };
+          cues = lib.mkOption {
+            type = lib.types.attrsOf (lib.types.submodule {
+              options = {
+                source = lib.mkOption { type = lib.types.path; description = "Video to start at this cue."; };
+                loop = lib.mkOption { type = lib.types.bool; default = true; description = "Replay this clip at EOF."; };
+                delay_ms = lib.mkOption { type = lib.types.ints.u32; default = 0; description = "Delay from the cue in milliseconds."; };
+              };
+            });
+            default = {};
+            description = "Video clips keyed by wallpaper event name. A later matching cue replaces a pending switch.";
           };
           raiseSocketBuffers = lib.mkOption {
             type        = lib.types.bool;
@@ -1180,6 +1192,13 @@ in
   };
 
   config = lib.mkMerge [
+
+   (lib.mkIf (cfg.wallpaper != null) {
+     assertions = [{
+       assertion = cfg.wallpaper.cues == {} || cfg.wallpaper.type == "video";
+       message = "services.halmasuit.wallpaper.cues requires a video wallpaper.";
+     }];
+   })
 
    (lib.mkIf cfg.enable {
     assertions = [
@@ -2010,7 +2029,9 @@ in
        "${wallpaperConfigFile}"
      ] ++ lib.optionals (cfg.wallpaper != null && cfg.wallpaper.type == "video") [
        "${cfg.decoder.package}/bin/halmasuit-decoder"
-     ] ++ lib.optionals (
+     ] ++ lib.optionals (cfg.wallpaper != null && cfg.wallpaper.type == "video")
+       (map (cue: "${cue.source}") (builtins.attrValues cfg.wallpaper.cues))
+     ++ lib.optionals (
        cfg.wallpaper != null
        && cfg.wallpaper.type == "video"
        && cfg.wallpaper.fallback != null

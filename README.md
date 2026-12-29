@@ -33,6 +33,10 @@ the broker reports it open and the client commits a nonempty buffer.
 
 ## Wallpaper inside a desktop
 
+[Wallpaper events](design/wallpaper-events.md) let Hexrain, custom GLSL
+and video respond to boot, login, lock and shutdown. Hosted Niri also
+reports fullscreen changes, so a game on one monitor can dim the other.
+
 The NixOS Niri session and extra Niri desktops start `halmasuit-wallpaper`.
 For Sway, replace the default background command with
 `exec halmasuit-wallpaper`. A custom session launcher must put the

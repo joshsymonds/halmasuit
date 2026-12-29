@@ -51,7 +51,7 @@ fn output(size: Size<i32, Logical>) -> Output {
 }
 
 enum Scene {
-    Shader(ShaderBackend),
+    Shader(Box<ShaderBackend>),
     Hexrain(Box<crate::wallpaper::hexrain::Hexrain>),
 }
 
@@ -60,6 +60,7 @@ impl Scene {
         let cfg = if path.is_dir() {
             WallpaperConfig::Hexrain {
                 source: path.to_owned(),
+                uniforms: std::collections::HashMap::new(),
             }
         } else if path.extension().is_some_and(|ext| ext == "json") {
             config::from_json_file(path)?
@@ -68,10 +69,12 @@ impl Scene {
         };
         match cfg {
             WallpaperConfig::Shader { source, uniforms } => {
-                ShaderBackend::new(renderer, &source, uniforms).map(Self::Shader)
+                ShaderBackend::new(renderer, &source, uniforms)
+                    .map(Box::new)
+                    .map(Self::Shader)
             }
-            WallpaperConfig::Hexrain { source } => {
-                crate::wallpaper::hexrain::Hexrain::new(renderer, &source)
+            WallpaperConfig::Hexrain { source, uniforms } => {
+                crate::wallpaper::hexrain::Hexrain::new(renderer, &source, uniforms)
                     .map(Box::new)
                     .map(Self::Hexrain)
             }
@@ -92,7 +95,7 @@ impl Scene {
             Self::Shader(shader) => Ok(shader.frame(
                 viewport,
                 canvas,
-                at.as_secs_f32(),
+                at,
                 if frame == 0 { 0. } else { 1. / f32::from(hz) },
                 frame,
             )),

@@ -60,6 +60,7 @@ pub(super) struct Target {
     surface: WlSurface,
     role: WlSubsurface,
     submitted: bool,
+    fullscreen: (bool, bool),
 }
 
 pub(super) struct Host {
@@ -190,6 +191,7 @@ impl Host {
                     surface,
                     role,
                     submitted: false,
+                    fullscreen: (false, false),
                 }),
             });
         }
@@ -220,15 +222,55 @@ impl Host {
         }
     }
 
-    // Mirror the confirmed lock on the shared root, once per change.
-    // The wallpaper hint is independent of lock acknowledgement and input.
-    pub fn update_title(&mut self, backend: &Graphics, locked: bool) {
-        if self.locked_title == locked {
+    // Only publish changes in the appearance of the active workspace on
+    // each head. The host sees the outer desktop as permanently fullscreen.
+    // Never include the title, PID or app ID of the inner window.
+    pub fn update_title(
+        &mut self,
+        backend: &Graphics,
+        heads: &mut [Head],
+        niri: &Niri,
+        locked: bool,
+    ) {
+        let mut changed = self.locked_title != locked;
+        self.locked_title = locked;
+        for head in &mut *heads {
+            let Some(target) = &mut head.target else {
+                continue;
+            };
+            let state = niri
+                .layout
+                .monitor_for_output(&head.output)
+                .filter(|_| !locked)
+                .map(|monitor| {
+                    (
+                        monitor
+                            .active_workspace_ref()
+                            .is_active_pending_fullscreen(),
+                        monitor.fullscreen_window_above_top_layer().is_some(),
+                    )
+                })
+                .unwrap_or_default();
+            changed |= target.fullscreen != state;
+            target.fullscreen = state;
+        }
+        if !changed {
             return;
         }
-        self.locked_title = locked;
-        let title = if locked { LOCKED_TITLE } else { DESKTOP_TITLE };
-        backend.window().set_title(title);
+        let mut title = if locked { LOCKED_TITLE } else { DESKTOP_TITLE }.to_owned();
+        for head in heads {
+            let Some(target) = &head.target else { continue };
+            let (requested, visible) = target.fullscreen;
+            if requested {
+                title.push_str(" requested:");
+                title.push_str(&head.output.name());
+            }
+            if visible {
+                title.push_str(" fullscreen:");
+                title.push_str(&head.output.name());
+            }
+        }
+        backend.window().set_title(&title);
         if let Err(err) = self.queue.flush() {
             warn!("could not flush hosted window title: {err}");
         }

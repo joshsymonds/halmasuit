@@ -8,7 +8,10 @@ default:
 # ── Top-level gates ─────────────────────────────────────────────────────────
 
 # Full local CI gate. Run before every push.
-check: lint r14-gate vis-selftest lab-selftest-check nvidia-egl-env-gate gnomon-lab-eval test
+check: lint r14-gate vis-selftest lab-selftest-check nvidia-egl-env-gate gnomon-lab-eval wallpaper-config test
+
+wallpaper-config:
+    nix build .#checks.x86_64-linux.wallpaper-config -L --print-build-logs --no-link
 
 # Pure Nix-eval structural gate: asserts the halmasuit module's
 # nvidia branch produces the expected unit shape — env vars, the

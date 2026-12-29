@@ -3,9 +3,8 @@
 // Compiles a user-supplied GLSL ES 100 fragment shader via smithay's
 // `GlesRenderer::compile_custom_pixel_shader` and runs it per-frame
 // with declared uniforms wired to their config-specified sources
-// (auto-* engine values, static constants, and event-time/event-value
-// uniforms driven by the lifecycle bus: `notify_event` records a
-// fired event's time/value, which `current_uniforms` reads each frame).
+// (automatic values, constants, event timestamps, latched values and
+// timed tracks). Every output in a dispatch samples the same clock.
 //
 // Shadertoy-shape shaders (`void mainImage(out vec4, in vec2)`) are
 // supported via a thin GLSL preamble that pre-declares the
@@ -18,7 +17,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use smithay::backend::renderer::element::Kind;
 use smithay::backend::renderer::gles::element::PixelShaderElement;
@@ -116,6 +115,7 @@ const fn uniform_type_for(binding: &UniformBinding) -> UniformType {
         // `EventTime`/`EventValue` (both scalar floats).
         UniformBinding::AutoTime
         | UniformBinding::AutoDelta
+        | UniformBinding::EventTrack { .. }
         | UniformBinding::EventTime { .. }
         | UniformBinding::EventValue { .. } => UniformType::_1f,
         UniformBinding::AutoResolution => UniformType::_3f,
@@ -159,7 +159,9 @@ pub struct ShaderBackend {
     /// uniform update visits them deterministically.
     bindings: Vec<(String, UniformBinding)>,
     frame_start: Instant,
+    tracks: HashMap<String, super::track::Track>,
     last_frame: Instant,
+    frame_delta: Duration,
     frame_counter: u64,
     /// Last fire time (seconds in the `frame_start` epoch, same as
     /// `AutoTime`) per canonical event name, for `EventTime` uniforms.
@@ -293,23 +295,27 @@ impl ShaderBackend {
                 ))
             })?;
 
+        let tracks = bindings
+            .iter()
+            .filter_map(|(name, binding)| match binding {
+                UniformBinding::EventTrack { initial, .. } => {
+                    Some((name.clone(), super::track::Track::new(*initial)))
+                }
+                _ => None,
+            })
+            .collect();
         let now = Instant::now();
         Ok(Self {
+            tracks,
             program,
             bindings,
             frame_start: now,
             last_frame: now,
+            frame_delta: Duration::ZERO,
             frame_counter: 0,
             event_times: HashMap::new(),
             event_values: HashMap::new(),
         })
-    }
-
-    // All heads share the frame and delta uniforms. A covered head still
-    // advances them exactly once, without allocating uniforms or an element.
-    const fn advance_clock(&mut self, now: Instant) {
-        self.last_frame = now;
-        self.frame_counter = self.frame_counter.saturating_add(1);
     }
 
     /// Build the same scene at wall-clock time or a selected preview instant.
@@ -317,7 +323,7 @@ impl ShaderBackend {
         &self,
         viewport: Rectangle<i32, Logical>,
         desktop_size: Size<i32, Logical>,
-        time_secs: f32,
+        elapsed: Duration,
         delta_secs: f32,
         frame_id: i32,
     ) -> SceneElement {
@@ -331,7 +337,7 @@ impl ShaderBackend {
             (desktop_size.w as f32, desktop_size.h as f32),
         );
 
-        let uniforms = self.current_uniforms(time_secs, delta_secs, frame_id, origin, resolution);
+        let uniforms = self.current_uniforms(elapsed, delta_secs, frame_id, origin, resolution);
         let area = Rectangle::from_size(viewport.size);
 
         let element = PixelShaderElement::new(
@@ -353,7 +359,7 @@ impl ShaderBackend {
     /// table + per-frame engine state.
     fn current_uniforms(
         &self,
-        time_secs: f32,
+        elapsed: Duration,
         delta_secs: f32,
         frame_id: i32,
         origin: (f32, f32),
@@ -363,7 +369,7 @@ impl ShaderBackend {
             .iter()
             .map(|(name, binding)| {
                 let value = match binding {
-                    UniformBinding::AutoTime => UniformValue::_1f(time_secs),
+                    UniformBinding::AutoTime => UniformValue::_1f(elapsed.as_secs_f32()),
                     UniformBinding::AutoResolution => {
                         UniformValue::_3f(resolution.0, resolution.1, 1.0)
                     }
@@ -378,6 +384,9 @@ impl ShaderBackend {
                     // event first fires (a shader's decay reads as fully
                     // settled). `EventValue` carries the event's scalar,
                     // sentinel `0.0` (the latched "not fired" gate).
+                    UniformBinding::EventTrack { .. } => {
+                        UniformValue::_1f(self.tracks[name].sample(elapsed))
+                    }
                     UniformBinding::EventTime { event } => {
                         UniformValue::_1f(resolve_event_time(&self.event_times, event))
                     }
@@ -393,7 +402,7 @@ impl ShaderBackend {
 
 impl WallpaperBackend for ShaderBackend {
     /// Shader wallpapers need the wallpaper-engine tick to drive
-    /// renders unconditionally: every `render_element` call advances
+    /// renders unconditionally: every `begin_frame` call advances
     /// `iTime` from `Instant::now()`, so the tick cadence IS the
     /// shader's animation rate. Without this, the wallpaper-tick
     /// timer in `main.rs` only fires `render_one_frame` when a
@@ -407,19 +416,36 @@ impl WallpaperBackend for ShaderBackend {
     fn notify_event(&mut self, event_name: &str, value: f32) -> Vec<String> {
         // Stamp the time in OUR `frame_start` epoch — the same clock
         // `AutoTime` uses — so a shader's `u_time - eventTime` is valid.
-        let time_secs = self.frame_start.elapsed().as_secs_f32();
-        apply_event(
+        let now = self.frame_start.elapsed();
+        let time_secs = now.as_secs_f32();
+        let mut written = apply_event(
             &self.bindings,
             event_name,
             time_secs,
             value,
             &mut self.event_times,
             &mut self.event_values,
-        )
+        );
+        for (name, binding) in &self.bindings {
+            if let UniformBinding::EventTrack { targets, .. } = binding
+                && let Some(target) = targets.get(event_name)
+                && let Some(track) = self.tracks.get_mut(name)
+            {
+                track.schedule(now, *target);
+                written.push(name.clone());
+            }
+        }
+        written
     }
 
-    fn occluded(&mut self) {
-        self.advance_clock(Instant::now());
+    // Sample once per dispatch so the same track and frame uniforms
+    // agree across heads, including when an earlier head is covered.
+    fn begin_frame(&mut self) -> Option<Instant> {
+        let now = Instant::now();
+        self.frame_delta = now.duration_since(self.last_frame);
+        self.last_frame = now;
+        self.frame_counter = self.frame_counter.saturating_add(1);
+        None
     }
 
     fn render_element(
@@ -428,12 +454,15 @@ impl WallpaperBackend for ShaderBackend {
         viewport: Rectangle<i32, Logical>,
         desktop_size: Size<i32, Logical>,
     ) -> io::Result<SceneElement> {
-        let now = Instant::now();
-        let time_secs = now.duration_since(self.frame_start).as_secs_f32();
-        let delta_secs = now.duration_since(self.last_frame).as_secs_f32();
-        let frame_id = i32::try_from(self.frame_counter).unwrap_or(i32::MAX);
-        self.advance_clock(now);
-        Ok(self.frame(viewport, desktop_size, time_secs, delta_secs, frame_id))
+        let elapsed = self.last_frame.duration_since(self.frame_start);
+        let frame_id = i32::try_from(self.frame_counter.saturating_sub(1)).unwrap_or(i32::MAX);
+        Ok(self.frame(
+            viewport,
+            desktop_size,
+            elapsed,
+            self.frame_delta.as_secs_f32(),
+            frame_id,
+        ))
     }
 }
 

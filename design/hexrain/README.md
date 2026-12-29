@@ -1,10 +1,12 @@
 # Hexrain transitions
 
-Halmasuit starts the boot turn at its first redraw. A mapped system greeter
-selects the graphite wall. The first authenticated desktop frame switches
-to the Satin desktop palette. Shutdown runs the same sequence backwards and holds
-black. Each event retargets the current motion. None delays input, login or
-power-off. All heads share the animation clock and the same virtual canvas.
+Hexrain uses the same [wallpaper events](../wallpaper-events.md) as
+custom shaders and video. The first redraw starts the boot turn. As boot
+ends or the greeter appears, the tiles turn graphite. Opening the session
+starts the turn to Satin while the desktop prepares its first frame.
+Shutdown reverses the sequence and holds black. Each cue retargets
+the current motion. None delays input, login or power-off. All heads
+share the animation clock and the same virtual canvas.
 The DMS panel elevation is disabled in Halmasuit.
 
 Hosted Niri changes its root title on confirmed lock and unlock. Halmasuit

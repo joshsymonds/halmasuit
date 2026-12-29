@@ -423,7 +423,16 @@ pkgs.testers.runNixOSTest {
         assert active["Virtual-2"]["id"] == target, active
         assert active["Virtual-2"]["active_window_id"] == window_id, active
         assert active["Virtual-1"]["active_window_id"] != window_id, active
+        wait_for_event("halmasuit.fullscreen.entered", 1, timeout=10)
         machine.succeed(f"{msg} action close-window --id {window_id}")
+        wait_for_event("halmasuit.fullscreen.left", 1, timeout=10)
+        records = machine.succeed("journalctl -b -u halmasuit -o cat | grep -F 'wallpaper cue'")
+        events = [json.loads(line)["fields"] for line in records.splitlines()]
+        edges = [(e["cue"], e["output"]) for e in events if ".fullscreen." in e["cue"]]
+        expected = [(f"halmasuit.{scope}fullscreen.{edge}", "Virtual-2")
+                    for edge in ("requested", "entered", "released", "left")
+                    for scope in ("output.Virtual-2.", "")]
+        assert edges == expected, edges
 
     def start_login(attempt):
         events = visual.introspect_events(machine)

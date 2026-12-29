@@ -1251,8 +1251,8 @@ impl HalmasuitState {
     }
 
     /// Hosted Niri sets these titles on its shared root (nix/niri-outputs.rs).
-    /// Both strings are client-controlled appearance hints, never lock authority.
-    fn hosted_wallpaper_phase(&self) -> Option<wallpaper::Phase> {
+    /// All fields are client-controlled appearance hints, never lock authority.
+    fn hosted_appearance(&self) -> Option<wallpaper::Appearance> {
         use smithay::backend::renderer::utils::with_renderer_surface_state;
         use smithay::wayland::compositor::with_states;
         use smithay::wayland::shell::xdg::XdgToplevelSurfaceData;
@@ -1270,11 +1270,11 @@ impl HalmasuitState {
                 .get::<XdgToplevelSurfaceData>()?
                 .lock()
                 .ok()?;
-            match (data.app_id.as_deref(), data.title.as_deref()) {
-                (Some("niri"), Some("niri (hosted locked)")) => Some(wallpaper::Phase::Locked),
-                (Some("niri"), Some("niri (hosted desktop)")) => Some(wallpaper::Phase::Desktop),
-                _ => None,
-            }
+            wallpaper::Appearance::hosted(
+                data.app_id.as_deref()?,
+                data.title.as_deref()?,
+                &self.outputs,
+            )
         })
     }
 
@@ -1292,11 +1292,11 @@ impl HalmasuitState {
         if self.session.foreground() == Foreground::Session {
             // A parked or background desktop may have changed its title
             // while hidden. Re-read the selected root on every handoff.
-            let phase = self
-                .hosted_wallpaper_phase()
-                .unwrap_or(wallpaper::Phase::Desktop);
+            let appearance = self
+                .hosted_appearance()
+                .unwrap_or_else(|| wallpaper::Phase::Desktop.into());
             if let Some(backend) = &mut self.drm_backend {
-                backend.set_wallpaper_phase(phase);
+                backend.set_wallpaper_appearance(appearance);
             }
             for layer in self.layer_shell_state.layer_surfaces() {
                 if !layer.alive() || !self.active_surface(layer.wl_surface()) {
@@ -2034,12 +2034,14 @@ impl XdgShellHandler for HalmasuitState {
 
     fn title_changed(&mut self, surface: ToplevelSurface) {
         if self.foreground_toplevel.as_ref() == Some(&surface)
-            && let Some(phase) = self.hosted_wallpaper_phase()
+            && let Some(hint) = self.hosted_appearance()
             && let Some(backend) = &mut self.drm_backend
         {
-            let locked = matches!(phase, wallpaper::Phase::Locked);
-            backend.set_wallpaper_phase(phase);
-            tracing::info!(locked, "hosted wallpaper hint");
+            if backend.wallpaper_phase() != hint.phase {
+                let locked = matches!(hint.phase, wallpaper::Phase::Locked);
+                tracing::info!(locked, "hosted wallpaper hint");
+            }
+            backend.set_wallpaper_appearance(hint);
             self.frame_pending = true;
         }
     }
@@ -4142,12 +4144,9 @@ async fn acquire_shutdown_delay_inhibitor(proxy: &zbus::Proxy<'_>) -> Option<std
 /// `emit()` logs first, then hands each `Event` to the registered
 /// listener, which does a non-blocking send onto the channel (the
 /// `&mut state` reentrancy trap is sidestepped: delivery is deferred to
-/// the next loop turn). The handler resolves the event's wallpaper-facing
-/// canonical name; for a bound `EventTime`/`EventValue` uniform it writes
-/// the fire time / value and emits a `WallpaperUniformApplied` marker per
-/// uniform. Events with no canonical name (per-frame churn, diagnostics,
-/// and `WallpaperUniformApplied` itself) are cheap no-ops — the latter is
-/// why the marker cannot re-trigger a write.
+/// the next loop turn). The handler forwards the canonical cue name
+/// and value to the active wallpaper. Uniform writes generate diagnostic
+/// markers, which have no canonical name and cannot trigger another write.
 ///
 /// Live-only by design: events emitted before this registration are not
 /// replayed (matching the bus's documented semantics).
@@ -4164,12 +4163,7 @@ fn spawn_wallpaper_event_consumer(loop_handle: &LoopHandle<'static, HalmasuitSta
             return;
         };
         let value = halmasuit_events::event_value(&event);
-        for uniform in backend.notify_wallpaper_event(event_name, value) {
-            emit(&Event::WallpaperUniformApplied {
-                event_name: event_name.to_owned(),
-                uniform,
-            });
-        }
+        backend.notify_wallpaper_event(event_name, value);
     }) {
         tracing::error!(error = %e, "insert wallpaper-event calloop channel failed");
         return;
@@ -5114,9 +5108,8 @@ fn main() -> io::Result<()> {
             .map_err(|e| io::Error::other(format!("insert liveness timer: {e}")))?;
     }
 
-    // Reactive wallpaper: forward lifecycle events to the wallpaper's
-    // EventTime/EventValue uniforms. Registered here so it is live as
-    // early as possible (earlier lifecycle events are not replayed).
+    // Forward lifecycle events as early as possible. Earlier events
+    // are not replayed. The engine supplies its own visual boot cue.
     spawn_wallpaper_event_consumer(&loop_handle);
 
     // greetd socket setup. Production: NixOS module sets

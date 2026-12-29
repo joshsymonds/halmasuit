@@ -9,10 +9,8 @@
 //!
 //! ## Lazy decoder spawn
 //!
-//! Both renders and wallpaper ticks can run as root before switch-root.
-//! The relay checks the current identity on every launch, including
-//! respawns. Until the compositor drops privileges, keep the placeholder
-//! and leave the initial attempt available for the next render or tick.
+//! Check the non-root identity before every launch, including respawns.
+//! Cue files are opened once, after this check. No event carries a path.
 //!
 //! ## Frame-0 readiness
 //!
@@ -21,9 +19,11 @@
 //! exhausted restart budget leaves the last good frame available
 //! until the engine switches to any configured fallback image.
 
-use std::cell::RefCell;
+use std::collections::HashMap;
+use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::element::texture::TextureBuffer;
@@ -32,7 +32,8 @@ use smithay::utils::{Logical, Rectangle, Size, Transform};
 use tracing::{debug, error, info, warn};
 
 use super::backend::{FallbackKind, WallpaperBackend, texture_element};
-use super::decoder_relay::{DecoderRelay, RelayError};
+use super::config::VideoCue;
+use super::decoder_relay::{DecoderRelay, IpcError, RelayError};
 use crate::drm::SceneElement;
 
 /// Video wallpaper backend. Owns the relay (lazily spawned post-
@@ -42,15 +43,12 @@ pub struct VideoBackend {
     /// Wallpaper source path, retained for the lazy
     /// [`DecoderRelay::spawn`] call.
     source: PathBuf,
-    /// Relay slot, populated on the first [`Self::poll_pending`]
-    /// after halmasuit's privilege drop. `RefCell<Option<...>>`
-    /// because lazy-spawn happens through a `&self` method and the
-    /// slot starts empty. Once spawned (or once spawn fails fatally
-    /// — see `spawn_attempted` below), the slot stays as-is.
-    relay: RefCell<Option<DecoderRelay>>,
-    /// Stays false while waiting for the privilege drop. After a
-    /// successful launch, the relay owns the restart budget.
-    spawn_attempted: std::cell::Cell<bool>,
+    loop_playback: bool,
+    relay: Option<DecoderRelay>,
+    spawn_attempted: bool,
+    cues: HashMap<String, VideoCue>,
+    files: HashMap<PathBuf, File>,
+    pending: Option<(Instant, String)>,
     /// Optional fallback image path to swap to when the decoder
     /// relay exhausts its restart budget (Epic #12 Req #4/#10).
     /// `None` keeps the last-good-frame / placeholder behavior;
@@ -83,14 +81,10 @@ impl VideoBackend {
     pub fn new(
         renderer: &mut GlesRenderer,
         source: &Path,
-        _loop_playback: bool,
+        loop_playback: bool,
+        cues: HashMap<String, VideoCue>,
         fallback: Option<PathBuf>,
     ) -> io::Result<Self> {
-        // Phase A: always loop the wallpaper (decoder's loop_playback
-        // = true sent unconditionally by DecoderRelay::spawn). The
-        // _loop_playback parameter is reserved for the future
-        // dynamic-config epic; for now we ignore it.
-
         // 1×1 black placeholder texture (RGBA). Stretched to the
         // output by `render_element`, this paints a black wallpaper
         // until the first decoded frame arrives.
@@ -109,8 +103,12 @@ impl VideoBackend {
 
         Ok(Self {
             source: source.to_path_buf(),
-            relay: RefCell::new(None),
-            spawn_attempted: std::cell::Cell::new(false),
+            loop_playback,
+            relay: None,
+            spawn_attempted: false,
+            files: HashMap::new(),
+            cues,
+            pending: None,
             fallback,
             current_buffer: buffer,
             current_size: Size::from((1, 1)),
@@ -120,18 +118,31 @@ impl VideoBackend {
 
     /// Waiting for the drop costs no spawn attempt. A real launch
     /// failure remains terminal to avoid retrying on every vblank.
-    fn ensure_relay_spawned(&self) {
-        if self.spawn_attempted.get() {
+    fn ensure_relay_spawned(&mut self) {
+        if self.spawn_attempted {
             return;
         }
-        match DecoderRelay::spawn(&self.source) {
+        match DecoderRelay::spawn(&self.source, self.loop_playback) {
             Err(RelayError::AwaitingDrop) => return,
             Ok(relay) => {
                 info!(
                     source = %self.source.display(),
                     "video wallpaper: decoder started after privilege drop"
                 );
-                *self.relay.borrow_mut() = Some(relay);
+                self.relay = Some(relay);
+                for cue in self.cues.values() {
+                    if self.files.contains_key(&cue.source) {
+                        continue;
+                    }
+                    match File::open(&cue.source) {
+                        Ok(file) => {
+                            self.files.insert(cue.source.clone(), file);
+                        }
+                        Err(e) => {
+                            warn!(source = %cue.source.display(), error=%e, "video wallpaper: clip unavailable");
+                        }
+                    }
+                }
             }
             Err(err) => {
                 warn!(
@@ -141,7 +152,28 @@ impl VideoBackend {
                 );
             }
         }
-        self.spawn_attempted.set(true);
+        self.spawn_attempted = true;
+    }
+
+    fn play_due_clip(&mut self, now: Instant) {
+        let Some((at, event)) = self.pending.as_ref() else {
+            return;
+        };
+        if now < *at {
+            return;
+        }
+        let Some(relay) = &mut self.relay else { return };
+        let cue = &self.cues[event];
+        if let Some(file) = self.files.get(&cue.source) {
+            match relay.switch(&cue.source, file, cue.loop_playback) {
+                Ok(()) => {
+                    info!(event, source = %cue.source.display(), "video wallpaper: switched clip");
+                }
+                Err(IpcError::Io(nix::errno::Errno::EAGAIN)) => return,
+                Err(err) => warn!(%err,"video wallpaper: could not switch clip"),
+            }
+        }
+        self.pending = None;
     }
 }
 
@@ -159,10 +191,17 @@ impl WallpaperBackend for VideoBackend {
         true
     }
 
+    fn notify_event(&mut self, name: &str, _value: f32) -> Vec<String> {
+        if let Some(cue) = self.cues.get(name) {
+            let delay = Duration::from_millis(cue.delay_ms.into());
+            self.pending = Some((Instant::now() + delay, name.to_owned()));
+        }
+        Vec::new()
+    }
+
     fn requested_fallback(&self) -> Option<FallbackKind> {
         // Waiting for the privilege drop must never swap out video.
-        let relay = self.relay.borrow();
-        let relay_dead = relay.as_ref().is_some_and(DecoderRelay::is_dead);
+        let relay_dead = self.relay.as_ref().is_some_and(DecoderRelay::is_dead);
         if relay_dead {
             self.fallback.clone().map(FallbackKind::Image)
         } else {
@@ -170,9 +209,10 @@ impl WallpaperBackend for VideoBackend {
         }
     }
 
-    fn poll_pending(&self) {
+    fn poll_pending(&mut self) {
         self.ensure_relay_spawned();
-        if let Some(r) = self.relay.borrow().as_ref()
+        self.play_due_clip(Instant::now());
+        if let Some(r) = self.relay.as_ref()
             && !r.is_dead()
         {
             r.poll_frames();
@@ -199,7 +239,7 @@ impl WallpaperBackend for VideoBackend {
         // texel-update API, and the GPU driver makes the rebuild
         // cheap for stable sizes.
         let upload: Option<(u64, i32, i32, TextureBuffer<GlesTexture>)> =
-            self.relay.borrow().as_ref().and_then(|r| {
+            self.relay.as_ref().and_then(|r| {
                 r.latest_frame().and_then(|frame| {
                     if Some(frame.frame_idx) == self.last_uploaded_idx {
                         return None;

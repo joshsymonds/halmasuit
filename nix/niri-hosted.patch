@@ -293,9 +293,9 @@
 +        }
 +    }
 +
-+    pub fn update_host_title(&mut self, locked: bool) {
++    pub fn update_host_title(&mut self, niri: &Niri, locked: bool) {
 +        if let Some(host) = &mut self.host {
-+            host.update_title(&self.backend, locked);
++            host.update_title(&self.backend, &mut self.heads, niri, locked);
 +        }
      }
 
@@ -407,7 +407,7 @@
          self.niri.redraw_queued_outputs(&mut self.backend);
 +
 +        if let Backend::Winit(winit) = &mut self.backend {
-+            winit.update_host_title(matches!(self.niri.lock_state, LockState::Locked(_)));
++            winit.update_host_title(&self.niri, matches!(self.niri.lock_state, LockState::Locked(_)));
 +        }
 
 @@ -1009,4 +1021,9 @@

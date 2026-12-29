@@ -44,18 +44,24 @@ pub struct Hexrain {
 }
 
 impl Hexrain {
-    pub fn new(renderer: &mut GlesRenderer, dir: &Path) -> io::Result<Self> {
+    pub fn new(
+        renderer: &mut GlesRenderer,
+        dir: &Path,
+        uniforms: HashMap<String, super::config::UniformBinding>,
+    ) -> io::Result<Self> {
+        let mut motion = motion::Motion::with_timeout(
+            std::env::var("HALMASUIT_GREETER_IDLE_SECS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .filter(|s| *s > 0)
+                .map(Duration::from_secs),
+        );
+        motion.configure(uniforms)?;
         Ok(Self {
             scene: scene::Scene::load(dir)?,
             pipeline: pipeline::Pipeline::new(renderer, dir)?,
             epoch: None,
-            motion: motion::Motion::with_timeout(
-                std::env::var("HALMASUIT_GREETER_IDLE_SECS")
-                    .ok()
-                    .and_then(|s| s.parse().ok())
-                    .filter(|s| *s > 0)
-                    .map(Duration::from_secs),
-            ),
+            motion,
             // Offline stills and benchmarks default to the ordinary desktop.
             stage: 3.,
             time: Duration::ZERO,
@@ -165,18 +171,20 @@ impl WallpaperBackend for Hexrain {
         next.map(|deadline| epoch + deadline)
     }
 
-    fn set_phase(&mut self, phase: super::Phase) -> bool {
+    fn notify_event(&mut self, name: &str, _value: f32) -> Vec<String> {
         let paused = self.motion.idle(self.time);
         let at = if paused {
             self.time
         } else {
             self.epoch.map_or(Duration::ZERO, |start| start.elapsed())
         };
-        let changed = self.motion.retarget(at, phase);
-        if changed && paused {
+        if !self.motion.cue(at, name) {
+            return Vec::new();
+        }
+        if paused {
             self.epoch = Instant::now().checked_sub(self.time);
         }
-        changed
+        vec!["stage".to_owned()]
     }
 
     fn activity(&mut self) -> bool {

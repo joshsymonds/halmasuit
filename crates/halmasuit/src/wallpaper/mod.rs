@@ -4,6 +4,9 @@
 
 pub mod backend;
 pub mod config;
+mod cues;
+mod track;
+pub use cues::Appearance;
 pub mod decoder_relay;
 pub mod dissolve;
 pub mod hexrain;
@@ -38,12 +41,9 @@ pub enum Phase {
 /// The wallpaper engine. Owns the active backend (or none — the
 /// legacy clear-only path used by non-visual integration tests) and
 /// builds the bottom-most scene element for the renderer to composite.
-///
-/// The active backend is private state; a swap API is deliberately
-/// not exposed in Phase-A (the bus-event swap epic will add it
-/// without changing the public surface).
 pub struct WallpaperEngine {
     backend: Option<Box<dyn WallpaperBackend>>,
+    appearance: Appearance,
 }
 
 impl WallpaperEngine {
@@ -52,26 +52,38 @@ impl WallpaperEngine {
     /// is configured.
     #[must_use]
     pub fn empty() -> Self {
-        Self { backend: None }
+        Self {
+            backend: None,
+            appearance: Phase::Boot.into(),
+        }
     }
 
     /// Construct an engine wrapping the given backend.
     #[must_use]
     pub fn with_backend(backend: Box<dyn WallpaperBackend>) -> Self {
-        Self {
+        let mut engine = Self {
             backend: Some(backend),
+            appearance: Phase::Boot.into(),
+        };
+        // Explicit startup cue. The introspection listener attaches later.
+        engine.notify_event(Phase::Boot.name(), 1.);
+        engine
+    }
+
+    /// Visual hints and lifecycle notifications share one backend interface.
+    pub(crate) fn notify_event(&mut self, event_name: &str, value: f32) {
+        if let Some(backend) = self.backend.as_deref_mut() {
+            Self::deliver(backend, event_name, value);
         }
     }
 
-    /// Forward a fired system event to the active backend; returns the
-    /// GLSL uniform names the backend updated (empty if no backend, or
-    /// no binding matches `event_name`). See
-    /// [`WallpaperBackend::notify_event`].
-    pub(crate) fn notify_event(&mut self, event_name: &str, value: f32) -> Vec<String> {
-        self.backend
-            .as_mut()
-            .map(|b| b.notify_event(event_name, value))
-            .unwrap_or_default()
+    fn deliver(backend: &mut dyn WallpaperBackend, event_name: &str, value: f32) {
+        for uniform in backend.notify_event(event_name, value) {
+            halmasuit_introspect::emit(&halmasuit_introspect::Event::WallpaperUniformApplied {
+                event_name: event_name.to_owned(),
+                uniform,
+            });
+        }
     }
 
     /// `true` iff a backend is configured. Drives the frame-0 anchor
@@ -86,8 +98,22 @@ impl WallpaperEngine {
         self.backend.as_mut().is_some_and(|b| b.activity())
     }
 
-    pub(crate) fn set_phase(&mut self, phase: Phase) -> bool {
-        self.backend.as_mut().is_some_and(|b| b.set_phase(phase))
+    pub(crate) fn set_appearance(&mut self, next: Appearance) -> bool {
+        if self.appearance.phase == Phase::Shutdown || self.appearance == next {
+            return false;
+        }
+        self.appearance.changes(&next, |cue, output| {
+            tracing::info!(cue, output, "wallpaper cue");
+            if let Some(backend) = self.backend.as_deref_mut() {
+                Self::deliver(backend, cue, 1.);
+            }
+        });
+        self.appearance = next;
+        true
+    }
+
+    pub(crate) const fn phase(&self) -> Phase {
+        self.appearance.phase
     }
 
     pub fn begin_frame(&mut self) -> Option<Instant> {
@@ -191,7 +217,7 @@ impl WallpaperEngine {
     /// waiting for the next external render trigger (which, after
     /// a relay-death, may never come).
     pub fn tick(&mut self, renderer: &mut GlesRenderer) -> bool {
-        if let Some(b) = self.backend.as_ref() {
+        if let Some(b) = self.backend.as_mut() {
             b.poll_pending();
         }
         self.maybe_swap_fallback(renderer)
