@@ -8,7 +8,16 @@ default:
 # ── Top-level gates ─────────────────────────────────────────────────────────
 
 # Full local CI gate. Run before every push.
-check: lint r14-gate vis-selftest lab-selftest-check nvidia-egl-env-gate gnomon-lab-eval wallpaper-config test
+check: lint r14-gate vis-selftest lab-selftest-check nvidia-egl-env-gate gnomon-lab-eval wallpaper-config rust-inputs test
+
+# Fast path checks for the projected Cargo workspace and optional artifacts.
+rust-inputs:
+    python3 tests/rust-inputs.py
+    nix eval .#lib.rustDeps.x86_64-linux.check
+
+# Exercise the same edits through five real NixOS gates without booting.
+vm-cache-check:
+    python3 tests/rust-inputs.py --vm
 
 wallpaper-config:
     nix build .#checks.x86_64-linux.wallpaper-config -L --print-build-logs --no-link

@@ -222,7 +222,16 @@
         let
           pkgs               = pkgsFor system;
           rustPlatform       = rustPlatformFor pkgs;
-          rustSrcFor         = import ./nix/rust-sources.nix { inherit pkgs; };
+          rustSrcFor = import ./nix/rust-sources.nix { inherit pkgs; };
+          buildMember = name: args:
+            let src = rustSrcFor { inherit name; };
+            in rustPlatform.buildRustPackage (args // {
+              inherit src;
+              cargoLock = {
+                inherit (src) lockFileContents;
+                allowBuiltinFetchGit = true; # pinned Smithay revision
+              };
+            });
         in
         {
           # `nix build` with no attribute builds the compositor.
@@ -264,19 +273,9 @@
           # halmasuit compositor binary. Built with the rust-toolchain.toml-pinned
           # toolchain via rust-overlay so the workspace's 1.95 MSRV is satisfied
           # regardless of which rustc nixpkgs currently ships.
-          halmasuit = rustPlatform.buildRustPackage {
+          halmasuit = buildMember "halmasuit" {
             pname   = "halmasuit";
             version = "0.1.0";
-            src     = rustSrcFor "halmasuit";
-            # smithay is pinned to a git rev. allowBuiltinFetchGit lets
-            # nixpkgs's rustPlatform clone the rev at build time via
-            # builtins.fetchGit rather than requiring a pre-computed
-            # outputHashes entry. Acceptable for a project that already
-            # uses a git smithay pin throughout.
-            cargoLock = {
-              lockFile = ./Cargo.lock;
-              allowBuiltinFetchGit = true;
-            };
             cargoBuildFlags    = [ "-p" "halmasuit" ];
             # Native deps:
             # - pkg-config: smithay's build script probes for libwayland.
@@ -346,6 +345,7 @@
           # Keep desktop authoring dependencies out of the initramfs.
           halmasuit-backdrop = self.packages.${system}.halmasuit.overrideAttrs (old: {
             pname = "halmasuit-backdrop";
+            src = rustSrcFor { name = "halmasuit"; backdrop = true; };
             cargoBuildFlags = old.cargoBuildFlags ++ [ "--bin" "halmasuit" "--features" "backdrop" ];
             meta = old.meta // { description = "Preview and author Halmasuit shader backdrops"; };
           });
@@ -362,18 +362,14 @@
           # unchanged.
           halmasuit-debug = self.packages.${system}.halmasuit.overrideAttrs (old: {
             pname = "halmasuit-debug";
+            src = rustSrcFor { name = "halmasuit"; frameAudit = true; };
             cargoBuildFlags = old.cargoBuildFlags ++ [ "--features" "frame_audit" ];
           });
 
           # greetd socket from the testScript.
-          halmasuit-vm-client = rustPlatform.buildRustPackage {
+          halmasuit-vm-client = buildMember "halmasuit-vm-client" {
             pname   = "halmasuit-vm-client";
             version = "0.1.0";
-            src     = rustSrcFor "halmasuit-vm-client";
-            cargoLock = {
-              lockFile = ./Cargo.lock;
-              allowBuiltinFetchGit = true;
-            };
             cargoBuildFlags = [ "-p" "halmasuit-vm-client" ];
             doCheck = false;
             meta = {
@@ -395,14 +391,9 @@
           # nativeBuildInputs/buildInputs: smithay-client-toolkit's
           # xkbcommon-sys build script probes pkg-config for
           # libxkbcommon (same as halmasuit's own build).
-          halmasuit-luks = rustPlatform.buildRustPackage {
+          halmasuit-luks = buildMember "halmasuit-luks" {
             pname   = "halmasuit-luks";
             version = "0.1.0";
-            src     = rustSrcFor "halmasuit-luks";
-            cargoLock = {
-              lockFile = ./Cargo.lock;
-              allowBuiltinFetchGit = true;
-            };
             cargoBuildFlags   = [ "-p" "halmasuit-luks" ];
             nativeBuildInputs = [ pkgs.pkg-config ];
             buildInputs       = [ pkgs.libxkbcommon ];
@@ -415,14 +406,9 @@
           };
 
           # Lab-only metadata monitor. No access to login or playback descriptors.
-          seat-devices = rustPlatform.buildRustPackage {
+          seat-devices = buildMember "halmasuit-devices" {
             pname = "seat-devices";
             version = "0.1.0";
-            src = rustSrcFor "halmasuit-devices";
-            cargoLock = {
-              lockFile = ./Cargo.lock;
-              allowBuiltinFetchGit = true;
-            };
             cargoBuildFlags = [ "-p" "halmasuit-devices" ];
             cargoTestFlags = [ "-p" "halmasuit-devices" ];
             nativeBuildInputs = [ pkgs.pkg-config ];
@@ -432,14 +418,9 @@
           };
 
           # Confined device owner for concurrent logins.
-          halmasuit-output = rustPlatform.buildRustPackage {
+          halmasuit-output = buildMember "halmasuit-output" {
             pname = "halmasuit-output";
             version = "0.1.0";
-            src = rustSrcFor "halmasuit-output";
-            cargoLock = {
-              lockFile = ./Cargo.lock;
-              allowBuiltinFetchGit = true;
-            };
             cargoBuildFlags = [ "-p" "halmasuit-output" "--features" "seat-lab" ];
             cargoTestFlags = [ "-p" "halmasuit-output" "--features" "seat-lab" ];
             nativeBuildInputs = [ pkgs.pkg-config ];
@@ -449,14 +430,9 @@
           };
 
           # Private PipeWire sink monitor in the login.
-          halmasuit-audio = rustPlatform.buildRustPackage {
+          halmasuit-audio = buildMember "halmasuit-audio" {
             pname = "halmasuit-audio";
             version = "0.1.0";
-            src = rustSrcFor "halmasuit-audio";
-            cargoLock = {
-              lockFile = ./Cargo.lock;
-              allowBuiltinFetchGit = true;
-            };
             cargoBuildFlags = [ "-p" "halmasuit-audio" "--features" "seat-lab" ];
             cargoTestFlags = [ "-p" "halmasuit-audio" "--features" "seat-lab" ];
             nativeBuildInputs = [ pkgs.pkg-config pkgs.rustPlatform.bindgenHook ];
@@ -480,14 +456,9 @@
           # libclang at build time. pam-sys is a [dev-dependencies]
           # audit lever for the parity test only (`doCheck = false`
           # below means this derivation never sees dev-deps).
-          halmasuit-session = rustPlatform.buildRustPackage {
+          halmasuit-session = buildMember "halmasuit-session" {
             pname   = "halmasuit-session";
             version = "0.1.0";
-            src     = rustSrcFor "halmasuit-session";
-            cargoLock = {
-              lockFile = ./Cargo.lock;
-              allowBuiltinFetchGit = true;
-            };
             cargoBuildFlags   = [ "-p" "halmasuit-session" "--bin" "halmasuit-session" ];
             nativeBuildInputs = [ pkgs.pkg-config ];
             buildInputs       = [ pkgs.pam ];
@@ -521,14 +492,9 @@
           # generated binding.rs from target/, copies it back). The
           # file lives in crates/halmasuit-decoder/ffmpeg_binding.rs
           # and is checked in like a generated lockfile.
-          halmasuit-decoder = rustPlatform.buildRustPackage {
+          halmasuit-decoder = buildMember "halmasuit-decoder" {
             pname   = "halmasuit-decoder";
             version = "0.1.0";
-            src     = rustSrcFor "halmasuit-decoder";
-            cargoLock = {
-              lockFile = ./Cargo.lock;
-              allowBuiltinFetchGit = true;
-            };
             cargoBuildFlags   = [ "-p" "halmasuit-decoder" ];
             nativeBuildInputs = [ pkgs.pkg-config ];
             buildInputs       = [ pkgs.ffmpeg_8-headless ];
@@ -550,14 +516,9 @@
           # real-PAM gate (Epic #1 R12). Reaches libpam via
           # halmasuit-session's hand-rolled FFI (Epic #5); no bindgen
           # at build time, no libclang.
-          halmasuit-session-pam-testdriver = rustPlatform.buildRustPackage {
+          halmasuit-session-pam-testdriver = buildMember "halmasuit-session-pam-testdriver" {
             pname   = "halmasuit-session-pam-testdriver";
             version = "0.1.0";
-            src     = rustSrcFor "halmasuit-session-pam-testdriver";
-            cargoLock = {
-              lockFile = ./Cargo.lock;
-              allowBuiltinFetchGit = true;
-            };
             cargoBuildFlags   = [ "-p" "halmasuit-session-pam-testdriver" ];
             nativeBuildInputs = [ pkgs.pkg-config ];
             buildInputs       = [ pkgs.pam ];
@@ -577,14 +538,9 @@
           # ownership. Builds under the same pinned toolchain as halmasuit;
           # the probe's Cargo.toml MSRV (1.87) is a code-level claim, not
           # a build requirement.
-          drm-master-probe = rustPlatform.buildRustPackage {
+          drm-master-probe = buildMember "drm-master-probe" {
             pname   = "drm-master-probe";
             version = "0.1.0";
-            src     = rustSrcFor "drm-master-probe";
-            cargoLock = {
-              lockFile = ./Cargo.lock;
-              allowBuiltinFetchGit = true;
-            };
             cargoBuildFlags    = [ "-p" "drm-master-probe" ];
             doCheck = false; # NixOS VM test is the actual test
             meta = {
@@ -598,14 +554,9 @@
           # Phase 0 only landed today. Lean closure (signalfd + libc),
           # no smithay / no DRM. Phase 2 (when it lands) will need a
           # DRM-aware build variant analogous to drm-master-probe-phase4.
-          halmasuit-shutdown-probe = rustPlatform.buildRustPackage {
+          halmasuit-shutdown-probe = buildMember "halmasuit-shutdown-probe" {
             pname   = "halmasuit-shutdown-probe";
             version = "0.1.0";
-            src     = rustSrcFor "halmasuit-shutdown-probe";
-            cargoLock = {
-              lockFile = ./Cargo.lock;
-              allowBuiltinFetchGit = true;
-            };
             cargoBuildFlags = [ "-p" "halmasuit-shutdown-probe" ];
             doCheck = false; # NixOS VM test is the actual test
             meta = {
@@ -620,14 +571,9 @@
           # the lean DRM-only closure (no smithay/libseat/libinput);
           # mirrors the halmasuit/halmasuit-debug split. libseat-sys /
           # input-sys link libseat/libinput via pkg-config.
-          drm-master-probe-phase4 = rustPlatform.buildRustPackage {
+          drm-master-probe-phase4 = buildMember "drm-master-probe" {
             pname   = "drm-master-probe-phase4";
             version = "0.1.0";
-            src     = rustSrcFor "drm-master-probe";
-            cargoLock = {
-              lockFile = ./Cargo.lock;
-              allowBuiltinFetchGit = true;
-            };
             cargoBuildFlags   = [ "-p" "drm-master-probe" "--features" "phase4" ];
             nativeBuildInputs = [ pkgs.pkg-config ];
             # libseat (seatd), libudev (udev), libinput, and
@@ -652,14 +598,9 @@
           # known solid color via wl_shm, holds. Used by
           # tests/visual-halmasuit-layer.nix to verify halmasuit
           # composites layer-shell clients.
-          halmasuit-layer-shell-test-client = rustPlatform.buildRustPackage {
+          halmasuit-layer-shell-test-client = buildMember "halmasuit-layer-shell-test-client" {
             pname   = "halmasuit-layer-shell-test-client";
             version = "0.1.0";
-            src     = rustSrcFor "halmasuit-layer-shell-test-client";
-            cargoLock = {
-              lockFile = ./Cargo.lock;
-              allowBuiltinFetchGit = true;
-            };
             cargoBuildFlags = [ "-p" "halmasuit-layer-shell-test-client" ];
             nativeBuildInputs = [ pkgs.pkg-config ];
             buildInputs       = [ pkgs.libxkbcommon pkgs.wayland ];
@@ -674,14 +615,9 @@
           # halmasuit-toplevel-test-client — throwaway sctk xdg_toplevel
           # client (fullscreen solid colour) exercising halmasuit's F1
           # xdg-shell compositing path.
-          halmasuit-toplevel-test-client = rustPlatform.buildRustPackage {
+          halmasuit-toplevel-test-client = buildMember "halmasuit-toplevel-test-client" {
             pname   = "halmasuit-toplevel-test-client";
             version = "0.1.0";
-            src     = rustSrcFor "halmasuit-toplevel-test-client";
-            cargoLock = {
-              lockFile = ./Cargo.lock;
-              allowBuiltinFetchGit = true;
-            };
             cargoBuildFlags = [ "-p" "halmasuit-toplevel-test-client" ];
             nativeBuildInputs = [ pkgs.pkg-config ];
             buildInputs       = [ pkgs.libxkbcommon pkgs.wayland ];
@@ -698,14 +634,9 @@
           # xdg_toplevel parent + a sync wl_subsurface child, driven
           # through a deterministic commit sequence the regression
           # test asserts against.
-          halmasuit-subsurface-test-client = rustPlatform.buildRustPackage {
+          halmasuit-subsurface-test-client = buildMember "halmasuit-subsurface-test-client" {
             pname   = "halmasuit-subsurface-test-client";
             version = "0.1.0";
-            src     = rustSrcFor "halmasuit-subsurface-test-client";
-            cargoLock = {
-              lockFile = ./Cargo.lock;
-              allowBuiltinFetchGit = true;
-            };
             cargoBuildFlags = [ "-p" "halmasuit-subsurface-test-client" ];
             nativeBuildInputs = [ pkgs.pkg-config ];
             buildInputs       = [ pkgs.libxkbcommon pkgs.wayland ];
@@ -723,14 +654,9 @@
           # Window), drives a deterministic two-phase observation
           # (pre-commit, post-commit) emitting two stderr markers the
           # VM test asserts against.
-          halmasuit-deferred-configure-test-client = rustPlatform.buildRustPackage {
+          halmasuit-deferred-configure-test-client = buildMember "halmasuit-deferred-configure-test-client" {
             pname   = "halmasuit-deferred-configure-test-client";
             version = "0.1.0";
-            src     = rustSrcFor "halmasuit-deferred-configure-test-client";
-            cargoLock = {
-              lockFile = ./Cargo.lock;
-              allowBuiltinFetchGit = true;
-            };
             cargoBuildFlags = [ "-p" "halmasuit-deferred-configure-test-client" ];
             nativeBuildInputs = [ pkgs.pkg-config ];
             buildInputs       = [ pkgs.wayland ];
@@ -747,14 +673,9 @@
           # PopupManager-driven positioner pipeline). Raw protocol;
           # creates xdg_toplevel + xdg_popup with a deliberate
           # positioner and emits POPUP_CONFIGURE: x=..y=..w=..h=..
-          halmasuit-popup-test-client = rustPlatform.buildRustPackage {
+          halmasuit-popup-test-client = buildMember "halmasuit-popup-test-client" {
             pname   = "halmasuit-popup-test-client";
             version = "0.1.0";
-            src     = rustSrcFor "halmasuit-popup-test-client";
-            cargoLock = {
-              lockFile = ./Cargo.lock;
-              allowBuiltinFetchGit = true;
-            };
             cargoBuildFlags = [ "-p" "halmasuit-popup-test-client" ];
             nativeBuildInputs = [ pkgs.pkg-config ];
             buildInputs       = [ pkgs.wayland ];

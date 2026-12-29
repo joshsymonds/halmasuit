@@ -1,5 +1,5 @@
-# Keep Cargo's complete workspace and lockfile, but only ship implementation
-# files for the selected package and its local dependency closure.
+# Project the resolved workspace onto one -p build. The sandbox and
+# importCargoLock must see exactly the same packages, pins and checksums.
 { pkgs }:
 let
   inherit (pkgs) lib;
@@ -23,18 +23,25 @@ let
     in
     map (key: lib.nameValuePair key pkg) keys
   ) (bySource.right ++ bySource.wrong));
-  localClosure = name:
-    let
-      closure = builtins.genericClosure {
-        startSet = [ { key = name; } ];
-        operator = { key }: map (dep: { key = dep; }) (locked.${key}.dependencies or []);
-      };
-      resolved = map ({ key }: locked.${key}) closure;
-    in
-    map (pkg: pkg.name) (builtins.filter (pkg: !(pkg ? source)) resolved);
+  closureFor = name: builtins.genericClosure {
+    startSet = [ { key = name; } ];
+    operator = { key }: map (dep: { key = dep; }) (locked.${key}.dependencies or []);
+  };
 
-  # Cargo discovers targets even in members outside -p. Preserve their
-  # paths, including implicit binaries and examples without a manifest path.
+  # Cargo.lock v4 package fields are strings and arrays of strings. Check
+  # the round trip so an unsupported schema cannot silently lose a field.
+  renderLock = packages:
+    let
+      fields = pkg: lib.concatStrings (lib.mapAttrsToList
+        (key: value: "${key} = ${builtins.toJSON value}\n") pkg);
+      contents = "version = ${toString lock.version}\n"
+        + lib.concatMapStrings (pkg: "\n[[package]]\n${fields pkg}") packages;
+    in
+    assert builtins.attrNames lock == [ "package" "version" ] && lock.version == 4;
+    assert builtins.fromTOML contents == { inherit (lock) version; package = packages; };
+    contents;
+
+  # The optional dependency-only build needs stubs at Cargo's target paths.
   targetPaths = dir: toml:
     let
       targets = [ (toml.lib or {}) ]
@@ -57,44 +64,76 @@ let
       toml = readToml (dir + "/Cargo.toml");
     in
     lib.nameValuePair toml.package.name {
-      inherit dir;
+      inherit dir path toml;
       targets = map (file: "${path}/${file}") (targetPaths dir toml);
     }
   ) paths);
 in
-name:
+{ name, frameAudit ? false, backdrop ? false }:
 let
-  selected =
+  closure =
     assert lib.assertMsg (packages ? ${name} && builtins.elem name localNames)
       "rustSrcFor: ${name} must be a local package in Cargo.toml and Cargo.lock";
-    localClosure name;
-  omitted = removeAttrs packages selected;
-  # Keep whole package trees, including build scripts, headers, generated
-  # FFmpeg bindings and in-tree GLSL. shader.rs also includes a test fixture
-  # outside its package. The local preview feature is never built by Nix.
-  src = lib.fileset.toSource {
+    map ({ key }: locked.${key}) (closureFor name);
+  local = map (pkg: packages.${pkg.name}) (builtins.filter (pkg: !(pkg ? source)) closure);
+  selected = map (pkg: pkg.path) local;
+  members = builtins.filter (path: builtins.elem path selected) manifest.workspace.members;
+
+  # Match inherited keys, including aliases and platform-specific tables.
+  inheritedFrom = scope: lib.concatMap (kind:
+    builtins.attrNames (lib.filterAttrs (_: dep: dep.workspace or false) (scope.${kind} or {}))
+  ) [ "dependencies" "dev-dependencies" "build-dependencies" ];
+  inherited = lib.concatMap (pkg:
+    lib.concatMap inheritedFrom ([ pkg.toml ] ++ builtins.attrValues (pkg.toml.target or {}))
+  ) local;
+
+  # Preserve workspace settings, profiles and inherited dependencies. Cargo
+  # opens even unused path patches, so omit those outside this resolution.
+  workspaceManifest = (pkgs.formats.toml {}).generate "Cargo.toml" (manifest // {
+    workspace = manifest.workspace // {
+      inherit members;
+      dependencies = lib.getAttrs inherited manifest.workspace.dependencies;
+    };
+    patch = builtins.mapAttrs (_: lib.filterAttrs (_: patch:
+      !(patch ? path) || builtins.elem patch.path selected
+    )) (manifest.patch or {});
+  });
+  lockFileContents = renderLock closure;
+
+  # Keep the entire selected trees, including build scripts, prompt.png,
+  # FFmpeg bindings and GLSL. The compositor and broker disable Cargo
+  # tests in Nix. Neither compositor enables preview. Only cfg(test)
+  # includes the external shader fixture. VMs import it directly.
+  excluded = [
+    ../crates/halmasuit/tests
+    ../crates/halmasuit-session/tests
+    ../crates/halmasuit/src/preview.rs
+  ] ++ lib.optionals (!backdrop) [
+    ../crates/halmasuit/src/backdrop
+    ../crates/halmasuit/src/studio_gl.rs
+  ] ++ lib.optionals (!frameAudit) [
+    ../crates/halmasuit/src/dbus.rs
+    ../crates/halmasuit/src/frame_audit.rs
+    ../crates/halmasuit/src/offscreen.rs
+    ../crates/halmasuit/src/recorder.rs
+  ];
+  files = lib.fileset.toSource {
     inherit root;
-    fileset = lib.fileset.difference (lib.fileset.unions (
-      [ ../Cargo.toml ../Cargo.lock ../.cargo ../rust-toolchain.toml ]
-      ++ map (pkg: pkg.dir + "/Cargo.toml") (builtins.attrValues omitted)
-      ++ map (key: packages.${key}.dir) selected
-      ++ lib.optional (builtins.elem "halmasuit" selected) ../tests/fixtures/wallpaper-shader.glsl
-    )) ../crates/halmasuit/src/preview.rs;
+    fileset = lib.fileset.difference
+      (lib.fileset.unions ([ ../.cargo ../rust-toolchain.toml ] ++ map (pkg: pkg.dir) local))
+      (lib.fileset.unions (map lib.fileset.maybeMissing excluded));
   };
-  stubs = lib.concatMap (pkg: pkg.targets) (builtins.attrValues omitted);
 in
 pkgs.runCommandLocal "source" {
-  # The optional dependency build must be evaluable without first
-  # realizing a derivation, including when targeting another architecture.
+  inherit files workspaceManifest;
+  workspaceLock = pkgs.writeText "Cargo.lock" lockFileContents;
   passthru = {
-    filteredSource = src;
-    workspaceTargets = lib.concatMap (pkg: pkg.targets) (builtins.attrValues packages);
+    inherit lockFileContents members;
+    workspaceTargets = lib.concatMap (pkg: pkg.targets) local;
   };
 } ''
-  cp -R ${src} "$out"
+  cp -R "$files" "$out"
   chmod -R u+w "$out"
-  for target in ${lib.escapeShellArgs stubs}; do
-    mkdir -p "$out/''${target%/*}"
-    echo 'compile_error!("missing package in Rust source closure");' > "$out/$target"
-  done
+  cp "$workspaceManifest" "$out/Cargo.toml"
+  cp "$workspaceLock" "$out/Cargo.lock"
 ''
