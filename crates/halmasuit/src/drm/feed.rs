@@ -206,7 +206,7 @@ fn render_dma(
         .ok_or_else(|| io::ErrorKind::Unsupported.into())
 }
 
-fn draw(
+pub(super) fn draw(
     renderer: &mut GlesRenderer,
     target: &mut GlesTarget<'_>,
     size: [i32; 2],
