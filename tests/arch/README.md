@@ -9,10 +9,10 @@ Use a dedicated disposable work directory outside either checkout.
 Each invocation writes disks and logs there. Only run trusted source trees.
 
 From the repository root, set `src` to the checkout containing the committed
-packaging. Use `src=$PWD` after integration.
+packaging.
 
 ```sh
-src=$(realpath ../arch)
+src=$PWD
 rev=$(git -C "$src" rev-parse HEAD)
 work=$(mktemp -d)
 tests/arch/run "$work" prepare

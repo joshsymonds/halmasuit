@@ -35,6 +35,7 @@ build() {
     for file in /usr/lib/dri/*_dri.so /usr/lib/libgallium*.so*; do
         if [[ -L $file ]]; then add_file "$file"; else add_binary "$file"; fi
     done
+    add_binary /usr/lib/gbm/dri_gbm.so
     map add_file /usr/share/halmasuit/{renderer.env,wallpaper.json}
     add_full_dir /usr/share/halmasuit/hexrain
 }

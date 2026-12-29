@@ -1,4 +1,6 @@
-# Arch Linux technical preview
+# Experimental Arch Linux packages
+
+These packages are for disposable tests. Use the [boot test driver](../../tests/arch/) before trying a real login machine. No packages have been submitted to the AUR.
 
 ## Boot test interface
 

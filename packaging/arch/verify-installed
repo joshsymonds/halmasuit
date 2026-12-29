@@ -52,7 +52,7 @@ if (( $# )); then
     for file in etc/initrd-release usr/bin/halmasuit{,-bootstrap,-tty-graphics,-luks} \
         usr/lib/systemd/system/initrd.target.wants/halmasuit.service \
         usr/lib/systemd/system/initrd-switch-root.target.wants/halmasuit-boot-ending.service \
-        usr/share/halmasuit/{renderer.env,hexrain/scene.json} usr/lib/libEGL_mesa.so.0; do
+        usr/share/halmasuit/{renderer.env,hexrain/scene.json} usr/lib/libEGL_mesa.so.0 usr/lib/gbm/dri_gbm.so; do
         [[ -e $early/$file || -L $early/$file ]]
     done
     # Only the synthetic locked account created by Arch's systemd hook.
