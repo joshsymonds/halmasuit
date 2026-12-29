@@ -12,13 +12,13 @@
 -    for(int j=0;j<48;j++){
 -        float angle=float(j)*2.39996323;
 -        vec2 tap=px+vec2(cos(angle),sin(angle))*(0.65+float(j)*0.39);
-+    // Adjacent samples cover complementary spirals. The bilinear
-+    // resolve combines them without a temporal jitter or history buffer.
-+    vec2 grid = floor(gl_FragCoord.xy);
-+    float parity = mod(grid.x + grid.y, 2.0);
-+    const int taps = 24;
++    // A 2x3 block covers the 48-point spiral. Keep the interleave
++    // fixed in canvas space so the bilinear resolve is stable in time.
++    vec2 grid = mod(floor(gl_FragCoord.xy), vec2(2.0, 3.0));
++    float phase = grid.x + 2.0 * grid.y;
++    const int taps = 8;
 +    for(int j=0;j<taps;j++){
-+        float sampleIndex = 2.0 * float(j) + parity;
++        float sampleIndex = 6.0 * float(j) + phase;
 +        float angle=sampleIndex*2.39996323;
 +        vec2 tap=px+vec2(cos(angle),sin(angle))*(0.65+sampleIndex*0.39);
          openSum+=cameraGap(tap,ro,dx,dy,a);
@@ -31,7 +31,7 @@
          float sum=0.0;
          float offset=fract(52.982*fract(dot(px,vec2(0.06711056,0.00583715))));
 -        const int N=48;
-+        const int N=24;
++        const int N=8;
          for(int j=0;j<N;j++){
              float f=(float(j)+0.30+0.40*offset)/float(N);
 @@ -980,5 +987,8 @@

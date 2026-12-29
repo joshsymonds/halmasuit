@@ -73,6 +73,7 @@ pub(super) struct Pipeline {
     uniforms: [Vec<program::Uniform>; SHADERS.len()],
     sizes: Option<[[i32; 2]; 3]>,
     cell_format: u32,
+    pub(super) scaled_turns: bool,
     context: usize,
     pending: Weak<Pending>,
     gl: Box<Gles2>,
@@ -120,6 +121,7 @@ impl Pipeline {
                     uniforms: Default::default(),
                     sizes: None,
                     cell_format: cell_format(gl)?,
+                    scaled_turns: false,
                     context,
                     pending,
                     gl: Box::new(gl.clone()),
@@ -162,6 +164,10 @@ impl Pipeline {
                     pipeline.uniforms[i] = program::link(gl, id, &source)
                         .map_err(|e| io::Error::other(format!("{}: {e}", path.display())))?;
                 }
+                // Original bundles assume one fragment per canvas pixel.
+                pipeline.scaled_turns = pipeline.uniforms[COLOR]
+                    .iter()
+                    .any(|u| u.name == "turnPitch");
                 // Cell geometry belongs to the entire desktop. Only
                 // the final color pass sees the individual monitor viewport.
                 for uniform in &mut pipeline.uniforms[0] {

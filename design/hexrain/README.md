@@ -32,8 +32,8 @@ the bevels and shines through the gaps as they open. Other stages retain
 their scattered timing and 0.90 to 1.74 second turns. Shutdown plays the
 same motion in reverse at twice the speed, so the gold wave travels inward.
 
-`lib.mkHexrain` applies `nix/hexrain-unlock.patch` to the pinned DMS shader
-sources in the build directory before compiling the Halmasuit bundle.
+`lib.mkHexrain` applies the unlock, scatter and turn patches in `nix/` to
+the pinned DMS shaders before compiling the Halmasuit bundle.
 Run `just test-hexrain-wave` in the development shell to sample the compiled
 cell function with GL transform feedback on six canvas shapes. This uses
 the same host flake as `just hexrain-bundle`. To check the Mesa software
@@ -41,10 +41,23 @@ path too, run `LIBGL_ALWAYS_SOFTWARE=1 just test-hexrain-wave`.
 
 The moving tiles reveal light from the next face. A shared pass computes
 bloom and occasional shafts at one quarter of the canvas width and height.
-Each sample uses 24 rays for the halo and 24 steps per shaft. Neighboring
-samples use alternating halves of the original 48-point halo spiral.
-Bilinear filtering blends them without relying on a previous frame.
-The final pass shades geometry, direct light and edges at full resolution.
+Each sample uses eight rays for the halo and eight steps per shaft. A
+2 × 3 group of samples covers the original 48-point halo spiral.
+Bilinear filtering blends nearby samples without using a previous frame.
+
+During a turn the color pass shades half the width and height of each
+output, rounding up. The shader maps those samples onto the native
+viewport. Cells, lights and the flip origin stay in canvas coordinates.
+The cell bounds and edge coverage account for the wider samples. On a
+shared edge only the dominant face gets full shading. The other face
+uses its material and local light. This also applies at rest.
+
+Smithay scales the wallpaper in the existing composite, including for
+hosted wallpaper exports. Client surfaces stay at native resolution.
+Moving edges can look softer and shafts can show more grain. Each head
+keeps both color targets for reuse. Integer stages and bundles whose
+color program lacks `turnPitch` use native resolution. See the
+[GPU measurements](../../tests/hw/wallpaper-profile.md#reduced-color-pass-on-vermissian).
 
 The patched bundle declares `shader.scatterPitch` in canvas pixels. Both
 programs use the same pitch and round up at the far edge. Older bundles

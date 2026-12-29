@@ -14,7 +14,7 @@ def check(bundle):
     # Both programs must use the same pitch as the renderer's allocation.
     pitch = json.loads((bundle / "scene.json").read_text())["shader"]["scatterPitch"]
     assert pitch == 4, pitch
-    for name in ("chrome_hexrain_scatter.frag", "chrome_hexrain.frag"):
+    for name in ("chrome_hexrain_scatter.frag", "chrome_hexrain.frag", "chrome_hexrain_cells.frag"):
         shader = gl.program(
             vertex_shader="""#version 300 es
                 out vec2 qt_TexCoord0;
@@ -22,7 +22,11 @@ def check(bundle):
             """,
             fragment_shader=(bundle / name).read_text(),
         )
-        assert "ubuf.scatterPitch" in shader, name
+        if name != "chrome_hexrain_cells.frag":
+            assert "ubuf.scatterPitch" in shader, name
+        # The renderer detects reduced target support from the color
+        # program. The cell pass must expand its neighbour bounds too.
+        assert "ubuf.turnPitch" in shader, name
         shader.release()
     cells = (bundle / "chrome_hexrain_cells.frag").read_text()
     # Reuse the actual qsb output up through the cell functions. Supply

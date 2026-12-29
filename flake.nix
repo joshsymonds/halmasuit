@@ -813,6 +813,7 @@
           chmod -R u+w shaders
           patch -d shaders -p1 --fuzz=0 < ${./nix/hexrain-unlock.patch}
           patch -d shaders -p1 --fuzz=0 < ${./nix/hexrain-scatter.patch}
+          patch -d shaders -p1 --fuzz=0 < ${./nix/hexrain-turn.patch}
           bash shaders/compile-hexrain halmasuit "$out"
         '';
 

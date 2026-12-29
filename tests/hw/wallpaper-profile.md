@@ -209,6 +209,32 @@ Both turns still exceed a 16.67 ms frame budget on this GPU at that
 combined resolution. These timings exclude VM capture and display
 scanout. Gnomon and Shrike use different GPUs.
 
+### Reduced color pass on Vermissian
+
+On 2026-12-29, the Ryzen 9 9955HX integrated GPU ran the preview
+with Mesa 26.3.0 on `/dev/dri/renderD128`. The same binary profiled
+the bundle from `bbba2a3` and the reduced turn bundle. Both use the
+same DMS source and 4 px scatter pitch. The earlier bundle shades every
+pixel and uses 24 samples per lighting effect. The new bundle shades
+one quarter of the pixels during turns, simplifies the secondary face
+at shared edges and uses eight samples per effect.
+
+GPU milliseconds per pair of 2560 × 1440 outputs, including composition.
+Each full interval is the median of three runs of 30 pairs, reversing
+bundle order in the second run. For the midpoint, use
+`just profile-hexrain login 1 9` and take the median of all nine rounds.
+
+| Work | Earlier bundle | Reduced turns |
+| --- | ---: | ---: |
+| Boot to graphite | 46.52 | 14.44 |
+| Login to desktop | 49.60 | 15.81 |
+| Login midpoint | 52.34 | 17.04 |
+| Settled desktop | 33.68 | 34.00 |
+
+The midpoint still exceeds 16.67 ms here. These are warmed, unpaced
+measurements. They exclude Niri startup, the wallpaper feed and scanout.
+Check the actual desktop flip gap separately on the deployment GPU.
+
 ## Diagnosing a hitch on the hosted desktop
 
 The desktop trial enables `HALMASUIT_LAB_FLIP_TIMING`. Read the

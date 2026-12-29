@@ -40,7 +40,23 @@ pub struct Hexrain {
     prepared: Option<Prepared>,
     // Retain separate textures even for identically-sized outputs. Frame
     // audit and presentation can use the first head after drawing the next.
-    targets: HashMap<[i32; 4], GlesTexture>,
+    // Keep both sizes warm across stage changes.
+    targets: HashMap<([i32; 4], u16), GlesTexture>,
+}
+
+// Only the color pass changes resolution. The cell grid, lights, and
+// output rectangle all stay in native canvas coordinates.
+fn color_target(
+    size: Size<i32, Logical>,
+    stage: f32,
+    scaled_turns: bool,
+) -> (Size<i32, Logical>, u16) {
+    if scaled_turns && stage.fract() != 0. {
+        let half = |n: i32| n / 2 + n % 2;
+        ((half(size.w), half(size.h)).into(), 2)
+    } else {
+        (size, 1)
+    }
 }
 
 impl Hexrain {
@@ -93,8 +109,9 @@ impl Hexrain {
     ) -> io::Result<SceneElement> {
         let size = viewport.size;
         let extent = [viewport.loc.x, viewport.loc.y, size.w, size.h];
+        let (pixels, pitch) = color_target(size, self.stage, self.pipeline.scaled_turns);
         let element = |buffer: &TextureBuffer<_>| {
-            texture_element(buffer, size, Rectangle::from_size(size), size)
+            texture_element(buffer, pixels, Rectangle::from_size(size), size)
         };
         let prepared = match &mut self.prepared {
             Some(p) if p.canvas == canvas => {
@@ -124,6 +141,10 @@ impl Hexrain {
             .values
             .get_mut("hsStage")
             .expect("scene supplies hsStage")[0] = self.stage;
+        frame
+            .values
+            .get_mut("turnPitch")
+            .expect("scene supplies turnPitch")[0] = f32::from(pitch);
         // Coordinates in the GLES viewport fit exactly in f32.
         #[expect(
             clippy::cast_precision_loss,
@@ -135,13 +156,13 @@ impl Hexrain {
             .get_mut("windowGeom")
             .expect("scene supplies windowGeom")
             .copy_from_slice(&geometry);
-        let target = match self.targets.entry(extent) {
+        let target = match self.targets.entry((extent, pitch)) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => entry.insert(
                 Offscreen::<GlesTexture>::create_buffer(
                     renderer,
                     Fourcc::Abgr8888,
-                    (size.w, size.h).into(),
+                    (pixels.w, pixels.h).into(),
                 )
                 .map_err(io::Error::other)?,
             ),
@@ -158,7 +179,7 @@ impl Hexrain {
             target.clone(),
             1,
             Transform::Normal,
-            Some(vec![Rectangle::from_size((size.w, size.h).into())]),
+            Some(vec![Rectangle::from_size((pixels.w, pixels.h).into())]),
         );
         let drawn = element(&buffer);
         prepared.buffers.insert(extent, buffer);
@@ -213,5 +234,35 @@ impl WallpaperBackend for Hexrain {
         desktop_size: Size<i32, Logical>,
     ) -> io::Result<SceneElement> {
         self.frame(renderer, viewport, desktop_size, self.time)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::color_target;
+
+    #[test]
+    fn moving_color_pass_shades_one_quarter_as_many_fragments() {
+        let head = (2560, 1440).into();
+        for stage in [0.5, 1.125, 2.5, 2.999] {
+            let (size, pitch) = color_target(head, stage, true);
+            assert_eq!(pitch, 2);
+            assert_eq!(size.w * size.h * 4, head.w * head.h);
+            assert_eq!(color_target(head, stage, false), (head, 1));
+        }
+        for stage in [0., 1., 2., 3.] {
+            assert_eq!(color_target(head, stage, true), (head, 1));
+        }
+    }
+
+    #[test]
+    fn moving_target_rounds_each_axis_up() {
+        for (head, pixels) in [
+            ((2559, 1441), (1280, 721)),
+            ((1081, 1920), (541, 960)),
+            ((1, 1), (1, 1)),
+        ] {
+            assert_eq!(color_target(head.into(), 2.5, true), (pixels.into(), 2));
+        }
     }
 }

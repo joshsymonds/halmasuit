@@ -107,6 +107,7 @@ impl Scene {
             ("gridCellTexels", CELL_TEXELS),
             ("lightTexelPx", LIGHT_PITCH),
             ("scatterPitch", scatter_pitch),
+            ("turnPitch", 1),
         ] {
             values.insert(key.into(), vec![fround(f64::from(value))]);
         }
