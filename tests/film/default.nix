@@ -1,5 +1,5 @@
 # Opt-in recording only. No dependency from checks or the production profile.
-{ flake }:
+{ flake, turn ? null }:
 let
   pkgs = flake.inputs.nixpkgs.legacyPackages.x86_64-linux;
   scripts = import ../driver-inputs.nix pkgs.lib;
@@ -13,9 +13,18 @@ let
     name = "film";
     extraPythonPackages = ps: [ ps.pillow ];
     nodes.machine = { config, ... }: {
-      imports = [ flake.nixosModules.continuity ../lib/test-user.nix ];
+      imports = [ flake.nixosModules.continuity ../lib/test-user.nix ]
+        ++ pkgs.lib.optional (turn != null) (import ../hw/turn-lab.nix {
+          hs = flake;
+          dmsSource = flake.inputs.dms;
+          variant = turn;
+        });
       users.users.test.group = "test";
       users.groups.test.gid = 1000;
+      # A virgl guest can produce thousands of trace lines after a turn.
+      # Keep them in the journal. Serial forwarding stalls the test driver.
+      services.journald.settings.Journal.MaxLevelConsole =
+        pkgs.lib.mkIf (turn != null) (pkgs.lib.mkForce "warning");
       assertions = [{
         assertion = with config.services.halmasuit;
           systemLock && !diagnostic.kernelLog && diagnostic.recordFrames == null;
@@ -81,7 +90,7 @@ let
         root = ./.;
         fileset = ./drive.py;
       }}"]
-      importlib.import_module("drive").run(machine, "${volume}")
+      importlib.import_module("drive").run(machine, "${volume}", "${if turn == null then "" else turn}")
     '';
   };
 in rec {

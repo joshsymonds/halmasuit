@@ -235,6 +235,70 @@ The midpoint still exceeds 16.67 ms here. These are warmed, unpaced
 measurements. They exclude Niri startup, the wallpaper feed and scanout.
 Check the actual desktop flip gap separately on the deployment GPU.
 
+## Comparing login turns on Gnomon
+
+Measured 2026-12-29 on Gnomon's RTX 5070 Ti with NVIDIA 615.78.08. The
+active desktop stayed up. Six rounds rotated the order of all three
+workloads. Each round measured 120 pairs of 2560 × 1440 outputs after
+four warm-up pairs. The solid control draws a constant fragment on every
+frame. Both Hexrain paths use the same clock, scene and scatter settings.
+
+| Color pass | Median GPU ms per pair | Range of round means |
+| --- | ---: | ---: |
+| Solid control | 0.041 | 0.040–0.041 |
+| Native, both faces fully shaded | 1.540 | 1.522–1.547 |
+| Reduced, approximate secondary face | 0.545 | 0.539–0.549 |
+
+At 120 Hz one refresh takes 8.33 ms. These are offscreen averages with
+the final composite. They cannot identify isolated stalls, Niri startup
+cost, GPU clock transitions or missed physical refreshes. At 12.75 s the
+native and reduced previews differed at stage 2.5 and produced identical
+PNGs at the settled desktop stage 3.
+
+From the repository root in the development shell, select the GPU and
+use a fresh output directory. The script uses the DMS pin in ~/nix-config.
+
+```sh
+HALMASUIT_PREVIEW_RENDER_NODE=/dev/dri/renderD128 tests/hw/profile-turn target/turn-gpu
+```
+
+### Physical flip timing
+
+On the target machine, use matching, clean Halmasuit and host flake
+revisions. The host flake must expose a continuity NixOS system under its
+short hostname and pin this checkout as its `halmasuit` input. Build the
+three variants from that checkout with the following command.
+
+```sh
+tests/hw/build-turn-systems target/turn-systems ~/nix-config
+```
+
+This creates three local system links and leaves the running system and
+boot selection alone. The lab module in `turn-lab.nix` sets both timing
+flags on the **initrd** renderer. For each attended trial boot one
+variant with the host's ordinary test-boot mechanism, sign in from a
+fresh greeter, and wait at least five seconds after the desktop appears.
+Keep connector modes, session, wall power and startup applications the
+same. Keep lock/resume trials separate from cold sign-in.
+
+```sh
+journalctl -b -u halmasuit -o cat --no-pager | grep -E 'turn flip|turn trace end' > native.jsonl
+python3 -B tests/hw/turn_trace.py < native.jsonl
+```
+
+Save each variant under its own name. Compare the same connectors. The
+measurement covers the second before promotion and the next four seconds
+using kernel flip timestamps. The interval spanning promotion counts in
+the post window. Inspect missing records, connector count, overflow,
+p95 and maximum gaps, the worst interval's offset and its overlapping
+stage times. A head that goes idle can have few or no flips. Separate
+the active turn from the settled 30 Hz desktop using the raw timestamps.
+
+For a virtual rehearsal use `tests/hw/trace-turn-vm /tmp/new-turn-run`.
+This boots a disposable virgl guest per variant using the recording
+fixture, with display readback disabled. It exercises PAM and hosted Niri
+and saves per-flip records and a summary. It measures virtual flips only.
+
 ## Diagnosing a hitch on the hosted desktop
 
 The desktop trial enables `HALMASUIT_LAB_FLIP_TIMING`. Read the

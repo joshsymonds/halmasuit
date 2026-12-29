@@ -18,6 +18,7 @@ static struct gbm_device *device;
 static gboolean active;
 static gboolean y0_top;
 static FILE *raw;
+static gboolean trace_only, updated;
 
 static EGLDisplay display;
 static GLuint texture;
@@ -165,8 +166,11 @@ static GDBusMessage *receive(GDBusConnection *peer, GDBusMessage *msg,
     } else if (g_str_equal(method, "ScanoutDMABUF2")) {
         scanout(msg);
     } else if (g_str_equal(method, "UpdateDMABUF")) {
-        if (active && !access("record", F_OK))
-            capture();
+        if (active) {
+            updated = TRUE;
+            if (!trace_only && !access("record", F_OK))
+                capture();
+        }
     } else if (!access("record", F_OK)) {
         g_error("Unexpected display event while recording: %s", method);
     }
@@ -210,7 +214,10 @@ static void disconnected(GDBusConnection *bus G_GNUC_UNUSED, const char *name G_
         g_main_loop_quit(loop);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    trace_only = argc == 2 && g_str_equal(argv[1], "--trace");
+    if (argc != 1 && !trace_only)
+        g_error("usage: listener [--trace]");
     int fd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
     if (fd < 0 || !(device = gbm_create_device(fd)))
         g_error("Cannot open render node");
@@ -228,5 +235,7 @@ int main(void) {
     g_main_loop_run(loop);
     g_async_queue_push(pending, &stop);
     g_thread_join(thread);
-    return ftell(raw) > 0 && !fclose(raw) ? 0 : 1;
+    long bytes = ftell(raw);
+    gboolean valid = trace_only ? updated && bytes == 0 : bytes > 0;
+    return !fclose(raw) && valid ? 0 : 1;
 }

@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Run serially from the repository root. Use a short path for QEMU sockets.
+set -euo pipefail
+umask 077
+ulimit -c 0
+out=${1:?usage: tests/hw/trace-turn-vm NEW_DIR}
+mkdir -m 700 -- "$out"
+out=$(realpath -- "$out")
+shift
+if (($# == 0)); then set -- solid native reduced; fi
+for variant in "$@"; do
+    case "$variant" in solid|native|reduced) ;; *) exit 2 ;; esac
+    export FILM_DIR="$out/$variant"
+    mkdir -m 700 -- "$FILM_DIR"
+    TURN="$variant" nix build --impure --out-link "$FILM_DIR/tools" --expr '
+      (import ./tests/film {
+        flake = builtins.getFlake (toString ./.);
+        turn = builtins.getEnv "TURN";
+      }).tools'
+    export XDG_RUNTIME_DIR="$FILM_DIR" DISPLAY=
+    unset WAYLAND_DISPLAY QEMU_OPTS
+    bash tests/lib/vm-batch "$FILM_DIR/tools/dbus/bin/dbus-run-session" -- bash -eu <<'RUN'
+cd "$FILM_DIR"
+# Acknowledge updates on the same GL display without reading pixels back.
+tools/listener --trace >frames.tsv 2>listener.log &
+listener=$!
+trap 'kill "$listener" 2>/dev/null || true' EXIT
+tools/driver/bin/nixos-test-driver -o "$FILM_DIR" >driver.log 2>&1
+wait "$listener"
+trap - EXIT
+test ! -s frames.tsv
+RUN
+    python3 -B tests/hw/turn_trace.py <"$FILM_DIR/turn.jsonl" | tee "$FILM_DIR/summary.json"
+done

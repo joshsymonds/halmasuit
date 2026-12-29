@@ -12,7 +12,8 @@ const BEFORE: u64 = 1_000_000;
 const AFTER: u64 = 4_000_000;
 // Allow late DRM callbacks without extending the kernel-time window.
 const GRACE: u64 = 100_000;
-const CAPACITY: usize = 4096;
+// Unpaced virgl can exceed 1,000 flips per second on the solid control.
+const CAPACITY: usize = 8192;
 
 struct History {
     gaps: VecDeque<Gap>,

@@ -11,10 +11,10 @@ import phase_b_testscript as boot
 import visual
 
 
-def run(machine, volume):
+def run(machine, volume, turn=""):
     minute = timedelta(minutes=1)
     out = Path(os.environ["FILM_DIR"])
-    mode = os.environ.get("FILM_MODE", "login")
+    mode = "trace" if turn else os.environ.get("FILM_MODE", "login")
 
     def mark(name):
         with (out / "marks.jsonl").open("a") as log:
@@ -41,7 +41,8 @@ def run(machine, volume):
     boot.wait_for_greeter(machine, minute)
     journal = "journalctl -b -u halmasuit -o cat --no-pager"
     machine.wait_until_succeeds(journal + " | grep client_first_frame | grep -F overlay", timeout=minute)
-    machine.succeed(journal + " | grep wallpaper_kind | grep -F hexrain")
+    kind = "shader" if turn == "solid" else "hexrain"
+    machine.succeed(journal + f" | grep wallpaper_kind | grep -F {kind}")
     machine.fail("systemctl is-active greetd")
     for action in ("sleep", "shutdown"):
         machine.wait_until_succeeds(
@@ -82,7 +83,7 @@ def run(machine, volume):
     if mode == "login":
         (out / "record").unlink()
         mark("end")
-    if mode != "unlock" and not (out / "frames.tsv").stat().st_size:
+    if mode in ("login", "boot") and not (out / "frames.tsv").stat().st_size:
         raise RuntimeError("No display updates, check listener.log")
     (out / "flips.jsonl").write_text(machine.succeed(
         journal + " | grep -E 'flip cadence|desktop flip gap'"
@@ -92,11 +93,17 @@ def run(machine, volume):
     assert foreground == ["greeter", "session"], foreground
     stages = [e["event_name"] for e in events
               if e["event"] == "wallpaper_uniform_applied" and e["uniform"] == "stage"]
-    assert stages == ["halmasuit.visual.greeter", "halmasuit.visual.desktop"], stages
+    expected = [] if turn == "solid" else ["halmasuit.visual.greeter", "halmasuit.visual.desktop"]
+    assert stages == expected, stages
     assert not any(e["event"] == "frame_rendered" for e in events)
     assert boot.check_renderer_start(
         machine, from_initrd=True, interactive=True, frame_audit=False, timeout=minute
     ) == renderer
+    if turn:
+        machine.wait_until_succeeds(journal + " | grep -F 'turn trace end'", timeout=minute)
+        machine.succeed(journal + " | grep -E 'turn flip|turn trace end' >/tmp/turn.jsonl")
+        machine.copy_from_vm("/tmp/turn.jsonl")
+        return
     if mode == "login":
         return
 

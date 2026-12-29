@@ -45,7 +45,7 @@ Each sample uses eight rays for the halo and eight steps per shaft. A
 2 × 3 group of samples covers the original 48-point halo spiral.
 Bilinear filtering blends nearby samples without using a previous frame.
 
-During a turn the color pass shades half the width and height of each
+By default during a turn the color pass shades half the width and height of each
 output, rounding up. The shader maps those samples onto the native
 viewport. Cells, lights and the flip origin stay in canvas coordinates.
 The cell bounds and edge coverage account for the wider samples. On a
@@ -70,6 +70,30 @@ DMS owns the Satin material, scene and build script in
 `quickshell/Shaders`. Halmasuit and Shrike use the same pinned DMS
 revision. The `halmasuit` build scatters across one desktop canvas.
 The `qt` and `android` builds use each surface’s oriented coordinates.
+
+## Native turn detail
+
+On desktops with enough GPU headroom, use the native bundle on every
+display. This keeps the tile silhouettes, bevels and both materials at
+full resolution throughout the turn, including the first moving frame.
+The lower resolution bloom and light shafts are shared by both bundles.
+
+```nix
+services.halmasuit.wallpaper = {
+  type = "hexrain";
+  source = inputs.halmasuit.lib.mkHexrain {
+    dmsSource = inputs.dms;
+    nativeTurns = true;
+  };
+};
+```
+
+Both profiles retain one sample per viewport until the clock advances.
+When a hosted session requests the same sample, Halmasuit processes
+the ready displays first, then copies the cached texture into the
+subscriber's separate target. This preserves the original sampling time
+and the foreground authorization check. See the
+[turn measurements](../../tests/hw/wallpaper-profile.md#comparing-login-turns-on-gnomon).
 
 ## Offline preview
 
