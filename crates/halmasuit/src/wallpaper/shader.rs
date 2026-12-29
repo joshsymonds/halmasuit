@@ -159,10 +159,15 @@ pub struct ShaderBackend {
     /// uniform update visits them deterministically.
     bindings: Vec<(String, UniformBinding)>,
     frame_start: Instant,
-    tracks: HashMap<String, super::track::Track>,
+    events: EventState,
     last_frame: Instant,
     frame_delta: Duration,
     frame_counter: u64,
+}
+
+/// Kept together so a seek can discard all later cues, including pending ramps.
+struct EventState {
+    tracks: HashMap<String, super::track::Track>,
     /// Last fire time (seconds in the `frame_start` epoch, same as
     /// `AutoTime`) per canonical event name, for `EventTime` uniforms.
     /// Absent = never fired → the `-1.0` sentinel.
@@ -232,7 +237,69 @@ fn resolve_event_value(event_values: &HashMap<String, f32>, event: &str) -> f32 
         .unwrap_or(EVENT_VALUE_UNSET)
 }
 
+impl EventState {
+    fn new(bindings: &[(String, UniformBinding)]) -> Self {
+        let tracks = bindings
+            .iter()
+            .filter_map(|(name, binding)| match binding {
+                UniformBinding::EventTrack { initial, .. } => Some((
+                    name.clone(),
+                    super::track::Track::new(initial.unwrap_or_default()),
+                )),
+                _ => None,
+            })
+            .collect();
+        Self {
+            tracks,
+            event_times: HashMap::new(),
+            event_values: HashMap::new(),
+        }
+    }
+
+    fn notify(
+        &mut self,
+        bindings: &[(String, UniformBinding)],
+        now: Duration,
+        event_name: &str,
+        value: f32,
+    ) -> Vec<String> {
+        let time_secs = now.as_secs_f32();
+        let mut written = apply_event(
+            bindings,
+            event_name,
+            time_secs,
+            value,
+            &mut self.event_times,
+            &mut self.event_values,
+        );
+        for (name, binding) in bindings {
+            if let UniformBinding::EventTrack { targets, .. } = binding
+                && let Some(target) = targets.get(event_name)
+                && let Some(track) = self.tracks.get_mut(name)
+            {
+                track.schedule(now, *target);
+                written.push(name.clone());
+            }
+        }
+        written
+    }
+
+    #[cfg(feature = "backdrop")]
+    fn replay(bindings: &[(String, UniformBinding)], cues: &[(u16, &str)]) -> Self {
+        let mut events = Self::new(bindings);
+        for &(ms, name) in cues {
+            events.notify(bindings, Duration::from_millis(ms.into()), name, 1.);
+        }
+        events
+    }
+}
+
 impl ShaderBackend {
+    #[cfg(feature = "backdrop")]
+    pub(crate) fn replay(&mut self, cues: &[(u16, &str)]) {
+        self.events = EventState::replay(&self.bindings, cues);
+    }
+
     /// Read the GLSL source from `source`, assemble the final
     /// shader (injecting the Shadertoy preamble if applicable),
     /// compile via smithay's `compile_custom_pixel_shader`, and
@@ -295,27 +362,15 @@ impl ShaderBackend {
                 ))
             })?;
 
-        let tracks = bindings
-            .iter()
-            .filter_map(|(name, binding)| match binding {
-                UniformBinding::EventTrack { initial, .. } => Some((
-                    name.clone(),
-                    super::track::Track::new(initial.unwrap_or_default()),
-                )),
-                _ => None,
-            })
-            .collect();
         let now = Instant::now();
         Ok(Self {
-            tracks,
+            events: EventState::new(&bindings),
             program,
             bindings,
             frame_start: now,
             last_frame: now,
             frame_delta: Duration::ZERO,
             frame_counter: 0,
-            event_times: HashMap::new(),
-            event_values: HashMap::new(),
         })
     }
 
@@ -386,13 +441,13 @@ impl ShaderBackend {
                     // settled). `EventValue` carries the event's scalar,
                     // sentinel `0.0` (the latched "not fired" gate).
                     UniformBinding::EventTrack { .. } => {
-                        UniformValue::_1f(self.tracks[name].sample(elapsed))
+                        UniformValue::_1f(self.events.tracks[name].sample(elapsed))
                     }
                     UniformBinding::EventTime { event } => {
-                        UniformValue::_1f(resolve_event_time(&self.event_times, event))
+                        UniformValue::_1f(resolve_event_time(&self.events.event_times, event))
                     }
                     UniformBinding::EventValue { event } => {
-                        UniformValue::_1f(resolve_event_value(&self.event_values, event))
+                        UniformValue::_1f(resolve_event_value(&self.events.event_values, event))
                     }
                 };
                 Uniform::new(name.clone(), value).into_owned()
@@ -418,25 +473,7 @@ impl WallpaperBackend for ShaderBackend {
         // Stamp the time in OUR `frame_start` epoch — the same clock
         // `AutoTime` uses — so a shader's `u_time - eventTime` is valid.
         let now = self.frame_start.elapsed();
-        let time_secs = now.as_secs_f32();
-        let mut written = apply_event(
-            &self.bindings,
-            event_name,
-            time_secs,
-            value,
-            &mut self.event_times,
-            &mut self.event_values,
-        );
-        for (name, binding) in &self.bindings {
-            if let UniformBinding::EventTrack { targets, .. } = binding
-                && let Some(target) = targets.get(event_name)
-                && let Some(track) = self.tracks.get_mut(name)
-            {
-                track.schedule(now, *target);
-                written.push(name.clone());
-            }
-        }
-        written
+        self.events.notify(&self.bindings, now, event_name, value)
     }
 
     // Sample once per dispatch so the same track and frame uniforms
@@ -478,6 +515,50 @@ mod tests {
             .iter()
             .map(|(name, b)| ((*name).to_owned(), b.clone()))
             .collect()
+    }
+
+    #[cfg(feature = "backdrop")]
+    #[test]
+    fn replay_reconstructs_tracks_timestamps_and_latches_on_backward_seek() {
+        let table = bindings(&[
+            (
+                "time",
+                UniformBinding::EventTime {
+                    event: "desk".into(),
+                },
+            ),
+            (
+                "seen",
+                UniformBinding::EventValue {
+                    event: "lock".into(),
+                },
+            ),
+            (
+                "stage",
+                serde_json::from_str(
+                    r#"{"kind":"event_track","targets":{
+                "desk":{"value":1,"duration_ms":1000},
+                "lock":{"value":0,"delay_ms":250,"duration_ms":500}
+            }}"#,
+                )
+                .unwrap(),
+            ),
+        ]);
+        let cues = [(4000, "desk"), (7000, "lock"), (8500, "desk")];
+        let events = EventState::replay(&table, &cues);
+        assert_eq!(events.event_times["desk"], 8.5);
+        assert_eq!(events.event_values["lock"], 1.);
+        assert_eq!(events.tracks["stage"].sample(Duration::from_secs(9)), 0.5);
+        let earlier = EventState::replay(&table, &cues[..1]);
+        assert_eq!(earlier.event_times["desk"], 4.);
+        assert!(earlier.event_values.is_empty());
+        assert_eq!(
+            earlier.tracks["stage"].sample(Duration::from_millis(4250)),
+            0.25
+        );
+        let start = EventState::replay(&table, &[]);
+        assert!(start.event_times.is_empty());
+        assert_eq!(start.tracks["stage"].sample(Duration::ZERO), 0.);
     }
 
     #[test]

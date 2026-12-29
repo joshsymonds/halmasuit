@@ -666,6 +666,7 @@ dependencies = [
  "serde",
  "serde_json",
  "smithay",
+ "smithay-client-toolkit",
  "tempfile",
  "thiserror",
  "tracing",

@@ -4,14 +4,14 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use smithay::backend::egl::native::EGLSurfacelessDisplay;
 use smithay::backend::renderer::Color32F;
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
 use smithay::utils::{Logical, Rectangle, Size};
 
-use crate::drm::{SceneElement, create_renderer};
+use crate::drm::SceneElement;
 use crate::offscreen::read_frame_rgba;
+use crate::studio_gl::preview_renderer;
 use crate::wallpaper::dissolve::{DISSOLVE_MS, Dissolve, firmware, project};
 use crate::wallpaper::{ShaderBackend, WallpaperConfig, config};
 
@@ -102,20 +102,6 @@ impl Scene {
             Self::Hexrain(shader) => shader.frame(renderer, viewport, canvas, at),
         }
     }
-}
-
-// The preview never takes the seat. A named EGL device lets a headless
-// benchmark use NVIDIA, whose driver lacks EGL_MESA_platform_surfaceless.
-fn preview_renderer() -> io::Result<GlesRenderer> {
-    let Some(node) = std::env::var_os("HALMASUIT_PREVIEW_RENDER_NODE") else {
-        return create_renderer(EGLSurfacelessDisplay);
-    };
-    let path = fs::canonicalize(node)?;
-    let device = smithay::backend::egl::EGLDevice::enumerate()
-        .map_err(io::Error::other)?
-        .find(|d| d.render_device_path().is_ok_and(|p| p == path))
-        .ok_or_else(|| io::Error::other(format!("no EGL device for {}", path.display())))?;
-    create_renderer(device)
 }
 
 // Draw a fixed instant through the same texture/composition path used by DRM.
@@ -297,21 +283,20 @@ pub fn run() -> io::Result<()> {
 // The preview feature and this source file are excluded from both installed
 // builds. Keep the timer entirely outside the compositor and its frame loop.
 mod profile {
-    use std::ffi::CStr;
     use std::io;
     use std::num::NonZeroU16;
     use std::path::Path;
-    use std::time::Instant;
 
     use serde_json::{Value, json};
     use smithay::backend::allocator::Fourcc;
     use smithay::backend::egl::EGLDevice;
     use smithay::backend::renderer::damage::OutputDamageTracker;
-    use smithay::backend::renderer::gles::{GlesRenderer, GlesTarget, GlesTexture, ffi};
+    use smithay::backend::renderer::gles::{GlesRenderer, GlesTarget, GlesTexture};
     use smithay::backend::renderer::{Bind, Color32F, Offscreen};
     use smithay::utils::{Rectangle, Transform};
 
     use super::{Scene, preview_renderer};
+    use crate::studio_gl::{device, measure};
 
     const WIDTH: i32 = 2560;
     const HEIGHT: i32 = 1440;
@@ -418,48 +403,6 @@ mod profile {
         Ok(submitted)
     }
 
-    #[expect(
-        unsafe_code,
-        reason = "GLES driver identity and timer capability via Smithay"
-    )]
-    fn device(gl: &ffi::Gles2) -> (Value, i32) {
-        // SAFETY: Called inside with_context. Copy each GL-owned NUL-terminated
-        // string before leaving the current context.
-        let string = |name| unsafe {
-            let ptr = gl.GetString(name);
-            if ptr.is_null() {
-                return String::new();
-            }
-            CStr::from_ptr(ptr.cast()).to_string_lossy().into_owned()
-        };
-        let mut bits = 0;
-        if string(ffi::EXTENSIONS)
-            .split_ascii_whitespace()
-            .any(|ext| ext == "GL_EXT_disjoint_timer_query")
-        {
-            // SAFETY: Extension advertised and one GLint of writable storage.
-            unsafe {
-                gl.GetQueryivEXT(
-                    ffi::TIME_ELAPSED_EXT,
-                    ffi::QUERY_COUNTER_BITS_EXT,
-                    &raw mut bits,
-                );
-            }
-        }
-        (
-            json!({
-                "renderer": string(ffi::RENDERER),
-                "version": string(ffi::VERSION),
-                "timer_bits": bits,
-            }),
-            bits,
-        )
-    }
-
-    #[expect(
-        unsafe_code,
-        reason = "one GLES elapsed query and completion barrier per sample"
-    )]
     fn sample(
         renderer: &mut GlesRenderer,
         heads: &mut [Head<'_>; 2],
@@ -469,49 +412,12 @@ mod profile {
         bits: i32,
     ) -> io::Result<Value> {
         draw(renderer, heads, scene, turn, WARMUP)?;
-        let mut query = 0;
-        let mut disjoint = 0;
-        // SAFETY: All calls run in the same current Smithay context, with
-        // storage for one object/result. Only use EXT when the timer has bits.
-        renderer
-            .with_context(|gl| unsafe {
-                gl.Finish();
-                if bits > 0 {
-                    gl.GenQueriesEXT(1, &raw mut query);
-                    gl.GetIntegerv(ffi::GPU_DISJOINT_EXT, &raw mut disjoint);
-                    gl.BeginQueryEXT(ffi::TIME_ELAPSED_EXT, query);
-                }
-            })
-            .map_err(io::Error::other)?;
-
-        let start = Instant::now();
-        let result = draw(renderer, heads, scene, turn, pairs);
-        let submit_ns = start.elapsed().as_nanos();
-        // SAFETY: Close and release the single query even on draw error.
-        let (wall_ns, gl_ns, error) = renderer
-            .with_context(|gl| unsafe {
-                if bits > 0 {
-                    gl.EndQueryEXT(ffi::TIME_ELAPSED_EXT);
-                }
-                gl.Finish();
-                let wall_ns = start.elapsed().as_nanos();
-                let mut elapsed = 0;
-                if bits > 0 {
-                    gl.GetQueryObjectui64vEXT(query, ffi::QUERY_RESULT_EXT, &raw mut elapsed);
-                    gl.GetIntegerv(ffi::GPU_DISJOINT_EXT, &raw mut disjoint);
-                    gl.DeleteQueriesEXT(1, &raw const query);
-                }
-                (wall_ns, elapsed, gl.GetError())
-            })
-            .map_err(io::Error::other)?;
-        let submissions = result?;
-        if error != ffi::NO_ERROR {
-            return Err(io::Error::other(format!("profile GL error {error:#x}")));
-        }
-        let valid = bits > 0 && disjoint == 0 && wall_ns < (1_u128 << bits);
+        let (submissions, timing) = measure(renderer, bits, |renderer| {
+            draw(renderer, heads, scene, turn, pairs)
+        })?;
         Ok(json!({
-            "submissions": submissions, "submit_ns": submit_ns, "wall_ns": wall_ns,
-            "gl_elapsed_ns": valid.then_some(gl_ns), "disjoint": disjoint != 0,
+            "submissions": submissions, "submit_ns": timing.submit_ns, "wall_ns": timing.wall_ns,
+            "gl_elapsed_ns": timing.gl_elapsed_ns, "disjoint": timing.disjoint,
         }))
     }
 

@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use super::Phase;
 
 impl Phase {
-    pub(super) const fn name(self) -> &'static str {
+    pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::Boot => "halmasuit.visual.boot",
             Self::Greeter => "halmasuit.visual.greeter",
