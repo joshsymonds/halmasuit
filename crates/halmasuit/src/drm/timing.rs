@@ -10,11 +10,13 @@ use smithay::utils::{Clock, Monotonic};
 use super::FlipWindow;
 use super::render_sync::RenderSync;
 
+mod turn;
+
 pub(super) fn now_us() -> u64 {
     Clock::<Monotonic>::new().now().as_micros()
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Frame {
     cookie: u64,
     scene_start: u64,
@@ -29,7 +31,7 @@ struct Frame {
 
 // Feed pulls run outside scene construction. Accumulate wall time between
 // callback entries, including polls and work on frames later superseded.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Interval {
     dispatch: u64,
     sample_us: u64,
@@ -39,7 +41,7 @@ struct Interval {
     prev_ready_us: u64,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Gap {
     start: u64,
     end: u64,
@@ -51,7 +53,8 @@ struct Gap {
 #[derive(Default)]
 pub(super) struct Timing {
     pub(super) window: FlipWindow,
-    pub(super) desktop_us: Option<u64>,
+    desktop_us: Option<u64>,
+    trace: Option<turn::Trace>,
     interval: Interval,
     building: Frame,
     in_flight: Option<Frame>,
@@ -63,6 +66,24 @@ pub(super) struct Timing {
 }
 
 impl Timing {
+    pub(super) fn new(connector: &str, trace: bool) -> Self {
+        Self {
+            trace: if trace {
+                turn::Trace::start(connector)
+            } else {
+                None
+            },
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn desktop_swap(&mut self, desktop_us: u64) {
+        self.desktop_us = Some(desktop_us);
+        if let Some(trace) = &self.trace {
+            trace.desktop_swap(desktop_us);
+        }
+    }
+
     pub(super) fn scene(&mut self) {
         self.building = Frame {
             scene_start: now_us(),
@@ -155,6 +176,9 @@ impl Timing {
                 dispatch: self.dispatch,
                 frame: self.finished.take(),
             };
+            if let Some(trace) = &self.trace {
+                trace.record(&gap);
+            }
             // An older flip may be dispatched after switch_layers. Compare
             // the hint to kernel time, and retain the ordinary window maximum.
             if let Some(desktop) = self.desktop_us.take_if(|t| *t <= end)
@@ -174,16 +198,26 @@ impl Timing {
 
 impl Gap {
     fn report(&self, output: &Output, sample: Option<&FlipWindow>, desktop_us: Option<u64>) {
-        let frame = self.frame.as_ref();
         let message = if desktop_us.is_some() {
             "desktop flip gap"
         } else {
             "flip cadence"
         };
+        self.emit(&output.name(), message, sample, desktop_us);
+    }
+
+    fn emit(
+        &self,
+        connector: &str,
+        message: &str,
+        sample: Option<&FlipWindow>,
+        desktop_us: Option<u64>,
+    ) {
+        let frame = self.frame.as_ref();
         // A deferred frame can start before the previous flip was dispatched.
         // Keep absolute stamps and omit negative deltas rather than clamping.
         tracing::info!(target: "halmasuit::drm",
-            message, connector = %output.name(), desktop_us,
+            message, connector = %connector, desktop_us,
             start_us = sample.map(|s| s.start_us), flip_us = sample.map(|s| s.flip_us),
             intervals = sample.map(|s| s.intervals), commits = sample.map(|s| s.commits),
             wallpaper_changes = sample.map(|s| s.wallpaper_changes),

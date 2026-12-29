@@ -1003,8 +1003,9 @@ where
         .collect::<Vec<_>>();
     let cursor_size = drm.cursor_size();
     let camera_sync = std::env::var("HALMASUIT_LAB_CAMERA_SYNC").as_deref() == Ok("1");
-    let flip_timing =
-        camera_sync || std::env::var("HALMASUIT_LAB_FLIP_TIMING").as_deref() == Ok("1");
+    let lab_timing = std::env::var("HALMASUIT_LAB_FLIP_TIMING").as_deref() == Ok("1");
+    let flip_timing = camera_sync || lab_timing;
+    let turn_trace = lab_timing && std::env::var("HALMASUIT_LAB_TURN_TRACE").as_deref() == Ok("1");
 
     // One CRTC + surface + DrmCompositor + Output per connected
     // connector. Outputs are laid out left-to-right starting at x=0
@@ -1156,7 +1157,7 @@ where
                 pulse_enabled: camera_sync,
                 ..CameraSync::default()
             }),
-            cadence: flip_timing.then(Box::default),
+            cadence: flip_timing.then(|| Box::new(timing::Timing::new(&name, turn_trace))),
             #[cfg(feature = "frame_audit")]
             seqs: scanout_copy::SeqBook::default(),
         });
@@ -1792,7 +1793,7 @@ impl DrmBackend {
         if self.outputs[0].cadence.is_some() {
             let desktop_us = timing::now_us();
             for timing in self.outputs.iter_mut().filter_map(|o| o.cadence.as_mut()) {
-                timing.desktop_us = Some(desktop_us);
+                timing.desktop_swap(desktop_us);
             }
         }
     }
