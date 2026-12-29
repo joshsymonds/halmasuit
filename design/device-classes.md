@@ -40,3 +40,39 @@ distinct samples, frame IDs and controller events before and after cutoff.
 Verify neither login receives the other's data, including after restart
 or node reuse. Check direct opens fail and A's late rumble requests have
 no effect. Keep unsupported classes outside the preview.
+
+## Physical V4L2 handoff check
+
+[The hardware probe](../tests/hw/camera_handoff.py) exercises the Linux
+streaming driver independently of desktop routing. Select a free camera
+using its stable by-id capture link. The camera can light up briefly.
+The client allocates kernel buffers without mapping them, checks completed
+frame sizes and flags, and never reads, saves or transmits pixels.
+It does not open the microphone. Run locally with systemd and permission
+to launch transient units. The C helper runs under two separate dynamic
+UIDs. Each unit's device policy allows only the selected video node beyond
+the standard pseudo-devices.
+
+```sh
+work=$(mktemp -d)
+cc -O2 -Wall -Wextra -Werror tests/hw/camera-owner.c -o "$work/camera-owner"
+python3 -B tests/hw/camera_handoff.py "$work/camera-owner" "$camera"
+rm "$work/camera-owner"
+rmdir "$work"
+```
+
+On Gnomon's Logitech HD Pro Webcam C920, both A → B → A trials passed.
+The contender saw EBUSY while the other account owned the buffers.
+Measured from the release request through receipt of the next valid frame,
+including command dispatch and driver startup, the two normal releases
+took 805 and 828 ms. Owner exit without STREAMOFF took 892 and 804 ms.
+The driver sometimes flagged the first buffer as invalid. The probe
+reports that count and requires a nonempty, unflagged frame.
+
+The trial used temporary processes. No desktop was parked. In particular,
+Gnomon's desktop account can open video nodes through group membership.
+A parked client could reopen a free device under that policy. Keep this
+test separate from consent, revocation and cross-login isolation. A
+provider that keeps the device open during a switch could avoid the cost of
+restarting the camera, but would need to discard frames across the boundary
+and respect camera indicators and withdrawal of consent.

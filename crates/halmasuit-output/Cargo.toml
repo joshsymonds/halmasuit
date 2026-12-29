@@ -23,3 +23,7 @@ halmasuit-devices = { path = "../halmasuit-devices", version = "0.1" }
 libc.workspace = true
 nix = { workspace = true, features = ["poll", "socket", "user", "uio", "fs"] }
 rustix = { workspace = true, features = ["net", "process"] }
+
+[[example]]
+name = "quiet-output"
+required-features = ["seat-lab"]

@@ -1,6 +1,8 @@
 # Local playback comparison
 
-No hardware results yet. Use a provisioned playback-only test system
+The [quiet comparison](#quiet-isolated-comparison-on-a-live-host) below
+has initial hardware results. For the full session and latency study,
+use a provisioned playback-only test system
 with a single USB DAC and a line load. Keep headphones and speakers
 disconnected. The observer only reads process and PCM status. The
 [seat lab](seat-playback-lab.md) uses emulated devices. Its hardware
@@ -123,3 +125,66 @@ outgoing signal and first incoming signal relative to visible cover.
 Calibrate a detection floor per tone and report window resolution.
 Preserve any overlap or residual tail. Keep these observations separate
 from software cutoff acknowledgements, PCM closure and VM WAV checks.
+
+## Quiet isolated comparison on a live host
+
+Use this shorter smoke test when the logged-in desktop has no seat audio
+access. It needs a free DAC with a stereo playback device 0 that supports
+48 kHz S16_LE. Identify its card ID in /proc/asound/cards. The current
+script targets Linux with systemd, PipeWire and WirePlumber. It requires
+permission to start transient system units. It never changes a session's
+groups, default route or mixer settings.
+
+From a dev shell on the target, build the ordinary lab adapter and a
+[measurement client](../crates/halmasuit-output/examples/quiet-output.rs)
+that shares the native service's device discovery and ALSA writer.
+
+```sh
+cargo build --release -p halmasuit-audio --features seat-lab
+cargo build --release -p halmasuit-output --features seat-lab --example quiet-output
+work=$(mktemp -d)
+cp tests/hw/{quiet-playback.sh,quiet_playback.py,playback_metrics.py} "$work/"
+cp target/release/{halmasuit-audio,examples/quiet-output} "$work/"
+"$work/quiet-playback.sh" direct "$card" 10
+"$work/quiet-playback.sh" native "$card" 10
+rm "$work"/{quiet-playback.sh,quiet_playback.py,playback_metrics.py,halmasuit-audio,quiet-output}
+rmdir "$work"
+```
+
+Each invocation uses a fresh temporary UID and a private runtime directory,
+bus and PipeWire graph. The device policy limits sound access to one
+control node and its playback PCM. Neither graph has access to RTKit.
+The direct graph uses an explicit ALSA sink. The native graph uses a
+private sink and the login adapter. The observer checks its own child's
+peer credentials, passes that connection to the measurement client and
+checks PCM ownership and hardware pointer progress. This isolates the
+media path. It excludes the live broker, compositor and logind checks
+performed by the full service.
+
+The player requests 10 ms latency. It sends a 300 ms faded signal with
+a peak of 16/32768, about −66 dBFS, surrounded by digital silence.
+The measurement client rejects stereo packets above 32/32768. Actual
+loudness depends on the device and amplifier. This short run exercises
+a running graph, including quiet portions. It cannot establish acoustic
+latency, sustained quality or recovery across a real user switch.
+
+### Gnomon smoke test
+
+One pair on the Creative SB Katana V2X used PipeWire 1.6.11 and
+WirePlumber 0.5.19. Temporary copies of the adapter and measurement
+client used Gnomon's dynamic loader and shared libraries. Both graphs
+ran stereo at 48 kHz with a 256-frame graph quantum and a moving
+hardware pointer. The native client received 912,128 stereo frames over
+the whole stream with a peak sample magnitude of 16. The PCM closed
+after each run.
+
+| Path, in run order | Sample | CPU share of one core | Scheduler time slices |
+| --- | ---: | ---: | ---: |
+| Direct ALSA sink | 10 s | 0.31% | 3,767 |
+| Private sink, adapter and native writer | 10 s | 0.59% | 7,555 |
+
+Totals include the player, PipeWire, WirePlumber and, where present,
+the adapter and writer. Time slices come from per-thread schedstat.
+They do not count hardware wakeups. The native graph used about
+0.28 percentage points more of one core than the direct graph.
+With a single short pair, the size of that difference is provisional.
