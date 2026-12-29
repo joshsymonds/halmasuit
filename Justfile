@@ -69,9 +69,9 @@ lab-gop-test:
 lab-gop-ovmf:
     nix build --impure --no-link --builders "" -j 1 --cores 2 -L -f tests/hw/gop ovmf
 
-# Offline only. Compile the pinned NVKMS predicates before and after lab patches.
+# Offline only. Replay boot import and first-flip decisions before and after lab patches.
 [positional-arguments]
-lab-nvidia-replay source="/nix/store/cxd077nd2p5bj0sani78s07kd2dh5s3s-source":
+lab-nvidia-replay source="":
     bash tests/hw/nvidia-replay.sh "$1"
 
 # Build the camera experiment on Gnomon without signing, installing or rebooting.

@@ -2,26 +2,43 @@
 # No host configuration, kernel headers or devices required.
 set -euo pipefail
 root=$PWD
-grep -Fxq 'NVIDIA_VERSION = 615.78.08' "$1/version.mk" || {
-    echo 'Expected the 615.78.08 open driver source' >&2
+pinned=/nix/store/cxd077nd2p5bj0sani78s07kd2dh5s3s-source
+driver=${1:-$pinned}
+if [[ -z ${1:-} && ! -d $pinned ]]; then
+    driver=target/open-gpu-kernel-modules-615.78.08
+fi
+if [[ ! -f $driver/version.mk ]] || ! grep -Fxq 'NVIDIA_VERSION = 615.78.08' "$driver/version.mk"; then
+    echo 'Expected NVIDIA 615.78.08 source. See design/nvidia-boot-handoff.md for archive setup.' >&2
     exit 1
-}
+fi
 mkdir -p target
 tmp=$(mktemp -d "$root/target/nvidia-replay.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
-cp -R -- "$1/." "$tmp/driver"
+cp -R -- "$driver/." "$tmp/driver"
+# Verify the unpacked archive before running its Makefile on automatic
+# discovery. An explicit path still supports replay outside Nix.
+if [[ -z ${1:-} && $driver != "$pinned" ]]; then
+    hash=$(nix-hash --type sha256 --base32 "$tmp/driver")
+    if [[ $(nix-store --print-fixed-path --recursive sha256 "$hash" source) != "$pinned" ]]; then
+        echo 'Unpacked NVIDIA source differs from the pinned Nix input' >&2
+        exit 1
+    fi
+fi
 chmod -R u+w "$tmp/driver"
 cd "$tmp/driver"
 
 # Keep NVIDIA's includes/defines, drop kernel code generation flags for userspace.
 replay() {
-    make -s -C src/nvidia-modeset -f Makefile -f - replay \
-        TEST="$root/tests/hw/nvidia-replay.c" OUTPUT="$tmp/$1" LAB="$2" <<'MAKE'
-replay:
-	$(CC) $(filter-out -m% -f%,$(CFLAGS)) -I. -ffunction-sections -fdata-sections \
-	    -Wl,--gc-sections $(LAB) "$(TEST)" -o "$(OUTPUT)"
+    make -s -j1 -C src/nvidia-modeset -f Makefile -f - replay \
+        TEST="$root/tests/hw" OUTPUT="$tmp/$1" LAB="$2" <<'MAKE'
+replay: $(OUTPUT)-replay $(OUTPUT)-import
+$(OUTPUT)-%: $(TEST)/nvidia-%.c
+	$(CC) $(filter-out -m% -f%,$(CFLAGS)) -I. -Werror \
+	    -ffunction-sections -fdata-sections -Wl,--gc-sections $(LAB) \
+	    "$<" -o "$@"
 MAKE
-    "$tmp/$1" > "$tmp/$1.txt"
+    "$tmp/$1-replay" > "$tmp/$1.txt"
+    "$tmp/$1-import" >> "$tmp/$1.txt"
 }
 
 replay original ""

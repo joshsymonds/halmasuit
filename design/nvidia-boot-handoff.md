@@ -109,6 +109,23 @@ assessment again. None of these establishes continuous active video.
 
 ## Local reproduction and decision
 
+The replay prefers the pinned store path above. If it has been collected,
+unpack the [official NVIDIA tag](https://github.com/NVIDIA/open-gpu-kernel-modules/releases/tag/615.78.08)
+once into a clean directory under `target`.
+
+```sh
+mkdir -p target
+curl -fL https://codeload.github.com/NVIDIA/open-gpu-kernel-modules/tar.gz/refs/tags/615.78.08 -o target/nvidia.tar.gz
+tar -xzf target/nvidia.tar.gz -C target
+```
+
+The unpacked tree has NAR hash
+`sha256-HBINiOjL0ZJLIAJeNIBYHBnwgUXtNwPPtnFpAI1YwF4=`. The default
+recipe verifies that this local copy reproduces the exact fixed-output
+store path before running make. It downloads nothing. An explicit
+`just lab-nvidia-replay /path/to/trusted/source` checks `version.mk` only.
+Both paths build userspace programs one job at a time in a disposable copy.
+
 ```sh
 just lab-nvidia-replay
 just lab-selftest test_timeline.HandoffTest
@@ -135,6 +152,80 @@ does not validate EDID, predict the real allocation, execute RM/GSP or
 measure wire sync. Even the favorable row requires a separate shutdown.
 A 60 Hz comparison would retain that dependency and still require a later
 120 Hz transition. No assignment, driver policy or desktop change is proposed.
+
+## First-flip import experiment
+
+**The recorded first core update blocks a direct flip.** Even supplying
+a matching active route to KAPI cannot complete takeover with this driver.
+The [offline prototype](../tests/hw/nvidia-boot-import.h) and
+[decision tests](../tests/hw/nvidia-import.c) run with the same replay
+command on pristine and lab-patched sources. Neither ships in the driver.
+
+* `EvoInitHwHeadMultiTileConfigCA` already imports tile and physical window
+  masks from ARMED at `nvkms-evo.c:5223`, before DP resume. The replay runs
+  it on ordinary memory. The prototype checks that mapping, API and hardware
+  head 0, one static root, SOR ownership and protocol against RM replies
+  and CA7D words. It requires a single tile, two windows, unscaled progressive
+  RGB8 and exact agreement between ARMED, independent wire timing and the
+  requested mode. A 1024×768 input scaled to 1440p would fail this experiment.
+* The transport check compares RM transmitter and sink settings, lane health,
+  alignment, power, coding, firmware and policy maxima, and a necessary
+  payload bound. Only enhanced 8b/10b SST without DSC or FEC is modeled.
+  A common observation epoch, successful reads, stable topology, validated
+  mode and resources, native DP group and usable window state are explicit
+  **synthetic inputs**. No code here obtains or certifies them on a GPU.
+  The replay derives no boot rate from subsequent training.
+* `stageBootRoute` requires the same external owner, the driver's
+  `InheritPreviousModesetState` and an initialized core. It builds detached
+  timing, route, resource and transport state. A failed check leaves the
+  destination untouched. In the initialized control the replay copies the
+  timing into both private shadows and calls
+  `InitNVProposedModeSetStateOneApiHead`. The DRM delta is modeled from
+  an empty or inherited CRTC. NVIDIA's `ApplyModeSetConfig`, `KmsSetMode`
+  and `KmsFlip` generate the actual requests. The ioctl stub inspects the
+  command and payload and always returns failure.
+
+| Replay input | Observed decision |
+| --- | --- |
+| Recorded 488400 kHz target, incomplete old state | Fall back to SET_MODE |
+| Complete synthetic match with pending core or owner change | Reject import, retain SET_MODE |
+| Separate surface-only request with core pending | KAPI selects FLIP, `nvFlipEvo` returns INVALID_PARAMS for both validation and commit |
+| Initialized synthetic match at 241500 or 488400 kHz | FLIP request with replacement surface, no completion simulated |
+| Unsupported synchronized HDR change or invalid syncpoint | SET_MODE for HDR change, invalid commit rejected before ioctl |
+
+The 120 Hz control uses invented sync edges. Both controls assume native
+ownership already exists. No test clears a pending flag to enable a flip.
+The ordinary no-headSurface path goes from `nvkms.c:2688` through
+`nvkms-headsurface-ioctl.c:512` to `nvkms-flip.c:558–573`. The replay
+calls that last function directly with KAPI's request and aborts if it
+reaches the work area allocation. The guard precedes permission and plane
+validation. Core allocation sets the flag at `nvkms-evo.c:5185`. Only a
+committed modeset consumes it at `nvkms-modeset.c:4304–4312`, initializing
+window mapping and entering the normal shutdown passes. The owner-change
+flag clears at line 4340. A successful KAPI dispatch alone proves no flip.
+
+### Missing integration
+
+`NV0073_CTRL_CMD_DP_GET_LINK_CONFIG` (0x731360) returns transmitter lanes,
+rate and FEC for one root. See `src/common/sdk/nvidia/inc/ctrl/ctrl0073/ctrl0073dp.h:1290–1330`.
+The export at `src/nvidia/generated/g_disp_objs_nvoc.c:5272–5285` has
+flags 0x44, including `RMCTRL_FLAGS_ROUTE_TO_PHYSICAL` (0x40). In GSP
+offload mode `src/nvidia/src/kernel/rmapi/resource.c:254–298` forwards it
+through `NV_RM_RPC_CONTROL`. The tree lacks the physical implementation.
+That reply supplies neither a coherent stream and window snapshot nor a
+handoff of firmware group ownership. The open code also independently
+requires the first core transition above.
+
+**Next integration action** — establish with NVIDIA whether an RM-supported
+first core update can preserve the live CA7D window, timing and SST stream
+while transferring ownership. Start at `nvkms-evo.c:5223` and DP resume,
+before MST policy can trigger shutdown. Require a coherent snapshot and a
+validated native group, surface, window and bandwidth state before exposing
+the same route to DRM. Keep the stock path on any uncertainty. A real
+integration must preserve both validation and commit checks, and still
+demonstrate the refresh transition and second head through dual 120 Hz.
+
+## Hardware evidence still needed
 
 The existing opt-in lab stack now distinguishes `boot_api_head`,
 `firmware_link`, `boot_mst_check`, `console_import`, the first triggering
