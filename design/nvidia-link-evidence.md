@@ -136,3 +136,37 @@ training. The 120 Hz transition can still interrupt the display.
   implementation needs a way to establish that neither channel can still
   reference those objects before releasing them or starting fallback.
   A software timeout or a late FINISHED word cannot establish that.
+
+### Which cleanup path matters on Gnomon?
+
+Two paths in 615.78.08 release the imported console handle. They have
+different triggers.
+
+* In `kernel-open/nvidia-drm/nvidia-drm-drv.c:2118–2158`, the
+  `framebufferConsoleDisabled` callback is inside the fbdev enablement
+  check. It leads through `FramebufferConsoleDisabled` in `nvkms.c` to
+  `nvRmUnmapFbConsoleMemory` in `nvkms-rm.c`. That function notifies RM
+  that the mapping is no longer needed **before** unregistering the
+  surface. Host revision `53df311` sets NVIDIA fbdev to zero in both
+  `hosts/gnomon/continuity.nix` and `hosts/gnomon/lab-halmasuit.nix`.
+  The restored desktop also reports `N` in
+  `/sys/module/nvidia_drm/parameters/fbdev`. This callback is outside
+  the tested configuration. Keep fbdev-enabled systems out of scope.
+* `nvFreeDevEvo` in `nvkms-evo.c:8739–8774` restores the console and
+  unregisters the handle on the last device reference. Both release
+  sites pass `skipUpdate=TRUE` to `nvEvoUnregisterSurface`. The null
+  decision in the fixture therefore cannot establish a visible null
+  flip. In `nvkms-flip.c:524–531`, `nvFlipEvo` documents that this mode
+  updates software tracking without issuing UPDATE and assumes satellite
+  channels are disabled. An inherited active window needs to be replaced
+  or retired before reaching this teardown path.
+
+For recovery, `nvRMSyncEvoChannel` in `nvkms-rm.c:3560–3616` kicks the
+channel and waits for methods to drain. The C3 queries used by EVO4
+equate IDLE with NO_METHOD_PENDING (`nvkms-evo3.c:6514–6548`). The last
+submitted framebuffer can still be displayed. Forcing idle through
+`EvoForceIdleSatelliteChannelsWithAccel` only handles windows and can
+submit a null flip. Neither operation by itself proves a safe transfer.
+The next recovery test should hold the old image until an independently
+confirmed replacement has taken over, including when the original
+core wait synthesized completion.
