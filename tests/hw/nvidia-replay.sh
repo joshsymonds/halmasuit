@@ -52,7 +52,7 @@ color_obj := $(patsubst %.c,$(OUTPUT)-%.o,$(notdir $(color_src)))
 vpath %.c $(sort $(dir $(color_src)))
 $(color_obj): $(OUTPUT)-%.o: %.c
 	$(CC) $(filter-out -m% -f%,$(CFLAGS)) -I. -fno-strict-aliasing -Werror -ffunction-sections -fdata-sections -c "$<" -o "$@"
-$(OUTPUT)-transport: $(OUTPUT)-core.o $(color_obj) $(TEST)/nvidia-ownership.h
+$(OUTPUT)-transport: $(OUTPUT)-core.o $(color_obj) $(TEST)/nvidia-ownership.h $(TEST)/nvidia-inherited.h
 $(OUTPUT)-transport $(OUTPUT)-validation: $(OUTPUT)-%: $(OUTPUT)-%.cpp
 	$(CXX) $(filter-out -m% -f%,$(CFLAGS)) $(CXX_ONLY_CFLAGS) -I. -I$(TEST) -Werror \
 	    -ffunction-sections -fdata-sections -Wl,--gc-sections $(LAB) "$@.cpp" $(filter %.o,$^) -o "$@"

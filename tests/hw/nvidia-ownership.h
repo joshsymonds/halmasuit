@@ -14,8 +14,11 @@ enum HsBindingTrial {
     HS_REGISTRATION_CHANGED, HS_LINK_LOST
 };
 struct HsProposal hsPrepareBinding(void);
+int hsCanBind(void);
 int hsCaptureBinding(enum HsBindingTrial test);
-void hsRetireBinding(int published);
+void hsPublishBinding(void);
+void hsCheckQuarantine(void);
+void hsDiscardQuiescentBinding(void);
 
 int hsCoreControls(void);
 struct HsProposal hsPrepareCore(void);

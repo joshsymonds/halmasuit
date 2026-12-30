@@ -78,9 +78,61 @@ lanes × 5.4 Gbit/s and the final training completed on **two** lanes
 activity. There was no optical measurement. The greeter cadence check
 passed on DP-3 at 59.95 flips/s and DP-2 at 120.00 over 32 seconds.
 
-The next offline test should distinguish a verified current stream
-from an assessed maximum. Scope the evidence to one ownership transfer,
-expire it on a topology or status change, and keep normal assessment for
-any later change of mode. A live attempt still needs fresh alignment,
-the [synchronized console binding](nvidia-ownership.md) and a recovery
-path for failed completion. Leave the ordinary guess guard intact.
+## One handoff using current link evidence
+
+The [userspace replay](../tests/hw/nvidia-inherited.h) tests whether the
+observed stream can be represented without claiming the maximum was
+assessed. Run `just lab-nvidia-replay` as above. The status controls run
+on both source trees. The combined handoff cases run on the instrumented
+tree because they use the matched probe. No new code runs on Gnomon.
+
+The fixture starts in the Linux state with a firmware head, no native
+member, zero cached lanes, and `linkGuessed` set. It supplies the measured
+CA7D budget and simulates the DP IMP answer for the exact RGB10 raster.
+It uses the NVIDIA request field assignments and the lab probe on
+independent samples before submission and after both completions.
+The paired [core and window updates](nvidia-ownership.md) go into inert
+buffers. The fixture assumes that the caller serializes removal, that
+topology changes are reported, and that ownership can be transferred.
+
+| Outcome | Cases | Checked behavior |
+| --- | ---: | --- |
+| Success | 1 | Publish the current four-lane configuration and native group together. No training or stream deletion during transfer. |
+| Refused before submission | 24 | No core UPDATE. Ordinary detach remains available, including reassessment when a transition is pending. |
+| Withheld after submission | 24 | Preserve firmware ownership in software. Keep both objects referenced even when both notification words later say FINISHED. |
+
+The paired rejection cases cover nine changes to the mode, route or
+connection, seven link or validation faults, four alignment/status flag
+combinations and a failed status read. Split submission, a missing
+console and insufficient fetch budget are refused up front. A core
+timeout, unfinished window or changed registration blocks publication.
+Every attempt consumes its opportunity, including a refusal.
+
+On success the fixture preserves `highestAssessedLC`, `linkGuessed` and
+the candidate selected by the ordinary search. NVIDIA's default DP2
+comparison accepts the exact current tuple and rejects the equal-bandwidth
+two-lane alternative. A later modeset still asks for training, even at
+the same timing. For 120 Hz the fixture verifies a single native detach
+and the next attach reaching the regular assessment path. It stops before
+training. The 120 Hz transition can still interrupt the display.
+
+### What remains unproven
+
+* **Fresh alignment.** The [transport fixture](../tests/hw/nvidia-transport.cpp)
+  runs NVIDIA's `isLinkStatusValid` and legacy DPCD parser from
+  `dp_configcaps.cpp` with simulated replies. Four locked lanes with
+  alignment clear fail. Alignment set alongside a status change or
+  adjustment request can pass the driver's basic check, so this experiment
+  also requires a quiet status byte. The parser ignores the return from
+  `bus.read`. Supplying plausible bytes with an error demonstrates why the
+  caller needs independent evidence of a complete read. This is fault
+  injection, not an observation of Gnomon's AUX adapter. The physical
+  probe still stops at 0x203. A hardware implementation needs to preserve
+  the driver's handling of latched events at 0x204.
+* **Hardware ownership and recovery.** The replay assumes the physical
+  route can be retained through the owner change. It cannot establish
+  that RM/GSP accepts the paired submission. The failed cases keep both
+  objects held until explicit teardown of the inert fixture. A live
+  implementation needs a way to establish that neither channel can still
+  reference those objects before releasing them or starting fallback.
+  A software timeout or a late FINISHED word cannot establish that.

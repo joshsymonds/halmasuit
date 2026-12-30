@@ -8,6 +8,7 @@
 #include <initializer_list>
 #include "dp_evoadapter.h"
 #include "nvlimits.h"
+#include "displayport/dpcd.h"
 #ifdef LAB
 #include "hs_link_evidence.h"
 #endif
@@ -94,6 +95,7 @@ struct Port {
     bool getEnhancedFraming() { return true; }
     void setDirtyLinkStatus(bool) {}
     void refreshLinkStatus() {}
+    bool isInternalDpTunnelingSupported() { return false; }
     bool isDpInTunnelingSupported() { return false; }
     bool isDpTunnelingHwBugWarEnabled() { return false; }
     bool isDpcdOffline() { return false; }
@@ -615,7 +617,9 @@ void verifyTransfer(Fixture &f, Result expected) {
         if (expected == Result::Stock) {
             f.dispatch(0);
             CHECK(!f.bridge.headInFirmware && !f.bridge.headMask);
-            CHECK(f.detaches == 1 && f.zero == 1);
+            CHECK(f.detaches == 1);
+            if (f.linkAwaitingTransition) CHECK(f.assessments == 1 && !f.zero && !f.d3);
+            else CHECK(!f.assessments && f.zero == 1);
         }
         return;
     }
@@ -641,6 +645,83 @@ void coordinated(Trial t, Result expected) {
     verifyTransfer(f, expected);
 }
 
+void finishBinding(Fixture &f, Result result) {
+    if (result == Result::Adopted) hsPublishBinding();
+    if (result == Result::PendingRecovery) hsCheckQuarantine();
+    verifyTransfer(f, result);
+    if (result == Result::PendingRecovery) hsDiscardQuiescentBinding();
+}
+
+// Direct 8b/10b SST only. Exercise the driver's legacy 0x202–204 parser
+// against a scripted AUX reply. No new reads on the physical connector.
+namespace statusReplay {
+struct DPCDHALImpl {
+    struct {
+        struct {
+            struct { bool clockRecoveryDone, channelEqualizationDone, symbolLocked; } laneStatus[4];
+            bool interlaneAlignDone, downstmPortChng, linkStatusUpdated, linkStatusDirtied;
+        } laneStatusIntr;
+    } interrupts{};
+    struct { NvS32 phyRepeaterCount = 0; } caps;
+    struct {
+        NvU8 lanes = 0x77, flags = 1;
+        bool ack = true;
+        unsigned reads = 0;
+        bool read(unsigned address, NvU8 *bytes, int count) {
+            CHECK(address == 0x202 && count == 3);
+            ++reads;
+            bytes[0] = 0x77;
+            bytes[1] = lanes;
+            bytes[2] = flags;
+            return ack;
+        }
+    } bus;
+    enum MainLinkChannelCoding { ChannelCoding8B10B, ChannelCoding128B132B };
+    MainLinkChannelCoding getMainLinkChannelCoding() { return ChannelCoding8B10B; }
+    void readLTTPRLinkStatus(NvS32, NvU8 *) { std::abort(); }
+    bool bIsIgnoreDiaNonLttprCrDoneStatus = false, bIsIgnoreDiaLttprInterlaneAlignStatus = false;
+    bool isInternalDpTunnelingSupported() { return false; }
+    bool isDpInTunnelingSupported() { return false; }
+    void setDirtyLinkStatus(bool dirty) { interrupts.laneStatusIntr.linkStatusDirtied = dirty; }
+    void resetIntrLaneStatus();
+    void fetchLinkStatusLegacy();
+    void refreshLinkStatus();
+    bool isLinkStatusValid(unsigned);
+
+    bool clean() {
+        const unsigned before = bus.reads;
+        const bool valid = isLinkStatusValid(4);
+        const auto &status = interrupts.laneStatusIntr;
+        // DPLib ignores the read return value. Require independent success
+        // even when a failed operation left plausible data in the buffer.
+        return bus.reads == before + 1 && bus.ack && valid && !status.linkStatusUpdated &&
+               !status.downstmPortChng && bus.flags == 1;
+    }
+};
+//@dp_configcaps.cpp@^void DPCDHALImpl::resetIntrLaneStatus@^}
+//@dp_configcaps.cpp@^void DPCDHALImpl::fetchLinkStatusLegacy@^}
+//@dp_configcaps.cpp@^void DPCDHALImpl::refreshLinkStatus@^}
+//@dp_configcaps.cpp@^bool DPCDHALImpl::isLinkStatusValid@^}
+} // namespace statusReplay
+
+void statusControls() {
+    statusReplay::DPCDHALImpl rx;
+    CHECK(rx.clean());
+    rx.bus.flags = 0;
+    CHECK(!rx.clean() && !rx.interrupts.laneStatusIntr.interlaneAlignDone);
+    for (NvU8 flags : {3, 0x41, 0x81}) {
+        rx.bus.flags = flags;
+        CHECK(rx.isLinkStatusValid(4) && !rx.clean());
+    }
+    rx.bus.flags = 1;
+    rx.bus.lanes = 0x37;
+    CHECK(!rx.clean());
+    rx.bus.lanes = 0x77;
+    rx.bus.ack = false;
+    CHECK(rx.isLinkStatusValid(4) && !rx.clean());
+    std::puts("sst status: require a successful fresh read, four locked lanes, alignment and no change flags");
+}
+
 #ifdef LAB
 enum class Fault { None, WrongPort, Missing, VTotal, Audio, Fec, TxError, Changed, Short,
                    Nak, Training, Coding, Unlocked, ImpError, Denied };
@@ -650,6 +731,16 @@ struct EvidenceIO {
     unsigned reads = 0, calls = 0, probes = 0;
     unsigned getSubdeviceIndex() { return 3; }
     unsigned getDisplayId() { return fault == Fault::WrongPort ? 2048 : 8192; }
+
+    bool bDisableEffBppSST8b10b = true;
+
+    HsLinkEvidence::Request request(const ModesetInfo &modesetInfo,
+                                    const LinkConfiguration &linkConfig, unsigned headIndex) {
+        auto *provider = this;
+        HsLinkEvidence::Request impParams = {};
+//@dp_connectorimpl2x.cpp@^    impParams.subDeviceInstance @^    impParams.linkConfig.bDisableEffBppSST8b10b
+        return impParams;
+    }
 
     NvU32 rmControl0073(NvU32 command, void *data, unsigned size) {
         if (command == NV0073_CTRL_CMD_DP_GET_LINK_CONFIG) {
@@ -687,6 +778,7 @@ struct EvidenceIO {
             bytes[2] = fault == Fault::Training;
         } else if (address == 0x107) {
             CHECK(reads == 2 && count == 2);
+            bytes[0] = 0x10;
             bytes[1] = fault == Fault::Coding ? 2 : 1;
             if (fault == Fault::Nak) return AuxBus::nack;
         } else {
@@ -732,6 +824,16 @@ void evidence(Fault fault) {
     else if (fault == Fault::TxError || fault == Fault::Fec) CHECK(io.calls == 1 && !io.reads);
     else CHECK(io.calls == 2 && io.reads == (fault == Fault::Nak ? 2U : 3U));
 }
+
+// Use the default DP2 link comparison explicitly, independently of
+// the base dispatch in the other transport fixtures.
+struct ConnectorImpl2x : Fixture {
+    bool bUseLegacyHeadShutdownPolicy = false;
+    bool avoidHeadShutdownForLinkConfig(const LinkConfiguration &);
+};
+//@dp_connectorimpl2x.cpp@^bool ConnectorImpl2x::avoidHeadShutdownForLinkConfig@^}
+
+#include "nvidia-inherited.h"
 #endif
 
 void propertyReads() {
@@ -776,8 +878,7 @@ void bindConsole(HsBindingTrial trial) {
     CHECK(publish == (trial == HS_PAIRED));
     if (publish) adopt(f);
     else CHECK(firmwareOnly(f));
-    hsRetireBinding(publish);
-    verifyTransfer(f, publish ? Result::Adopted : Result::PendingRecovery);
+    finishBinding(f, publish ? Result::Adopted : Result::PendingRecovery);
 }
 
 } // namespace
@@ -786,7 +887,9 @@ int main() {
     CHECK(hsCoreControls() == 0);
     failedBegin();
     propertyReads();
+    statusControls();
 #ifdef LAB
+    inheritedStream();
     for (Fault fault : {Fault::None, Fault::WrongPort, Fault::Missing, Fault::VTotal, Fault::Audio,
                         Fault::Fec, Fault::TxError, Fault::Changed, Fault::Short, Fault::Nak,
                         Fault::Training, Fault::Coding, Fault::Unlocked, Fault::ImpError, Fault::Denied})

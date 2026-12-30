@@ -54,7 +54,7 @@ static void checkBindingWords(NvBool paired)
 }
 
 /* These objects outlive either notification. A reset of the simulated
- * device is permitted only after hsRetireBinding drops the last hold. */
+ * device is permitted only after the final hold is dropped. */
 static NVSurfaceEvoPtr pending;
 static NVSurfaceEvoRec event;
 static NvU32 eventWords[4];
@@ -147,6 +147,16 @@ struct HsProposal hsPrepareBinding(void)
     return plan;
 }
 
+int hsCanBind(void)
+{
+    if (pending || !bindingAllowed() || !dev.fbConsoleSurfaceHandle) return FALSE;
+    NVSurfaceEvoPtr held = acquireConsole();
+    if (!held) return FALSE;
+    const NvBool same = held == proposed.sd[0].head[0].flip.layer[0].pSurfaceEvo[NVKMS_LEFT];
+    nvEvoDecrementSurfaceRefCnts(&dev, held);
+    return same;
+}
+
 int hsCaptureBinding(enum HsBindingTrial test)
 {
     const NvBool paired = test != HS_SPLIT;
@@ -191,28 +201,49 @@ int hsCaptureBinding(enum HsBindingTrial test)
     return confirmed;
 }
 
-/* Called after the transport has either adopted or withheld ownership.
- * A timeout must keep the temporary reference through that decision. */
-void hsRetireBinding(int published)
+/* Withhold publication on either missing completion, a changed
+ * registration or invalid transport. A late notifier is not permission
+ * to free a surface still named by the software layer. */
+static void checkHeld(void)
 {
+    CHECK(pending && pending->rmRefCnt == 2 && pending->structRefCnt == 2);
+    CHECK(event.rmRefCnt == 2 && event.structRefCnt == 2);
+    CHECK(dev.gpus[0].headState[0].layer[0].pSurfaceEvo[NVKMS_LEFT] == pending);
+    CHECK(wouldBlank(pending) && wouldBlank(&event));
+}
+
+void hsCheckQuarantine(void)
+{
+    checkHeld();
+    /* The core wait can have synthesized FINISHED. Simulate a late
+     * window completion too. Both flags can now be set after failure. */
+    CHECK(nvEvoIsCompNotifierCompleteC3(&disp, 0));
+    eventWords[0] = DRF_DEF(_DISP, _NOTIFIER__0, _STATUS, _FINISHED);
+    CHECK(windowFinished(eventWords));
+    checkHeld();
+}
+
+/* End of this inert fixture only. Real quiescence is still unproven. */
+void hsDiscardQuiescentBinding(void)
+{
+    checkHeld();
     NVSurfaceEvoPtr held = pending;
-    CHECK(held);
+    pending = NULL;
+    NVFlipChannelEvoHwState *layer = &dev.gpus[0].headState[0].layer[0];
+    memset(layer, 0, sizeof(*layer));
+    nvEvoDecrementSurfaceRefCnts(&dev, &event);
+    nvEvoDecrementSurfaceRefCnts(&dev, held);
+    CHECK(event.rmRefCnt == 1 && event.structRefCnt == 1);
+    CHECK(held->rmRefCnt == 1 && held->structRefCnt == 1);
+}
+
+void hsPublishBinding(void)
+{
+    checkHeld();
+    NVSurfaceEvoPtr held = pending;
     pending = NULL;
     NVFlipEvoHwState *old = &work.sd[0].head[0].oldState;
     NVFlipEvoHwState *next = &work.sd[0].head[0].newState;
-    CHECK(held->rmRefCnt == 2 && held->structRefCnt == 2);
-    CHECK(event.rmRefCnt == 2 && event.structRefCnt == 2);
-    if (!published) {
-        /* Keep the hold while submission is uncertain. The only cleanup
-         * here is teardown of the inert fixture after assumed quiescence. */
-        CHECK(dev.gpus[0].headState[0].layer[0].pSurfaceEvo[NVKMS_LEFT] == held);
-        memset(&dev.gpus[0].headState[0].layer[0], 0, sizeof(old->layer[0]));
-        nvEvoDecrementSurfaceRefCnts(&dev, &event);
-        nvEvoDecrementSurfaceRefCnts(&dev, held);
-        CHECK(event.rmRefCnt == 1 && event.structRefCnt == 1);
-        CHECK(held->rmRefCnt == 1 && held->structRefCnt == 1);
-        return;
-    }
     nvInitFlipEvoHwState(&dev, 0, 0, next);
     nvUpdateSurfacesFlipRefCount(&dev, 0, next, TRUE);
     nvUpdateSurfacesFlipRefCount(&dev, 0, old, FALSE);
@@ -258,5 +289,5 @@ static void bindingControls(void)
     /* The split control has no claim to continuous scanout. */
     hsPrepareBinding();
     CHECK(hsCaptureBinding(HS_SPLIT));
-    hsRetireBinding(TRUE);
+    hsPublishBinding();
 }

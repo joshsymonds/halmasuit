@@ -524,9 +524,11 @@ static struct HsProposal recordedMapping(NvU16 width, NvU16 height, NvBool repor
     if (unbound) {
         /* Preserve the registration but give the driver's initial
          * snapshot no active window surface. */
-        /* Keep these six waits on a separate synthetic device. The lab
-         * trace records at most twelve synchronous waits per device. */
-        dev.deviceId.rmDeviceId = 1;
+        /* Each fresh binding fixture can issue one wait. The lab trace
+         * records twelve per device. Reserve device 0 for core tests. */
+        static unsigned bindingFixtures;
+        dev.deviceId.rmDeviceId = 1 + bindingFixtures++ / 12;
+        CHECK(dev.deviceId.rmDeviceId < NV_MAX_DEVICES);
         bindingTrial = TRUE;
         NVFlipChannelEvoHwState *layer = &dev.gpus[0].headState[0].layer[0];
         console = layer->pSurfaceEvo[NVKMS_LEFT];
