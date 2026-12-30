@@ -123,7 +123,14 @@ def boot_dp_summary(markers):
     if api is None or api >= 32:
         return unresolved
     keys = dict(gpu=gpu, sd=sd, api_head=api)
-    armed = unique(rows(commit, "armed_raster", head=head, connector_id=root, display_id=root))
+    # The retained preflight reads ARMED before modeset_begin. Include
+    # only the single successful live sample window on the firmware root.
+    samples = [i for i, e in enumerate(events[:start]) if e["detail"] == "live_sample"
+               and number(e["fields"], "connector") == root
+               and all(number(e["fields"], k) == v for k, v in
+                       (("publish", 0), ("complete", 1), ("ok", 1)))]
+    armed_scope = events[samples[0]:end] if len(samples) == 1 else commit
+    armed = unique(rows(armed_scope, "armed_raster", head=head, connector_id=root, display_id=root))
     proposed = {}
     if number(change, "new_connector") == root and number(change, "new_active") == 1:
         proposed = unique(rows(commit, "proposed_mode", **keys))
@@ -166,7 +173,8 @@ def boot_dp_summary(markers):
         f"boot DP {payload_summary(samples, proposed)}",
         f"boot DP hardware requests earlier_powerdown_us={requests(events[:start], 'powerdown')} "
         f"powerdown_us={requests(commit, 'powerdown')} "
-        f"train_us={requests(commit, 'train')} later_powerdown_us={requests(events[end:], 'powerdown')}",
+        f"train_us={requests(commit, 'train')} later_powerdown_us={requests(events[end:], 'powerdown')} "
+        f"later_assess_us={requests(events[end:], 'assess')} later_train_us={requests(events[end:], 'train')}",
     ]
 
 

@@ -1677,6 +1677,25 @@ class HandoffTest(unittest.TestCase):
         rows[5] = rows[5].replace("sync_end_x=31", "sync_end_x=32")
         self.assertIn("raster=different", self.dp_report(rows))
 
+    def test_successful_transfer_can_still_retrain_during_secondary_validation(self):
+        rows = self.FIRST_DP[:6]
+        rows.insert(1, rows.pop(3))  # retained path reads the active raster before the update
+        rows.insert(1, "live_sample connector=8192 publish=0 complete=1 ok=1")
+        rows += [
+            "update_commit gpu=0 sd=0 phase=main",
+            "retain_end head=0 core=1 frame=1 transferred=1",
+            "link_train_start connector=2048 reason=train lanes=4 fake=0 skip_hw=0",
+            "link_train_start connector=8192 reason=assess lanes=4 fake=0 skip_hw=0",
+            "link_train_start connector=8192 reason=train lanes=2 fake=0 skip_hw=1",
+            "link_train_start connector=8192 reason=train lanes=2 fake=0 skip_hw=0",
+        ]
+        out = self.dp_report(rows)
+        self.assertIn("cached_hz=59.951", out)
+        self.assertIn("later_assess_us=1010 later_train_us=1012", out)
+        self.assertIn("later_assess_us=unknown later_train_us=unknown", self.dp_report(rows[:10]))
+        rows.insert(2, rows[2])
+        self.assertIn("cached_hz=unknown", self.dp_report(rows))
+
     def test_rm_sample_and_delayed_powerdown_stay_in_their_own_windows(self):
         sample = "rm_link connector=8192 status=0 lanes=2 rate_10mbps=540 fec=0"
         rows = [sample, *self.FIRST_DP, "update_commit gpu=0 sd=0 phase=main",
