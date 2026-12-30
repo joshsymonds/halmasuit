@@ -793,18 +793,16 @@
       # NVIDIA driver patches for a lab host to apply to its own driver package
       # (the gnomon-lab module cannot override hardware.nvidia.package).
       # Checked by checks.gnomon-lab-eval.
-      lib.labPatches = {
-        nvidiaCrcVblankWait = ./tests/lib/crc-vblank-wait.patch;
-        # Opt-in instrumentation for the 615.78.08 lab driver only.
-        nvidiaHandoff = [
-          ./tests/lib/nvidia-boot-heads.patch
-          ./tests/lib/nvidia-modeset.patch
-          ./tests/lib/nvidia-link.patch
-          ./tests/lib/nvidia-raster.patch
-          ./tests/lib/nvidia-validation.patch
-          ./tests/lib/nvidia-ownership.patch
-        ];
-      };
+      lib.labPatches =
+        let
+          series = builtins.fromJSON (builtins.readFile ./tests/lib/nvidia-series.json);
+          patch = file: ./tests/lib + ("/" + file);
+        in {
+          nvidiaVersion = series.version;
+          nvidiaCrcVblankWait = patch series.crc;
+          nvidiaHandoff = map patch series.handoff;
+          nvidiaMatched = map patch series.matched;
+        };
 
       # Overlay exposing halmasuit-related packages under their bare names so
       # the NixOS module's `default = pkgs.halmasuit` / `default =

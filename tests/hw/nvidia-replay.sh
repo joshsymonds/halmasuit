@@ -2,13 +2,15 @@
 # No host configuration, kernel headers or devices required.
 set -euo pipefail
 root=$PWD
-pinned=/nix/store/cxd077nd2p5bj0sani78s07kd2dh5s3s-source
+series=$root/tests/lib/nvidia-series.json
+version=$(jq -er .version "$series")
+pinned=$(jq -er .source "$series")
 driver=${1:-$pinned}
 if [[ -z ${1:-} && ! -d $pinned ]]; then
-    driver=target/open-gpu-kernel-modules-615.78.08
+    driver=target/open-gpu-kernel-modules-$version
 fi
-if [[ ! -f $driver/version.mk ]] || ! grep -Fxq 'NVIDIA_VERSION = 615.78.08' "$driver/version.mk"; then
-    echo 'Expected NVIDIA 615.78.08 source. See design/nvidia-boot-handoff.md for archive setup.' >&2
+if [[ ! -f $driver/version.mk ]] || ! grep -Fxq "NVIDIA_VERSION = $version" "$driver/version.mk"; then
+    echo "Expected NVIDIA $version source. See design/nvidia-boot-handoff.md for archive setup." >&2
     exit 1
 fi
 mkdir -p target
@@ -70,9 +72,10 @@ MAKE
 }
 
 replay original ""
-for name in crc-vblank-wait nvidia-{boot-heads,modeset,link,raster,validation,ownership,retained-imp,link-evidence,observe}; do
-    patch --batch --forward -p1 --fuzz=0 < "$root/tests/lib/$name.patch"
-done
+jq -er '.crc, .handoff[], .matched[]' "$series" > "$tmp/patches"
+while IFS= read -r name; do
+    patch --batch --forward -p1 --fuzz=0 < "$root/tests/lib/$name"
+done < "$tmp/patches"
 replay lab -DLAB
 diff -u "$tmp/original.txt" "$tmp/lab.txt"
 cat "$tmp/lab.txt"

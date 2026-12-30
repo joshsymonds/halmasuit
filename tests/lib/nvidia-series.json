@@ -1,0 +1,18 @@
+{
+  "version": "615.78.08",
+  "source": "/nix/store/cxd077nd2p5bj0sani78s07kd2dh5s3s-source",
+  "crc": "crc-vblank-wait.patch",
+  "handoff": [
+    "nvidia-boot-heads.patch",
+    "nvidia-modeset.patch",
+    "nvidia-link.patch",
+    "nvidia-raster.patch",
+    "nvidia-validation.patch",
+    "nvidia-ownership.patch"
+  ],
+  "matched": [
+    "nvidia-retained-imp.patch",
+    "nvidia-link-evidence.patch",
+    "nvidia-observe.patch"
+  ]
+}

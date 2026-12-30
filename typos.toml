@@ -12,6 +12,8 @@ extend-ignore-identifiers-re = ["^PNGs$", "^OTPs$"]
 [default.extend-identifiers]
 # Exact pipewire-rs Buffer API for mapped planes.
 datas_mut = "datas_mut"
+# NVIDIA 615.78.08 spells the KAPI notifier limit this way.
+NVKMS_KAPI_MAX_NOTIFERS_PER_LAYER = "NVKMS_KAPI_MAX_NOTIFERS_PER_LAYER"
 
 [default.extend-words]
 # Project-specific allow list grows here when typos misfires.

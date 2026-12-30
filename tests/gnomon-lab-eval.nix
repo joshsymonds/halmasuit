@@ -660,6 +660,11 @@ let
     # ── Patch export ─────────────────────────────────────────────────
     { ok = toString labPatches.nvidiaCrcVblankWait == toString ./lib/crc-vblank-wait.patch;
       msg = "lib.labPatches.nvidiaCrcVblankWait is not tests/lib/crc-vblank-wait.patch"; }
+    { ok = let
+        all = [ labPatches.nvidiaCrcVblankWait ] ++ labPatches.nvidiaHandoff ++ labPatches.nvidiaMatched;
+      in lib.all builtins.pathExists all && lib.unique all == all
+        && labPatches.nvidiaHandoff != [ ] && labPatches.nvidiaMatched != [ ];
+      msg = "NVIDIA lab patch series must be complete and contain no duplicates"; }
   ];
 
   # Journal contract documented in the module header for the lab-crc and
