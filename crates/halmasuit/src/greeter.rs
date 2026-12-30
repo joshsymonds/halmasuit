@@ -148,13 +148,24 @@ impl HalmasuitState {
 
         // The initrd renderer can reach rootfs before PID 1 has bound
         // the socket. Retry only failed connects, never a live lease.
-        let deadline = Instant::now() + CONNECT_TIMEOUT;
+        let start = Instant::now();
+        let deadline = start + CONNECT_TIMEOUT;
+        // Initial scanout may still be displaying the firmware image.
+        // Bound this cosmetic wait independently of the supervisor retry.
+        let reveal_deadline = start
+            + Duration::from_millis(u64::from(crate::wallpaper::dissolve::DISSOLVE_MS))
+            + RETRY_INTERVAL;
         let token = self
             .loop_handle
             .insert_source(Timer::immediate(), move |_, (), state| {
                 if state.shutting_down || state.should_exit {
                     state.greeter = None;
                     return TimeoutAction::Drop;
+                }
+                if state.drm_backend.as_mut().is_some_and(|backend| {
+                    backend.wait_for_boot_reveal(Instant::now() >= reveal_deadline)
+                }) {
+                    return TimeoutAction::ToDuration(Duration::from_millis(16));
                 }
                 match connect_supervisor(Path::new(SOCKET)) {
                     Ok(stream) => {

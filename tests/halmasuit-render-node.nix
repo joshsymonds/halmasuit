@@ -366,6 +366,15 @@ pkgs.testers.runNixOSTest {
         "journalctl -b -u halmasuit -o cat | grep -F 'firmware dissolve finished'",
         timeout=60,
     )
+    # The greeter can have transparent regions from its first commit.
+    # It must never be asked to paint over the firmware picture.
+    machine.wait_until_succeeds(
+        "journalctl -b -u halmasuit -o cat | grep -F greeter_spawned", timeout=30
+    )
+    boot_log = machine.succeed("journalctl -b -u halmasuit -o cat --no-pager")
+    assert boot_log.index("firmware dissolve finished") < boot_log.index("greeter_spawned"), (
+        "greeter started while the firmware logo was still visible"
+    )
     visual.capture(machine, "wallpaper-only", scene="wallpaper-only")
     print(machine.wait_until_succeeds("${checkDissolve}", timeout=20))
     machine.copy_from_machine("/run/hsnap/firmware-first.png")
