@@ -21,6 +21,7 @@
     "nvidia-link-evidence.patch",
     "nvidia-live-core.patch",
     "nvidia-live-link.patch",
-    "nvidia-live-modeset.patch"
+    "nvidia-live-modeset.patch",
+    "nvidia-fixed-stream.patch"
   ]
 }

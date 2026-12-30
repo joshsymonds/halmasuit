@@ -178,6 +178,18 @@ NvBool nvkms_ioctl_from_kapi_try_pmlock(struct nvkms_per_open *open, NvU32 cmd,
         CHECK(size == sizeof(*p) && p->request.commit == committing);
         CHECK(p->request.disp[0].requestedHeadsBitMask == 1);
         CHECK(p->request.disp[0].head[0].mode.timings.pixelClockHz == target.mode.timings.pixelClockHz);
+#ifdef CONTINUITY
+        if (target.bActive && target.numDisplays == 1) {
+            const struct NvKmsSetModeOneHeadRequest *h = &p->request.disp[0].head[0];
+            const NvBool fixed = target.displays[0] == ROOT_ID &&
+                target.mode.timings.pixelClockHz == 241500000 &&
+                target.mode.timings.hTotal == 2720 && target.mode.timings.vTotal == 1481 &&
+                target.mode.timings.hVisible == 2560 && target.mode.timings.vVisible == 1440;
+            CHECK(h->allowGsync == !fixed);
+            CHECK(h->allowAdaptiveSync == (fixed ? NVKMS_ALLOW_ADAPTIVE_SYNC_DISABLED :
+                                                 NVKMS_ALLOW_ADAPTIVE_SYNC_ALL));
+        }
+#endif
     } else {
         const struct NvKmsFlipParams *p = data;
         CHECK(cmd == NVKMS_IOCTL_FLIP && size == sizeof(*p));

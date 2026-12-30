@@ -1,0 +1,35 @@
+--- a/src/nvidia-modeset/kapi/src/nvkms-kapi.c
++++ b/src/nvidia-modeset/kapi/src/nvkms-kapi.c
+@@ -3452,6 +3452,21 @@
+
+         paramsHead->allowGsync = NV_TRUE;
+         paramsHead->allowAdaptiveSync = NVKMS_ALLOW_ADAPTIVE_SYNC_ALL;
++
++        /* The firmware SST stream uses fixed MSA timing. Enabling VRR
++         * here would also toggle MSA_IGNORE on this sink around the
++         * *second* head's commit, even without any VRR flips. Use the
++         * normal fixed-refresh request in both validation and commit. */
++        if (head == 0 && headModeSetConfig->numDisplays == 1 &&
++            headModeSetConfig->displays[0] == 8192 &&
++            headModeSetConfig->mode.timings.pixelClockHz == 241500000 &&
++            headModeSetConfig->mode.timings.hVisible == 2560 &&
++            headModeSetConfig->mode.timings.vVisible == 1440 &&
++            headModeSetConfig->mode.timings.hTotal == 2720 &&
++            headModeSetConfig->mode.timings.vTotal == 1481) {
++            paramsHead->allowGsync = NV_FALSE;
++            paramsHead->allowAdaptiveSync = NVKMS_ALLOW_ADAPTIVE_SYNC_DISABLED;
++        }
+
+         /* Apply dithering settings */
+         paramsHead->flip.dithering.state = headModeSetConfig->dithering.state;
+--- a/src/nvidia-modeset/src/dp/nvdp-connector-event-sink.cpp
++++ b/src/nvidia-modeset/src/dp/nvdp-connector-event-sink.cpp
+@@ -612,6 +612,8 @@
+
+     for (dev = pGroup->enumDevices(0); dev != NULL;
+             dev = pGroup->enumDevices(dev)) {
++        nvEvoLog(EVO_LOG_INFO, "HS-DP event=adaptive_sync connector=%u head=%u enable=%u",
++                 nvDpyIdToNvU32(pConnectorEvo->displayId), head, (NvU32)enable);
+         dev->setIgnoreMSAEnable(enable);
+     }
+ }
