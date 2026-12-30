@@ -1,0 +1,69 @@
+--- a/kernel-open/nvidia-drm/nvidia-drm-crtc.h
++++ b/kernel-open/nvidia-drm/nvidia-drm-crtc.h
+@@ -45,6 +45,7 @@
+
+ struct nv_drm_crtc {
+     NvU32 head;
++    NvU32 hs_primary_commits;
+
+ #if defined(NV_DRM_CRTC_FUNCS_HAS_GET_VBLANK_TIMESTAMP)
+     /* Last vblank timestamp stored when callback occurs (nanoseconds) */
+--- a/kernel-open/nvidia-drm/nvidia-drm-modeset.c
++++ b/kernel-open/nvidia-drm/nvidia-drm-modeset.c
+@@ -201,6 +201,27 @@
+     }
+
+     for_each_new_plane_in_state(state, plane, plane_state, i) {
++        /*
++         * Matched lab only. The DMA fence is still authoritative. Consume
++         * a successfully completed input here, before allocating a KAPI
++         * semaphore pair. Never wait or touch a pending or failed fence.
++         * KAPI independently limits the release experiment to eight flips.
++         */
++        if (plane->type == DRM_PLANE_TYPE_PRIMARY && plane_state->fb &&
++            plane_state->crtc == crtc && to_nv_crtc(crtc)->head == 0 &&
++            !drm_atomic_crtc_needs_modeset(crtc_state)) {
++            struct nv_drm_crtc *head = to_nv_crtc(crtc);
++
++            if (head->hs_primary_commits < 74 &&
++                ++head->hs_primary_commits >= 57 && plane_state->fence &&
++                !nv_dev->supportsSyncpts &&
++                dma_fence_get_status(plane_state->fence) > 0) {
++                dma_fence_put(plane_state->fence);
++                plane_state->fence = NULL;
++                continue;
++            }
++        }
++
+         if ((plane->type == DRM_PLANE_TYPE_CURSOR) ||
+             (plane_state->crtc != crtc) ||
+             (plane_state->fence == NULL)) {
+--- a/src/nvidia-modeset/kapi/include/nvkms-kapi-internal.h
++++ b/src/nvidia-modeset/kapi/include/nvkms-kapi-internal.h
+@@ -90,6 +90,7 @@
+ };
+
+ struct NvKmsKapiDevice {
++    NvBool hsIndependentRelease;
+     NvU32 hsPrimaryFlips;
+     struct HsFlipSample hsFlips[HS_FLIP_COUNT];
+
+--- a/src/nvidia-modeset/kapi/src/nvkms-kapi.c
++++ b/src/nvidia-modeset/kapi/src/nvkms-kapi.c
+@@ -582,6 +582,8 @@
+     device->nisoIOCoherencyModes = paramsAlloc->reply.nisoIOCoherencyModes;
+
+     device->supportsSyncpts = paramsAlloc->reply.supportsSyncpts;
++    device->hsIndependentRelease =
++        paramsAlloc->reply.supportsIndependentAcqRelSemaphore;
+
+     /* Allocate notifier memory */
+     if (!nvKmsKapiAllocateNotifiers(device)) {
+@@ -3646,6 +3648,7 @@
+         nvKmsParseNotifier(s->slot, d->notifier.pLinearAddress, &n);
+         s->before = n.timeStamp;
+         if (!rel->surface.surfaceHandle && !sync->u.semaphores.acquire.surface.surfaceHandle) {
++            if (!d->hsIndependentRelease) break;
+             /* Use the reserved tail of the mapped internal NISO page.
+              * No acquire, and never overwrite a client sync request. */
+             s->dedicated = NV_TRUE;

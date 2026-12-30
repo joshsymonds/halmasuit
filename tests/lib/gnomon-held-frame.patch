@@ -51,3 +51,20 @@
          if animate && matches!(completion, presentation::Completion::Client) {
              redraw.defer_wallpaper(now + reply);
          }
+@@ -2838,9 +2865,15 @@
+                 PrimaryPlaneElement::Swapchain(slot) => Some(&slot.sync),
+                 PrimaryPlaneElement::Element(_) => None,
+             };
++            // Lab only. Poll the GPU fence on the normal deferred path.
++            // DRM still receives the fence and checks it independently.
++            let lab_poll = (56..=73).contains(&surface.lab_flips)
++                && surface.output.name() == "DP-3"
++                && submission.can_defer
++                && !synchronous_retry;
+             let sync = RenderSync::prepare(
+                 point,
+-                render_res.needs_sync(),
++                render_res.needs_sync() || lab_poll,
+                 submission.can_defer && !synchronous_retry,
+             )
+             .inspect_err(|_| compositor.reset_buffer_ages())?;

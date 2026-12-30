@@ -13,6 +13,7 @@
   "matched": [
     "nvidia-retained-imp.patch",
     "nvidia-link-evidence.patch",
-    "nvidia-observe.patch"
+    "nvidia-observe.patch",
+    "nvidia-dedicated-release.patch"
   ]
 }

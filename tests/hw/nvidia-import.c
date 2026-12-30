@@ -372,6 +372,11 @@ static void flipObservation(void)
         CHECK(HsObserveFlip(&device, &request, 1) == HS_FLIP_COUNT);
         CHECK(!sync->u.semaphores.release.surface.surfaceHandle);
     }
+    /* A shared-only HAL must never get a release-only request. */
+    CHECK(HsObserveFlip(&device, &request, 1) == HS_FLIP_COUNT);
+    CHECK(!sync->u.semaphores.release.surface.surfaceHandle && !device.hsFlips[0].value);
+    device.hsPrimaryFlips = 60;
+    device.hsIndependentRelease = TRUE;
     for (unsigned i = 0; i < HS_FLIP_COUNT + 3; i++) {
         const unsigned slot = i % 2;
         f->layer[0].surface.handle[0] = 20 + slot;
