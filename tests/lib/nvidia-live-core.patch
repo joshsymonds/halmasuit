@@ -1,0 +1,461 @@
+--- a/src/nvidia-modeset/include/nvkms-modeset-types.h
++++ b/src/nvidia-modeset/include/nvkms-modeset-types.h
+@@ -80,4 +80,7 @@
+ } NVProposedModeSetHwState;
+
++/* Opt-in, serialized first commit only, after normal validation and idle. */
++NvBool nvHsLiveCorePrepare(NVDispEvoPtr disp, NVProposedModeSetHwState *proposed);
++
+ static inline void nvAssignHwHeadsMaskProposedApiHead(
+     NVProposedModeSetStateOneApiHead *pProposedApiHead,
+--- a/src/nvidia-modeset/include/nvkms-types.h
++++ b/src/nvidia-modeset/include/nvkms-types.h
+@@ -402,4 +402,6 @@
+     } subdev[NVKMS_MAX_SUBDEVICES];
+
++    /* Per submission. Only set by the matched Gnomon first modeset. */
++    NvBool hsLiveCore;
+ } NVEvoUpdateState;
+
+--- a/src/nvidia-modeset/include/nvkms-evo3.h
++++ b/src/nvidia-modeset/include/nvkms-evo3.h
+@@ -109,4 +109,5 @@
+                         NvBool releaseElv);
+
++NvBool nvHsLiveCoreIdle(NVDevEvoPtr dev);
+ void nvHsRetainedImp(NVDispEvoPtr disp, const void *armed);
+
+--- a/src/nvidia-modeset/src/nvkms-evo.c
++++ b/src/nvidia-modeset/src/nvkms-evo.c
+@@ -376,4 +376,12 @@
+     NvU32 i;
+
++    /* No detach took place. Preserve the validated owner and display ID
++     * while scheduling the usual DP callbacks on this same UPDATE. */
++    if (updateState->hsLiveCore && head == 0) {
++        nvAssert(isPrimaryHead && orIndex == 1 &&
++                 pConnectorEvo->or.ownerHeadMask[orIndex] == NVBIT(0));
++        goto recordConnector;
++    }
++
+     nvAssert(orIndex != NV_INVALID_OR);
+     nvAssert(!(pConnectorEvo->or.ownerHeadMask[orIndex] & NVBIT(head)));
+@@ -400,4 +408,5 @@
+                                    updateState);
+
++recordConnector:
+     pModesetUpdateState->connectorIds =
+         nvAddDpyIdToDpyIdList(pConnectorEvo->displayId,
+--- a/src/nvidia-modeset/src/nvkms-evo3.c
++++ b/src/nvidia-modeset/src/nvkms-evo3.c
+@@ -1478,4 +1478,14 @@
+ }
+
++NvBool nvHsLiveCoreIdle(NVDevEvoPtr dev)
++{
++    NvBool idle = FALSE;
++    if (!nvEvoIsChannelIdleC3(dev, dev->core, 0, &idle) || !idle) {
++        return FALSE;
++    }
++    LogBootArmedRaster(dev, dev->pSubDevices[0]->pCoreDma, idle);
++    return TRUE;
++}
++
+ static void EvoInitWindowMapping3(NVDevEvoPtr pDevEvo,
+                                   NVEvoModesetUpdateState *pModesetUpdateState)
+@@ -1497,6 +1507,16 @@
+     nvUpdateUpdateState(pDevEvo, updateState, pChannel);
+
++    /* The live path already verified the idle ARMED owners under the
++     * modeset lock. Leave window 0 untouched. The remaining windows are
++     * unowned and must acquire their normal owners without interlock. */
++    if (updateState->hsLiveCore) {
++        for (win = 1; win < pDevEvo->numWindows; win++) {
++            nvDisableCoreInterlockUpdateState(pDevEvo, updateState,
++                                              pDevEvo->window[win]);
++        }
++    }
++
+     /* Bind each window to a head.  On GV100, there is a fixed mapping. */
+-    for (win = 0; win < pDevEvo->numWindows; win++) {
++    for (win = updateState->hsLiveCore ? 1 : 0; win < pDevEvo->numWindows; win++) {
+         NvU32 head = GetWindowOwnerHead(pDevEvo, win);
+         nvDmaSetStartEvoMethod(pChannel, NVC37D_WINDOW_SET_CONTROL(win), 1);
+@@ -1504,4 +1524,8 @@
+     }
+
++    if (updateState->hsLiveCore) {
++        pModesetUpdateState->windowMappingChanged = TRUE;
++        return;
++    }
+     pModesetUpdateState->windowMappingChanged = FALSE;
+
+@@ -1551,6 +1575,6 @@
+                           pModesetUpdateState);
+
+-    // Set window usage bounds
+-    for (win = 0; win < pDevEvo->numWindows; win++) {
++    /* Window 0 receives its proposed bounds with the paired flip. */
++    for (win = updateState->hsLiveCore ? 1 : 0; win < pDevEvo->numWindows; win++) {
+         NvU32 bounds = NV_EVO3_DEFAULT_WINDOW_USAGE_BOUNDS_C5;
+
+@@ -2746,5 +2770,6 @@
+         }
+
+-        if (targetFormats == currentFormats) {
++        if (targetFormats == currentFormats &&
++            !(updateState->hsLiveCore && head == 0 && layer == 0)) {
+             continue;
+         }
+@@ -2773,5 +2798,6 @@
+
+     for (layer = 0; layer < pDevEvo->head[head].numLayers; layer++) {
+-        if ((pCurrentUsage->layer[layer].usable != pUsage->layer[layer].usable) ||
++        if ((updateState->hsLiveCore && head == 0 && layer == 0) ||
++            (pCurrentUsage->layer[layer].usable != pUsage->layer[layer].usable) ||
+             (!nvEvoScalingUsageBoundsEqual(&pCurrentUsage->layer[layer].scaling,
+                                            &pUsage->layer[layer].scaling))) {
+--- a/src/nvidia-modeset/src/nvkms-evo4.c
++++ b/src/nvidia-modeset/src/nvkms-evo4.c
+@@ -29,4 +29,6 @@
+ #include "nvkms-dma.h"
+ #include "nvkms-types.h"
++#include "nvkms-modeset-types.h"
++#include "class/clca7e.h"
+ #include "nvkms-rmapi.h"
+ #include "nvkms-surface.h"
+@@ -883,5 +885,7 @@
+
+     for (win = 0; win < pDevEvo->numWindows; win++) {
+-        if (head != pDevEvo->headForWindow[win]) {
++        /* For this paired commit the flip supplies both bounds for
++         * window 0. Keep window 1's disabled mapping defaults. */
++        if (updateState->hsLiveCore || head != pDevEvo->headForWindow[win]) {
+             continue;
+         }
+@@ -2317,4 +2321,283 @@
+ }
+
++/* Gnomon lab only. The caller holds the NVKMS lock throughout validation,
++ * transport selection and submission. Never infer the GOP DMA address or
++ * manufacture a flip reference for an image absent from NVKMS state. */
++static NvBool HsLiveRoute(const NVDispEvoRec *disp,
++                          const NVProposedModeSetHwStateOneDisp *next)
++{
++    const NVDevEvoRec *dev = disp->pDevEvo;
++    const NVDispHeadStateEvoRec *old = &disp->headState[0];
++    const NVConnectorEvoRec *c = old->pConnectorEvo;
++    const NVProposedModeSetStateOneApiHead *api = &next->apiHead[0];
++    const NVHwModeTimingsEvo *t = &next->head[0].timings;
++
++    if (!dev->coreInitMethodsPending || !dev->modesetOwnerOrSubOwnerChanged ||
++        dev->deviceId.rmDeviceId != 0 || dev->numSubDevices != 1 ||
++        dev->nDispEvo != 1 || disp->displayOwner || dev->pDispEvo[0] != disp ||
++        !dev->pSubDevices[0] || !dev->gpus || dev->gpus[0].pDispEvo != disp ||
++        dev->isSOCDisplay || dev->displaylessHw || !dev->core ||
++        dev->coreChannelDma.coreChannelClass != NVCA7D_CORE_CHANNEL_DMA ||
++        dev->core->hwclass != NVCA7D_CORE_CHANNEL_DMA ||
++        dev->numHeads != 4 || dev->numApiHeads != 4 || dev->numWindows != 8 ||
++        dev->numHwTiles < 2 || dev->numHwPhywins != 8 ||
++        !dev->fbConsoleSurfaceHandle || !dev->pNvKmsOpenDev ||
++        !c || c != next->head[0].pConnectorEvo || c->pDispEvo != disp ||
++        !c->pDpLibConnector || !next->head[0].pDpLibModesetState ||
++        c->or.type != NV0073_CTRL_SPECIFIC_OR_TYPE_SOR ||
++        c->or.protocol != NV0073_CTRL_SPECIFIC_OR_PROTOCOL_SOR_DP_A ||
++        c->or.primary != 1 || c->or.secondaryMask || c->or.ownerHeadMask[1] != 1 ||
++        nvDpyIdToNvU32(c->displayId) != 8192 || old->activeRmId != 8192 ||
++        nvDpyIdListToNvU32(disp->vbiosDpyConfig[0]) != 8192 ||
++        nvDpyIdListToNvU32(disp->apiHeadState[0].activeDpys) != 8192 ||
++        disp->apiHeadState[0].hwHeadsMask != 1 || old->timings.pixelClock ||
++        old->multiTileConfig.tilesMask != 3 ||
++        old->multiTileConfig.phywinsMask[0] != 3 ||
++        old->multiTileConfig.phywinsMask[1] ||
++        !api->changed || api->hwHeadsMask != 1 || api->activeRmId != 8192 ||
++        nvDpyIdListToNvU32(api->dpyIdList) != 8192 ||
++        api->attributes.color.bpc != NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_10 ||
++        api->attributes.color.format != NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_RGB ||
++        api->dscInfo.type != NV_DSC_INFO_EVO_TYPE_DISABLED ||
++        next->head[0].mergeHeadSection || t->protocol != NVKMS_PROTOCOL_SOR_DP_A ||
++        t->doubleScan || t->hdmi3D || t->dscPassThrough ||
++        t->yuv420Mode != NV_YUV420_MODE_NONE || t->hSyncPol || !t->vSyncPol ||
++        t->pixelClock != 241500 || t->rasterSize.x != 2720 || t->rasterSize.y != 1481 ||
++        t->rasterSyncEnd.x != 31 || t->rasterSyncEnd.y != 4 ||
++        t->rasterBlankStart.x != 2671 || t->rasterBlankStart.y != 1477 ||
++        t->rasterBlankEnd.x != 111 || t->rasterBlankEnd.y != 37 ||
++        t->viewPort.in.width != 2560 || t->viewPort.in.height != 1440 ||
++        t->viewPort.out.width != 2560 || t->viewPort.out.height != 1440 ||
++        t->viewPort.out.xAdjust || t->viewPort.out.yAdjust) {
++        return FALSE;
++    }
++
++    for (NvU32 h = 1; h < dev->numHeads; h++) {
++        if (disp->headState[h].pConnectorEvo || disp->headState[h].activeRmId ||
++            !nvDpyIdListIsEmpty(disp->vbiosDpyConfig[h]) ||
++            disp->apiHeadState[h].hwHeadsMask || next->apiHead[h].hwHeadsMask ||
++            next->head[h].pConnectorEvo || !nvDpyIdListIsEmpty(next->apiHead[h].dpyIdList)) {
++            return FALSE;
++        }
++    }
++    return TRUE;
++}
++
++static NvBool HsLiveArmed(NVDevEvoPtr dev)
++{
++    const void *armed = dev->pSubDevices[0]->pCoreDma;
++    NvU32 output;
++
++    if (!armed || NVCA7D_HEAD_SET_RASTER_SIZE_FRACTION(0) + sizeof(NvU32) >
++                      dev->coreChannelDma.dmaArmedSize ||
++        !nvHsLiveCoreIdle(dev)) {
++        return FALSE;
++    }
++
++#define HS_ARM(method) nvDmaLoadPioMethod(armed, NVCA7D_##method)
++    output = HS_ARM(HEAD_SET_CONTROL_OUTPUT_RESOURCE(0));
++    if (DRF_VAL(CA7D, _HEAD_SET_CONTROL, _STRUCTURE, HS_ARM(HEAD_SET_CONTROL(0))) ||
++        DRF_VAL(CA7D, _HEAD_SET_CONTROL, _STEREO3D_STRUCTURE, HS_ARM(HEAD_SET_CONTROL(0))) ||
++        DRF_VAL(CA7D, _HEAD_SET_CONTROL, _YUV420PACKER, HS_ARM(HEAD_SET_CONTROL(0))) ||
++        HS_ARM(SOR_SET_CONTROL(1)) !=
++            (DRF_DEF(CA7D, _SOR_SET_CONTROL, _PROTOCOL, _DP_A) | NVBIT(0)) ||
++        HS_ARM(HEAD_SET_DISPLAY_ID(0, 0)) != 8192 ||
++        HS_ARM(HEAD_SET_TILE_MASK(0)) != 3 ||
++        HS_ARM(HEAD_SET_RASTER_SIZE_FRACTION(0)) ||
++        HS_ARM(HEAD_SET_PIXEL_CLOCK_FREQUENCY(0)) != 241500000 ||
++        HS_ARM(HEAD_SET_PIXEL_CLOCK_FREQUENCY_HI(0)) ||
++        HS_ARM(HEAD_SET_RASTER_SIZE(0)) != (2720u | (1481u << 16)) ||
++        HS_ARM(HEAD_SET_RASTER_BLANK_START(0)) != (2671u | (1477u << 16)) ||
++        HS_ARM(HEAD_SET_RASTER_BLANK_END(0)) != (111u | (37u << 16)) ||
++        HS_ARM(HEAD_SET_RASTER_SYNC_END(0)) != (31u | (4u << 16)) ||
++        HS_ARM(HEAD_SET_VIEWPORT_SIZE_IN(0)) != (1024u | (768u << 16)) ||
++        HS_ARM(HEAD_SET_VIEWPORT_SIZE_OUT(0)) != (2560u | (1440u << 16)) ||
++        DRF_VAL(CA7D, _HEAD_SET_DSC_CONTROL, _ENABLE, HS_ARM(HEAD_SET_DSC_CONTROL(0))) ||
++        DRF_VAL(CA7D, _HEAD_SET_PROCAMP, _COLOR_SPACE, HS_ARM(HEAD_SET_PROCAMP(0))) ||
++        DRF_VAL(CA7D, _HEAD_SET_CONTROL_OUTPUT_RESOURCE, _HSYNC_POLARITY, output) ||
++        !DRF_VAL(CA7D, _HEAD_SET_CONTROL_OUTPUT_RESOURCE, _VSYNC_POLARITY, output) ||
++        !FLD_TEST_DRF(CA7D, _HEAD_SET_CONTROL_OUTPUT_RESOURCE, _PIXEL_DEPTH,
++                      _BPP_30_444, output)) {
++        return FALSE;
++    }
++    for (NvU32 w = 0; w < dev->numWindows; w++) {
++        const NVEvoChannel *ch = dev->window[w];
++        if (!ch || dev->headForWindow[w] != w / 2 ||
++            dev->head[w / 2].numLayers != 2 || dev->head[w / 2].layer[w % 2] != ch ||
++            ch->hwclass != NVCA7E_WINDOW_CHANNEL_DMA || ch->instance != w ||
++            ch->channelMask != DRF_IDX_DEF64(_EVO, _CHANNEL_MASK, _WINDOW, w, _ENABLE) ||
++            DRF_VAL(CA7D, _WINDOW_SET_CONTROL, _OWNER, HS_ARM(WINDOW_SET_CONTROL(w))) !=
++                (w ? NVCA7D_WINDOW_SET_CONTROL_OWNER_NONE : 0) ||
++            HS_ARM(WINDOW_SET_PHYSICAL(w)) != (w ? 0 : 3) ||
++            HS_ARM(WINDOW_SET_WINDOW_USAGE_BOUNDS(w)) != (w ? 0x100000 : 0x110400) ||
++            HS_ARM(WINDOW_SET_WINDOW_FORMAT_USAGE_BOUNDS(w)) != 0x197) {
++            return FALSE;
++        }
++    }
++#undef HS_ARM
++    return TRUE;
++}
++
++static NvBool HsLiveSurface(const NVSurfaceEvoRec *s)
++{
++    return s && s->requireDisplayHardwareAccess && s->rmRefCnt &&
++           s->structRefCnt && !nvEvoSurfaceRefCntsTooLarge(s);
++}
++
++/* A modeset cannot block on an unready acquire while the window is
++ * interlocked with the synchronous core update. Preserve the validated
++ * pair unchanged if KAPI's existing CPU mapping already shows readiness. */
++static NvBool HsLiveSync(const NVFlipSyncObjectEvoHwState *sync)
++{
++    const NVFlipNIsoSurfaceEvoHwState *acq = &sync->u.semaphores.acquireSurface;
++    const NVFlipNIsoSurfaceEvoHwState *rel = &sync->u.semaphores.releaseSurface;
++    struct nvKmsParsedSemaphore parsed;
++    NvU32 offset;
++
++    if (sync->usingSyncpt) {
++        return FALSE;
++    }
++    if (rel->pSurfaceEvo && !HsLiveSurface(rel->pSurfaceEvo)) {
++        return FALSE;
++    }
++    if (!acq->pSurfaceEvo) {
++        return TRUE;
++    }
++    offset = acq->offsetInWords * sizeof(NvU32);
++    if (acq->pSurfaceEvo != rel->pSurfaceEvo ||
++        acq->offsetInWords != rel->offsetInWords ||
++        acq->format != NVKMS_NISO_FORMAT_FOUR_WORD_NVDISPLAY ||
++        acq->pSurfaceEvo->isoType != NVKMS_MEMORY_NISO ||
++        acq->pSurfaceEvo->planes[0].offset || !acq->pSurfaceEvo->cpuAddress[0] ||
++        offset % nvKmsSizeOfSemaphore() ||
++        offset + nvKmsSizeOfSemaphore() > acq->pSurfaceEvo->planes[0].rmObjectSizeInBytes) {
++        return FALSE;
++    }
++    nvKmsParseSemaphore(offset / nvKmsSizeOfSemaphore(),
++                        acq->pSurfaceEvo->cpuAddress[0], &parsed);
++    return parsed.payload == sync->u.semaphores.acquireValue;
++}
++
++static NvBool HsLiveImage(const NVDevEvoRec *dev, const NVFlipEvoHwState *flip)
++{
++    const NVFlipChannelEvoHwState *main = &flip->layer[0];
++    const NVFlipChannelEvoHwState *overlay = &flip->layer[1];
++    const NVSurfaceEvoRec *image = main->pSurfaceEvo[NVKMS_LEFT];
++    const NVSurfaceEvoRec *boot = nvEvoGetPointerFromApiHandle(
++        nvGetSurfaceHandlesFromOpenDevConst(dev->pNvKmsOpenDev),
++        dev->fbConsoleSurfaceHandle);
++
++    return HsLiveSurface(boot) && boot->widthInPixels == 1024 &&
++           boot->heightInPixels == 768 && boot->planes[0].pitch == 4096 &&
++           boot->format == NvKmsSurfaceMemoryFormatX8R8G8B8 &&
++           boot->layout == NvKmsSurfaceMemoryLayoutPitch &&
++           boot->planes[0].rmObjectSizeInBytes >= 4096 * 768 &&
++           !dev->gpus[0].headState[0].layer[0].pSurfaceEvo[NVKMS_LEFT] &&
++           !dev->gpus[0].headState[0].layer[1].pSurfaceEvo[NVKMS_LEFT] &&
++           flip->dirty.layer[0] && flip->usage.layer[0].usable &&
++           HsLiveSurface(image) && HsLiveSurface(main->completionNotifier.surface.pSurfaceEvo) &&
++           image->isoType == NVKMS_MEMORY_ISO && (NvU32)image->format < 64 &&
++           image->widthInPixels == 2560 && image->heightInPixels == 1440 &&
++           (flip->usage.layer[0].supportedSurfaceMemoryFormats & NVBIT64(image->format)) &&
++           main->sizeIn.width == 2560 && main->sizeIn.height == 1440 &&
++           main->sizeOut.width == 2560 && main->sizeOut.height == 1440 &&
++           !main->outputPosition.x && !main->outputPosition.y &&
++           !flip->viewPortPointIn.x && !flip->viewPortPointIn.y &&
++           !main->tearing && !main->timeStamp && !main->pSurfaceEvo[NVKMS_RIGHT] &&
++           main->composition.colorKeySelect == NVKMS_COMPOSITION_COLOR_KEY_SELECT_DISABLE &&
++           main->composition.blendingMode[1] != NVKMS_COMPOSITION_BLENDING_MODE_TRANSPARENT &&
++           HsLiveSync(&main->syncObject) &&
++           !flip->usage.layer[1].usable && !overlay->pSurfaceEvo[NVKMS_LEFT] &&
++           !overlay->pSurfaceEvo[NVKMS_RIGHT] && !overlay->completionNotifier.surface.pSurfaceEvo &&
++           !overlay->syncObject.usingSyncpt &&
++           !overlay->syncObject.u.semaphores.acquireSurface.pSurfaceEvo &&
++           !overlay->syncObject.u.semaphores.releaseSurface.pSurfaceEvo;
++}
++
++/* The changed-head IMP pass may pick different tiles. Test again with the
++ * actual validated viewport and the union of guaranteed and flip usage.
++ * Only the private IMP input treats the tile assignment as unchanged. */
++static NvBool HsLiveImp(NVDispEvoPtr disp, const NVHwModeTimingsEvo *t,
++                        const NVFlipEvoHwState *flip,
++                        const NVHwHeadMultiTileConfigRec *config)
++{
++    NVDevEvoPtr dev = disp->pDevEvo;
++    struct HsImpScratch *s = nvCalloc(1, sizeof(*s));
++    NVC372_CTRL_IS_MODE_POSSIBLE_PARAMS *imp;
++    NvBool fits = FALSE;
++    if (!s) {
++        return FALSE;
++    }
++    nvUnionUsageBounds(&t->viewPort.guaranteedUsage, &flip->usage,
++                       &s->timing.viewPort.guaranteedUsage);
++    s->input.head[0].pUsage = &s->timing.viewPort.guaranteedUsage;
++    s->input.head[0].pTimings = t;
++    s->input.head[0].multiTileConfig = *config;
++    imp = &s->imp;
++    if (EvoSetCtrlIsModePossibleParamsCA(disp, &s->input, imp) &&
++        imp->numHeads == 1 && imp->head[0].headIndex == 0 &&
++        imp->head[0].tileMask == 3 && imp->numWindows >= 1 &&
++        imp->window[0].owningHead == 0 && imp->window[0].windowIndex == 0 &&
++        imp->window[0].maxPixelsFetchedPerLine >= 2582) {
++        const NvU32 status = nvRmApiControl(nvEvoGlobal.clientHandle,
++            dev->rmCtrlHandle, NVC372_CTRL_CMD_IS_MODE_POSSIBLE, imp, sizeof(*imp));
++        fits = status == NV_OK && HsFitsTwoTiles(imp) && !imp->tileList[1].headDscSlices;
++        nvEvoLog(EVO_LOG_INFO, "HS-DP event=live_imp status=0x%x fetch=%u windows=%u fits=%u",
++                 status, (NvU32)imp->window[0].maxPixelsFetchedPerLine,
++                 (NvU32)imp->numWindows, (NvU32)fits);
++    }
++    nvFree(s);
++    return fits;
++}
++
++NvBool nvHsLiveCorePrepare(NVDispEvoPtr disp, NVProposedModeSetHwState *proposed)
++{
++    const NVDevEvoRec *dev = disp->pDevEvo;
++    NVProposedModeSetHwStateOneHead *head = &proposed->disp[0].head[0];
++    const NVFlipEvoHwState *flip = &proposed->sd[0].head[0].flip;
++    NVHwHeadMultiTileConfigRec config = disp->headState[0].multiTileConfig;
++    NvU32 freeMask;
++    const char *reason = "route";
++
++    if (!HsLiveRoute(disp, &proposed->disp[0])) {
++        goto refuse;
++    }
++    reason = "image";
++    if (!HsLiveImage(dev, flip)) {
++        goto refuse;
++    }
++    reason = "armed";
++    if (!HsLiveArmed(disp->pDevEvo)) {
++        goto refuse;
++    }
++
++    /* The normal tile allocator returns early for zero new tiles, leaving
++     * the second layer with no physical windows. Reserve window 0 first. */
++    reason = "phywin";
++    freeMask = (NVBIT(dev->numHwPhywins) - 1) & ~config.phywinsMask[0];
++    if (!AssignNewPhywinsIfNeeded(disp, &config, 0, &freeMask) ||
++        config.phywinsMask[0] != 3 || config.phywinsMask[1] != 0xc) {
++        goto refuse;
++    }
++    for (NvU32 i = 0; i < 4; i++) {
++        if (!dev->capabilities.hwPhywin[i].supportMultiTile ||
++            (i < 2 && (!dev->capabilities.hwTile[i].usable ||
++                       !dev->capabilities.hwTile[i].supportMultiTile))) {
++            goto refuse;
++        }
++    }
++    reason = "imp";
++    if (!HsLiveImp(disp, &head->timings, flip, &config)) {
++        goto refuse;
++    }
++    head->multiTileConfig = config;
++    nvEvoLog(EVO_LOG_INFO, "HS-DP event=live_core ready=1 tiles=3 physical=3 overlay=12");
++    return TRUE;
++
++refuse:
++    nvEvoLog(EVO_LOG_INFO, "HS-DP event=live_core ready=0 reason=%s", reason);
++    return FALSE;
++}
++
+ static NvBool AssignNewTilesToHeadIfNeeded(
+     const NVDispEvoRec *pDispEvo,
+@@ -2934,6 +3217,10 @@
+     nvUpdateUpdateState(pDevEvo, pUpdateState, pCoreChannel);
+
+-    nvDmaSetStartEvoMethod(pCoreChannel, NVCA7D_HEAD_SET_TILE_MASK(head), 1);
+-    nvDmaSetEvoMethodData(pCoreChannel, pConfig->tilesMask);
++    /* Leave live tile and window ownership unchanged. Window 1 still
++     * needs its initial, disjoint physical allocation. */
++    if (!pUpdateState->hsLiveCore) {
++        nvDmaSetStartEvoMethod(pCoreChannel, NVCA7D_HEAD_SET_TILE_MASK(head), 1);
++        nvDmaSetEvoMethodData(pCoreChannel, pConfig->tilesMask);
++    }
+
+     for (NvU32 layer = 0; layer < pDevEvo->head[head].numLayers; layer++) {
+@@ -2944,4 +3231,8 @@
+
+         nvAssert(nvPopCount32(pConfig->tilesMask) == nvPopCount32(phywinsMask));
++        if (pUpdateState->hsLiveCore && layer == 0) {
++            nvAssert(head == 0 && win == 0 && phywinsMask == 3);
++            continue;
++        }
+
+         nvDmaSetStartEvoMethod(pCoreChannel,
+@@ -2950,5 +3241,5 @@
+     }
+
+-    if (pTimings != NULL) {
++    if (pTimings != NULL && !pUpdateState->hsLiveCore) {
+         SetTileSize(pCoreChannel, pTimings, pDscInfo, pConfig);
+     }
+--- a/src/nvidia-modeset/src/nvkms-hw-flip.c
++++ b/src/nvidia-modeset/src/nvkms-hw-flip.c
+@@ -2322,5 +2322,9 @@
+
+     for (layer = 0; layer < pDevEvo->head[head].numLayers; layer++) {
+-        if (!pFlipState->dirty.layer[layer]) {
++        /* SET_MODE marks every layer dirty. Window 1 is unowned, empty
++         * and has no pending notification or sync in this transaction.
++         * Do not submit a null flip while assigning its first owner. */
++        if (!pFlipState->dirty.layer[layer] ||
++            (updateState->hsLiveCore && head == 0 && layer == 1)) {
+             continue;
+         }
