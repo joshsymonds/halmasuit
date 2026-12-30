@@ -201,6 +201,7 @@ struct HalmasuitState {
     /// Each head then consumes it independently when ready for work.
     /// Swap, teardown and shutdown still render synchronously.
     frame_pending: bool,
+    render_health: RenderHealth,
     /// Cached logical output rectangles for pointer and touch events.
     desktop: desktop::Desktop,
     /// `wp_viewporter` state (Phase B). Smithay handles all the
@@ -491,7 +492,10 @@ impl ClientState {
                 self.in_initramfs == in_initramfs && self.uid == greeter_uid
             }
             (SessionState::Visible(active), Some(id)) => {
-                !self.in_initramfs && !in_initramfs && active.admit(self.uid) == Some(id)
+                !active.orphaned
+                    && !self.in_initramfs
+                    && !in_initramfs
+                    && active.admit(self.uid) == Some(id)
             }
             _ => false,
         }
@@ -1374,7 +1378,7 @@ impl HalmasuitState {
             swap_gate::SwapAction::None => {
                 // Keep both peers while arming. Once disarmed, the
                 // greeter may already have exited on greetd success.
-                if self.session.is_none() {
+                if self.session.is_none() && !self.orphaned_parked() {
                     self.show_greeter_wallpaper();
                     self.revoke_stale_clients(action);
                     self.recover_greeter();
@@ -1439,6 +1443,7 @@ impl HalmasuitState {
                 self.greeter_swap = swap_gate::GreeterSwapGate::new();
                 // Revert already announced the foreground change.
                 if !self.switching.lock.pending()
+                    && !self.orphaned_parked()
                     && let Err(e) = self.spawn_greeter(false)
                 {
                     tracing::error!(error = %e, "could not request a greeter after logout");
@@ -1468,6 +1473,8 @@ impl HalmasuitState {
             && let Err(e) =
                 backend.render_layer_elements(fg_surface.as_ref(), HALMASUIT_BRAND_CLEAR)
         {
+            self.render_health
+                .failed(Instant::now(), backend.frame_counter());
             tracing::warn!(error = %e, "render_layer_elements on swap/revert failed");
         }
     }
@@ -1710,29 +1717,6 @@ impl HalmasuitState {
                 (s.buffer().is_some(), s.buffer_size())
             })
             .unwrap_or((false, None));
-        // Epic #42 R3 (gen-406): emit per-commit diagnostic so we can
-        // see whether Quickshell ever attaches a buffer to its overlay
-        // surfaces. gen-405 had two `new layer surface` events but
-        // zero `client_first_frame{overlay}`. This event fires on
-        // EVERY commit (including buffer-less initial commits that
-        // only carry anchor/exclusive-zone state) so we see the path
-        // from "surface registered" through "buffer attached" in
-        // sequence. Layer roles are non-secret and bounded volume.
-        let role_for_log = match layer.layer() {
-            Layer::Background => "background",
-            Layer::Bottom => "bottom",
-            Layer::Top => "top",
-            Layer::Overlay => "overlay",
-        };
-        tracing::info!(
-            target: "halmasuit::wallpaper::diag",
-            role = role_for_log,
-            has_buffer,
-            buffer_w = buffer_size.map(|s| s.w),
-            buffer_h = buffer_size.map(|s| s.h),
-            foreground = ?self.session.foreground(),
-            "layer-shell commit",
-        );
         let interactive = layer.can_receive_keyboard_focus();
         if !has_buffer || !interactive {
             self.clear_focus_if(surface);
@@ -1760,6 +1744,20 @@ impl HalmasuitState {
         if role == halmasuit_introspect::LayerRole::Overlay
             && self.session.foreground() == Foreground::Greeter
         {
+            if !self.greeter_swap.first_frame_received() {
+                // One marker per greeter episode, including respawns.
+                // A client cannot amplify INFO journal output by
+                // repeatedly committing its layer surface.
+                tracing::info!(
+                    target: "halmasuit::wallpaper::diag",
+                    role = "overlay",
+                    has_buffer,
+                    buffer_w = buffer_size.map(|s| s.w),
+                    buffer_h = buffer_size.map(|s| s.h),
+                    foreground = ?self.session.foreground(),
+                    "layer-shell commit",
+                );
+            }
             let _ = self.greeter_swap.greeter_first_frame();
             self.show_greeter_wallpaper();
         }
@@ -1943,6 +1941,8 @@ impl HalmasuitState {
         if let Err(e) =
             backend.render_all(foreground, HALMASUIT_BRAND_CLEAR, drm::Repaint::Scheduled)
         {
+            self.render_health
+                .failed(Instant::now(), backend.frame_counter());
             tracing::warn!(error = %e, "scheduled repaint failed");
         }
     }
@@ -2032,6 +2032,8 @@ impl WlrLayerShellHandler for HalmasuitState {
         if let Some(backend) = self.drm_backend.as_mut()
             && let Err(e) = backend.render_layer_elements(fg.as_ref(), HALMASUIT_BRAND_CLEAR)
         {
+            self.render_health
+                .failed(Instant::now(), backend.frame_counter());
             tracing::warn!(error = %e, "render_layer_elements on layer_destroyed failed");
         }
         // R-honest.4: a layer surface left the map.
@@ -2154,6 +2156,8 @@ impl XdgShellHandler for HalmasuitState {
             if let Some(backend) = self.drm_backend.as_mut()
                 && let Err(e) = backend.render_layer_elements(None, HALMASUIT_BRAND_CLEAR)
             {
+                self.render_health
+                    .failed(Instant::now(), backend.frame_counter());
                 tracing::warn!(error = %e, "render on toplevel_destroyed failed");
             }
             // On a plain stop (`should_exit`) the session client closing
@@ -2820,7 +2824,7 @@ fn handle_listener_ready(
                 break;
             }
         };
-        if state.session.is_some() {
+        if state.session.is_some() || state.orphaned_parked() {
             continue;
         }
         let creds = match peer_credentials(&stream) {
@@ -3093,7 +3097,13 @@ fn handle_broker_ready(id: usize, readiness: calloop::Readiness, state: &mut Hal
     let lost_login = out.terminate
         && session_ended.is_none()
         && cs.spawned
-        && (state.switching.fast_users || state.switching.lock.enabled);
+        && (state.switching.fast_users || state.switching.lock.enabled)
+        && !state
+            .switching
+            .parked
+            .get(&id)
+            .is_some_and(|login| login.orphaned)
+        && !matches!(&state.session, SessionState::Visible(login) if login.connection == id && login.orphaned);
     apply_episode_outcome(id, out, state);
 
     // Amendment A5 two-key gate: key 1 (`SessionOpened`) and the
@@ -3225,8 +3235,20 @@ fn handle_leader_pidfd_ready(
         cs.leader_pidfd_token = None;
     }
     emit(&Event::SessionLeaderExitedViaPidfd);
-    state.forget_parked(id);
-    if let Some(mut gate) = state.session.take_gate_for(id) {
+    if !state
+        .switching
+        .parked
+        .get(&id)
+        .is_some_and(|login| login.orphaned)
+    {
+        state.forget_parked(id);
+    }
+    // A primary-loss quarantine stays closed until the broker has
+    // finished PAM teardown and sent SessionEnded. A readable pidfd
+    // proves leader exit, but not release of the exclusive broker slot.
+    if !matches!(&state.session, SessionState::Visible(login) if login.connection == id && login.orphaned)
+        && let Some(mut gate) = state.session.take_gate_for(id)
+    {
         state.apply_swap_action(gate.session_client_gone());
     }
     // Deregister at end-of-dispatch; `ConnState` keeps the `OwnedFd`
@@ -3272,6 +3294,7 @@ impl SessionState {
     const fn foreground(&self) -> Foreground {
         match self {
             Self::Greeter | Self::Starting(_) => Foreground::Greeter,
+            Self::Visible(s) if s.orphaned => Foreground::Greeter,
             Self::Visible(_) => Foreground::Session,
         }
     }
@@ -3343,6 +3366,9 @@ struct ActiveSession {
     swap: swap_gate::SwapGate,
     pending: Option<ToplevelSurface>,
     desktops: desktops::Desktops<ToplevelSurface>,
+    /// A lost primary keeps the broker session and seat reserved until
+    /// SessionEnded, while its Wayland endpoint and clients are revoked.
+    orphaned: bool,
 }
 
 impl ActiveSession {
@@ -3384,7 +3410,88 @@ fn record_session_started(
         swap: swap_gate::SwapGate::new(),
         desktops: desktops::Desktops::new(),
         pending: None,
+        orphaned: false,
     });
+}
+
+impl HalmasuitState {
+    /// Retire every initrd-owned scene and input reference before rootfs admission.
+    fn retire_initrd_scene(&mut self, rootfs_greeter_uid: u32) -> io::Result<()> {
+        // The initrd prompt can still be connected when seat readiness arrives.
+        // Revoke its seat and scene before accepting rootfs clients or painting
+        // another frame. Client destruction callbacks are asynchronous.
+        let retired_toplevel = self.foreground_toplevel.is_some();
+        let retired_layers: usize = self
+            .outputs
+            .iter()
+            .map(|output| layer_map_for_output(output).layers().count())
+            .sum();
+        self.clear_scene_input();
+        if let Some(toplevel) = self.foreground_toplevel.take() {
+            for output in &self.outputs {
+                smithay::desktop::utils::output_update(output, None, toplevel.wl_surface());
+            }
+        }
+        self.in_initramfs = false;
+        self.greeter_uid = rootfs_greeter_uid;
+        self.cursor_status = CursorImageStatus::Hidden;
+        if let Some(backend) = self.drm_backend.as_mut() {
+            backend.set_cursor_status(CursorImageStatus::Hidden);
+        }
+        self.switch_layers();
+        self.revoke_stale_clients(swap_gate::SwapAction::None);
+        let mapped_layers: usize = self
+            .outputs
+            .iter()
+            .map(|output| layer_map_for_output(output).layers().count())
+            .sum();
+        let keyboard_focused = self
+            .seat
+            .get_keyboard()
+            .and_then(|keyboard| keyboard.current_focus())
+            .is_some();
+        let pointer_focused = self
+            .seat
+            .get_pointer()
+            .and_then(|pointer| pointer.current_focus())
+            .is_some();
+        let backend = self.display_handle.backend_handle();
+        let mut client_ids = Vec::new();
+        backend.with_all_clients(|id| client_ids.push(id));
+        let active_clients = client_ids
+            .into_iter()
+            .filter(|id| {
+                backend.get_client_data(id.clone()).is_ok_and(|data| {
+                    data.downcast_ref::<ClientState>()
+                        .is_some_and(|client| self.active_client(client))
+                })
+            })
+            .count();
+        if self.foreground_toplevel.is_some()
+            || mapped_layers != 0
+            || keyboard_focused
+            || pointer_focused
+            || active_clients != 0
+            || !matches!(self.cursor_status, CursorImageStatus::Hidden)
+        {
+            return Err(io::Error::other(
+                "post-pivot scene or focus authority remains",
+            ));
+        }
+        tracing::info!(
+            mapped_layers,
+            keyboard_focused,
+            pointer_focused,
+            active_clients,
+            retired_toplevel,
+            retired_layers,
+            "PIVOT_SCENE_CLEARED"
+        );
+        if let Some(backend) = self.drm_backend.as_mut() {
+            backend.render_layer_elements(None, HALMASUIT_BRAND_CLEAR)?;
+        }
+        Ok(())
+    }
 }
 
 /// Switch the live renderer to the rootfs seat. Credential and identity
@@ -3397,8 +3504,9 @@ fn run_post_pivot_setup(state: &mut HalmasuitState, compositor_uid: Option<u32>)
         "/run/halmasuit/wayland-0",
         std::os::unix::fs::PermissionsExt::from_mode(0o660),
     )?;
+    let rootfs_greeter_uid = greeter_uid_from_env(compositor_uid)?;
+    state.retire_initrd_scene(rootfs_greeter_uid)?;
     emit_phase(Phase::RootfsReady);
-    state.in_initramfs = false;
     #[cfg(feature = "seat-lab")]
     state.switching.playback.load_providers();
     state.check_vt_keyboard("rootfs");
@@ -3409,8 +3517,7 @@ fn run_post_pivot_setup(state: &mut HalmasuitState, compositor_uid: Option<u32>)
 
     let mut step_errors: Vec<String> = Vec::new();
 
-    // Replace the initramfs identity even if binding greetd fails.
-    state.greeter_uid = greeter_uid_from_env(compositor_uid)?;
+    // The rootfs identity was installed before the outgoing scene retired.
     match setup_greetd_listener(&state.loop_handle, state.greeter_uid) {
         Ok((token, pam_service)) => {
             state.greetd_listener_token = Some(token);
@@ -3791,6 +3898,51 @@ fn watchdog_interval() -> Option<Duration> {
     (usec > 0).then(|| Duration::from_micros(usec / 2))
 }
 
+/// A successful queue is the recovery signal. Static scenes may legitimately
+/// stop queuing; an observed render error still needs a successful successor.
+/// A continuous scene must keep queuing while its output is active.
+#[derive(Default)]
+struct RenderHealth {
+    last_frames: Option<u64>,
+    stalled_since: Option<Instant>,
+    failed_frames: Option<u64>,
+}
+
+impl RenderHealth {
+    fn failed(&mut self, now: Instant, frames: u64) {
+        self.failed_frames = Some(frames);
+        self.stalled_since.get_or_insert(now);
+    }
+
+    fn should_ping(
+        &mut self,
+        now: Instant,
+        frames: u64,
+        continuous: bool,
+        vt_released: bool,
+        grace: Duration,
+    ) -> bool {
+        // DRM page flips can fail while another VT owns the device. The
+        // renderer has no scanout obligation until we reacquire it; the
+        // calloop timer still detects a frozen process during that time.
+        if vt_released {
+            *self = Self::default();
+            return true;
+        }
+        let advanced = self.last_frames.is_some_and(|last| last != frames);
+        self.last_frames = Some(frames);
+        let recovered = self.failed_frames.is_some_and(|failed| failed != frames);
+        if recovered || (advanced && self.failed_frames.is_none()) {
+            self.stalled_since = None;
+            self.failed_frames = None;
+        } else if continuous || self.stalled_since.is_some() {
+            self.stalled_since.get_or_insert(now);
+        }
+        self.stalled_since
+            .is_none_or(|since| now.saturating_duration_since(since) < grace)
+    }
+}
+
 /// The transient GL clear color in XRGB8888 little-endian, derived
 /// from [`drm::CLEAR_RGB`]. Under epic amendment G1/R6 it is never
 /// visible: the wallpaper plane covers the entire output on every
@@ -3979,6 +4131,9 @@ fn graceful_shutdown(state: &mut HalmasuitState, reason: ShutdownReason) {
     if let Some(backend) = state.drm_backend.as_mut() {
         backend.begin_shutdown();
         if let Err(e) = backend.render_layer_elements(None, HALMASUIT_BRAND_CLEAR) {
+            state
+                .render_health
+                .failed(Instant::now(), backend.frame_counter());
             tracing::warn!(error = %e, "graceful_shutdown: render_layer_elements failed");
         }
     }
@@ -4460,6 +4615,9 @@ fn handle_drm_event(
             // vblank recovers.
             let flipped = state.drm_backend.as_mut().and_then(|backend| {
                 backend.frame_submitted(crtc, *meta).unwrap_or_else(|e| {
+                    state
+                        .render_health
+                        .failed(Instant::now(), backend.frame_counter());
                     tracing::warn!(error = %e, "DRM frame_submitted failed");
                     None
                 })
@@ -4475,6 +4633,11 @@ fn handle_drm_event(
             }
         }
         smithay::backend::drm::DrmEvent::Error(e) => {
+            let frames = state
+                .drm_backend
+                .as_ref()
+                .map_or(0, drm::DrmBackend::frame_counter);
+            state.render_health.failed(Instant::now(), frames);
             if let Some(backend) = &mut state.drm_backend {
                 backend.discard_presentations();
             }
@@ -5207,6 +5370,7 @@ fn main() -> io::Result<()> {
         _presentation_state: presentation_state,
         cursor_status: CursorImageStatus::default_named(),
         frame_pending: false,
+        render_health: RenderHealth::default(),
         vt_released: false,
         suspended_input: Vec::new(),
         desktop,
@@ -5396,7 +5560,21 @@ fn main() -> io::Result<()> {
                             .as_ref()
                             .filter(|_| !state.shutting_down)
                             .map(ToplevelSurface::wl_surface);
-                        backend.recover_wallpaper(action, foreground, HALMASUIT_BRAND_CLEAR);
+                        if action == drm::WallpaperTickAction::RenderAndSwapped {
+                            // A fallback swap renders immediately. Keep its
+                            // failure visible to watchdog health even if the
+                            // replacement wallpaper is static afterward.
+                            if let Err(e) =
+                                backend.render_layer_elements(foreground, HALMASUIT_BRAND_CLEAR)
+                            {
+                                state
+                                    .render_health
+                                    .failed(Instant::now(), backend.frame_counter());
+                                tracing::warn!(error = %e, "wallpaper fallback render failed");
+                            }
+                        } else {
+                            backend.recover_wallpaper(action, foreground, HALMASUIT_BRAND_CLEAR);
+                        }
                         action
                     });
                     // Epic #42 R3 (gen-406 tightening): every ~1s emit a
@@ -5426,21 +5604,33 @@ fn main() -> io::Result<()> {
         None
     };
 
-    // Epic #71 R-honest.8: systemd watchdog ping, driven by the calloop
-    // loop at WatchdogSec/2. Loop-driven on purpose — if the event loop
-    // hangs, the pings stop, systemd SIGKILLs us, the kernel's reset_vc
-    // reverts our home VT to VT_AUTO (VT switching recovers), and
-    // Restart=on-failure brings us back. Disabled (no timer) when the
-    // unit sets no WatchdogSec. The ping keeps firing through the
-    // post-SIGTERM wallpaper-paint loop, so SurviveFinalKillSignal's
-    // survival window is unaffected (we're alive + painting → we ping).
+    // Epic #71 R-honest.8: systemd watchdog at WatchdogSec/2. The
+    // calloop timer detects a hung event loop; RenderHealth also withholds
+    // pings when a required render stops making progress. Static scenes
+    // can idle indefinitely after a healthy frame. Disabled when the
+    // unit sets no WatchdogSec. Shutdown wallpaper continues to ping
+    // while it paints, preserving the SurviveFinalKillSignal window.
     if let Some(interval) = watchdog_interval() {
         let watchdog_tick = calloop::timer::Timer::immediate();
         loop_handle
             .insert_source(
                 watchdog_tick,
-                move |_deadline, &mut (), _state: &mut HalmasuitState| {
-                    notify_systemd_watchdog();
+                move |_deadline, &mut (), state: &mut HalmasuitState| {
+                    let backend = state.drm_backend.as_ref();
+                    let frames = backend.map_or(0, drm::DrmBackend::frame_counter);
+                    let continuous = !state.vt_released
+                        && backend.is_some_and(|b| b.wallpaper_tick_needed(false));
+                    if state.render_health.should_ping(
+                        Instant::now(),
+                        frames,
+                        continuous,
+                        state.vt_released,
+                        interval,
+                    ) {
+                        notify_systemd_watchdog();
+                    } else {
+                        tracing::error!(frames, "render health stalled; withholding watchdog ping");
+                    }
                     calloop::timer::TimeoutAction::ToDuration(interval)
                 },
             )
@@ -5632,6 +5822,54 @@ mod tests {
     use super::*;
     use smithay::reexports::input::LibinputInterface as _;
 
+    #[test]
+    fn watchdog_requires_render_progress_when_continuous() {
+        let start = Instant::now();
+        let grace = Duration::from_secs(10);
+        let mut health = RenderHealth::default();
+        assert!(health.should_ping(start, 1, true, false, grace));
+        assert!(health.should_ping(start + Duration::from_secs(5), 1, true, false, grace));
+        assert!(!health.should_ping(start + grace, 1, true, false, grace));
+        assert!(health.should_ping(
+            start + grace + Duration::from_secs(1),
+            2,
+            true,
+            false,
+            grace
+        ));
+        assert!(health.should_ping(start + grace * 2, 2, false, false, grace));
+    }
+
+    #[test]
+    fn watchdog_recovers_only_after_successful_render() {
+        let start = Instant::now();
+        let grace = Duration::from_secs(10);
+        let mut health = RenderHealth::default();
+        assert!(health.should_ping(start, 1, false, false, grace));
+        health.failed(start + Duration::from_secs(1), 1);
+        assert!(health.should_ping(start + Duration::from_secs(2), 1, false, false, grace));
+        assert!(!health.should_ping(start + Duration::from_secs(11), 1, false, false, grace));
+        // A different output may still queue frames while one fails.
+        health.failed(start + Duration::from_secs(12), 2);
+        assert!(!health.should_ping(start + Duration::from_secs(12), 2, false, false, grace));
+        assert!(health.should_ping(start + Duration::from_secs(13), 3, false, false, grace));
+        health.failed(start + Duration::from_secs(14), 3);
+        assert!(health.should_ping(start + Duration::from_secs(15), 4, false, false, grace));
+    }
+
+    #[test]
+    fn watchdog_ignores_expected_drm_errors_while_vt_is_released() {
+        let start = Instant::now();
+        let grace = Duration::from_secs(10);
+        let mut health = RenderHealth::default();
+        health.failed(start, 1);
+        assert!(health.should_ping(start + grace, 1, false, true, grace));
+        assert!(health.should_ping(start + grace * 2, 1, false, true, grace));
+        assert!(health.should_ping(start + grace * 2, 1, true, false, grace));
+        assert!(!health.should_ping(start + grace * 3, 1, true, false, grace));
+        assert!(health.should_ping(start + grace * 3, 2, true, false, grace));
+    }
+
     const fn login(connection: usize) -> ActiveSession {
         ActiveSession {
             connection,
@@ -5641,6 +5879,7 @@ mod tests {
             swap: swap_gate::SwapGate::new(),
             desktops: desktops::Desktops::new(),
             pending: None,
+            orphaned: false,
         }
     }
 
@@ -5738,6 +5977,39 @@ mod tests {
         let mut other = login(1);
         other.uid = 1002;
         assert!(!user.owns_foreground(&SessionState::Visible(other), false, 999));
+    }
+
+    #[test]
+    fn orphaned_primary_reserves_login_until_broker_teardown() {
+        let mut seat = SessionState::Visible(login(7));
+        let peer = ClientState::accepted(1001, 11, false, seat.as_ref());
+        seat.as_mut().unwrap().swap.session_opened();
+        seat.as_mut().unwrap().swap.session_first_frame();
+        seat.as_mut().unwrap().orphaned = true;
+        assert!(seat.is_some());
+        assert_eq!(seat.foreground(), Foreground::Greeter);
+        assert!(!peer.owns_foreground(&seat, false, 999));
+        assert!(seat.take_gate_for(8).is_none());
+        assert!(seat.is_some());
+        assert_eq!(
+            seat.take_gate_for(7).unwrap().session_ended(),
+            swap_gate::SwapAction::Revert
+        );
+        assert!(seat.is_none());
+    }
+
+    #[test]
+    fn orphaned_parked_login_cannot_be_restored() {
+        let mut switching = switching::Switching::default();
+        let mut login = login(7);
+        login.swap.session_opened();
+        login.swap.session_first_frame();
+        login.orphaned = true;
+        switching.parked.insert(7, login);
+        let mut seat = SessionState::Greeter;
+        assert!(!switching.restore(&mut seat, 7));
+        assert!(seat.is_none());
+        assert!(switching.parked.contains_key(&7));
     }
 
     #[test]

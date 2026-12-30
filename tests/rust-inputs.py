@@ -53,12 +53,12 @@ def check(root, vm):
     edit("crates/halmasuit/src/studio_gl.rs", comment, {"halmasuit-backdrop"}, set())
     edit("tests/fixtures/wallpaper-shader.glsl", comment, set(), {"vt-cooperative-switch"})
     edit("crates/halmasuit/tests/lifecycle.rs", comment, set(), set())
-    edit("crates/halmasuit/src/frame_audit.rs", comment, {"halmasuit-debug"}, {"visual-halmasuit-clear"})
+    edit("crates/halmasuit/src/frame_audit.rs", comment, {"halmasuit-debug"}, {"login-flash", "visual-halmasuit-clear"})
     edit("crates/halmasuit-greetd/src/lib.rs", comment, builds | {"halmasuit-vm-client"}, compositor)
     edit("crates/halmasuit-session-ipc/src/lib.rs", comment, builds | {"halmasuit-session"}, compositor)
     edit("crates/halmasuit-luks/prompt.png", b"x", {"halmasuit-luks"}, {"luks-unlock"})
     if vm:
-        edit("tests/lib/visual.py", b"\n# cache probe\n", set(), {"visual-halmasuit-clear"})
+        edit("tests/lib/visual.py", b"\n# cache probe\n", set(), {"login-flash", "visual-halmasuit-clear"})
 
     # Like the LUKS prompt change, add a build dependency already locked
     # elsewhere. Both source and vendor paths must change only for LUKS.

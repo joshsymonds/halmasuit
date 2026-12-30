@@ -18,6 +18,7 @@ pub struct Output {
     monitor: Monitor,
     preference: Preference<Identity>,
     stream: Option<Stream>,
+    cutoff_failed: bool,
     retry: Instant,
 }
 
@@ -50,6 +51,7 @@ impl Output {
                 Err(_) => return Err(io::ErrorKind::InvalidInput.into()),
             },
             stream: None,
+            cutoff_failed: false,
             retry: Instant::now(),
         };
         output.refresh();
@@ -64,54 +66,72 @@ impl Output {
                 .is_some_and(|s| !self.monitor.is_current(&s.token))
         {
             // Device gone. Never send the previous route's tail to a replacement.
+            if self.stream.as_ref().is_some_and(|stream| stream.played) {
+                self.cutoff_failed = true;
+            }
             self.stream = None;
         }
     }
 
-    pub fn close(&mut self) {
+    pub fn close(&mut self) -> bool {
+        let result = self.close_inner();
+        if let Err(error) = result {
+            eprintln!("PCM silence unconfirmed: {error}");
+            self.cutoff_failed = true;
+            return false;
+        }
+        true
+    }
+
+    fn close_inner(&mut self) -> io::Result<()> {
+        if self.cutoff_failed {
+            return Err(io::Error::other("previous PCM cutoff unconfirmed"));
+        }
         let Some(old) = self.stream.take() else {
-            return;
+            return Ok(());
         };
         if !old.played {
-            return;
+            return Ok(());
         }
         let token = old.token.clone();
         drop(old);
-        if self.monitor.refresh(&self.preference).is_err() || !self.monitor.is_current(&token) {
-            return;
+        self.monitor.refresh(&self.preference)?;
+        if !self.monitor.is_current(&token) {
+            return Err(io::Error::other("playback device changed before silence"));
         }
-        let Some(silent) = Stream::open(&mut self.monitor, &self.preference) else {
-            eprintln!("PCM unavailable for silence");
-            return;
-        };
-        if silent.token == token && self.monitor.is_current(&token) {
-            match finish_silently(silent.pcm) {
-                Ok(frames) => eprintln!("PCM advanced {frames} silent frames"),
-                Err(error) => eprintln!("PCM silence unconfirmed: {error}"),
-            }
+        let silent = Stream::open(&mut self.monitor, &self.preference)
+            .ok_or_else(|| io::Error::other("PCM unavailable for silence"))?;
+        if silent.token != token || !self.monitor.is_current(&token) {
+            return Err(io::Error::other("playback device changed during silence"));
         }
+        let frames = finish_silently(silent.pcm)?;
+        eprintln!("PCM advanced {frames} silent frames");
+        Ok(())
     }
 
-    pub fn write(&mut self, block: &[u8], authorized: impl FnOnce() -> bool) {
+    pub fn write(&mut self, block: &[u8], authorized: impl FnOnce() -> bool) -> bool {
+        if self.cutoff_failed {
+            return false;
+        }
         if block.is_empty() || block.len() > BLOCK || !block.len().is_multiple_of(FRAME) {
-            self.close();
-            return;
+            return self.close();
         }
         if self.stream.is_none() {
             let now = Instant::now();
             if now < self.retry || self.monitor.current().is_err() {
-                return;
+                return true;
             }
             self.retry = now + Duration::from_millis(250);
             self.stream = Stream::open(&mut self.monitor, &self.preference);
         }
         let Some(stream) = &mut self.stream else {
-            return;
+            return true;
         };
         // Configuration can race both device replacement and withdrawal.
         if !self.monitor.is_current(&stream.token) || !authorized() || !stream.write(block) {
-            self.close();
+            return self.close();
         }
+        true
     }
 }
 

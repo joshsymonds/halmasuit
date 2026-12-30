@@ -767,6 +767,12 @@ pub fn spawn_session_leader(
         .map(|(k, v)| to_c(&format!("{k}={v}")))
         .collect::<io::Result<_>>()?;
     let args = ExecArgs::new(&argv, &envv)?;
+    // The child must not inherit the root broker's journal streams.
+    // Open before fork so the final child only needs dup2 syscalls.
+    let null_stdio = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/null")?;
     // Undo the worker clamp only if the soft limit still matches it.
     // Preserve a different PAM soft limit and never raise the hard limit.
     let restore_cpu = if let Some(&original) = ORIGINAL_CPU_SOFT.get() {
@@ -789,7 +795,7 @@ pub fn spawn_session_leader(
             {
                 child_exit(88);
             }
-            child_exec(uid, gid, &gids, &args)
+            child_exec(uid, gid, &gids, &args, null_stdio.as_raw_fd())
         }
         TrackedFork::Parent(handle) => Ok(handle),
     }
@@ -802,6 +808,7 @@ fn child_exec(
     gid: nix::unistd::Gid,
     groups: &[nix::unistd::Gid],
     args: &ExecArgs<'_>,
+    null_stdio: RawFd,
 ) -> ! {
     if nix::unistd::setsid().is_err() {
         child_exit(81);
@@ -829,6 +836,17 @@ fn child_exec(
     }
     if clear_signal_mask().is_err() {
         child_exit(89);
+    }
+    for target in 0..=2 {
+        // SAFETY: null_stdio is the open /dev/null descriptor inherited
+        // from the parent; dup2 replaces each child-only standard fd.
+        #[expect(
+            unsafe_code,
+            reason = "replace inherited broker stdio in the final child"
+        )]
+        if unsafe { libc::dup2(null_stdio, target) } != target {
+            child_exit(91);
+        }
     }
 
     // Linux 5.9+ required. Fail closed even on ENOSYS: a loop bounded

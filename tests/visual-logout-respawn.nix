@@ -13,7 +13,9 @@
 #      swap_gate and connects to a fresh greeter instance.
 #   6. New greeter_spawned event with a DIFFERENT pid.
 #   7. The broker idle-exits. A second login swaps and retires the new greeter.
-#   8. No-flash invariant holds across the entire arc.
+#   8. Its primary desktop exits while the broker leader lives: the seat
+#      stays closed until the broker confirms SessionEnded.
+#   9. No-flash invariant holds across the entire arc.
 # A separate process as Alice spans both logins. Its old Wayland
 # connection must close at logout and a fresh one must work on return.
 
@@ -75,6 +77,17 @@ let
     export MESA_LOADER_DRIVER_OVERRIDE=llvmpipe
     export LIBGL_DRI3_DISABLE=1
     exec ${niri}/bin/niri --config ${niriConfig}
+  '';
+
+  # The broker leader outlives its only xdg toplevel. This reproduces
+  # primary loss without relying on niri exiting when its socket closes.
+  orphanCmd = pkgs.writeShellScript "halmasuit-orphan-session" ''
+    export XDG_RUNTIME_DIR=/run/halmasuit-niri
+    printf '%s' "$WAYLAND_DISPLAY" > "$XDG_RUNTIME_DIR/upstream"
+    ${pkgs.wev}/bin/wev > "$XDG_RUNTIME_DIR/wev.log" 2>&1 &
+    printf '%s' "$!" > "$XDG_RUNTIME_DIR/window-pid"
+    printf '%s' "$$" > "$XDG_RUNTIME_DIR/leader-pid"
+    exec ${pkgs.coreutils}/bin/sleep infinity
   '';
 
   # Run outside both PAM sessions. A successful connect alone only
@@ -343,7 +356,7 @@ pkgs.testers.runNixOSTest {
     )
     print(f"PASS: halmasuit pid {halmasuit_pid} continuous across logout/respawn")
 
-    # ── Second login arc ───────────────────────────────────────────
+    # ── Second login arc (separate desktop and leader) ────────────
     initial_session_opened = int(machine.succeed(
         "journalctl -u halmasuit -o cat | grep -cF session_opened || true"
     ).strip() or "0")
@@ -353,7 +366,7 @@ pkgs.testers.runNixOSTest {
         "runuser -u halmasuit-greeter -- "
         "halmasuit-vm-client full-auth /run/halmasuit/greetd.sock alice "
         "--password-file /tmp/alice.pw "
-        "--cmd ${sessionCmd} "
+        "--cmd ${orphanCmd} "
         "--timeout 20"
     )
 
@@ -372,6 +385,40 @@ pkgs.testers.runNixOSTest {
     wait_for_survivor("fresh sync complete")
     machine.succeed(f"test $(systemctl show -P MainPID halmasuit.service) = {halmasuit_pid}")
     print("PASS: second login reached session_opened and retired its greeter on swap")
+
+    # The only xdg toplevel disappears, but its broker leader is still
+    # alive. No new greeter or authentication may start in this interval.
+    machine.succeed("test -s /run/halmasuit-niri/window-pid")
+    leader = int(machine.succeed("cat /run/halmasuit-niri/leader-pid"))
+    machine.succeed("kill -TERM $(cat /run/halmasuit-niri/window-pid)")
+    machine.wait_until_succeeds(
+        "journalctl -u halmasuit -o cat | "
+        "grep -qF 'primary desktop lost; awaiting broker session end'",
+        timeout=30,
+    )
+    machine.succeed(f"test -d /proc/{leader}")
+    machine.succeed("systemctl is-active halmasuit-session.service")
+    assert greeter_pids() == [greeter_pid_1, greeter_pid_2], greeter_pids()
+    probe = (
+        "import socket; s=socket.socket(socket.AF_UNIX); s.settimeout(5); "
+        "s.connect('/run/halmasuit/greetd.sock'); assert not s.recv(1)"
+    )
+    machine.succeed(
+        "runuser -u halmasuit-greeter -- ${pkgs.python3}/bin/python3 -c "
+        + shlex.quote(probe)
+    )
+    assert greeter_pids() == [greeter_pid_1, greeter_pid_2], greeter_pids()
+    machine.succeed("test ! -e $(cat /run/halmasuit-niri/upstream)")
+    print("PASS: orphaned leader holds seat closed after primary loss")
+
+    machine.succeed(f"kill -TERM {leader}")
+    machine.wait_until_succeeds(
+        "test $(journalctl -u halmasuit -o cat | grep -cF greeter_spawned) -ge 3",
+        timeout=60,
+    )
+    assert len(greeter_pids()) == 3, greeter_pids()
+    machine.succeed(f"test $(systemctl show -P MainPID halmasuit.service) = {halmasuit_pid}")
+    print("PASS: broker teardown released the seat and respawned greeter")
 
     # No-flash invariant over the entire arc.
     visual.assert_no_flash_stream(machine)

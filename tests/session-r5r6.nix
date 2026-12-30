@@ -123,6 +123,8 @@ pkgs.testers.runNixOSTest {
 
     machine.wait_for_unit("sockets.target")
     machine.wait_until_succeeds("systemctl is-active halmasuit-session.socket")
+    machine.succeed("test $(systemctl show -P LimitCORE halmasuit-session.service) = 0")
+    machine.succeed("test $(systemctl show -P RuntimeMaxUSec halmasuit-session.service) = infinity")
 
     # ── R6: no standing root when idle ──
     assert_idle()

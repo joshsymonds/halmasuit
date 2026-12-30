@@ -1244,10 +1244,12 @@ An old connection cannot follow the UID into a new login. The same process
 can open a fresh connection to the next listener for that UID, as tested
 by [visual-logout-respawn](tests/visual-logout-respawn.nix).
 
-**Owner review needed.** Retain this account-wide trust model for desktop
-integration or require per-login process isolation. The latter needs a
-separate design for authorizing user services and additional desktops
-that run outside the session leader's process tree.
+**Shipped policy.** A user's processes share account-wide Wayland authority
+across that user's logins, including processes that survive logout. The
+login episode still retires its old connections and listener; a survivor
+must connect again to the new listener. This permits user services and
+additional desktops outside the session leader's process tree to join the
+same account's session.
 
 The renderer remains trusted for visible content and keystrokes. A
 password agent sends the disk secret to the requestor. The compositor

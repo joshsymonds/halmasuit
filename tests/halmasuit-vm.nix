@@ -53,6 +53,98 @@ let
     ${pkgs.coreutils}/bin/sleep infinity &
     wait
   '';
+
+  # Minimal raw Wayland client. Keep an initrd toplevel and layer role
+  # connected across switch-root so pivot cleanup cannot pass vacuously.
+  pivotClient = pkgs.writeText "halmasuit-pivot-client.py" ''
+    import os
+    import signal
+    import socket
+    import struct
+    import time
+
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    sock = socket.socket(socket.AF_UNIX)
+    sock.settimeout(30)
+    deadline = time.monotonic() + 30
+    while True:
+        try:
+            sock.connect("/run/halmasuit/wayland-0")
+            break
+        except (FileNotFoundError, ConnectionRefusedError):
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.1)
+
+    def wire_string(value):
+        value = value.encode() + b"\0"
+        return struct.pack("<I", len(value)) + value + b"\0" * (-len(value) % 4)
+
+    def send(sender, opcode, payload=b""):
+        sock.sendall(struct.pack("<II", sender, ((8 + len(payload)) << 16) | opcode) + payload)
+
+    def receive():
+        def exact(size):
+            data = b""
+            while len(data) < size:
+                part = sock.recv(size - len(data))
+                if not part:
+                    raise RuntimeError("Wayland peer closed before pivot")
+                data += part
+            return data
+        sender, header = struct.unpack("<II", exact(8))
+        opcode, payload = header & 0xffff, exact((header >> 16) - 8)
+        if sender == 1 and opcode == 0:
+            raise RuntimeError(f"Wayland protocol error: {payload!r}")
+        return sender, opcode, payload
+
+    send(1, 1, struct.pack("<I", 2))  # wl_display.get_registry
+    send(1, 0, struct.pack("<I", 3))  # wl_display.sync
+    globals = {}
+    while True:
+        sender, opcode, payload = receive()
+        if sender == 3 and opcode == 0:
+            break
+        if sender == 2 and opcode == 0:
+            name, length = struct.unpack_from("<II", payload)
+            interface = payload[8:8 + length - 1].decode()
+            globals[interface] = name
+
+    for interface, version, object_id in (
+        ("wl_compositor", 1, 4),
+        ("xdg_wm_base", 1, 5),
+        ("zwlr_layer_shell_v1", 1, 6),
+    ):
+        send(2, 0, struct.pack("<I", globals[interface])
+             + wire_string(interface) + struct.pack("<II", version, object_id))
+
+    send(4, 0, struct.pack("<I", 7))  # compositor.create_surface
+    send(5, 2, struct.pack("<II", 8, 7))  # xdg_wm_base.get_xdg_surface
+    send(8, 1, struct.pack("<I", 9))  # xdg_surface.get_toplevel
+    send(7, 6)  # initial surface commit
+    send(4, 0, struct.pack("<I", 10))
+    send(6, 0, struct.pack("<IIII", 11, 10, 0, 2)
+         + wire_string("pivot-test"))  # layer_shell.get_layer_surface, TOP
+    send(11, 0, struct.pack("<II", 100, 100))  # layer_surface.set_size
+    send(10, 6)
+    send(1, 0, struct.pack("<I", 12))
+    while True:
+        sender, opcode, _ = receive()
+        if sender == 12 and opcode == 0:
+            break
+
+    with open("/run/halmasuit-pivot-scene-ready", "w"):
+        pass
+    notify = os.environ["NOTIFY_SOCKET"]
+    if notify.startswith("@"):
+        notify = "\0" + notify[1:]
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as status:
+        status.connect(notify)
+        status.sendall(b"READY=1")
+    sock.settimeout(None)
+    while True:
+        receive()
+  '';
 in
 pkgs.testers.runNixOSTest {
   name = "halmasuit-vm";
@@ -122,6 +214,43 @@ pkgs.testers.runNixOSTest {
         memorySize = 512;
         cores      = 1;
         diskSize   = 1024;
+      };
+    };
+
+  nodes.pivot =
+    { pkgs, ... }:
+    {
+      imports = [ ../nix/module.nix ];
+      services.halmasuit = {
+        fromInitrd.enable = true;
+        package = halmasuit;
+        session.package = halmasuit-session;
+        luks.package = pkgs.writeShellScriptBin "halmasuit-luks" ''
+          exec ${pkgs.coreutils}/bin/sleep infinity
+        '';
+        greeterCommand = "${greeterCommand}";
+      };
+      boot.initrd.systemd.storePaths = [ pkgs.python3 pivotClient ];
+      boot.initrd.systemd.services.halmasuit-pivot-client = {
+        wantedBy = [ "initrd.target" ];
+        after = [ "halmasuit.service" ];
+        before = [ "initrd-switch-root.service" ];
+        unitConfig = {
+          DefaultDependencies = false;
+          IgnoreOnIsolate = true;
+          SurviveFinalKillSignal = "yes";
+        };
+        serviceConfig = {
+          Type = "notify";
+          NotifyAccess = "main";
+          ExecStart = "${pkgs.python3}/bin/python3 ${pivotClient}";
+        };
+      };
+      virtualisation = {
+        memorySize = 2048;
+        cores = 1;
+        diskSize = 1024;
+        qemu.options = [ "-vga none" "-device virtio-gpu-pci" ];
       };
     };
 
@@ -621,6 +750,25 @@ pkgs.testers.runNixOSTest {
         assert envelope.get("target") == "halmasuit::event", (
             f"envelope must carry halmasuit::event target: {envelope}"
         )
+
+    with subtest("pivot retires initrd scene and client authority"):
+        pivot.start()
+        pivot.wait_for_unit("multi-user.target")
+        pivot.succeed("test -f /run/halmasuit-pivot-scene-ready")
+        raw = pivot.succeed("journalctl -b -u halmasuit -o cat --no-pager")
+        cleared = [json.loads(line)["fields"] for line in raw.splitlines()
+                   if line.startswith("{")
+                   and json.loads(line).get("fields", {}).get("message") == "PIVOT_SCENE_CLEARED"]
+        assert len(cleared) == 1, f"pivot cleanup marker missing: {raw}"
+        state = cleared[0]
+        assert state["retired_toplevel"] is True, state
+        assert state["retired_layers"] >= 1, state
+        assert state["mapped_layers"] == 0, state
+        assert state["keyboard_focused"] is False, state
+        assert state["pointer_focused"] is False, state
+        assert state["active_clients"] == 0, state
+        pivot.succeed("systemctl is-active halmasuit.service")
+        assert "rootfs_ready" in raw, raw
 
     print("halmasuit-vm: all suites PASSED")
   '';

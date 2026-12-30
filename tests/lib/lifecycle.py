@@ -7,6 +7,7 @@ import visual
 
 
 FOREGROUND = "visual-foreground"
+LOGIN_FLASH = "login-flash"
 REVERT = "visual-revert"
 PIDFD = "visual-pidfd-revert"
 EXIT_SIGNALS = {
@@ -65,16 +66,33 @@ def assert_swap(name, cold, live, pid, current_pid):
     assert retired == [greeter], f"expected retirement of {greeter}, got {retired}"
     assert names.count("session_opened") == 1, names
     opened = names.index("session_opened")
-    if name == REVERT:
-        assert "session_requested" in names and "session_client_first_frame" in names, names
+    if name in (REVERT, LOGIN_FLASH):
+        assert names.count("session_requested") == 1, names
+        assert names.count("session_client_first_frame") == 1, names
+        request = names.index("session_requested")
         swap = names.index("foreground_changed")
-        assert names.index("session_requested") < opened < swap, names
-        assert names.index("session_client_first_frame") < swap, names
+        assert request < opened < swap, names
+        assert request < names.index("session_client_first_frame") < swap, names
+        if name == LOGIN_FLASH:
+            assert_painted_transition(cold, live, names[swap + 1:])
     elif name == PIDFD:
         # The poll-only descriptor crosses both SCM_RIGHTS hops on
         # SessionOpened. Registration may precede or follow promotion.
         assert "session_leader_pidfd_armed" in names, names
         assert names.index("session_leader_pidfd_armed") >= opened, names
+
+
+def assert_painted_transition(cold, live, after_swap):
+    # A clean stream that stops before the swap cannot prove continuity.
+    top = [
+        i for i, e in enumerate(cold)
+        if e["event"] == "client_first_frame" and e["role"] == "top"
+    ]
+    assert len(top) == 1, f"expected one greeter surface, got {top}"
+    assert any(e["event"] == "frame_rendered" for e in cold[top[0] + 1:]), "no greeter frame"
+    assert "frame_rendered" in after_swap, "no session frame"
+    ids = [e["frame_id"] for e in live if e["event"] == "frame_rendered"]
+    assert ids == list(range(len(ids))), f"missing or duplicate frame IDs: {ids}"
 
 
 def assert_revert(name, live, ended, pid, current_pid):
@@ -86,7 +104,7 @@ def assert_revert(name, live, ended, pid, current_pid):
     assert foregrounds(logout) == ["greeter"], f"expected exactly one revert: {foregrounds(ended)}"
 
 
-def golden(machine, journal, marker, scene):
+def wait_for_paint(machine, journal, marker):
     # Wait for a composited frame after the relevant buffer/swap. Mapping
     # the toplevel alone happens before its first buffer commit.
     machine.wait_until_succeeds(
@@ -94,7 +112,17 @@ def golden(machine, journal, marker, scene):
         "{painted=1} END {exit !painted}'",
         timeout=60,
     )
-    visual.assert_matches_golden(machine, scene)
+
+
+def full_auth(machine, session_cmd):
+    machine.succeed(
+        "printf 'testpassword' | install -m 600 -o halmasuit-greeter /dev/stdin /run/alice.pw"
+    )
+    machine.succeed(
+        "runuser -u halmasuit-greeter -- "
+        "halmasuit-vm-client full-auth /run/halmasuit/greetd.sock alice "
+        f"--password-file /run/alice.pw --cmd {session_cmd} --timeout 20"
+    )
 
 
 def run(machine, subtest, session_cmd, cases):
@@ -126,7 +154,8 @@ def run(machine, subtest, session_cmd, cases):
 
     if FOREGROUND in cases:
         with check(FOREGROUND, "greeter golden"):
-            golden(machine, JOURNAL, "client_first_frame.*top", "foreground-greeter")
+            wait_for_paint(machine, JOURNAL, "client_first_frame.*top")
+            visual.assert_matches_golden(machine, "foreground-greeter")
 
     pid = main_pid(machine)
     cold = visual.introspect_events(machine)
@@ -135,15 +164,8 @@ def run(machine, subtest, session_cmd, cases):
             assert_cold(cold, pid)
 
     login = after_cursor(machine)
-    machine.succeed("printf 'testpassword' > /tmp/alice.pw")
-    machine.succeed("chown halmasuit-greeter:halmasuit-greeter /tmp/alice.pw")
-    machine.succeed("chmod 600 /tmp/alice.pw")
     with check(shared, "full auth"):
-        machine.succeed(
-            "runuser -u halmasuit-greeter -- "
-            "halmasuit-vm-client full-auth /run/halmasuit/greetd.sock alice "
-            f"--password-file /tmp/alice.pw --cmd {session_cmd} --timeout 20"
-        )
+        full_auth(machine, session_cmd)
 
     if FOREGROUND in cases:
         with check(FOREGROUND, "toplevel map"):
@@ -152,7 +174,8 @@ def run(machine, subtest, session_cmd, cases):
                 timeout=60,
             )
         with check(FOREGROUND, "session golden"):
-            golden(machine, login, "foreground_changed.*session", "foreground-session")
+            wait_for_paint(machine, login, "foreground_changed.*session")
+            visual.assert_matches_golden(machine, "foreground-session")
         with check(FOREGROUND, "no flash from frame zero"):
             visual.assert_no_flash_stream(machine)
 

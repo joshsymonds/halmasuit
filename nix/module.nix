@@ -341,6 +341,23 @@ let
   greeterSetup = lib.optional (config.systemd.services ? halmasuit-greeter-setup)
     "halmasuit-greeter-setup.service";
   greeterGid = toString config.users.groups.${cfg.greeterGroup}.gid;
+  nvidiaDeviceGid = toString config.users.groups.video.gid;
+  # 70 runs before systemd's 73-seat-late rule grants the active session
+  # its ACL. 99 runs after the NVIDIA driver's own permission rules.
+  nvidiaAccessTag = pkgs.writeTextDir "lib/udev/rules.d/70-halmasuit-nvidia-access.rules" ''
+    KERNEL=="nvidiactl", TAG+="uaccess"
+    KERNEL=="nvidia-modeset", TAG+="uaccess"
+    KERNEL=="nvidia[0-9]*", TAG+="uaccess"
+    KERNEL=="nvidia-uvm", TAG+="uaccess"
+    KERNEL=="nvidia-uvm-tools", TAG+="uaccess"
+  '';
+  nvidiaNodePermissions = ''
+    KERNEL=="nvidiactl", OWNER="${toString cfg.compositorUid}", GROUP="${nvidiaDeviceGid}", MODE="0660"
+    KERNEL=="nvidia-modeset", OWNER="${toString cfg.compositorUid}", GROUP="${nvidiaDeviceGid}", MODE="0660"
+    KERNEL=="nvidia[0-9]*", OWNER="${toString cfg.compositorUid}", GROUP="${nvidiaDeviceGid}", MODE="0660"
+    KERNEL=="nvidia-uvm", OWNER="${toString cfg.compositorUid}", GROUP="${nvidiaDeviceGid}", MODE="0660"
+    KERNEL=="nvidia-uvm-tools", OWNER="${toString cfg.compositorUid}", GROUP="${nvidiaDeviceGid}", MODE="0660"
+  '';
   seatSockets = [ "halmasuit-session.socket" "halmasuit-input.socket" ]
     ++ lib.optional (cfg.greeterCommand != null) "halmasuit-greeter.socket";
   withKernelLog = lib.optionalString cfg.diagnostic.kernelLog "${kernelLogLauncher} ";
@@ -391,7 +408,8 @@ let
   #
   # The script itself: mknod the /dev/nvidia* nodes that NVIDIA's
   # proprietary modules don't auto-create via devtmpfs (unlike
-  # nvidia-drm). Idempotent — every node guarded by `[ -e … ]`. All
+  # nvidia-drm). Reconcile existing nodes too: an initrd/rootfs udev
+  # pass or a driver helper may have recreated them with mode 0666. All
   # paths absolute /nix/store so the script's behavior is
   # independent of $PATH (initramfs udev's $PATH doesn't include
   # coreutils, which is why the NixOS rootfs udev rule's bare
@@ -400,12 +418,30 @@ let
     set -e
     echo "halmasuit-nvidia-devnodes: starting"
 
+    secure_node() {
+      node=$1
+      major=$2
+      minor=$3
+      if [ -L "$node" ]; then
+        echo "halmasuit-nvidia-devnodes: refusing symlink $node" >&2
+        exit 1
+      fi
+      if [ ! -e "$node" ]; then
+        ${pkgs.coreutils}/bin/mknod -m 660 "$node" c "$major" "$minor"
+        echo "halmasuit-nvidia-devnodes: created $node"
+      fi
+      if [ ! -c "$node" ]; then
+        echo "halmasuit-nvidia-devnodes: refusing non-character device $node" >&2
+        exit 1
+      fi
+      # Restrict first, then grant the renderer and GPU-enabled clients.
+      ${pkgs.coreutils}/bin/chmod 0660 "$node"
+      ${pkgs.coreutils}/bin/chown ${toString cfg.compositorUid}:${nvidiaDeviceGid} "$node"
+    }
+
     # /dev/nvidiactl — driver-wide control device. Fixed major 195,
     # minor 255.
-    if [ ! -e /dev/nvidiactl ]; then
-      ${pkgs.coreutils}/bin/mknod -m 666 /dev/nvidiactl c 195 255
-      echo "halmasuit-nvidia-devnodes: created /dev/nvidiactl"
-    fi
+    secure_node /dev/nvidiactl 195 255
 
     # /dev/nvidia0..N — per-GPU compute. Minor numbers come from
     # /proc/driver/nvidia/gpus/*/information after nvidia.ko
@@ -419,10 +455,7 @@ let
         | ${pkgs.coreutils}/bin/cut -d' ' -f4 \
         | ${pkgs.coreutils}/bin/tr -d '[:space:]')
       if [ -n "$minor" ]; then
-        if [ ! -e /dev/nvidia$minor ]; then
-          ${pkgs.coreutils}/bin/mknod -m 666 /dev/nvidia$minor c 195 $minor
-          echo "halmasuit-nvidia-devnodes: created /dev/nvidia$minor"
-        fi
+        secure_node /dev/nvidia$minor 195 "$minor"
       else
         echo "halmasuit-nvidia-devnodes: WARN: could not parse minor from $info"
       fi
@@ -430,10 +463,7 @@ let
 
     # /dev/nvidia-modeset — modeset kernel module. Fixed major 195,
     # minor 254.
-    if [ ! -e /dev/nvidia-modeset ]; then
-      ${pkgs.coreutils}/bin/mknod -m 666 /dev/nvidia-modeset c 195 254
-      echo "halmasuit-nvidia-devnodes: created /dev/nvidia-modeset"
-    fi
+    secure_node /dev/nvidia-modeset 195 254
 
     # /dev/nvidia-uvm + nvidia-uvm-tools — UVM (CUDA unified memory).
     # Dynamic major; read from /proc/devices. Pattern matches lines
@@ -443,14 +473,8 @@ let
       | ${pkgs.coreutils}/bin/cut -d' ' -f1 \
       | ${pkgs.coreutils}/bin/tr -d '[:space:]')
     if [ -n "$uvm_major" ]; then
-      if [ ! -e /dev/nvidia-uvm ]; then
-        ${pkgs.coreutils}/bin/mknod -m 666 /dev/nvidia-uvm c "$uvm_major" 0
-        echo "halmasuit-nvidia-devnodes: created /dev/nvidia-uvm (major $uvm_major)"
-      fi
-      if [ ! -e /dev/nvidia-uvm-tools ]; then
-        ${pkgs.coreutils}/bin/mknod -m 666 /dev/nvidia-uvm-tools c "$uvm_major" 1
-        echo "halmasuit-nvidia-devnodes: created /dev/nvidia-uvm-tools (major $uvm_major)"
-      fi
+      secure_node /dev/nvidia-uvm "$uvm_major" 0
+      secure_node /dev/nvidia-uvm-tools "$uvm_major" 1
     else
       echo "halmasuit-nvidia-devnodes: WARN: no nvidia-uvm in /proc/devices"
     fi
@@ -1568,9 +1592,26 @@ in
      systemd.services."autovt@tty${toString (if cfg.homeVt == null then 1 else cfg.homeVt)}".enable = false;
 
      # Path mode orders halmasuit after `dev-dri-cardN.device`.
-     services.udev.extraRules = lib.mkIf (drmCardMatch != null) drmCardSystemdTag;
+     # The initrd has no logind session. The renderer owns the nodes,
+     # and the video group covers greeter and GPU-enabled session users.
+     # On rootfs, tag udev-backed nodes early enough for logind to grant
+     # the active session an ACL, and set base permissions after NVIDIA's
+     # own rules. Manually mknod-created nodes may have no udev event,
+     # which is why video-group access is also necessary.
+     services.udev.packages = lib.optionals (cfg.rendering.backend == "nvidia") [ nvidiaAccessTag ];
+     services.udev.extraRules =
+       lib.optionalString (drmCardMatch != null) drmCardSystemdTag
+       + lib.optionalString (cfg.rendering.backend == "nvidia") nvidiaNodePermissions;
      boot.initrd.services.udev.rules =
-       lib.mkIf (cfg.fromInitrd.enable && drmCardMatch != null) drmCardSystemdTag;
+       lib.optionalString (cfg.fromInitrd.enable && drmCardMatch != null) drmCardSystemdTag
+       + lib.optionalString (cfg.fromInitrd.enable && cfg.rendering.backend == "nvidia") nvidiaNodePermissions;
+     # nvidia-modprobe honors these kernel module defaults when it creates
+     # nodes during module load. This closes the mode-0666 creation window
+     # before the startup script or udev reconciliation can run. NixOS
+     # copies boot.extraModprobeConfig into the systemd initrd too.
+     boot.extraModprobeConfig = lib.optionalString (cfg.rendering.backend == "nvidia") ''
+       options nvidia NVreg_DeviceFileMode=0660 NVreg_DeviceFileUID=${toString cfg.compositorUid} NVreg_DeviceFileGID=${nvidiaDeviceGid}
+     '';
 
      users.users.${cfg.compositorUser} = {
        isSystemUser = lib.mkDefault true;
@@ -1625,7 +1666,12 @@ in
        requires = seatSockets ++ [ "dbus.socket" ];
        serviceConfig = {
          Type = "oneshot";
-         ExecStart = "${pkgs.coreutils}/bin/touch /run/halmasuit-seat-ready";
+         # The initrd service survives switch-root, so its rootfs
+         # ExecStartPre does not run. Repair inherited NVIDIA nodes
+         # before the greeter and session can start.
+         ExecStart = lib.optionals (cfg.rendering.backend == "nvidia") [
+           "${nvidiaDevnodesScript}"
+         ] ++ [ "${pkgs.coreutils}/bin/touch /run/halmasuit-seat-ready" ];
          RemainAfterExit = true;
        };
      };
@@ -1657,8 +1703,10 @@ in
          ExecStart = "${cfg.package}/bin/halmasuit-greeter-supervisor";
          User = cfg.greeterUser;
          Group = cfg.greeterGroup;
+         SupplementaryGroups = lib.optionals (cfg.rendering.backend == "nvidia") [ "video" ];
          NoNewPrivileges = true;
          CapabilityBoundingSet = "";
+         LimitCORE = 0;
          # Only fd 0 carries the full-duplex lease and diagnostic PID.
          StandardInput = "socket";
          StandardOutput = "null";
@@ -1818,13 +1866,14 @@ in
          Restart         = "no";
          StandardOutput  = "null";
          StandardError   = "journal";
+         LimitCORE = 0;
          # Runs as root in the HOST mount namespace (User= unset on
          # purpose): pam_systemd/logind + pam_mount need host-ns root.
          # The root worker can read shadow without supplementary groups.
-         # Concurrent logins share the broker. A wall-clock deadline
-         # would end even a new login when a parked one reaches 12h.
-         # Worker limits and idle exit still apply in both modes.
-         RuntimeMaxSec = if cfg.fastUserSwitching then "infinity" else "12h";
+         # An opened session retains this process and its PAM handle
+         # until logout. Authentication worker limits and broker idle
+         # exit bound work without terminating a live session.
+         RuntimeMaxSec = "infinity";
          # NoNewPrivileges and syscall filters would propagate through
          # the PAM worker to every user session. Apply these restrictions
          # to the compositor and helpers independently.

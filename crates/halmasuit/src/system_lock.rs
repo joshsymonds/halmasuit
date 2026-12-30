@@ -153,6 +153,7 @@ enum LoginEvent {
     Lock(u32),
     Inhibitor(std::os::fd::OwnedFd),
     Sleep(bool),
+    WatchLost,
 }
 
 impl HalmasuitState {
@@ -201,6 +202,10 @@ impl HalmasuitState {
                         state.leave_seat();
                     }
                 }
+                Msg(LoginEvent::WatchLost) => {
+                    state.switching.lock.inhibitor = None;
+                    state.leave_seat();
+                }
                 Closed => state.switching.lock.inhibitor = None,
             }
         }) {
@@ -211,8 +216,18 @@ impl HalmasuitState {
         if let Err(e) = std::thread::Builder::new()
             .name("login1-lock".into())
             .spawn(move || {
-                if let Err(e) = zbus::block_on(watch_login(&tx, &service)) {
-                    tracing::error!(error = %e, "logind lock watcher stopped");
+                loop {
+                    match zbus::block_on(watch_login(&tx, &service)) {
+                        Ok(()) => tracing::warn!("logind lock stream ended"),
+                        Err(e) => tracing::warn!(error = %e, "logind lock watcher lost connection"),
+                    }
+                    // A disconnected bus cannot establish whether the seat was
+                    // locked or suspended. Protect the visible login while
+                    // reconnecting, including after a stream ends normally.
+                    if tx.send(LoginEvent::WatchLost).is_err() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_secs(1));
                 }
             })
         {
@@ -270,6 +285,11 @@ async fn watch_login(tx: &calloop::channel::Sender<LoginEvent>, service: &str) -
         .build()?;
     let mut stream = zbus::MessageStream::for_match_rule(rule, &conn, None).await?;
     inhibit(&proxy, tx).await;
+    // A previous connection may have seen PrepareForSleep(true) but missed
+    // the wake signal. The seat remains parked until fresh PAM succeeds.
+    if tx.send(LoginEvent::Sleep(false)).is_err() {
+        return Ok(());
+    }
     while let Some(message) =
         std::future::poll_fn(|cx| std::pin::Pin::new(&mut stream).poll_next(cx)).await
     {

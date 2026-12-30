@@ -27,6 +27,14 @@ fn send(socket: &impl AsFd, byte: u8) -> bool {
     net::send(socket, &[byte], SendFlags::DONTWAIT | SendFlags::NOSIGNAL) == Ok(1)
 }
 
+fn close_idle(last_audio: &mut Option<Instant>, close: impl FnOnce() -> bool) -> bool {
+    if !close() {
+        return false;
+    }
+    *last_audio = None;
+    true
+}
+
 pub struct Grant {
     pub id: u64,
     pub recovery: bool,
@@ -171,9 +179,9 @@ impl Live {
         if self
             .last_audio
             .is_some_and(|at| at.elapsed() >= Duration::from_secs(2))
+            && !close_idle(&mut self.last_audio, || output.close())
         {
-            output.close();
-            self.last_audio = None;
+            return false;
         }
         if ready(&self.listener)
             && let Ok(candidate) = net::accept_with(&self.listener, FLAGS)
@@ -206,8 +214,7 @@ impl Live {
         self.last_audio = Some(Instant::now());
         output.write(&data[..size], || {
             self.grant.login.selected() && !ready(broker) && !ready(&self.grant.presentation.gate)
-        });
-        true
+        })
     }
 
     pub fn control_lost(&mut self) {
@@ -258,5 +265,34 @@ mod tests {
         second.read_exact(&mut ack).unwrap();
         assert_eq!(ack, *b"-");
         assert!(control::offer(&broker).is_err());
+    }
+
+    #[test]
+    fn failed_idle_close_keeps_cutoff_pending() {
+        let mut last_audio = Some(Instant::now());
+        assert!(!close_idle(&mut last_audio, || false));
+        assert!(last_audio.is_some());
+        assert!(close_idle(&mut last_audio, || true));
+        assert!(last_audio.is_none());
+    }
+
+    #[test]
+    fn failed_silence_does_not_send_cutoff_acknowledgement() {
+        let (gate, mut display) = UnixStream::pair().unwrap();
+        display.set_nonblocking(true).unwrap();
+        let mut live = Some(Presentation {
+            delivery: None,
+            gate,
+        });
+        assert!(!super::super::retire_after_quiet(false, &mut live, drop));
+        assert!(live.is_some());
+        let mut ack = [0];
+        assert_eq!(
+            display.read(&mut ack).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(super::super::retire_after_quiet(true, &mut live, drop));
+        assert_eq!(display.read(&mut ack).unwrap(), 1);
+        assert_eq!(ack, *b"-");
     }
 }

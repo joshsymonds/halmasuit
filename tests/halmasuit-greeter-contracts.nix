@@ -95,5 +95,6 @@ pkgs.testers.runNixOSTest {
 
   testScript = builtins.readFile ./lib/greeter-keyboard.py + ''
     run_contracts(machine, subtest, ${builtins.toJSON contracts})
+    machine.succeed("systemctl cat 'halmasuit-greeter@.service' | grep -qx LimitCORE=0")
   '';
 }

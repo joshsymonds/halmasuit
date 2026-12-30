@@ -29,7 +29,7 @@ impl Switching {
             || !self
                 .parked
                 .get(&id)
-                .is_some_and(|login| login.swap.swapped())
+                .is_some_and(|login| login.swap.swapped() && !login.orphaned)
         {
             return false;
         }
@@ -77,6 +77,10 @@ pub fn activate(root: &ToplevelSurface, active: bool) {
 }
 
 impl HalmasuitState {
+    pub(super) fn orphaned_parked(&self) -> bool {
+        self.switching.parked.values().any(|login| login.orphaned)
+    }
+
     /// A first frame can finish after wake or VT reacquisition. A login
     /// started before the interruption must still reauthenticate.
     pub(super) fn promotion_interrupted(&mut self) -> bool {
@@ -104,7 +108,7 @@ impl HalmasuitState {
         if !(self.switching.fast_users || self.switching.lock.enabled)
             || self.shutting_down
             || self.should_exit
-            || !matches!(self.session, SessionState::Visible(_))
+            || !matches!(&self.session, SessionState::Visible(login) if !login.orphaned)
         {
             return;
         }
@@ -146,16 +150,21 @@ impl HalmasuitState {
     }
 
     pub(super) fn forget_parked(&mut self, id: usize) {
-        if self.switching.parked.remove(&id).is_some() {
+        if let Some(login) = self.switching.parked.remove(&id) {
             self.revoke_login_clients(id);
-            if self.switching.lock.owner == Some(id) {
+            let locked_owner = self.switching.lock.owner == Some(id);
+            if locked_owner {
                 self.switching.lock.end();
-                // The locked desktop logged out. Drop its identity hint
-                // and give the seat a normal login screen.
-                if self.session.is_none() && !self.shutting_down && !self.should_exit {
-                    self.retire_greeter();
-                    self.apply_swap_action(SwapAction::Revert);
-                }
+            }
+            // A quarantined parked login needs a new greeter only after
+            // its broker episode ends. A locked owner also drops its hint.
+            if (locked_owner || login.orphaned)
+                && self.session.is_none()
+                && !self.shutting_down
+                && !self.should_exit
+            {
+                self.retire_greeter();
+                self.apply_swap_action(SwapAction::Revert);
             }
         }
     }
@@ -188,7 +197,8 @@ impl HalmasuitState {
         let SessionState::Visible(login) = &mut self.session else {
             return;
         };
-        if surface_session(surface) != Some(login.connection)
+        if login.orphaned
+            || surface_session(surface) != Some(login.connection)
             || login
                 .desktops
                 .roots()
@@ -216,7 +226,8 @@ impl HalmasuitState {
         let SessionState::Visible(login) = &self.session else {
             return false;
         };
-        if self.shutting_down || self.should_exit || login.admit(uid) != Some(id) {
+        if self.shutting_down || self.should_exit || login.orphaned || login.admit(uid) != Some(id)
+        {
             return false;
         }
         let Some(next) = self
@@ -251,23 +262,77 @@ impl HalmasuitState {
 
     pub(super) fn desktop_destroyed(&mut self, root: &ToplevelSurface, id: usize) {
         if let Some(login) = self.switching.parked.get_mut(&id) {
-            if login.desktops.remove(root) {
-                self.forget_parked(id);
+            if !login.orphaned && login.desktops.remove(root) {
+                self.orphan_parked(id);
             } else if login.pending.as_ref() == Some(root) {
                 login.pending = login.desktops.primary().cloned();
             }
         } else if let SessionState::Visible(login) = &mut self.session
             && login.connection == id
+            && !login.orphaned
         {
             if login.desktops.remove(root) {
-                if let Some(mut gate) = self.session.take_gate_for(id) {
-                    self.apply_swap_action(gate.session_client_gone());
-                }
+                self.orphan_primary(id);
             } else if self.foreground_toplevel.as_ref() == Some(root)
                 && let Some(primary) = login.desktops.primary().cloned()
             {
                 self.show_desktop(&primary);
             }
         }
+    }
+
+    /// A vanished primary is no longer a usable desktop, but its PAM
+    /// session still belongs to the broker. Close its Wayland side and
+    /// reserve the seat until SessionEnded confirms broker teardown.
+    fn orphan_primary(&mut self, id: usize) {
+        let SessionState::Visible(login) = &mut self.session else {
+            return;
+        };
+        login.endpoint = None;
+        login.orphaned = true;
+        tracing::warn!(
+            login = id,
+            "primary desktop lost; awaiting broker session end"
+        );
+        #[cfg(feature = "seat-lab")]
+        self.retire_playback(false);
+        self.clear_scene_input();
+        self.set_keyboard_focus(None);
+        self.foreground_toplevel = None;
+        self.switch_layers();
+        if let Some(backend) = &mut self.drm_backend {
+            backend.retire_wallpaper_feed();
+            backend.set_wallpaper_phase(crate::wallpaper::Phase::Greeter);
+            if let Err(e) = backend.render_layer_elements(None, crate::HALMASUIT_BRAND_CLEAR) {
+                tracing::warn!(error = %e, "render on primary loss failed");
+            }
+        }
+        self.revoke_login_clients(id);
+    }
+
+    fn orphan_parked(&mut self, id: usize) {
+        let Some(login) = self.switching.parked.get_mut(&id) else {
+            return;
+        };
+        login.endpoint = None;
+        login.pending = None;
+        login.orphaned = true;
+        tracing::warn!(
+            login = id,
+            "parked primary lost; awaiting broker session end"
+        );
+        #[cfg(feature = "seat-lab")]
+        self.retire_playback(false);
+        self.retire_greeter();
+        self.clear_scene_input();
+        self.set_keyboard_focus(None);
+        self.switch_layers();
+        if let Some(backend) = &mut self.drm_backend {
+            backend.set_wallpaper_phase(crate::wallpaper::Phase::Greeter);
+            if let Err(e) = backend.render_layer_elements(None, crate::HALMASUIT_BRAND_CLEAR) {
+                tracing::warn!(error = %e, "render on parked primary loss failed");
+            }
+        }
+        self.revoke_login_clients(id);
     }
 }

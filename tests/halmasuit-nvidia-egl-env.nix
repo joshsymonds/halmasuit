@@ -92,6 +92,7 @@ let
   };
 
   cfg = testEval.config;
+  videoGid = toString cfg.users.groups.video.gid;
   svc = cfg.boot.initrd.systemd.services.halmasuit;
 
   greeter = cfg.systemd.services."halmasuit-greeter@";
@@ -135,6 +136,16 @@ let
   serviceExecPre     = builtins.concatStringsSep "\n" svc.serviceConfig.ExecStartPre;
   rootfsExecPre      = builtins.concatStringsSep "\n"
     cfg.systemd.services.halmasuit.serviceConfig.ExecStartPre;
+  seatReadyExec = builtins.concatStringsSep "\n"
+    cfg.systemd.services.halmasuit-seat-ready.serviceConfig.ExecStart;
+  rootfsUdevRules = cfg.services.udev.extraRules;
+  initrdUdevRules = cfg.boot.initrd.services.udev.rules;
+  modprobeConfig = cfg.boot.extraModprobeConfig;
+  initrdModprobePath = cfg.boot.initrd.systemd.contents."/etc/modprobe.d/nixos.conf".source;
+  accessTagPackage = pkgs.lib.findFirst
+    (p: pkgs.lib.hasInfix "70-halmasuit-nvidia-access" (toString p))
+    null
+    cfg.services.udev.packages;
 
   # Pull the nvidia-devnodes script out of ExecStartPre — used by
   # the script-runtime simulation in check #7 below.
@@ -153,6 +164,7 @@ assert builtins.elem "halmasuit-greeter-setup.service" greeter.wants;
 assert builtins.elem "halmasuit-greeter-setup.service" greeter.after;
 assert builtins.all (path: builtins.elem path initrdStorePaths) nonTextPaths;
 assert builtins.elem devnodesScriptPath scanPaths;
+assert accessTagPackage != null;
 pkgs.runCommand "halmasuit-nvidia-egl-env-gate" { } ''
   set -eu
 
@@ -168,6 +180,19 @@ EOF
 
   cat > $out/rootfs-exec-start-pre.txt <<'EOF'
 ${rootfsExecPre}
+EOF
+
+  cat > $out/seat-ready-exec.txt <<'EOF'
+${seatReadyExec}
+EOF
+  cat > $out/rootfs-udev.rules <<'EOF'
+${rootfsUdevRules}
+EOF
+  cat > $out/initrd-udev.rules <<'EOF'
+${initrdUdevRules}
+EOF
+  cat > $out/modprobe.conf <<'EOF'
+${modprobeConfig}
 EOF
 
   cat > $out/initrd-store-paths.txt <<'EOF'
@@ -248,6 +273,30 @@ EOF
     || fail "ExecStartPre missing halmasuit-nvidia-devnodes"
   grep -vxF "$link" $out/exec-start-pre.txt | cmp -s - $out/rootfs-exec-start-pre.txt \
     || fail "rootfs ExecStartPre must retain the shared initrd setup"
+  grep -qF '${devnodesScriptPath}' $out/seat-ready-exec.txt \
+    || fail "surviving compositor has no rootfs NVIDIA permission repair"
+
+  # Active logind sessions need the tag before 73-seat-late.rules;
+  # the base owner/group/mode rule in 99-local.rules must apply in
+  # both stages, including when rootfs udev revisits inherited nodes.
+  tagRules='${accessTagPackage}/lib/udev/rules.d/70-halmasuit-nvidia-access.rules'
+  for node in nvidiactl nvidia-modeset 'nvidia[0-9]*' nvidia-uvm nvidia-uvm-tools; do
+    grep -qF "KERNEL==\"$node\", TAG+=\"uaccess\"" "$tagRules" \
+      || fail "missing early uaccess tag for $node"
+    rule="KERNEL==\"$node\", OWNER=\"998\", GROUP=\"${videoGid}\", MODE=\"0660\""
+    grep -qF "$rule" $out/initrd-udev.rules \
+      || fail "missing restrictive initrd rule for $node"
+    grep -qF "$rule" $out/rootfs-udev.rules \
+      || fail "missing restrictive rootfs rule for $node"
+  done
+  grep -qF 'options nvidia NVreg_DeviceFileMode=0660 NVreg_DeviceFileUID=998 NVreg_DeviceFileGID=${videoGid}' $out/modprobe.conf \
+    || fail "NVIDIA module may create world-writable nodes before reconciliation"
+  grep -qF 'options nvidia NVreg_DeviceFileMode=0660 NVreg_DeviceFileUID=998 NVreg_DeviceFileGID=${videoGid}' '${initrdModprobePath}' \
+    || fail "restrictive NVIDIA module defaults missing from initrd"
+  [ -n '${builtins.concatStringsSep " " greeter.serviceConfig.SupplementaryGroups}' ] \
+    || fail "greeter has no NVIDIA device group"
+  grep -qF 'video' <<<'${builtins.concatStringsSep " " greeter.serviceConfig.SupplementaryGroups}' \
+    || fail "greeter cannot access group-owned NVIDIA nodes"
 
   # ── (5) The devnodes script IS in initramfs storePaths ───────────
   # THE gen-383 regression gate. NixOS's initrd-builder follows
@@ -281,30 +330,53 @@ EOF
   printf 'Character devices:\n  1 mem\n235 nvidia-uvm\n' \
     > $fixture/proc/devices
 
-  # Patch the script: substitute mknod → echo, /proc/ → fixture,
-  # /dev/ → fixture. The `[ -e /dev/X ]` guards now check fixture
-  # paths (empty dir) so mknod IS called every time. The grep/cut/tr
-  # invocations stay intact so we exercise the real text-parsing.
+  # Simulate device creation with ordinary files because Nix builders
+  # cannot mknod. Keep the parser and reconciliation flow intact;
+  # substitute the character-device check with existence only here.
+  # Existing nvidiactl exercises repair rather than creation.
+  : > $fixture/dev/nvidiactl
   patched=$TMPDIR/script-patched.sh
   ${pkgs.gnused}/bin/sed \
-    -e "s|/nix/store/[^/]*-coreutils[^/]*/bin/mknod|echo MKNOD|g" \
+    -e "s|/nix/store/[^/]*-coreutils[^/]*/bin/mknod|mknod_fixture|g" \
+    -e "s|/nix/store/[^/]*-coreutils[^/]*/bin/chmod|echo CHMOD|g" \
+    -e "s|/nix/store/[^/]*-coreutils[^/]*/bin/chown|echo CHOWN|g" \
+    -e 's/\[ ! -c "$node" \]/[ ! -e "$node" ]/' \
     -e "s|/proc/driver|$fixture/proc/driver|g" \
     -e "s|/proc/devices|$fixture/proc/devices|g" \
     -e "s|/dev/nvidia|$fixture/dev/nvidia|g" \
     "${devnodesScriptPath}" > $patched
   chmod +x $patched
 
+  # The helper creates a fixture file and records the exact mknod args.
+  cat > $TMPDIR/fixture-helper.sh <<'EOF'
+  mknod_fixture() {
+    echo "MKNOD $*"
+    shift 2
+    : > "$1"
+  }
+EOF
+
   echo "── patched script output ────────────────────────"
   set +e
-  sim_out=$(${pkgs.bash}/bin/bash $patched 2>&1)
+  sim_out=$(${pkgs.bash}/bin/bash -c 'source "$1"; source "$2"' _ $TMPDIR/fixture-helper.sh $patched 2>&1)
   sim_rc=$?
   set -e
   echo "$sim_out"
   [ $sim_rc -eq 0 ] || fail "script returned non-zero rc=$sim_rc"
 
   echo "── verifying expected mknod calls ────────────────"
-  echo "$sim_out" | ${pkgs.gnugrep}/bin/grep -qE 'MKNOD.*nvidiactl c 195 255' \
-    || fail "no mknod for /dev/nvidiactl"
+  if echo "$sim_out" | ${pkgs.gnugrep}/bin/grep -qE 'MKNOD.*nvidiactl'; then
+    fail "existing nvidiactl was recreated"
+  fi
+  echo "$sim_out" | ${pkgs.gnugrep}/bin/grep -qF "CHMOD 0660 $fixture/dev/nvidiactl" \
+    || fail "existing nvidiactl was not restricted"
+  echo "$sim_out" | ${pkgs.gnugrep}/bin/grep -qF "CHOWN 998:${videoGid} $fixture/dev/nvidiactl" \
+    || fail "existing nvidiactl was not assigned to renderer and greeter"
+  echo "$sim_out" | ${pkgs.gnugrep}/bin/grep -qF "MKNOD -m 660 $fixture/dev/nvidia0 c 195 0" \
+    || fail "new nvidia0 was not created with restricted permissions"
+  if echo "$sim_out" | ${pkgs.gnugrep}/bin/grep -qE 'MKNOD -m 666|CHMOD 0666'; then
+    fail "NVIDIA script creates or restores world-writable nodes"
+  fi
   echo "$sim_out" | ${pkgs.gnugrep}/bin/grep -qE 'MKNOD.*nvidia0 c 195 0' \
     || fail "no mknod for /dev/nvidia0 (regex broke?)"
   echo "$sim_out" | ${pkgs.gnugrep}/bin/grep -qE 'MKNOD.*nvidia-modeset c 195 254' \
@@ -313,6 +385,21 @@ EOF
     || fail "no mknod for /dev/nvidia-uvm (uvm major regex broke?)"
   echo "$sim_out" | ${pkgs.gnugrep}/bin/grep -qE 'MKNOD.*nvidia-uvm-tools c 235 1' \
     || fail "no mknod for /dev/nvidia-uvm-tools"
+
+  # A preexisting symlink must fail closed before chmod/chown can
+  # follow it to an unrelated target.
+  rm $fixture/dev/nvidiactl
+  ln -s $fixture/dev/nvidia0 $fixture/dev/nvidiactl
+  set +e
+  symlink_out=$(${pkgs.bash}/bin/bash -c 'source "$1"; source "$2"' _ $TMPDIR/fixture-helper.sh $patched 2>&1)
+  symlink_rc=$?
+  set -e
+  [ $symlink_rc -ne 0 ] || fail "symlinked NVIDIA node was accepted"
+  echo "$symlink_out" | ${pkgs.gnugrep}/bin/grep -qF 'refusing symlink' \
+    || fail "symlink failure lacked the expected diagnostic"
+  if echo "$symlink_out" | ${pkgs.gnugrep}/bin/grep -qE '^CHMOD |^CHOWN '; then
+    fail "symlink target was modified"
+  fi
 
   # ── (6) Every text-format storePaths entry's /nix/store refs are
   #       ALSO in storePaths ────────────────────────────────────────

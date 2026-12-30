@@ -67,6 +67,7 @@ r14-gate:
 # silently weaken.
 vis-selftest:
     python3 tests/lib/visual.py
+    python3 -B tests/lib/lifecycle_test.py
 
 # Vermissian-side lab runner for gnomon. Runs the named experiments in
 # order and stops at the first failure. Refuses while a graphical session
@@ -272,7 +273,7 @@ pacing out:
         _ "$vm" "$driver" "$out" 2>&1 | tee "$out/driver.log"
     cat "$out/pacing.json"
 
-# Full headless sweep by default. login-flash checks PID continuity.
+# Full headless sweep by default. login-flash checks PID and frame continuity.
 # halmasuit-session-handover checks nested niri, DMS and the frame stream.
 #
 # Each `nix build` exits before the next batch to release evaluator memory.
@@ -312,6 +313,7 @@ test-vm jobs="" *only:
         halmasuit-initrd-input
         halmasuit-tty-graphics
         vt-cooperative-switch
+        vt-watchdog
         halmasuit-observability
         halmasuit-shutdown-probe-phase0
         halmasuit-shutdown-probe-phase1

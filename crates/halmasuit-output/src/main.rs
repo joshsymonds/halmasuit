@@ -83,6 +83,13 @@ fn ready(fd: &impl AsFd) -> bool {
     poll(&mut [watch(fd)], PollTimeout::ZERO) != Ok(0)
 }
 
+fn retire_after_quiet<T>(quiet: bool, live: &mut Option<T>, retire: impl FnOnce(T)) -> bool {
+    if quiet && let Some(live) = live.take() {
+        retire(live);
+    }
+    quiet
+}
+
 struct Handoff<'a> {
     seat: &'a str,
     broker: OwnedFd,
@@ -109,9 +116,12 @@ impl<'a> Handoff<'a> {
     }
 
     fn cutoff(&mut self) {
-        if let Some(live) = self.live.take() {
-            self.output.close();
-            live.retire();
+        if self.live.is_some()
+            && !retire_after_quiet(self.output.close(), &mut self.live, Live::retire)
+        {
+            // Exit without dropping Live: its Presentation drop would
+            // acknowledge cutoff even though the PCM remains unconfirmed.
+            std::process::exit(1);
         }
     }
 

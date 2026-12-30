@@ -8,9 +8,8 @@
 #
 # halmasuit pings WATCHDOG=1 to $NOTIFY_SOCKET from its calloop loop at
 # WatchdogSec/2. The test:
-#   1. Confirms a HEALTHY halmasuit survives well past WatchdogSec — it
-#      reaches scanout_active and keeps its MainPID, which only happens
-#      if its pings actually reach systemd ($NOTIFY_SOCKET wired right).
+#   1. Confirms a healthy halmasuit queues another frame with the same
+#      MainPID before the fault injection.
 #   2. SIGSTOPs the main process — a genuine event-loop freeze, no test
 #      hook in production code — so the pings stop.
 #   3. Asserts systemd logs a watchdog timeout, SIGKILLs the frozen
@@ -104,15 +103,32 @@ pkgs.testers.runNixOSTest {
     )
 
     # ── 1. Healthy halmasuit survives past the watchdog interval ──
-    # Reaching scanout_active (~13s) without a restart, plus a stable
-    # MainPID, proves its WATCHDOG=1 pings reach systemd — if
-    # $NOTIFY_SOCKET were misconfigured, systemd would have killed it at
-    # WatchdogSec and we'd see a different (restarted) PID.
+    # Check actual scanout progress and a stable PID before freezing it.
     old_pid = machine.succeed(
         "systemctl show --value -p MainPID halmasuit.service"
     ).strip()
     assert old_pid not in ("", "0"), f"no halmasuit MainPID: {old_pid!r}"
-    print(f"halmasuit healthy past watchdog interval, MainPID={old_pid}")
+    def frames():
+        reply = machine.succeed(
+            "busctl --system call org.halmasuit.Compositor1 "
+            "/org/halmasuit/Compositor1 org.halmasuit.Compositor1 GetFrameCounter"
+        ).strip()
+        kind, count = reply.split()
+        assert kind == "t", reply
+        return int(count)
+
+    previous = frames()
+    machine.wait_until_succeeds(
+        "test $(busctl --system call org.halmasuit.Compositor1 "
+        "/org/halmasuit/Compositor1 org.halmasuit.Compositor1 "
+        f"GetFrameCounter | cut -d' ' -f2) -gt {previous}",
+        timeout=10,
+    )
+    current_pid = machine.succeed(
+        "systemctl show --value -p MainPID halmasuit.service"
+    ).strip()
+    assert current_pid == old_pid, (old_pid, current_pid)
+    print(f"halmasuit rendered another frame, MainPID={old_pid}")
 
     # ── 2. Freeze the event loop → pings stop ──
     # SIGSTOP halts every thread (including the calloop thread), so the

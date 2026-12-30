@@ -55,9 +55,11 @@ its queue time and elapsed runtime separately. Independent clones and
 direct Nix invocations do not share the queue.
 
 Use `just test-vm-drive <name>` for interactive VM debugging.
-`login-flash` checks the PID across broker launch. The handover test
-checks the visible transition and `assert_no_flash_stream`. Preserve
-both gates. Headless screenshots cannot verify physical display behavior.
+`login-flash` checks the production compositor PID across broker launch.
+A second guest checks the PID and every audited frame from startup through
+the first visible session frame. The handover test exercises nested niri,
+DMS, lock and repeat login. Preserve both gates and their
+`assert_no_flash_stream` checks. Headless tests cannot verify a physical panel.
 Run `just check` during development and reserve one full `just test-vm`
 sweep for the integrated change. See the [Justfile](Justfile).
 

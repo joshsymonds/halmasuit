@@ -221,8 +221,10 @@ not compete for a timing measurement.
 | Does an integrated revision pass the complete VM suite? | `just test-vm` once at the task boundary. Reuse the Nix results for that revision. |
 | Does the candidate work on NVIDIA with the virtual display? | `just lab-ec2-run --login` launches a paid T4 instance from Git HEAD and tears it down. Use a committed candidate and record its nix-config revision too. |
 
-The two login VMs answer different questions. `login-flash` compares PIDs
-around a broker-launched sleep process. `halmasuit-session-handover` checks
+The two login gates answer different questions. `login-flash` compares PIDs
+around a broker-launched sleep process in the production guest. Its second
+guest checks PID and frame continuity across a painted greeter and a
+broker-launched Wayland client. `halmasuit-session-handover` checks
 the visible foreground, logind, niri, DMS layers and the frame stream. The
 Phase B tests drive DankGreeter but use their own niri launch command.
 

@@ -215,6 +215,26 @@ pkgs.testers.runNixOSTest {
         assert [e["to"] for e in events if e["event"] == "foreground_changed"] == ["greeter", "session"] * 3
         visual.assert_no_flash_stream(machine)
 
+    with subtest("System bus loss parks the login and a new watch handles later locks"):
+        machine.succeed("systemctl restart dbus.service")
+        wait_for("logind lock watcher lost connection")
+        greeter(5)
+        machine.succeed(ctl + "status | grep -x locked")
+        machine.fail(switch)
+        authenticate()
+        keyboard("first", "enter", 4)
+        machine.succeed(ctl + "status | grep -x unlocked")
+        machine.succeed("systemctl restart systemd-logind.service")
+        machine.wait_until_succeeds(f"loginctl show-session {sid} -p Name | grep -x Name=test")
+        machine.succeed(f"loginctl lock-session {sid}")
+        greeter(6)
+        machine.succeed(ctl + "status | grep -x locked")
+        machine.fail(switch)
+        authenticate()
+        keyboard("first", "enter", 5)
+        machine.succeed(ctl + "status | grep -x unlocked")
+        assert machine.succeed("systemctl show -P MainPID halmasuit") == compositor
+
     with subtest("Logout removes permission for new sound device opens"):
         machine.succeed(f"kill -TERM {primary}")
         machine.wait_until_succeeds("! " + open_sound("test"), timeout=30)

@@ -849,8 +849,9 @@
         login-flash = import ./tests/login-flash.nix {
           system               = "x86_64-linux";
           inherit nixpkgs;
-          halmasuit            = self.packages.x86_64-linux.halmasuit;
-          halmasuit-session    = self.packages.x86_64-linux.halmasuit-session;
+          inherit (self.packages.x86_64-linux)
+            halmasuit halmasuit-debug halmasuit-session halmasuit-vm-client
+            halmasuit-layer-shell-test-client halmasuit-toplevel-test-client;
         };
         # Reactive-wallpaper bus gate: a shader wallpaper's event_time
         # uniform is driven by halmasuit.session.opened across a real

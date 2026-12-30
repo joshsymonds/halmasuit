@@ -127,6 +127,18 @@ fn split_env_pair(entry: &str) -> Option<(String, String)> {
     Some((entry[..eq].to_owned(), entry[eq + 1..].to_owned()))
 }
 
+/// Clear a libpam-allocated environment entry before its caller frees it.
+fn zeroize_env_entry(entry: *mut libc::c_char) {
+    #[expect(
+        unsafe_code,
+        reason = "libpam provides a live NUL-terminated env entry"
+    )]
+    unsafe {
+        let len = CStr::from_ptr(entry).to_bytes_with_nul().len();
+        std::slice::from_raw_parts_mut(entry.cast::<u8>(), len).zeroize();
+    }
+}
+
 /// The conversation responder declined or failed for a prompt; the
 /// whole conv aborts with `PAM_CONV_ERR`.
 #[derive(Debug, Error)]
@@ -585,8 +597,8 @@ impl<'c> Pam<'c> {
     /// StartSession env" would clobber the module-added vars, the
     /// forbidden env analogue of a blind `initgroups`.
     ///
-    /// libpam `malloc`s the array and each string; this frees both
-    /// (the documented application responsibility).
+    /// libpam `malloc`s the array and each string; this wipes each
+    /// string before freeing it, then frees the array.
     ///
     /// # Errors
     /// [`PamError::GetEnv`] if libpam returned NULL (allocation
@@ -618,13 +630,16 @@ impl<'c> Pam<'c> {
             }
             // SAFETY: non-NULL libpam-owned NUL-terminated C string.
             #[expect(unsafe_code, reason = "libpam-owned NUL-terminated env string.")]
-            let s = unsafe { CStr::from_ptr(entry) }
-                .to_string_lossy()
-                .into_owned();
+            let s = Zeroizing::new(
+                unsafe { CStr::from_ptr(entry) }
+                    .to_string_lossy()
+                    .into_owned(),
+            );
             if let Some(pair) = split_env_pair(&s) {
                 out.push(pair);
             }
-            // SAFETY: free the libpam-malloc'd string (app owns it).
+            zeroize_env_entry(entry);
+            // SAFETY: free the wiped libpam-malloc'd string (app owns it).
             #[expect(unsafe_code, reason = "free libpam-malloc'd env string (app-owned).")]
             unsafe {
                 libc::free(entry.cast::<c_void>());
@@ -1311,6 +1326,25 @@ mod tests {
         // No `=` at all: libpam never emits this; fail closed (None).
         assert_eq!(split_env_pair("BOGUS"), None);
         assert_eq!(split_env_pair(""), None);
+    }
+
+    #[test]
+    fn libpam_env_entry_is_wiped_including_terminator() {
+        let input = CString::new("PAM_SECRET=sample=value").unwrap();
+        #[expect(unsafe_code, reason = "allocate a test C entry with libc")]
+        let entry = unsafe { libc::strdup(input.as_ptr()) };
+        assert!(!entry.is_null());
+        let len = "PAM_SECRET=sample=value".len() + 1;
+        zeroize_env_entry(entry);
+        #[expect(unsafe_code, reason = "inspect and free the test-owned C allocation")]
+        unsafe {
+            assert!(
+                std::slice::from_raw_parts(entry.cast::<u8>(), len)
+                    .iter()
+                    .all(|byte| *byte == 0)
+            );
+            libc::free(entry.cast::<c_void>());
+        }
     }
 
     #[test]

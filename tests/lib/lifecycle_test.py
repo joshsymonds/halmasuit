@@ -2,7 +2,7 @@
 
 import unittest
 
-from lifecycle import FOREGROUND, PIDFD, REVERT, assert_cold, assert_revert, assert_swap
+from lifecycle import FOREGROUND, LOGIN_FLASH, PIDFD, REVERT, assert_cold, assert_revert, assert_swap
 
 
 PID = 42
@@ -25,7 +25,31 @@ END = dict(event="session_ended")
 RETURN = dict(event="foreground_changed", to="greeter")
 
 
+def rendered(number):
+    return dict(event="frame_rendered", frame_id=number)
+
+
 class Lifecycle(unittest.TestCase):
+    def test_login_flash_requires_the_whole_transition(self):
+        top = dict(event="client_first_frame", role="top")
+        cold = COLD + [dict(event="client_first_frame", role="wallpaper"), top, rendered(0)]
+        for keys in ([OPEN, FRAME], [FRAME, OPEN]):
+            live = cold + [REQUEST, *keys] + SWAP + [rendered(1)]
+            assert_swap(LOGIN_FLASH, cold, live, PID, PID)
+        for before, after in (
+            (cold[:-2] + [rendered(0), top], [REQUEST, OPEN, FRAME] + SWAP + [rendered(1)]),
+            (cold[:-1], [REQUEST, OPEN, FRAME] + SWAP + [rendered(0)]),
+            (cold, [REQUEST, OPEN, FRAME, rendered(1)] + SWAP),
+            (cold, [REQUEST, OPEN] + SWAP + [FRAME, rendered(1)]),
+            (cold, [REQUEST, FRAME] + SWAP + [OPEN, rendered(1)]),
+            (cold, [REQUEST, OPEN, FRAME] + SWAP + [rendered(2)]),
+            (cold, [REQUEST, OPEN, FRAME] + SWAP + [rendered(0)]),
+        ):
+            with self.subTest(after=after), self.assertRaises(AssertionError):
+                assert_swap(LOGIN_FLASH, before, before + after, PID, PID)
+        with self.assertRaises(AssertionError):
+            assert_swap(LOGIN_FLASH, cold, live, PID, PID + 1)
+
     def test_both_key_orders_and_exit_races(self):
         assert_cold(COLD, PID)
         for live in (LIVE, COLD + [REQUEST, FRAME, OPEN] + SWAP + [ARM]):

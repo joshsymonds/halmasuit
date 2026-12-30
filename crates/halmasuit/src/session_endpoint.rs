@@ -10,6 +10,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use calloop::generic::Generic;
 use calloop::{Interest, LoopHandle, Mode, PostAction, RegistrationToken};
@@ -18,6 +19,28 @@ use halmasuit_greetd::server::{PeerCredentials, peer_credentials};
 use crate::{ActiveSession, ClientState, HalmasuitState, home_vt_from_env, session_env};
 
 const RUNTIME_DIR: &str = "/run/halmasuit";
+const REJECTION_LOG_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Scoped to one session listener so a public socket cannot flood the journal.
+#[derive(Default)]
+struct RejectionLog {
+    last_logged: Option<Instant>,
+    suppressed: u64,
+}
+
+impl RejectionLog {
+    fn record(&mut self, now: Instant) -> Option<u64> {
+        if self
+            .last_logged
+            .is_some_and(|last| now.saturating_duration_since(last) < REJECTION_LOG_INTERVAL)
+        {
+            self.suppressed = self.suppressed.saturating_add(1);
+            return None;
+        }
+        self.last_logged = Some(now);
+        Some(std::mem::take(&mut self.suppressed))
+    }
+}
 
 fn fresh_name() -> io::Result<String> {
     let mut bytes = [0; 16];
@@ -70,6 +93,7 @@ impl SessionEndpoint {
         let path = BoundPath(path);
         socket.set_nonblocking(true)?;
         fs::set_permissions(&path.0, Permissions::from_mode(0o666))?;
+        let mut rejection_log = RejectionLog::default();
         let token = handle
             .insert_source(
                 Generic::new(socket, Interest::READ, Mode::Level),
@@ -78,7 +102,11 @@ impl SessionEndpoint {
                     // readiness brings us back if the backlog is nonempty.
                     match listener.accept() {
                         Ok((stream, _)) => {
-                            WaylandListener::Session(connection).accept(stream, state);
+                            WaylandListener::Session(connection).accept_with_rejection_log(
+                                stream,
+                                state,
+                                Some(&mut rejection_log),
+                            );
                         }
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
                         Err(e) => tracing::warn!(error = %e, "session socket accept failed"),
@@ -168,6 +196,15 @@ pub enum WaylandListener {
 
 impl WaylandListener {
     pub fn accept(self, stream: UnixStream, state: &mut HalmasuitState) {
+        self.accept_with_rejection_log(stream, state, None);
+    }
+
+    fn accept_with_rejection_log(
+        self,
+        stream: UnixStream,
+        state: &mut HalmasuitState,
+        rejection_log: Option<&mut RejectionLog>,
+    ) {
         let creds = match peer_credentials(&stream) {
             Ok(c) => c,
             Err(e) => {
@@ -181,10 +218,14 @@ impl WaylandListener {
             state.greeter_uid,
             state.session.as_ref(),
         ) else {
-            tracing::warn!(
-                peer_uid = creds.uid,
-                "rejected unauthorised wayland connection"
-            );
+            let suppressed = rejection_log.map_or(Some(0), |log| log.record(Instant::now()));
+            if let Some(suppressed) = suppressed {
+                tracing::warn!(
+                    peer_uid = creds.uid,
+                    suppressed,
+                    "rejected unauthorised wayland connection"
+                );
+            }
             return;
         };
         match state.display_handle.insert_client(stream, Arc::new(client)) {
@@ -220,6 +261,22 @@ impl WaylandListener {
 mod tests {
     use super::*;
     use calloop::EventLoop;
+
+    #[test]
+    fn session_rejection_log_is_bounded_and_reports_suppression() {
+        let start = Instant::now();
+        let before_interval =
+            start + REJECTION_LOG_INTERVAL.saturating_sub(Duration::from_nanos(1));
+        let mut log = RejectionLog::default();
+        assert_eq!(log.record(start), Some(0));
+        for _ in 0..100_000 {
+            assert_eq!(log.record(before_interval), None);
+        }
+        assert_eq!(log.record(start + REJECTION_LOG_INTERVAL), Some(100_000));
+        assert_eq!(log.record(start + REJECTION_LOG_INTERVAL), None);
+        assert_eq!(log.record(start + REJECTION_LOG_INTERVAL * 2), Some(1));
+        assert_eq!(RejectionLog::default().record(start), Some(0));
+    }
 
     #[test]
     fn fresh_login_name_has_the_broker_wire_format() {

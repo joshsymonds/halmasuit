@@ -252,6 +252,15 @@ impl GreeterSwapGate {
         }
     }
 
+    /// Whether this greeter episode has supplied a buffered frame.
+    #[must_use]
+    pub const fn first_frame_received(self) -> bool {
+        match self.phase {
+            GreeterPhase::Arming { first_frame, .. } => first_frame,
+            GreeterPhase::Swapped => true,
+        }
+    }
+
     const fn arm(&mut self, set_spawned: bool, set_first_frame: bool) -> GreeterSwapAction {
         let GreeterPhase::Arming {
             mut spawned,
@@ -442,8 +451,11 @@ mod tests {
         // Order independence — both keys arriving in either order swap
         // on the second.
         let mut g = GreeterSwapGate::new();
+        assert!(!g.first_frame_received());
         assert_eq!(g.greeter_first_frame(), GreeterSwapAction::None);
+        assert!(g.first_frame_received());
         assert_eq!(g.greeter_spawned(), GreeterSwapAction::Swap);
+        assert!(g.first_frame_received());
         assert_eq!(g.visible_foreground(), GreeterVisible::Greeter);
     }
 

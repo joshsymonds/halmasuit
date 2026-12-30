@@ -43,6 +43,7 @@ use std::ffi::CString;
 
 use nix::unistd::{Gid, User, getgrouplist};
 use thiserror::Error;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Minimum uid/gid (Epic R8). NEVER relax — ARCHITECTURE threat row
 /// 11. Ported from `halmasuit-spawn::UID_MIN` (R11; that crate is
@@ -119,11 +120,25 @@ fn is_env_allowed(key: &str) -> bool {
     ENV_ALLOWLIST.contains(&key) || key.starts_with("LC_")
 }
 
+fn zeroize_env_pair(key: &mut String, value: &mut String) {
+    key.zeroize();
+    value.zeroize();
+}
+
 /// Filter env to the allowlist (+ `LC_*`). Ported from
 /// `halmasuit-spawn::sanitize_env` (R11).
 #[must_use]
 pub fn sanitize_env(env: Vec<(String, String)>) -> Vec<(String, String)> {
-    env.into_iter().filter(|(k, _)| is_env_allowed(k)).collect()
+    env.into_iter()
+        .filter_map(|(mut key, mut value)| {
+            if is_env_allowed(&key) {
+                Some((key, value))
+            } else {
+                zeroize_env_pair(&mut key, &mut value);
+                None
+            }
+        })
+        .collect()
 }
 
 /// Set `USER`, `LOGNAME`, `HOME` and `SHELL` from the PAM-resolved
@@ -139,7 +154,14 @@ fn with_passwd_identity(
     shell: String,
 ) -> Vec<(String, String)> {
     const IDENTITY: [&str; 4] = ["USER", "LOGNAME", "HOME", "SHELL"];
-    env.retain(|(k, _)| !IDENTITY.contains(&k.as_str()));
+    env.retain_mut(|(key, value)| {
+        if IDENTITY.contains(&key.as_str()) {
+            zeroize_env_pair(key, value);
+            false
+        } else {
+            true
+        }
+    });
     env.extend([
         ("USER".to_owned(), username.to_owned()),
         ("LOGNAME".to_owned(), username.to_owned()),
@@ -178,7 +200,10 @@ pub fn validate(
     cmd: Vec<String>,
     env: Vec<(String, String)>,
 ) -> Result<SessionSpec, SpecError> {
+    // Validation can fail before env filtering; wipe all input on that path.
+    let mut env = Zeroizing::new(env);
     let (home, shell) = validate_launch(username, uid, gid, &cmd)?;
+    let env = std::mem::take(&mut *env);
     Ok(SessionSpec {
         username: username.to_owned(),
         uid,
@@ -438,6 +463,28 @@ mod tests {
         ] {
             assert!(keys.contains(&good), "must keep {good}: {keys:?}");
         }
+    }
+
+    #[test]
+    fn rejected_and_replaced_env_pairs_are_cleared() {
+        let (mut key, mut value) = ("LD_PRELOAD".to_owned(), "/secret.so".to_owned());
+        zeroize_env_pair(&mut key, &mut value);
+        assert_eq!(key, "");
+        assert_eq!(value, "");
+
+        let out = with_passwd_identity(
+            sanitize_env(vec![
+                ("LD_PRELOAD".into(), "/secret.so".into()),
+                ("HOME".into(), "/wrong-home".into()),
+                ("PATH".into(), "/usr/bin".into()),
+            ]),
+            "alice",
+            "/home/alice".into(),
+            "/bin/sh".into(),
+        );
+        assert!(out.contains(&("HOME".into(), "/home/alice".into())));
+        assert!(out.contains(&("PATH".into(), "/usr/bin".into())));
+        assert!(!out.iter().any(|(key, _)| key == "LD_PRELOAD"));
     }
 
     #[test]

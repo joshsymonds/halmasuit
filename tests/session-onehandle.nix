@@ -73,6 +73,11 @@ let
     done
     ${co}/mkdir -p /tmp/oh
     echo "''${fds[*]}" > /tmp/oh/leader-fds
+    stdio_targets=()
+    for fd in 0 1 2; do
+      stdio_targets+=("$(${co}/readlink /proc/$$/fd/$fd)")
+    done
+    printf '%s\n' "''${stdio_targets[@]}" > /tmp/oh/leader-stdio
     ulimit -St > /tmp/oh/leader-cpu-soft
     ulimit -Ht > /tmp/oh/leader-cpu-hard
     ${co}/id > /tmp/oh/leader-id 2>&1
@@ -269,7 +274,7 @@ pkgs.testers.runNixOSTest {
     print("=== /tmp/oh ===")
     print(machine.execute(
         "ls -la /tmp/oh; for f in leader-id leader-env leader-secret "
-        "leader-fds leader-cpu-soft leader-cpu-hard; do "
+        "leader-fds leader-stdio leader-cpu-soft leader-cpu-hard; do "
         "echo \"--- $f ---\"; cat /tmp/oh/$f 2>&1; done"
     )[1])
 
@@ -277,6 +282,7 @@ pkgs.testers.runNixOSTest {
     machine.wait_until_succeeds("test -f /tmp/oh/leader-done", timeout=30)
     machine.succeed("grep -q 'uid=1000' /tmp/oh/leader-id")
     machine.succeed("grep -Fxq '0 1 2' /tmp/oh/leader-fds")
+    machine.succeed("test $(grep -Fxc /dev/null /tmp/oh/leader-stdio) -eq 3")
     machine.succeed("grep -Fxq 120 /tmp/oh/leader-cpu-soft")
     machine.succeed("grep -Fxq 180 /tmp/oh/leader-cpu-hard")
 

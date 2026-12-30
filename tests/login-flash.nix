@@ -1,26 +1,22 @@
-# login-flash: the v2 gate.
-#
-# Asserts the compositor's PID is continuous across the
-# greeter→session boundary — i.e. halmasuit doesn't restart when a
-# user logs in. Same intent as the v1 baseline; under v2's
-# architecture the long-lived compositor is halmasuit (not niri), so
-# the PID we measure is halmasuit's.
-#
-# Auth driver is a deterministic Python script spoken over halmasuit's
-# greetd wire protocol. It runs immediately when halmasuit fork+execs
-# the greeter — no file-handshake gate; the test driver synchronizes
-# off journald events instead, which sidesteps the hardened unit's
-# /tmp being read-only.
+# The production guest checks MainPID across a broker launch. The audited
+# guest drives a painted greeter and session and checks both MainPID and
+# the entire frame stream. Production builds have no frame readback.
 
 {
   system,
   nixpkgs,
   halmasuit,
   halmasuit-session,
+  halmasuit-debug,
+  halmasuit-layer-shell-test-client,
+  halmasuit-toplevel-test-client,
+  halmasuit-vm-client,
 }:
 
 let
   pkgs = import nixpkgs { inherit system; };
+  driverInputs = import ./driver-inputs.nix pkgs.lib;
+  desktop = "${halmasuit-toplevel-test-client}/bin/halmasuit-toplevel-test-client";
 
   # Auth driver. Connects to halmasuit's greetd socket (via the
   # GREETD_SOCK env halmasuit sets for its greeter children), drives
@@ -161,7 +157,33 @@ pkgs.testers.runNixOSTest {
       };
     };
 
+  nodes.audited = { pkgs, ... }: {
+    imports = [
+      (import ./lib/lifecycle-machine.nix {
+        inherit halmasuit-session halmasuit-vm-client;
+        halmasuit = halmasuit-debug;
+        snapshots = false;
+      })
+    ];
+    services.halmasuit = {
+      wallpaper = { type = "image"; source = ./fixtures/splash-test.png; };
+      greeterCommand = "${pkgs.writeShellScript "login-flash-greeter" ''
+        export HALMASUIT_TESTCLIENT_KEYBOARD=1
+        export HALMASUIT_TESTCLIENT_LAYER=top
+        exec ${halmasuit-layer-shell-test-client}/bin/halmasuit-layer-shell-test-client
+      ''}";
+    };
+    virtualisation = { memorySize = 2048; cores = 2; };
+  };
+
   testScript = ''
+    import importlib
+    import sys
+
+    sys.path.insert(0, "${driverInputs.lifecycle}")
+    lifecycle = importlib.import_module("lifecycle")
+    visual = importlib.import_module("visual")
+
     machine.start()
     machine.wait_for_unit("multi-user.target")
     machine.wait_for_unit("halmasuit.service")
@@ -205,7 +227,7 @@ pkgs.testers.runNixOSTest {
     if halmasuit_pid_before == halmasuit_pid_after:
         print(
             f"PASS: halmasuit pid {halmasuit_pid_before} continuous across "
-            f"greeter→session boundary — no compositor restart, no flash"
+            f"broker launch in the production build"
         )
     else:
         raise AssertionError(
@@ -219,5 +241,28 @@ pkgs.testers.runNixOSTest {
             "the unit was restarted (Restart=on-failure tripping, OOM,\n"
             "explicit stop) — which IS a flash in user-visible terms.\n"
         )
+
+    # The production greeter starts auth immediately. Check the boot
+    # history too, in case both PID samples came after the launch.
+    starts = [e["pid"] for e in visual.introspect_events(machine) if e["event"] == "started"]
+    assert starts == [int(halmasuit_pid_before)], starts
+    machine.shutdown()
+
+    with subtest("Paint the greeter before initiating authentication"):
+        audited.start()
+        audited.wait_for_unit("halmasuit.service")
+        lifecycle.wait_for_paint(audited, lifecycle.JOURNAL, "client_first_frame.*top")
+        pid = lifecycle.main_pid(audited)
+        cold = visual.introspect_events(audited)
+        lifecycle.assert_cold(cold, pid)
+
+    with subtest("Audit every frame through the broker-launched session"):
+        login = lifecycle.after_cursor(audited)
+        lifecycle.full_auth(audited, "${desktop}")
+        lifecycle.wait_for_paint(audited, login, "foreground_changed.*session")
+        audited.succeed("pgrep -u alice -f '${desktop}'")
+        live = visual.introspect_events(audited)
+        lifecycle.assert_swap(lifecycle.LOGIN_FLASH, cold, live, pid, lifecycle.main_pid(audited))
+        visual.assert_no_flash_stream(audited, events=live)
   '';
 }
