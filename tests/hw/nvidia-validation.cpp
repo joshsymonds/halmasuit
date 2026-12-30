@@ -37,14 +37,31 @@ struct ConnectorImpl {
         CHECK(n > 0 && (size_t)n < sizeof(trace));
     }
     bool hsSstResult(const LinkConfiguration &, const ModesetInfo &, const char *, bool);
-    bool willLinkSupportModeSST(const LinkConfiguration &, const ModesetInfo &, const DscParams *);
+    bool willLinkSupportModeSST(const LinkConfiguration &, const ModesetInfo &, const DscParams * = nullptr);
+    LinkConfiguration allPossibleLinkCfgs[9];
+    unsigned numPossibleLnkCfg = 0;
+    bool getValidLowestLinkConfig(LinkConfiguration &, LinkConfiguration &, ModesetInfo, const DscParams *);
+    // Includes the closing brace of populateAllDpConfigs.
+    void sortCandidates() {
+//@dp_connectorimpl.cpp@^    // Sort link configurations per bandwidth@^}
+
 };
+//@dp_connectorimpl.cpp@^bool ConnectorImpl::getValidLowestLinkConfig@^}
 //@dp_connectorimpl.cpp@^bool ConnectorImpl::willLinkSupportModeSST@^// gets max values for DPCD HAL
 }
 
 int main() {
     using namespace DisplayPort;
-    ConnectorImpl connector;
+    ConnectorImpl connector, selection;
+    for (auto rate : {dp2LinkRate_5_40Gbps, dp2LinkRate_2_70Gbps, dp2LinkRate_1_62Gbps}) {
+        for (unsigned lanes : {1u, 2u, 4u})
+            selection.allPossibleLinkCfgs[selection.numPossibleLnkCfg++].setLaneRate(rate, lanes);
+    }
+    selection.sortCandidates();
+    LinkConfiguration ceiling(nullptr, 4, dp2LinkRate_5_40Gbps, true, false);
+    LinkConfiguration old(nullptr, 4, dp2LinkRate_2_70Gbps, true, false);
+    LinkConfiguration twoLane(nullptr, 2, dp2LinkRate_5_40Gbps, true, false);
+    CHECK(twoLane.getTotalDataRate() == old.getTotalDataRate() && twoLane < old && !(old < twoLane));
     ModesetInfo m;
     m.surfaceWidth = 2560;
     m.colorFormat = dpColorFormat_RGB;
@@ -55,6 +72,18 @@ int main() {
         m.rasterHeight = desktop ? 1480 : 1481;
         m.rasterBlankStartX = desktop ? 2701 : 2671;
         m.rasterBlankEndX = desktop ? 141 : 111;
+        // Keep real NVIDIA sorting and first-fit selection. The base
+        // watermark implementation stands in for the DP2 RM decision.
+        m.bitsPerComponent = 10;
+        m.depth = 30;
+        LinkConfiguration picked;
+        CHECK(selection.getValidLowestLinkConfig(ceiling, picked, m, nullptr));
+        CHECK(picked.lanes == (desktop ? 4u : 2u) && picked.peakRate == dp2LinkRate_5_40Gbps);
+        std::printf("sst first fit: %llu kHz %u x %u\n",
+                    (unsigned long long)(m.pixelClockHz / 1000), (unsigned)picked.lanes, (unsigned)picked.peakRate);
+        CHECK(selection.getValidLowestLinkConfig(old, picked, m, nullptr) == !desktop);
+        CHECK(picked.lanes == (desktop ? 0u : 4u));
+        if (!desktop) CHECK(picked.peakRate == old.peakRate);
         for (auto rate : {dp2LinkRate_2_70Gbps, dp2LinkRate_5_40Gbps}) {
             LinkConfiguration link(nullptr, 4, rate, true, false);
             for (unsigned bpc : {8u, 10u}) {

@@ -1,6 +1,8 @@
 # Where Gnomon loses the boot head
 
-**Keep dual 120 Hz. Defer a matched 60 Hz boot.** In all six saved boots
+**Keep dual 120 Hz.** The [matched 59.951 Hz run](nvidia-validation.md#matched-timing-on-gnomon-2026-12-30)
+still took 220.595 ms from powerdown to the end of link training.
+In the six earlier saved boots
 the first modeset already requested only the primary. The pinned driver
 tears down a changed, active DPLib head even in the best case of identical
 raster and identical hardware head. No supported live route import for this

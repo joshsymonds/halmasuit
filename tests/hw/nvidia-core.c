@@ -343,6 +343,90 @@ static NvBool buildImp(NVC372_CTRL_IS_MODE_POSSIBLE_PARAMS *imp, NvU32 tileMask)
     return EvoSetCtrlIsModePossibleParamsCA(&disp, &input, imp);
 }
 
+static void syntheticLayer(NvU16 width, NvU16 height)
+{
+    static NVSurfaceEvoRec surface = {.format = NvKmsSurfaceMemoryFormatX8R8G8B8};
+    NVEvoSubDevHeadStateRec *gpu = &dev.gpus[0].headState[0];
+    dev.caps.layerCaps[0].supportedSurfaceMemoryFormats = NVBIT64(surface.format);
+    gpu->layer[0].pSurfaceEvo[NVKMS_LEFT] = &surface;
+    gpu->layer[0].sizeIn.width = gpu->layer[0].sizeOut.width = width;
+    gpu->layer[0].sizeIn.height = gpu->layer[0].sizeOut.height = height;
+    gpu->layer[0].hTaps = gpu->layer[0].vTaps = NV_EVO_SCALER_2TAPS;
+    disp.apiHeadState[0].attributes.color.format = NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_RGB;
+    disp.apiHeadState[0].attributes.color.bpc = NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_8;
+    disp.headState[0].timings = disp.apiHeadState[0].timings = (NVHwModeTimingsEvo){
+        .pixelClock = 241500, .rasterSize = {2720, 1481}, .rasterSyncEnd = {31, 4},
+        .rasterBlankStart = {2671, 1477}, .rasterBlankEnd = {111, 37},
+        .vSyncPol = TRUE, .protocol = NVKMS_PROTOCOL_SOR_DP_A,
+        .viewPort = {.hTaps = NV_EVO_SCALER_2TAPS, .vTaps = NV_EVO_SCALER_2TAPS,
+                     .in = {.width = width, .height = height},
+                     .out = {.width = 2560, .height = 1440}},
+    };
+}
+
+/* The cache records limits, not a surface. Grant a synthetic X8R8G8B8
+ * layer with no window scaling and vary the input to the head scaler.
+ * Stop at method generation. Never submit or assume RM permission. */
+static void recordedMapping(NvU16 width, NvU16 height)
+{
+    fixture(FALSE);
+    ARMED(HEAD_SET_TILE_MASK(0)) = 3;
+    NvU64 remapped = 0;
+    for (unsigned w = 0; w < WINDOWS; ++w) {
+        ARMED(WINDOW_SET_CONTROL(w)) = w ? NVCA7D_WINDOW_SET_CONTROL_OWNER_NONE : 0;
+        ARMED(WINDOW_SET_PHYSICAL(w)) = w ? 0 : 3;
+        ARMED(WINDOW_SET_WINDOW_USAGE_BOUNDS(w)) = w ? 0x100000 : 0x110400;
+        ARMED(WINDOW_SET_WINDOW_FORMAT_USAGE_BOUNDS(w)) = 0x197;
+        if (w) remapped |= windows[w].channelMask;
+    }
+    hal.InitHwHeadMultiTileConfig(&dev);
+    syntheticLayer(width, height);
+    disp.apiHeadState[0].attributes.color.bpc = NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_10;
+    InitProposedModeSetHwState(&dev, external, &proposed);
+    CHECK(!proposed.disp[0].apiHead[0].changed);
+    CHECK(proposed.disp[0].head[0].multiTileConfig.tilesMask == 3);
+    CHECK(disp.headState[0].multiTileConfig.phywinsMask[0] == 3);
+    CHECK(disp.headState[0].multiTileConfig.phywinsMask[1] == 0);
+
+    NVEvoModesetUpdateState *m = &work.modesetUpdateState;
+    hal.InitWindowMapping(&disp, m);
+    CHECK(m->windowMappingChanged && m->updateState.subdev[0].noCoreInterlockMask == remapped);
+    CHECK(CORE(WINDOW_SET_CONTROL(0)) == ARMED(WINDOW_SET_CONTROL(0)));
+    ABSENT(WINDOW_SET_PHYSICAL(0));
+    ABSENT(HEAD_SET_TILE_MASK(0));
+    CHECK(FETCH(ARMED(WINDOW_SET_WINDOW_USAGE_BOUNDS(0))) == 1024);
+    CHECK(!FETCH(CORE(WINDOW_SET_WINDOW_USAGE_BOUNDS(0))));
+    CHECK(!CORE(WINDOW_SET_WINDOW_FORMAT_USAGE_BOUNDS(0)));
+    ABSENT(UPDATE);
+
+    /* Contrast the already populated shadow in inherited() with an
+     * empty usage shadow at mapping time. Request a fresh allocation
+     * through the driver's own producer before any UPDATE. */
+    NVFlipEvoHwState *flip = &proposed.sd[0].head[0].flip;
+    CHECK(AssignUsageBounds(&dev, 0, flip));
+    CHECK(flip->usage.layer[0].usable);
+    const NvU32 *afterMapping = core.pb.buffer;
+    CHECK(nvSetUsageBoundsEvo(&dev, 0, 0, &flip->usage, &m->updateState));
+    NvU32 formats = single(afterMapping, &core, NVCA7D_WINDOW_SET_WINDOW_FORMAT_USAGE_BOUNDS(0));
+    NvU32 bounds = single(afterMapping, &core, NVCA7D_WINDOW_SET_WINDOW_USAGE_BOUNDS(0));
+    CHECK(formats && (formats & ARMED(WINDOW_SET_WINDOW_FORMAT_USAGE_BOUNDS(0))) == formats);
+    CHECK(FETCH(bounds) == width + 22u);
+    CHECK(FETCH(bounds) > FETCH(ARMED(WINDOW_SET_WINDOW_USAGE_BOUNDS(0))));
+    /* Cross-check the separately assembled bandwidth request. This is
+     * local input assembly only. No RM reply or live transfer is assumed. */
+    static NVC372_CTRL_IS_MODE_POSSIBLE_PARAMS imp;
+    memset(&imp, 0, sizeof(imp));
+    proposed.disp[0].head[0].timings.viewPort.guaranteedUsage = flip->usage;
+    CHECK(buildImp(&imp, proposed.disp[0].head[0].multiTileConfig.tilesMask));
+    CHECK(imp.numHeads == 1 && imp.head[0].tileMask == 3 && imp.numWindows == 1);
+    CHECK(imp.window[0].maxPixelsFetchedPerLine == FETCH(bounds));
+    CHECK(imp.window[0].formatUsageBound == NVC372_CTRL_FORMAT_RGB_PACKED_4_BPP);
+    ABSENT(UPDATE);
+    printf("core recorded mapping: owner0 stable, 7 remapped, fetch 1024->0; "
+           "synthetic %ux%u fresh usage + IMP fetch=%u formats=0x%x before UPDATE\n",
+           width, height, FETCH(bounds), formats);
+}
+
 static void inherited(void)
 {
     static NVC372_CTRL_IS_MODE_POSSIBLE_PARAMS imp;
@@ -357,24 +441,8 @@ static void inherited(void)
     CHECK(!proposed.disp[0].head[0].timings.pixelClock);
     CHECK(!buildImp(&imp, 1));
 
-    /* Grant a matching shadow, including synthetic unscaled RGB usage. */
-    static NVSurfaceEvoRec surface = {.format = NvKmsSurfaceMemoryFormatX8R8G8B8};
+    syntheticLayer(2560, 1440);
     NVEvoSubDevHeadStateRec *gpu = &dev.gpus[0].headState[0];
-    dev.caps.layerCaps[0].supportedSurfaceMemoryFormats = NVBIT64(surface.format);
-    gpu->layer[0].pSurfaceEvo[NVKMS_LEFT] = &surface;
-    gpu->layer[0].sizeIn.width = gpu->layer[0].sizeOut.width = 2560;
-    gpu->layer[0].sizeIn.height = gpu->layer[0].sizeOut.height = 1440;
-    gpu->layer[0].hTaps = gpu->layer[0].vTaps = NV_EVO_SCALER_2TAPS;
-    disp.apiHeadState[0].attributes.color.format = NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_RGB;
-    disp.apiHeadState[0].attributes.color.bpc = NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_8;
-    disp.headState[0].timings = disp.apiHeadState[0].timings = (NVHwModeTimingsEvo){
-        .pixelClock = 241500, .rasterSize = {2720, 1481}, .rasterSyncEnd = {31, 4},
-        .rasterBlankStart = {2671, 1477}, .rasterBlankEnd = {111, 37},
-        .vSyncPol = TRUE, .protocol = NVKMS_PROTOCOL_SOR_DP_A,
-        .viewPort = {.hTaps = NV_EVO_SCALER_2TAPS, .vTaps = NV_EVO_SCALER_2TAPS,
-                     .in = {.width = 2560, .height = 1440},
-                     .out = {.width = 2560, .height = 1440}},
-    };
     InitProposedModeSetHwState(&dev, external, &proposed);
     CHECK(!proposed.disp[0].apiHead[0].changed && proposed.disp[0].apiHead[0].hwHeadsMask == 1);
     CHECK(proposed.disp[0].head[0].multiTileConfig.tilesMask == 1);
@@ -484,6 +552,8 @@ int main(void)
     dispatch();
     ownerChange();
     inherited();
+    recordedMapping(1024, 768);
+    recordedMapping(2560, 1440);
     fixture(FALSE);
     ARMED(WINDOW_SET_CONTROL(0)) = 1;
     hal.InitWindowMapping(&disp, &work.modesetUpdateState);
