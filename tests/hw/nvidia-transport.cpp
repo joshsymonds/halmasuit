@@ -8,6 +8,9 @@
 #include <initializer_list>
 #include "dp_evoadapter.h"
 #include "nvlimits.h"
+#ifdef LAB
+#include "hs_link_evidence.h"
+#endif
 #include "../common/displayport/src/dp_linkconfig.cpp"
 #include "../common/displayport/src/dp_list.cpp"
 
@@ -638,6 +641,119 @@ void coordinated(Trial t, Result expected) {
     verifyTransfer(f, expected);
 }
 
+#ifdef LAB
+enum class Fault { None, WrongPort, Missing, VTotal, Audio, Fec, TxError, Changed, Short,
+                   Nak, Training, Coding, Unlocked, ImpError, Denied };
+
+struct EvidenceIO {
+    Fault fault;
+    unsigned reads = 0, calls = 0, probes = 0;
+    unsigned getSubdeviceIndex() { return 3; }
+    unsigned getDisplayId() { return fault == Fault::WrongPort ? 2048 : 8192; }
+
+    NvU32 rmControl0073(NvU32 command, void *data, unsigned size) {
+        if (command == NV0073_CTRL_CMD_DP_GET_LINK_CONFIG) {
+            CHECK(size == sizeof(HsLinkEvidence::Link));
+            auto &l = *static_cast<HsLinkEvidence::Link *>(data);
+            CHECK(l.displayId == 8192 && l.subDeviceInstance == 3);
+            ++calls;
+            l.laneCount = fault == Fault::Changed && calls == 2 ? 2 : 4;
+            l.linkBW = 10;
+            l.bFECEnabled = fault == Fault::Fec;
+            return fault == Fault::TxError ? 1 : NVOS_STATUS_SUCCESS;
+        }
+        CHECK(command == NV0073_CTRL_CMD_CALCULATE_DP_IMP && size == sizeof(HsLinkEvidence::Request));
+        auto &q = *static_cast<HsLinkEvidence::Request *>(data);
+        CHECK(q.headIndex == 0 && q.displayId == 8192 && q.subDeviceInstance == 3);
+        CHECK(q.linkConfig.laneCount == 4 && q.linkConfig.linkRate10M == 270);
+        CHECK(q.linkConfig.bEnhancedFraming && !q.linkConfig.bDp2xChannelCoding);
+        CHECK(!q.linkConfig.bFECEnabled && !q.linkConfig.bMultiStreamTopology);
+        CHECK(q.linkConfig.bDisableEffBppSST8b10b && !q.watermark.bIsModePossible);
+        CHECK(q.modesetInfo.rasterBlankStartX == 2671 && q.modesetInfo.rasterBlankEndX == 111);
+        ++probes;
+        q.watermark.bIsModePossible = fault != Fault::Denied;
+        return fault == Fault::ImpError ? 1 : NVOS_STATUS_SUCCESS;
+    }
+
+    AuxBus::status transaction(AuxBus::Action action, AuxBus::Type type, int address,
+                               NvU8 *bytes, unsigned count, unsigned *done) {
+        CHECK(action == AuxBus::read && type == AuxBus::native && calls == 1);
+        ++reads;
+        *done = count;
+        if (address == 0x100) {
+            CHECK(reads == 1 && count == 3);
+            bytes[0] = 10;
+            bytes[1] = 0x84;
+            bytes[2] = fault == Fault::Training;
+        } else if (address == 0x107) {
+            CHECK(reads == 2 && count == 2);
+            bytes[1] = fault == Fault::Coding ? 2 : 1;
+            if (fault == Fault::Nak) return AuxBus::nack;
+        } else {
+            CHECK(reads == 3 && address == 0x202 && count == 2);
+            bytes[0] = 0x77;
+            bytes[1] = fault == Fault::Unlocked ? 0x37 : 0x77;
+            if (fault == Fault::Short) --*done;
+        }
+        return AuxBus::success;
+    }
+};
+
+void evidence(Fault fault) {
+    EvidenceIO io;
+    io.fault = fault;
+    HsLinkEvidence e;
+    HsLinkEvidence::Request q = {};
+    q.displayId = 8192;
+    q.subDeviceInstance = 3;
+    q.headIndex = 2;
+    q.linkConfig.laneCount = 2;
+    q.linkConfig.linkRate10M = 540;
+    q.linkConfig.bDisableEffBppSST8b10b = true;
+    auto &m = q.modesetInfo;
+    m.rasterWidth = 2720;
+    m.surfaceWidth = 2560;
+    m.surfaceHeight = 1440;
+    m.pixelFrequencyKHz = 241500;
+    m.depth = 30;
+    m.bitsPerComponent = 10;
+    m.rasterBlankStartX = 2671;
+    m.rasterBlankEndX = 111;
+    m.twoChannelAudioHz = fault == Fault::Audio ? 48000 : 0;
+    if (fault != Fault::Missing) e.remember(q, fault == Fault::VTotal ? 1500 : 1481);
+    e.sample(&io, &io);
+    e.sample(&io, &io);
+    const bool query = fault == Fault::None || fault == Fault::ImpError || fault == Fault::Denied;
+    CHECK(e.queried == query && io.probes == unsigned(query));
+    CHECK((e.status == NVOS_STATUS_SUCCESS) == (query && fault != Fault::ImpError));
+    CHECK(bool(e.request.watermark.bIsModePossible) == (fault == Fault::None));
+    CHECK(q.headIndex == 2 && q.linkConfig.linkRate10M == 540 && !q.watermark.bIsModePossible);
+    if (fault == Fault::WrongPort) CHECK(!io.calls && !io.reads);
+    else if (fault == Fault::TxError || fault == Fault::Fec) CHECK(io.calls == 1 && !io.reads);
+    else CHECK(io.calls == 2 && io.reads == (fault == Fault::Nak ? 2U : 3U));
+}
+#endif
+
+void propertyReads() {
+    Fixture f;
+    f.configure(hsPrepareBinding());
+    f.dp2 = true;
+    f.currentRate = dp2LinkRate_2_70Gbps;
+    f.boot(false);
+    unsigned lanes = 0;
+    NvU64 rate = 0;
+    for (int i = 0; i < 2; ++i) f.getCurrentLinkConfig(lanes, rate);
+    CHECK(lanes == 4 && rate == dp2LinkRate_2_70Gbps && f.currentReads == 2);
+    CHECK(f.linkGuessed && !f.activeLinkConfig.lanes);
+    // Counterfactual in the disposable fixture only. Even populating the
+    // cached tuple does not satisfy NVIDIA's independent training guard.
+    f.selected.setLaneRate(rate, lanes);
+    f.activeLinkConfig = f.selected;
+    CHECK(f.isLinkTrainingNeededForModeset(f.mode()) && !validStream(f));
+    verifyTransfer(f, Result::Stock);
+    std::puts("sst Linux: property reads leave the link guessed, equal cached tuple still requires training");
+}
+
 void refuseGuessedBinding() {
     Fixture f;
     f.configure(hsPrepareBinding());
@@ -669,6 +785,13 @@ void bindConsole(HsBindingTrial trial) {
 int main() {
     CHECK(hsCoreControls() == 0);
     failedBegin();
+    propertyReads();
+#ifdef LAB
+    for (Fault fault : {Fault::None, Fault::WrongPort, Fault::Missing, Fault::VTotal, Fault::Audio,
+                        Fault::Fec, Fault::TxError, Fault::Changed, Fault::Short, Fault::Nak,
+                        Fault::Training, Fault::Coding, Fault::Unlocked, Fault::ImpError, Fault::Denied})
+        evidence(fault);
+#endif
     for (Trial trial : {Trial::NormalLinux, Trial::Reselected, Trial::NoSurface,
                         Trial::WrongSurface, Trial::NoBudget,
                         Trial::NoAllocation, Trial::Lost, Trial::Sleep, Trial::Unplugged, Trial::Stale})

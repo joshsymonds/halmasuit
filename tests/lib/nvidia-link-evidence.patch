@@ -119,23 +119,27 @@
 +    hsEvidence.remember(impParams, modesetInfo.rasterHeight);
      nvosStatus = provider->rmControl0073(NV0073_CTRL_CMD_CALCULATE_DP_IMP,
                                           &impParams, sizeof impParams);
-@@ -1552,4 +1553,29 @@
+@@ -1552,4 +1553,33 @@
      DeviceImpl *dev     = (DeviceImpl *)newDev;
      GroupImpl  *group   = (GroupImpl*)target;
 +
 +    if (target == firmwareGroup && group->headInFirmware && group->headIndex == 0 &&
-+        main->getRootDisplayId() == 8192 && !hsEvidence.sampled && previousPlugged &&
-+        !linkUseMultistream() && !hal->isDpcdOffline() && !hal->isDpInTunnelingSupported() &&
-+        !hal->getPhyRepeaterCount() && newDev && !target->enumDevices(newDev))
++        main->getRootDisplayId() == 8192 && !hsEvidence.sampled)
 +    {
 +        HsLinkEvidence &e = hsEvidence;
-+        e.sample(((EvoMainLink *)main)->getProvider(), auxBus);
++        // Firmware groups can have no native member. Count discovered sinks
++        // on the connector, independently of the pending group transfer.
++        Device *sink = enumDevices(0);
++        if (previousPlugged && !linkUseMultistream() && !hal->isDpcdOffline() &&
++            !hal->isDpInTunnelingSupported() && !hal->getPhyRepeaterCount() &&
++            sink && !enumDevices(sink))
++            e.sample(((EvoMainLink *)main)->getProvider(), auxBus);
 +        nvEvoLog(EVO_LOG_INFO,
-+                 "HS-DP event=retained_link connector=8192 head=0 guessed=%d "
++                 "HS-DP event=retained_link connector=8192 head=0 sampled=%d guessed=%d "
 +                 "first=%u lanes=%u bw=%u fec=%d last=%u lanes_after=%u bw_after=%u fec_after=%d "
 +                 "complete=%d bw_set=%u lanes_set=%u training=%u spread=%u coding=%u "
 +                 "lock01=%u lock23=%u cached_align=%d consistent=%d",
-+                 linkGuessed, e.first, e.before.laneCount, e.before.linkBW, e.before.bFECEnabled,
++                 e.sampled, linkGuessed, e.first, e.before.laneCount, e.before.linkBW, e.before.bFECEnabled,
 +                 e.last, e.after.laneCount, e.after.linkBW, e.after.bFECEnabled,
 +                 e.complete, e.config[0], e.config[1], e.config[2], e.coding[0], e.coding[1],
 +                 e.lock[0], e.lock[1], hal->getInterlaneAlignDone(), e.consistent());
