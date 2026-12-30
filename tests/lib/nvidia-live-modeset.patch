@@ -1,0 +1,395 @@
+--- a/kernel-open/nvidia-modeset/nvidia-modeset-linux.c
++++ b/kernel-open/nvidia-modeset/nvidia-modeset-linux.c
+@@ -571,6 +571,7 @@
+     void *data;
+
+     enum NvKmsClientType type;
++    struct NvKmsKapiDevice *hsKapi;
+
+     union {
+         struct {
+@@ -1463,6 +1464,7 @@
+         down(&nvkms_lock);
+     }
+
++    popen->hsKapi = (type == NVKMS_CLIENT_KERNEL_SPACE) ? device : NULL;
+     popen->data = nvKmsOpen(current->tgid, type, popen);
+
+     up(&nvkms_lock);
+@@ -1589,6 +1591,12 @@
+ /*************************************************************************
+  * NVKMS interface for kernel space NVKMS clients like KAPI
+  *************************************************************************/
++
++struct NvKmsKapiDevice *nvkms_hs_client(struct nvkms_per_open *popen);
++struct NvKmsKapiDevice *nvkms_hs_client(struct nvkms_per_open *popen)
++{
++    return popen->hsKapi;
++}
+
+ struct nvkms_per_open* nvkms_open_from_kapi
+ (
+--- a/src/nvidia-modeset/include/nvkms-types.h
++++ b/src/nvidia-modeset/include/nvkms-types.h
+@@ -1103,6 +1103,9 @@
+
+     NVEvoCapsRec        caps;
+
++    /* Matched lab only, under the NVKMS ioctl lock. No ABI change. */
++    struct NvKmsKapiDevice *hsKapi;
++    NvU32 hsCoreWaits, hsCoreTimeouts;
+     NVEvoCoreChannelDmaRec coreChannelDma;
+     NvU32               nvkmsGpuVASpace;
+
+--- a/src/nvidia-modeset/src/nvkms.c
++++ b/src/nvidia-modeset/src/nvkms.c
+@@ -2231,9 +2231,11 @@
+ /*!
+  * Perform a modeset on the device.
+  */
++extern struct NvKmsKapiDevice *nvkms_hs_client(nvkms_per_open_handle_t *);
+ static NvBool SetMode(struct NvKmsPerOpen *pOpen,
+                       void *pParamsVoid)
+ {
++    NvBool result;
+     struct NvKmsSetModeParams *pParams = pParamsVoid;
+     struct NvKmsPerOpenDev *pOpenDev;
+
+@@ -2243,10 +2245,17 @@
+         return FALSE;
+     }
+
+-    return nvSetDispModeEvo(pOpenDev->pDevEvo, pOpenDev,
+-                            &pParams->request, &pParams->reply,
+-                            FALSE /* bypassComposition */,
+-                            TRUE /* doRasterLock */);
++    /* The kernel client owns its notifier page throughout this call.
++     * A userspace ioctl can never supply this pointer. */
++    if (pOpen->clientType == NVKMS_CLIENT_KERNEL_SPACE) {
++        pOpenDev->pDevEvo->hsKapi = nvkms_hs_client(pOpen->pOpenKernel);
++    }
++    result = nvSetDispModeEvo(pOpenDev->pDevEvo, pOpenDev,
++                              &pParams->request, &pParams->reply,
++                              FALSE /* bypassComposition */,
++                              TRUE /* doRasterLock */);
++    pOpenDev->pDevEvo->hsKapi = NULL;
++    return result;
+ }
+
+ /*!
+--- a/src/nvidia-modeset/src/nvkms-dma.c
++++ b/src/nvidia-modeset/src/nvkms-dma.c
+@@ -190,11 +190,13 @@
+
+ /* Serialized with core programming. Trace only the first synchronous
+  * waits. A normal match observes the status word, not panel light. */
+-static void LogCoreWait(const NVDevEvoRec *dev, NvU32 offset, NvBool timeout)
++static void LogCoreWait(NVDevEvoRec *dev, NvU32 offset, NvBool timeout)
+ {
+     static NvU32 samples[NV_MAX_DEVICES];
+     const NvU32 id = dev->deviceId.rmDeviceId;
+
++    dev->hsCoreWaits++;
++    if (timeout) dev->hsCoreTimeouts++;
+     if (id < NV_MAX_DEVICES && samples[id] < 12) {
+         samples[id]++;
+         nvEvoLog(EVO_LOG_INFO,
+--- a/src/nvidia-modeset/kapi/src/nvkms-kapi.c
++++ b/src/nvidia-modeset/kapi/src/nvkms-kapi.c
+@@ -3469,6 +3469,34 @@
+     return NV_TRUE;
+ }
+
++
++/* Read only the kernel client's own primary notification, never a
++ * userspace mapping. A reused slot requires a changed timestamp. */
++NvBool nvHsReadFirst(struct NvKmsKapiDevice *d,
++                     const struct NvKmsNIsoSurface *note, NvU64 *stamp,
++                     NvBool initial);
++NvBool nvHsReadFirst(struct NvKmsKapiDevice *d,
++                     const struct NvKmsNIsoSurface *note, NvU64 *stamp,
++                     NvBool initial)
++{
++    struct nvKmsParsedNotifier n = { };
++    const NvU32 idx = note->offsetInWords / 4;
++    if (!d || !d->notifier.mapped || !d->notifier.pLinearAddress ||
++        !note->surfaceHandle || note->surfaceHandle != d->notifier.hKmsHandle ||
++        note->format != NVKMS_NISO_FORMAT_FOUR_WORD_NVDISPLAY ||
++        note->format != d->notifier.format || note->offsetInWords % 4 ||
++        idx >= NVKMS_KAPI_MAX_NOTIFERS_PER_LAYER ||
++        idx != d->layerState[0][NVKMS_MAIN_LAYER].currFlipNotifierIndex)
++        return FALSE;
++    nvKmsParseNotifier(idx, d->notifier.pLinearAddress, &n);
++    if (initial) {
++        *stamp = n.timeStampValid ? n.timeStamp : 0;
++        return TRUE;
++    }
++    return n.timeStampValid && n.timeStamp != *stamp &&
++           (n.status == NVKMS_NOTIFIER_STATUS_BEGUN ||
++            n.status == NVKMS_NOTIFIER_STATUS_FINISHED);
++}
+
+ static NvBool KmsSetMode(
+     struct NvKmsKapiDevice *device,
+--- a/src/nvidia-modeset/src/nvkms-modeset.c
++++ b/src/nvidia-modeset/src/nvkms-modeset.c
+@@ -101,6 +101,20 @@
+ #include "nvkms-modeset-workarea.h"
+ #include "nvkms-attributes.h"
+ #include "nvkms-headsurface-config.h"
++#include "dp/nvdp-live-link.h"
++
++extern NvBool nvHsReadFirst(struct NvKmsKapiDevice *,
++                             const struct NvKmsNIsoSurface *, NvU64 *, NvBool);
++
++static NvBool HsBootTiming(const NVHwModeTimingsEvo *t)
++{
++    return t->protocol == 3 && t->pixelClock == 241500 &&
++           t->rasterSize.x == 2720 && t->rasterSize.y == 1481 &&
++           t->rasterSyncEnd.x == 31 && t->rasterSyncEnd.y == 4 &&
++           t->rasterBlankStart.x == 2671 && t->rasterBlankStart.y == 1477 &&
++           t->rasterBlankEnd.x == 111 && t->rasterBlankEnd.y == 37 &&
++           !t->hSyncPol && t->vSyncPol && !t->doubleScan && !t->yuv420Mode;
++}
+
+ static NvBool
+ AssignProposedHdmiFrlConfig(
+@@ -844,6 +858,15 @@
+
+             NvU32 foundHead = GetFreeHeads(pDevEvo, apiHead, pDpyEvo,
+                                            freeHwHeadsMask);
++            /* Preserve the firmware head as an allocator preference only.
++             * This still goes through every normal validation pass. */
++            if (apiHead == 0 && pDevEvo->hsKapi && pDevEvo->coreInitMethodsPending &&
++                pDispEvo->apiHeadState[0].hwHeadsMask == 1 &&
++                nvDpyIdListToNvU32(pProposedApiHead->dpyIdList) == 8192 &&
++                HsBootTiming(&pProposedApiHead->timings) &&
++                HeadIsFree(pDevEvo, 0, freeHwHeadsMask, 0)) {
++                foundHead = 0;
++            }
+             if (foundHead != NV_INVALID_HEAD) {
+                 foundHeadsMask = NVBIT(foundHead);
+             }
+@@ -2704,6 +2727,10 @@
+         return;
+     }
+
++    if (apiHead == 0 && pWorkArea->modesetUpdateState.updateState.hsLiveCore) {
++        return;
++    }
++
+     nvEvoLog(EVO_LOG_INFO,
+              "HS-DP event=shutdown_stage gpu=%u sd=%u api_head=%u "
+              "hw_mask=%u phase=%s",
+@@ -2900,7 +2927,9 @@
+         nvEvoDpyColorToPixelDepth(&pProposedApiHead->attributes.color);
+     pHeadState->audio = pProposedHead->audio;
+
+-    nvEvoSetTimings(pDispEvo, head, updateState);
++    if (!updateState->hsLiveCore || head != 0) {
++        nvEvoSetTimings(pDispEvo, head, updateState);
++    }
+
+     pHeadState->multiTileConfig = pProposedHead->multiTileConfig;
+     if (pDispEvo->pDevEvo->hal->SetMultiTileConfig != NULL) {
+@@ -3247,7 +3276,12 @@
+     pApiHeadState->hwHeadsMask = pProposedApiHead->hwHeadsMask;
+     pDpyEvo->apiHead = apiHead;
+
+-    AssignSor(pDispEvo, pProposedApiHead, pWorkArea);
++    if (apiHead == 0 && updateState->hsLiveCore) {
++        pWorkArea->sd[pDispEvo->displayOwner].assignedSorMask |=
++            nvConnectorGetORMaskEvo(pDpyEvo->pConnectorEvo);
++    } else {
++        AssignSor(pDispEvo, pProposedApiHead, pWorkArea);
++    }
+
+     nvDpyUpdateHdmiPreModesetEvo(pDpyEvo);
+
+@@ -3529,7 +3563,8 @@
+             }
+         }
+
+-        if (IsProposedModeSetStateOneApiHeadIncompatible(pDispEvo,
++        if (!(apiHead == 0 && pWorkArea->modesetUpdateState.updateState.hsLiveCore) &&
++            IsProposedModeSetStateOneApiHeadIncompatible(pDispEvo,
+                                                          apiHead,
+                                                          pProposedDisp)) {
+             thisHeadIncompatible = TRUE;
+@@ -3586,7 +3621,8 @@
+      * function EvoInitWindowMapping3().
+      */
+     const NvBool decoupleFlipUpdates =
+-        pModesetUpdateState->windowMappingChanged;
++        pModesetUpdateState->windowMappingChanged &&
++        !pModesetUpdateState->updateState.hsLiveCore;
+
+     /* Send methods to shut down any other unused heads, but don't update yet. */
+     for (NvU32 apiHead = 0; apiHead < pDevEvo->numApiHeads; apiHead++) {
+@@ -3719,7 +3755,8 @@
+     const NVProposedModeSetHwStateOneDisp *pProposedDisp,
+     NVModeSetWorkArea *pWorkArea,
+     NvBool updateCoreFirst,
+-    NvBool bypassComposition)
++    NvBool bypassComposition,
++    NvBool hsRetain)
+ {
+     NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
+     NvU32 head;
+@@ -3784,6 +3821,7 @@
+          * window channels channels 2n and 2n+1 are guaranteed to get assigned
+          * to head n.
+          */
++        pWorkArea->modesetUpdateState.updateState.hsLiveCore = hsRetain;
+         pDevEvo->hal->InitWindowMapping(pDispEvo, &pWorkArea->modesetUpdateState);
+     }
+
+@@ -4294,6 +4332,90 @@
+     return ret;
+ }
+
++/* The only new scanout object is the validated DRM framebuffer.
++ * It follows stock modeset reference ownership on every exit. Avoid
++ * borrowing, remapping or unregistering firmware storage ourselves. */
++static NvBool HsCanRetain(NVDevEvoPtr dev,
++                          const struct NvKmsSetModeRequest *req,
++                          NVProposedModeSetHwState *proposal,
++                          const NVModeSetWorkArea *work, NvU64 *stamp)
++{
++    NVDispEvoPtr d = dev->pDispEvo[0];
++    const NVProposedModeSetHwStateOneDisp *next = &proposal->disp[0];
++    const NVProposedModeSetStateOneApiHead *api = &next->apiHead[0];
++    const NVConnectorEvoRec *c = next->head[0].pConnectorEvo;
++    const struct NvKmsFlipCommonParams *flip = &req->disp[0].head[0].flip;
++    NvU32 i;
++    if (!dev->hsKapi || !dev->coreInitMethodsPending ||
++        !dev->modesetOwnerOrSubOwnerChanged || dev->nDispEvo != 1 ||
++        req->requestedDispsBitMask != 1 || req->disp[0].requestedHeadsBitMask != 1 ||
++        dev->numHeads != 4 || !d || d->displayOwner != 0 ||
++        !api->changed || !nvApiHeadIsActive(d, 0) ||
++        api->hwHeadsMask != 1 || d->apiHeadState[0].hwHeadsMask != 1 ||
++        nvDpyIdListToNvU32(d->apiHeadState[0].activeDpys) != 8192 ||
++        nvDpyIdListToNvU32(api->dpyIdList) != 8192 ||
++        api->activeRmId != 8192 || d->headState[0].activeRmId != 8192 ||
++        !c || c != d->headState[0].pConnectorEvo ||
++        nvDpyIdToNvU32(c->displayId) != 8192 || !nvConnectorUsesDPLib(c) ||
++        c->or.primary != 1 || c->or.ownerHeadMask[1] != 1 ||
++        !c->pDpLibConnector || !next->head[0].pDpLibModesetState ||
++        !HsBootTiming(&api->timings) || !HsBootTiming(&next->head[0].timings) ||
++        api->attributes.color.bpc != 10 || api->attributes.color.format != 0 ||
++        api->dscInfo.type != 0 || work->hsConfig.apiHead[0][0].pHsChannel ||
++        d->pHsChannel[0] || !flip->layer[0].surface.specified ||
++        !flip->layer[0].surface.handle[NVKMS_LEFT] ||
++        !flip->layer[0].completionNotifier.specified ||
++        !nvHsReadFirst(dev->hsKapi,
++            &flip->layer[0].completionNotifier.val.surface, stamp, TRUE)) {
++        nvEvoLog(EVO_LOG_INFO, "HS-DP event=retain_declined reason=route mask=%u rm=%u",
++                 api->hwHeadsMask, api->activeRmId);
++        return FALSE;
++    }
++    for (i = 1; i < dev->numApiHeads; i++) {
++        if (nvApiHeadIsActive(d, i) || next->apiHead[i].hwHeadsMask ||
++            !nvDpyIdListIsEmpty(next->apiHead[i].dpyIdList)) return FALSE;
++    }
++    if (!nvDPPreflightLiveLink(c->pDpLibConnector, next->head[0].pDpLibModesetState)) {
++        nvEvoLog(EVO_LOG_INFO, "HS-DP event=retain_declined reason=transport");
++        return FALSE;
++    }
++    if (!nvHsLiveCorePrepare(d, proposal)) {
++        nvEvoLog(EVO_LOG_INFO, "HS-DP event=retain_declined reason=core");
++        return FALSE;
++    }
++    nvEvoLog(EVO_LOG_INFO, "HS-DP event=retain_start head=0 connector=8192");
++    return TRUE;
++}
++
++/* Never retry a partially submitted update. A synthesized FINISHED
++ * word cannot authorize native group transfer. The ordinary display
++ * state retains the submitted framebuffer even on a missed signal. */
++static void HsFinishRetention(NVDevEvoPtr dev,
++                              const struct NvKmsSetModeRequest *req,
++                              const NVProposedModeSetHwStateOneDisp *next,
++                              NvU64 stamp, NvU32 waits, NvU32 timeouts)
++{
++    const struct NvKmsNIsoSurface *note =
++        &req->disp[0].head[0].flip.layer[0].completionNotifier.val.surface;
++    NvU64 start = 0;
++    const NvBool core = (dev->hsCoreWaits != waits && dev->hsCoreTimeouts == timeouts);
++    NvBool presented = FALSE, transferred = FALSE;
++    if (core) {
++        do {
++            presented = nvHsReadFirst(dev->hsKapi, note, &stamp, FALSE);
++            if (presented) break;
++            nvkms_yield();
++        } while (!nvExceedsTimeoutUSec(dev, &start, 100000));
++    }
++    if (presented) {
++        transferred = nvDPTakeOverLiveLink(
++            next->head[0].pConnectorEvo->pDpLibConnector,
++            next->head[0].pDpLibModesetState);
++    }
++    nvEvoLog(EVO_LOG_INFO, "HS-DP event=retain_end head=0 core=%d frame=%d transferred=%d",
++             core, presented, transferred);
++}
++
+ /*!
+  * Perform a modeset across the heads on the disps of the device.
+  *
+@@ -4331,6 +4453,9 @@
+     NvU32 dispIndex;
+     NVDispEvoPtr pDispEvo;
+     NvBool updateCoreFirst = FALSE;
++    NvBool hsRetain = FALSE;
++    NvU64 hsStamp = 0;
++    NvU32 hsWaits = 0, hsTimeouts = 0;
+     NvBool committed = FALSE;
+
+     NVModeSetWorkArea *pWorkArea =
+@@ -4414,6 +4539,12 @@
+     nvDisableVrr(pDevEvo);
+
+     updateCoreFirst = pDevEvo->coreInitMethodsPending;
++    if (updateCoreFirst && pOpenDev != pDevEvo->pNvKmsOpenDev &&
++        !bypassComposition && pDevEvo->hsKapi) {
++        hsRetain = HsCanRetain(pDevEvo, pRequest, pProposed, pWorkArea, &hsStamp);
++        hsWaits = pDevEvo->hsCoreWaits;
++        hsTimeouts = pDevEvo->hsCoreTimeouts;
++    }
+     pDevEvo->coreInitMethodsPending = FALSE;
+
+     FOR_ALL_EVO_DISPLAYS(pDispEvo, dispIndex, pDevEvo) {
+@@ -4431,7 +4562,12 @@
+                                            &pProposed->disp[dispIndex],
+                                            pWorkArea,
+                                            updateCoreFirst,
+-                                           bypassComposition);
++                                           bypassComposition,
++                                           hsRetain);
++        if (hsRetain) {
++            HsFinishRetention(pDevEvo, pRequest, &pProposed->disp[dispIndex],
++                              hsStamp, hsWaits, hsTimeouts);
++        }
+     }
+
+     nvEnableVrr(pDevEvo);
+--- a/kernel-open/nvidia-drm/nvidia-drm-modeset.c
++++ b/kernel-open/nvidia-drm/nvidia-drm-modeset.c
+@@ -201,6 +201,18 @@
+     }
+
+     for_each_new_plane_in_state(state, plane, plane_state, i) {
++        /* Only consume already successful primary input on the first
++         * inactive-to-active transition. Keep all pending and error fences. */
++        if (plane->type == DRM_PLANE_TYPE_PRIMARY && plane_state->fb &&
++            plane_state->crtc == crtc && to_nv_crtc(crtc)->head == 0 &&
++            drm_atomic_crtc_needs_modeset(crtc_state) && !crtc->state->active &&
++            !nv_dev->supportsSyncpts && plane_state->fence &&
++            dma_fence_get_status(plane_state->fence) > 0) {
++            dma_fence_put(plane_state->fence);
++            plane_state->fence = NULL;
++            continue;
++        }
++
+         if ((plane->type == DRM_PLANE_TYPE_CURSOR) ||
+             (plane_state->crtc != crtc) ||
+             (plane_state->fence == NULL)) {

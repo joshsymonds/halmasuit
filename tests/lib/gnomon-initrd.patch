@@ -1,0 +1,31 @@
+--- a/nix/module.nix
++++ b/nix/module.nix
+@@ -1988,7 +1988,27 @@
+        "${pkgs.libinput.out}/share/libinput"
+      ] ++ (if cfg.rendering.backend == "nvidia"
+            then [
+-             "${cfg.rendering.nvidiaPackage}"
++             # Gnomon 615.78.08 lab. Copy the EGL/GBM runtime with its
++             # original store paths, keeping compute tools in stage two.
++             "${cfg.rendering.nvidiaPackage}/share/glvnd"
++             "${cfg.rendering.nvidiaPackage}/lib/gbm"
++             "${cfg.rendering.nvidiaPackage}/lib/libEGL_nvidia.so"
++             "${cfg.rendering.nvidiaPackage}/lib/libGLESv1_CM_nvidia.so"
++             "${cfg.rendering.nvidiaPackage}/lib/libGLESv2_nvidia.so"
++             "${cfg.rendering.nvidiaPackage}/lib/libnvidia-allocator.so"
++             "${cfg.rendering.nvidiaPackage}/lib/libnvidia-cfg.so"
++             "${cfg.rendering.nvidiaPackage}/lib/libnvidia-eglcore.so"
++             "${cfg.rendering.nvidiaPackage}/lib/libnvidia-glsi.so"
++             "${cfg.rendering.nvidiaPackage}/lib/libnvidia-glvkspirv.so"
++             "${cfg.rendering.nvidiaPackage}/lib/libnvidia-gpucomp.so"
++             "${cfg.rendering.nvidiaPackage}/lib/libnvidia-ml.so"
++             "${cfg.rendering.nvidiaPackage}/lib/libnvidia-present.so"
++             "${cfg.rendering.nvidiaPackage}/lib/libEGL_nvidia.so.0"
++             "${cfg.rendering.nvidiaPackage}/lib/libGLESv1_CM_nvidia.so.1"
++             "${cfg.rendering.nvidiaPackage}/lib/libGLESv2_nvidia.so.2"
++             "${cfg.rendering.nvidiaPackage}/lib/libnvidia-allocator.so.1"
++             "${cfg.rendering.nvidiaPackage}/lib/libnvidia-ml.so.1"
++             "${cfg.rendering.nvidiaPackage}/lib/libnvidia-cfg.so.1"
+              # The Phase B nvidia-devnode ExecStartPre script. Listing
+              # it lands the script file in the initramfs — necessary
+              # but NOT sufficient. The big trap: NixOS's make-initrd-ng

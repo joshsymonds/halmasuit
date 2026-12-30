@@ -7,7 +7,8 @@ case ${3-} in
     --desktop) mode=desktop ;;
     --gop) mode=gop ;;
     --matched) mode=matched ;;
-    *) echo "expected --desktop, --matched, --gop or no mode" >&2; exit 2 ;;
+    --continuity) mode=continuity ;;
+    *) echo "expected --desktop, --matched, --continuity, --gop or no mode" >&2; exit 2 ;;
 esac
 git -C "$1" archive "$2" | ssh -o BatchMode=yes -o ConnectTimeout=10 gnomon "mode=$mode" '
     set -euo pipefail
@@ -20,8 +21,12 @@ git -C "$1" archive "$2" | ssh -o BatchMode=yes -o ConnectTimeout=10 gnomon "mod
     cd "$tmp/host"
     git apply "$tmp/source/tests/lib/gnomon-handoff.patch"
     extra=()
-    if [[ $mode == matched ]]; then
+    if [[ $mode == matched || $mode == continuity ]]; then
         git apply "$tmp/source/tests/lib/gnomon-matched.patch"
+        if [[ $mode == continuity ]]; then
+            git -C "$tmp/source" apply "$tmp/source/tests/lib/gnomon-initrd.patch"
+            git apply "$tmp/source/tests/lib/gnomon-live.patch"
+        fi
     elif [[ $mode == gop ]]; then
         git apply "$tmp/source/tests/lib/gnomon-gop.patch"
     elif [[ $mode == desktop ]]; then

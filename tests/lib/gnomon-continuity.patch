@@ -164,16 +164,16 @@
              dissolve.presented();
          }
          if std::mem::take(&mut surface.inherited_flip) {
-@@ -2736,6 +2786,9 @@
+@@ -2735,6 +2785,9 @@
+         redraw.flipped(now, wait);
          if animate && matches!(completion, presentation::Completion::Client) {
              redraw.defer_wallpaper(now + reply);
-         }
++        }
 +        if valid {
 +            self.handoff_flip(i);
-+        }
+         }
          Ok(Some(output))
      }
- }
 @@ -2762,11 +2815,10 @@
      }
  }
@@ -189,6 +189,17 @@
          elements.retain(|element| !matches!(element, SceneElement::Firmware(_)));
          tracing::info!("firmware dissolve skipped: modeset required");
      }
+@@ -2817,7 +2869,9 @@
+             };
+             let sync = RenderSync::prepare(
+                 point,
+-                render_res.needs_sync(),
++                render_res.needs_sync()
++                    || (!submission.can_defer
++                        && surface.dissolve.as_ref().is_some_and(Dissolve::keep_on_retry)),
+                 submission.can_defer && !synchronous_retry,
+             )
+             .inspect_err(|_| compositor.reset_buffer_ages())?;
 --- /dev/null
 +++ b/crates/halmasuit/src/drm/continuity.rs
 @@ -0,0 +1,198 @@
@@ -519,25 +530,25 @@
                  tracing::info!(%geometry, ?size, "firmware dissolve ready");
                  Some(overlay)
              }
-@@ -168,9 +215,14 @@
+@@ -168,7 +215,12 @@
              program,
              size,
              start: None,
 +            continuity: false,
          })
-     }
-
-+    pub const fn keep_on_retry(&self) -> bool {
-+        self.continuity
 +    }
 +
-     pub fn presented(&mut self) {
-         if self.start.is_none() {
-             self.start = Some(Instant::now());
-@@ -208,6 +260,31 @@
-     use super::*;
++    pub const fn keep_on_retry(&self) -> bool {
++        self.continuity
+     }
 
-     #[test]
+     pub fn presented(&mut self) {
+@@ -206,6 +258,31 @@
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++
++    #[test]
 +    fn early_frame_is_top_down_opaque_and_exact_length() -> io::Result<()> {
 +        let run = tempfile::tempdir()?;
 +        let path = run.path().join("early.bgr0");
@@ -561,25 +572,23 @@
 +        assert!(first_frame(&path).is_err());
 +        Ok(())
 +    }
-+
-+    #[test]
+
+     #[test]
      fn maps_firmware_to_widescreen() -> io::Result<()> {
-         let white = Rgba([255; 4]);
-         let black = Rgba([0, 0, 0, 255]);
 --- a/crates/halmasuit/src/wallpaper/hexrain.rs
 +++ b/crates/halmasuit/src/wallpaper/hexrain.rs
-@@ -97,6 +97,11 @@
+@@ -95,6 +95,11 @@
+             prepared: None,
+             targets: HashMap::new(),
          })
-     }
-
++    }
++
 +    pub const fn start_blue(&mut self) {
 +        self.motion.start_blue();
 +        self.stage = 1.;
-+    }
-+
+     }
+
      #[cfg(feature = "preview")]
-     pub(crate) fn preview_stage(&mut self, stage: f32) -> io::Result<()> {
-         if !(0.0..=3.0).contains(&stage) {
 --- a/crates/halmasuit/src/wallpaper/hexrain/motion.rs
 +++ b/crates/halmasuit/src/wallpaper/hexrain/motion.rs
 @@ -45,6 +45,12 @@
@@ -595,10 +604,12 @@
      pub(super) fn configure(
          &mut self,
          mut bindings: HashMap<String, UniformBinding>,
-@@ -161,6 +167,17 @@
+@@ -159,6 +165,17 @@
+ #[cfg(test)]
+ mod tests {
      use super::{Duration, Motion, Phase};
-
-     #[test]
++
++    #[test]
 +    fn continuity_skips_the_black_face_but_keeps_later_turns() {
 +        let mut motion = Motion::for_display(None);
 +        motion.start_blue();
@@ -608,8 +619,6 @@
 +        assert_eq!(motion.position(at), 1.);
 +        assert_eq!(motion.position(Duration::from_secs(4)), 2.);
 +    }
-+
-+    #[test]
+
+     #[test]
      fn live_boot_is_already_visible_without_a_firmware_overlay() {
-         for idle in [None, Some(Duration::from_secs(20))] {
-             let mut motion = Motion::for_display(idle);

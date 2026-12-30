@@ -543,7 +543,7 @@ class Lab:
 
     def run_experiment(
         self, name: str, attended: bool = False, *, handoff: bool = False, desktop: bool = False, gop: bool = False,
-        matched: bool = False
+        matched: bool = False, continuity: bool = False
     ) -> None:
         plan = EXPERIMENTS[name]
         run = RunLog(self.state_root, self.clock.stamp(), name, self.emit)
@@ -554,8 +554,8 @@ class Lab:
             listener = self.layer.netconsole(self.netconsole_port, netconsole.record)
             head = self._head_rev()
             run.say(f"experiment {name} from halmasuit {head}")
-            if handoff or desktop or gop or matched:
-                toplevel, uki = self._build_handoff(run, head, desktop, gop, matched)
+            if handoff or desktop or gop or matched or continuity:
+                toplevel, uki = self._build_handoff(run, head, desktop, gop, matched, continuity)
             else:
                 toplevel = self._build(name, "toplevel", head)
                 uki = self._build(name, "uki", head)
@@ -672,7 +672,8 @@ class Lab:
             "git rev-parse HEAD",
         ).strip()
 
-    def _build_handoff(self, run: RunLog, head: str, desktop: bool, gop: bool, matched: bool) -> tuple[str, str]:
+    def _build_handoff(self, run: RunLog, head: str, desktop: bool, gop: bool, matched: bool,
+                       continuity: bool = False) -> tuple[str, str]:
         command = ["bash", str(self.repo_root / "tests/hw/build-handoff.sh"), str(self.repo_root), head]
         if desktop:
             patch = self.layer.local(["git", "-C", str(self.repo_root), "show", f"{head}:tests/lib/desktop.patch"])
@@ -682,6 +683,8 @@ class Lab:
             command.append("--gop")
         elif matched:
             command.append("--matched")
+        elif continuity:
+            command.append("--continuity")
         paths = _ok(self.layer.local(command), "Gnomon handoff build").splitlines()
         if desktop:
             if not paths or not re.fullmatch("[0-9a-f]{40}", paths[0]):
@@ -693,6 +696,8 @@ class Lab:
         mode = "desktop" if desktop else "GOP survival" if gop else "camera handoff"
         if matched:
             mode = "matched raster"
+        elif continuity:
+            mode = "firmware dissolve and retained DP-3"
         run.say(f"{mode} build: {toplevel} {uki}")
         return toplevel, uki
 
@@ -1304,6 +1309,10 @@ def main(
     parser.add_argument("experiments", nargs="+", metavar="EXPERIMENT", choices=sorted(EXPERIMENTS))
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument(
+        "--continuity", action="store_true",
+        help="one-shot firmware dissolve and retained DP-3 takeover on Gnomon, then return",
+    )
+    modes.add_argument(
         "--matched", action="store_true",
         help="try the advertised 241.5 MHz firmware raster on Gnomon's DP-3, then return",
     )
@@ -1358,6 +1367,8 @@ def main(
         help="user whose pam_unix authentication failure must appear in the lab boot journal for the probe to pass",
     )
     options = parser.parse_args(argv)
+    if options.continuity and options.experiments != ["halmasuit-production"]:
+        parser.error("--continuity requires just halmasuit-production")
     if options.matched and options.experiments != ["halmasuit-production"]:
         parser.error("--matched requires just halmasuit-production")
     if options.gop and options.experiments != ["halmasuit-production"]:
@@ -1384,7 +1395,7 @@ def main(
         try:
             runner.run_experiment(
                 name, attended=options.attended, handoff=options.handoff, desktop=options.desktop,
-                gop=options.gop, matched=options.matched
+                gop=options.gop, matched=options.matched, continuity=options.continuity
             )
         except LabError as err:
             print(f"lab-run: {name} failed: {err}; queue stopped", file=sys.stderr)

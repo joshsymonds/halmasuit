@@ -803,6 +803,7 @@
           nvidiaCrcVblankWait = patch series.crc;
           nvidiaHandoff = map patch series.handoff;
           nvidiaMatched = map patch series.matched;
+          nvidiaContinuity = map patch series.continuity;
         };
 
       # Overlay exposing halmasuit-related packages under their bare names so

@@ -99,6 +99,10 @@ lab-build-handoff:
 lab-build-matched:
     bash tests/hw/build-handoff.sh . "$(git rev-parse HEAD)" --matched
 
+# Build the one-shot firmware dissolve and retained DP-3 image without installing it.
+lab-build-continuity:
+    bash tests/hw/build-handoff.sh . "$(git rev-parse HEAD)" --continuity
+
 # Launches one halmasuit-lab EC2 box from this checkout's HEAD, checks its greeter boot against
 # the ec2-greeter profile, and ends the box on every exit path. Pass --login to also log labuser
 # in at the greeter and check the ec2-login profile. Refuses while a halmasuit-lab box is already
