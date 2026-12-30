@@ -92,6 +92,17 @@ let
   };
 
   cfg = testEval.config;
+  cdi = "nvidia-container-toolkit-cdi-generator.service";
+  rootOnly = (testEval.extendModules {
+    modules = [{
+      services.halmasuit.enable = true;
+      services.halmasuit.fromInitrd.enable = pkgs.lib.mkForce false;
+    }];
+  }).config;
+  followsCdi = unit:
+    builtins.elem cdi unit.after
+    && !(builtins.elem cdi unit.requires)
+    && !(builtins.elem cdi unit.wants);
   restricted = (testEval.extendModules {
     modules = [{
       services.halmasuit.rendering.nvidiaDeviceGid = 912;
@@ -186,6 +197,9 @@ assert builtins.elem "halmasuit-greeter-setup.service" greeter.after;
 assert builtins.all (path: builtins.elem path initrdStorePaths) nonTextPaths;
 assert builtins.elem devnodesScriptPath scanPaths;
 assert accessTagPackage != null;
+assert followsCdi cfg.systemd.services.halmasuit-seat-ready;
+assert followsCdi rootOnly.systemd.services.halmasuit;
+assert !(builtins.elem cdi svc.after);
 assert restricted.users.groups.halmasuit-nvidia.gid == 912;
 assert builtins.elem "halmasuit-nvidia" restrictedGroups;
 assert !(builtins.elem "video" restrictedGroups);
@@ -418,6 +432,15 @@ EOF
     || fail "no mknod for /dev/nvidia-uvm (uvm major regex broke?)"
   echo "$sim_out" | ${pkgs.gnugrep}/bin/grep -qE 'MKNOD.*nvidia-uvm-tools c 235 1' \
     || fail "no mknod for /dev/nvidia-uvm-tools"
+
+  # On the real host the UVM nodes already exist at the rootfs handoff.
+  repaired=$(${pkgs.bash}/bin/bash -c 'source "$1"; source "$2"' _ $TMPDIR/fixture-helper.sh $patched)
+  for node in nvidia-uvm nvidia-uvm-tools; do
+    grep -Fxq "CHMOD 0660 $fixture/dev/$node" <<<"$repaired" \
+      || fail "existing $node was not restricted"
+    grep -Fxq "CHOWN 998:${videoGid} $fixture/dev/$node" <<<"$repaired" \
+      || fail "existing $node has the wrong owner or group"
+  done
 
   # A preexisting symlink must fail closed before chmod/chown can
   # follow it to an unrelated target.

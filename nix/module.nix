@@ -344,6 +344,11 @@ let
   separateNvidiaGroup = cfg.rendering.nvidiaDeviceGid != null;
   nvidiaDeviceGroup = if separateNvidiaGroup then "halmasuit-nvidia" else "video";
   nvidiaDeviceGid = toString config.users.groups.${nvidiaDeviceGroup}.gid;
+  # Container Device Interface generation can revisit the UVM nodes
+  # during cold boot. Finish rootfs permission repair after that job
+  # when scheduled. After= alone leaves the container toolkit optional.
+  nvidiaSetupOrder = lib.optional (cfg.rendering.backend == "nvidia")
+    "nvidia-container-toolkit-cdi-generator.service";
   # 70 runs before systemd's 73-seat-late rule grants the active session
   # its ACL. 99 runs after the NVIDIA driver's own permission rules.
   nvidiaAccessTag = pkgs.writeTextDir "lib/udev/rules.d/70-halmasuit-nvidia-access.rules" ''
@@ -1312,7 +1317,7 @@ in
         "sysinit.target"
         "basic.target"
         "local-fs.target"
-      ] ++ seatSockets ++ drmDeviceUnitDeps;
+      ] ++ seatSockets ++ drmDeviceUnitDeps ++ nvidiaSetupOrder;
       # `Wants` rather than `Requires`: required at boot for halmasuit
       # to function (some sysinit paths are mandatory), but `Requires`
       # causes systemd to cascade-stop halmasuit when sysinit.target
@@ -1692,7 +1697,7 @@ in
      systemd.services.halmasuit-seat-ready = lib.mkIf cfg.fromInitrd.enable {
        description = "Announce rootfs seat services to the initrd renderer";
        wantedBy = [ "multi-user.target" ];
-       after = seatSockets ++ [ "dbus.socket" ];
+       after = seatSockets ++ [ "dbus.socket" ] ++ nvidiaSetupOrder;
        requires = seatSockets ++ [ "dbus.socket" ];
        serviceConfig = {
          Type = "oneshot";

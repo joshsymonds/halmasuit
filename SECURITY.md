@@ -71,9 +71,14 @@ leader survives. It checks that the compositor stays running and the
 seat stays reserved. Unit tests simulate one output stalling while
 another keeps rendering. They check frame submission in software.
 
-For this review, `just check` passed all 905 Rust tests. All 61 VM gates
+At `8b48423`, `just check` passed all 905 Rust tests. All 61 VM gates
 passed across the full run and a focused retry. One wallpaper guest
 timed out during VM startup and passed unchanged on retry.
+
+A hardware trial prompted a follow-up change to when Halmasuit applies
+NVIDIA permissions during startup. The revised configuration passed
+`just check` and a system image build. We have yet to confirm the
+effective permissions after booting that image.
 
 Run `just check` and `just test-vm` in the development shell to repeat
 the [CI checks](.github/workflows/ci.yml). Test results apply to the
@@ -89,5 +94,6 @@ and sensitive reproductions private.
   unless the operator selects a dedicated group. Verify effective access,
   display continuity and audio cutoff on the target hardware.
 - Keep a [recovery console](design/desktop-reference.md#recovering-a-missing-desktop)
-  available. Switching to it leaves a surviving session intact. The
+  available. Verify that the host's keyboard mapping can reach it and
+  that a login prompt is visible. Switching leaves the session intact. The
   graphical seat stays reserved until the broker finishes teardown.
