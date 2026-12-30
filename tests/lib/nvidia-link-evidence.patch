@@ -1,0 +1,151 @@
+--- /dev/null
++++ b/src/common/displayport/inc/hs_link_evidence.h
+@@ -0,0 +1,96 @@
++// Gnomon matched lab only. No link policy, training or cache updates.
++#ifndef HS_LINK_EVIDENCE_H
++#define HS_LINK_EVIDENCE_H
++#include "dp_auxbus.h"
++#include "ctrl/ctrl0073/ctrl0073dp.h"
++#include "nvos.h"
++
++namespace DisplayPort
++{
++struct HsLinkEvidence
++{
++    typedef NV0073_CTRL_CMD_CALCULATE_DP_IMP_PARAMS Request;
++    typedef NV0073_CTRL_DP_GET_LINK_CONFIG_PARAMS Link;
++    Request request = {};
++    Link before = {}, after = {};
++    NvU32 first = ~0U, last = ~0U, status = ~0U;
++    NvU8 config[3] = {}, coding[2] = {}, lock[2] = {};
++    bool sampled = false, complete = false, queried = false;
++
++    void remember(const Request &candidate, unsigned vtotal)
++    {
++        const NV0073_CTRL_DP_IMP_MODESET_DATA &m = candidate.modesetInfo;
++        if (!sampled && candidate.displayId == 8192 && !candidate.linkConfig.bMultiStreamTopology &&
++            m.pixelFrequencyKHz == 241500 && m.rasterWidth == 2720 && vtotal == 1481 &&
++            m.surfaceWidth == 2560 && m.surfaceHeight == 1440 && m.depth == 30 &&
++            m.bitsPerComponent == 10 && !m.colorFormat && !m.bDSCEnabled &&
++            !m.twoChannelAudioHz && !m.eightChannelAudioHz)
++            request = candidate;
++    }
++
++    template<class Provider>
++    static NvU32 current(Provider *provider, Link &link)
++    {
++        link.subDeviceInstance = provider->getSubdeviceIndex();
++        link.displayId = provider->getDisplayId();
++        return provider->rmControl0073(NV0073_CTRL_CMD_DP_GET_LINK_CONFIG, &link, sizeof(link));
++    }
++
++    static bool matches(const Link &link)
++    {
++        return link.laneCount == 4 && link.linkBW == 10 && !link.dp2LinkBW && !link.bFECEnabled;
++    }
++
++    template<class Bus>
++    static bool readBytes(Bus *bus, int address, NvU8 *bytes, unsigned size)
++    {
++        unsigned done = 0;
++        return bus->transaction(AuxBus::read, AuxBus::native, address, bytes, size, &done)
++                   == AuxBus::success && done == size;
++    }
++
++    bool consistent() const
++    {
++        return first == NVOS_STATUS_SUCCESS && last == NVOS_STATUS_SUCCESS &&
++               matches(before) && matches(after) && complete &&
++               config[0] == 10 && config[1] == 0x84 && !config[2] &&
++               coding[1] == 1 && (lock[0] & 0x77) == 0x77 && (lock[1] & 0x77) == 0x77;
++    }
++
++    template<class Provider, class Bus>
++    void sample(Provider *provider, Bus *bus)
++    {
++        if (sampled || provider->getDisplayId() != 8192)
++            return;
++        sampled = true;
++        first = current(provider, before);
++        if (first != NVOS_STATUS_SUCCESS || !matches(before))
++            return;
++
++        // Link setup, spread/coding and per-lane lock only. Stop before
++        // 0x204 (alignment and latched status); do not consume an IRQ.
++        complete = readBytes(bus, 0x100, config, sizeof(config)) &&
++                   readBytes(bus, 0x107, coding, sizeof(coding)) &&
++                   readBytes(bus, 0x202, lock, sizeof(lock));
++        last = current(provider, after);
++        if (!consistent() || request.displayId != before.displayId ||
++            request.subDeviceInstance != before.subDeviceInstance)
++            return;
++
++        Request probe = request;
++        probe.headIndex = 0;
++        probe.linkConfig.laneCount = 4;
++        probe.linkConfig.linkRate10M = 270;
++        probe.linkConfig.bEnhancedFraming = NV_TRUE;
++        probe.linkConfig.bDp2xChannelCoding = NV_FALSE;
++        probe.linkConfig.bFECEnabled = NV_FALSE;
++        probe.linkConfig.bMultiStreamTopology = NV_FALSE;
++        probe.watermark = NV0073_CTRL_DP_IMP_WATERMARK();
++        queried = true;
++        status = provider->rmControl0073(NV0073_CTRL_CMD_CALCULATE_DP_IMP, &probe, sizeof(probe));
++        if (status == NVOS_STATUS_SUCCESS)
++            request.watermark = probe.watermark;
++    }
++};
++}
++#endif
+--- a/src/common/displayport/inc/dp_connectorimpl2x.h
++++ b/src/common/displayport/inc/dp_connectorimpl2x.h
+@@ -35,4 +35,5 @@
+ #include "ctrl/ctrl0073/ctrl0073dp.h"
+ #include "dp_hashmap.h"
++#include "hs_link_evidence.h"
+
+ namespace DisplayPort
+@@ -40,4 +41,5 @@
+     struct ConnectorImpl2x : public ConnectorImpl
+     {
++        HsLinkEvidence hsEvidence;
+         virtual void configInit();
+         virtual void populateAllDpConfigs();
+--- a/src/common/displayport/src/dp_connectorimpl2x.cpp
++++ b/src/common/displayport/src/dp_connectorimpl2x.cpp
+@@ -323,4 +323,5 @@
+     }
+
++    hsEvidence.remember(impParams, modesetInfo.rasterHeight);
+     nvosStatus = provider->rmControl0073(NV0073_CTRL_CMD_CALCULATE_DP_IMP,
+                                          &impParams, sizeof impParams);
+@@ -1552,4 +1553,29 @@
+     DeviceImpl *dev     = (DeviceImpl *)newDev;
+     GroupImpl  *group   = (GroupImpl*)target;
++
++    if (target == firmwareGroup && group->headInFirmware && group->headIndex == 0 &&
++        main->getRootDisplayId() == 8192 && !hsEvidence.sampled && previousPlugged &&
++        !linkUseMultistream() && !hal->isDpcdOffline() && !hal->isDpInTunnelingSupported() &&
++        !hal->getPhyRepeaterCount() && newDev && !target->enumDevices(newDev))
++    {
++        HsLinkEvidence &e = hsEvidence;
++        e.sample(((EvoMainLink *)main)->getProvider(), auxBus);
++        nvEvoLog(EVO_LOG_INFO,
++                 "HS-DP event=retained_link connector=8192 head=0 guessed=%d "
++                 "first=%u lanes=%u bw=%u fec=%d last=%u lanes_after=%u bw_after=%u fec_after=%d "
++                 "complete=%d bw_set=%u lanes_set=%u training=%u spread=%u coding=%u "
++                 "lock01=%u lock23=%u cached_align=%d consistent=%d",
++                 linkGuessed, e.first, e.before.laneCount, e.before.linkBW, e.before.bFECEnabled,
++                 e.last, e.after.laneCount, e.after.linkBW, e.after.bFECEnabled,
++                 e.complete, e.config[0], e.config[1], e.config[2], e.coding[0], e.coding[1],
++                 e.lock[0], e.lock[1], hal->getInterlaneAlignDone(), e.consistent());
++        nvEvoLog(EVO_LOG_INFO,
++                 "HS-DP event=retained_dp_imp connector=8192 head=0 lanes=4 rate_10mbps=270 "
++                 "pixel_khz=%u blank_start=%u blank_end=%u queried=%d status=%u possible=%d tu=%u wm=%u",
++                 e.request.modesetInfo.pixelFrequencyKHz, e.request.modesetInfo.rasterBlankStartX,
++                 e.request.modesetInfo.rasterBlankEndX, e.queried, e.status,
++                 e.status == NVOS_STATUS_SUCCESS && e.request.watermark.bIsModePossible,
++                 e.request.watermark.tuSize, e.request.watermark.waterMark);
++    }
+
+     for (Device * d = target->enumDevices(0); d; d = target->enumDevices(d))
