@@ -582,8 +582,8 @@ class FakeGnomon:
             return _ok("desktop patch from HEAD\n")
         handoff = ("bash", f"{REPO}/tests/hw/build-handoff.sh", REPO, REV)
         if command in (handoff, (*handoff, "--desktop"), (*handoff, "--gop"), (*handoff, "--matched"),
-                       (*handoff, "--continuity")):
-            revision = "d" * 40 + "\n" if command[-1] == "--desktop" else ""
+                       (*handoff, "--continuity"), (*handoff, "--continuity-desktop")):
+            revision = "d" * 40 + "\n" if command[-1] in ("--desktop", "--continuity-desktop") else ""
             return _ok(revision + "/nix/store/aaaa-halmasuit-production-toplevel\n/nix/store/aaaa-halmasuit-production-uki\n")
         if len(command) == 3 and command[:2] == ("test", "-e") and Path(command[2]).is_absolute():
             if Path(command[2]).name == RETURN_FILE:
@@ -1896,6 +1896,20 @@ class LabRunnerTest(unittest.TestCase):
         self.assertEqual((run / "desktop.patch").read_text(), "desktop patch from HEAD\n")
         self.assertEqual((run / "journal.json").read_text(), journal_of(gnomon.current_boot))
         self.assertTrue((run / "firmware/acpi/tables/FPDT").exists())
+
+    def test_live_desktop_returns_control_to_the_user(self) -> None:
+        name = "halmasuit-production"
+        gnomon = FakeGnomon(login_on_lab_boot=[("c1", "user", "wayland")], firmware=firmware_fixtures())
+        code, _, err = self.run_queue([name], gnomon, ["--continuity-desktop"])
+        self.assertEqual(code, 0, err)
+        self.assertIn(("local", ("bash", f"{REPO}/tests/hw/build-handoff.sh", REPO, REV,
+                                 "--continuity-desktop")), gnomon.calls)
+        self.assertEqual(gnomon.events.count("reboot"), 1)
+        self.assertEqual(gnomon.selected, LAB)
+        self.assertEqual(gnomon.default, DEFAULT)
+        self.assertEqual(gnomon.esp, {DEFAULT, OLD})
+        self.assertIsNone(gnomon.oneshot)
+        self.assertEqual(gnomon.probe_starts, [])
 
     def test_desktop_requires_only_production_without_camera_or_attended_return(self) -> None:
         name = "halmasuit-production"

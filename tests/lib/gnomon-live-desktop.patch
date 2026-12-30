@@ -1,0 +1,39 @@
+--- a/hosts/gnomon/lab-halmasuit.nix
++++ b/hosts/gnomon/lab-halmasuit.nix
+@@ -82,7 +82,13 @@
+         '') (files ++ lib.optional (systemConfig != null) systemConfig);
+       })
+     ];
+-    services.halmasuit.package = inputs.halmasuit.packages.x86_64-linux.halmasuit;
++    boot.initrd.compressor = lib.mkForce "zstd";
++    boot.initrd.compressorArgs = lib.mkForce [ "-6" "-T8" ];
++    services.halmasuit.package = inputs.halmasuit.packages.x86_64-linux.halmasuit.overrideAttrs (old: {
++      patches = (old.patches or []) ++ [
++        (inputs.halmasuit.outPath + "/tests/lib/gnomon-continuity.patch")
++      ];
++    });
+     services.halmasuit.wallpaper = lib.mkForce {
+       type = "hexrain";
+       source = inputs.halmasuit.lib.mkHexrain {
+@@ -91,7 +97,8 @@
+     };
+     halmasuit.lab.probe.enable = lib.mkForce false;
+     halmasuit.lab.crcSampler.enable = lib.mkForce false;
+-    services.halmasuit.rendering.firmwareDissolve = null;
++    services.halmasuit.rendering.firmwareDissolve = "stretch";
++    boot.initrd.systemd.services.halmasuit.environment.HALMASUIT_LAB_CONTINUITY = "1";
+     boot.initrd.systemd.services.halmasuit.environment.HALMASUIT_LAB_FLIP_TIMING = "1";
+     halmasuit.lab.u2fOffServices = lib.mkForce [];
+     halmasuit.lab.displayManagerUnit = lib.mkForce "halmasuit.service";
+--- a/hosts/gnomon/lab.nix
++++ b/hosts/gnomon/lab.nix
+@@ -45,7 +45,8 @@
+       open = driver.open.overrideAttrs (o: {
+         patches = assert driver.version == inputs.halmasuit.lib.labPatches.nvidiaVersion;
+           assert toString o.src == inputs.halmasuit.lib.labPatches.nvidiaSource;
+-          (o.patches or []) ++ [labPatch] ++ inputs.halmasuit.lib.labPatches.nvidiaHandoff;
++          (o.patches or []) ++ [labPatch] ++ inputs.halmasuit.lib.labPatches.nvidiaHandoff
++          ++ inputs.halmasuit.lib.labPatches.nvidiaContinuity;
+       });
+     });
+

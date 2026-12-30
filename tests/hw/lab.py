@@ -678,7 +678,7 @@ class Lab:
         if desktop:
             patch = self.layer.local(["git", "-C", str(self.repo_root), "show", f"{head}:tests/lib/desktop.patch"])
             (run.directory / "desktop.patch").write_text(_ok(patch, "read desktop patch"), encoding="utf-8")
-            command.append("--desktop")
+            command.append("--continuity-desktop" if continuity else "--desktop")
         elif gop:
             command.append("--gop")
         elif matched:
@@ -697,7 +697,7 @@ class Lab:
         if matched:
             mode = "matched raster"
         elif continuity:
-            mode = "firmware dissolve and retained DP-3"
+            mode = "firmware dissolve and retained DP-3" + (" desktop" if desktop else "")
         run.say(f"{mode} build: {toplevel} {uki}")
         return toplevel, uki
 
@@ -1309,6 +1309,10 @@ def main(
     parser.add_argument("experiments", nargs="+", metavar="EXPERIMENT", choices=sorted(EXPERIMENTS))
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument(
+        "--continuity-desktop", action="store_true",
+        help="same retained DP-3 trial with hosted Niri, leave it running until the next reboot",
+    )
+    modes.add_argument(
         "--continuity", action="store_true",
         help="one-shot firmware dissolve and retained DP-3 takeover on Gnomon, then return",
     )
@@ -1367,6 +1371,8 @@ def main(
         help="user whose pam_unix authentication failure must appear in the lab boot journal for the probe to pass",
     )
     options = parser.parse_args(argv)
+    if options.continuity_desktop:
+        options.continuity = options.desktop = True
     if options.continuity and options.experiments != ["halmasuit-production"]:
         parser.error("--continuity requires just halmasuit-production")
     if options.matched and options.experiments != ["halmasuit-production"]:
