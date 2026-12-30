@@ -41,11 +41,12 @@
          MainLink * main;                        // Main link controls
 --- a/src/common/displayport/inc/dp_connectorimpl2x.h
 +++ b/src/common/displayport/inc/dp_connectorimpl2x.h
-@@ -42,4 +42,10 @@
+@@ -42,4 +42,11 @@
      {
          HsLinkEvidence hsEvidence;
 +        LinkedList<Device> hsReservedMember;
 +        Group *hsTarget = nullptr;
++        bool hsLivePublished = false;
 +        bool hsLiveRoute(GroupImpl *, DeviceImpl *);
 +        bool hsLiveLink(Group *, Device *, const DpModesetParams &, bool) override;
 +        void hsFillImp(HsLinkEvidence::Request &, const ModesetInfo &,
@@ -199,7 +200,30 @@
 +    hsFillImp(impParams, modesetInfo, linkConfig, headIndex);
 
      if (pDscParams != NULL && pDscParams->forcedParams != NULL)
-@@ -2329,2 +2339,116 @@
+@@ -637,4 +647,7 @@
+ void ConnectorImpl2x::beginCompoundQuery(const bool bForceEnableFEC)
+ {
++    if (hsLivePublished && compoundQueryCount == 0)
++        nvEvoLog(EVO_LOG_INFO, "HS-DP event=live_query guessed=%d lanes=%u interrupted=%d",
++                 linkGuessed, activeLinkConfig.lanes, hsLiveInterrupted);
+     // Base class initialization (link assessment, flags, counters)
+     if (linkGuessed && (main->getSorIndex() != DP_INVALID_SOR_INDEX))
+@@ -1694,4 +1707,14 @@
+     // Transfer to inactive group and cancel pending callbacks for that group.
+     currentModesetDeviceGroup->cancelHdcpCallbacks();
++    if (hsLivePublished && currentModesetDeviceGroup == hsTarget)
++    {
++        // Only this attachment had a measured boot link. Reassess after
++        // detaching. A hotplug or fault has its own discovery policy.
++        if (!hsLiveInterrupted && activeLinkConfig.lanes == 4 &&
++            activeLinkConfig.peakRate == dp2LinkRate_2_70Gbps)
++            linkGuessed = true;
++        hsLivePublished = false;
++        hsTarget = nullptr;
++    }
+     activeGroups.remove(currentModesetDeviceGroup);
+     inactiveGroups.insertBack(currentModesetDeviceGroup);
+@@ -2329,2 +2352,123 @@
      return bAvoidShutdown;
  }
 +
@@ -313,7 +337,14 @@
 +    perHeadAttachedGroup[0] = target;
 +    bFromResumeToNAB = false;
 +    activeLinkConfig = live;
-+    // Keep linkGuessed and highestAssessedLC for the next ordinary attach.
++    // Two agreeing source/sink observations bracketed a completed update.
++    // The only assessed capacity is the *current* stream. An optimistic
++    // maximum or linkGuessed here lets the next compound query reset
++    // the running monitor while validating a different connector.
++    highestAssessedLC = live;
++    linkGuessed = false;
++    hsLivePublished = true;
++    nvEvoLog(EVO_LOG_INFO, "HS-DP event=live_capacity connector=8192 lanes=4 rate_10mbps=270");
 +    return true;
 +}
 --- a/src/nvidia-modeset/src/dp/nvdp-connector-event-sink.hpp
