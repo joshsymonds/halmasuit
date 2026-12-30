@@ -31,7 +31,7 @@ See [core](live-core.md) and [transport](live-link.md) for the limits.
 
 Use [gnomon-continuity.patch](../tests/lib/gnomon-continuity.patch)
 **in place of both** compositor patches in the matched overlay. Keep
-the Hexrain bundle, NVIDIA series and camera instrumentation. For the
+the Hexrain bundle, select the continuity driver series and omit the camera pulse. For the
 initrd service, the relevant settings are
 
 ```nix
@@ -150,6 +150,7 @@ the continuity images.
 | 60122bf | 6.75 | 6.87 | Smaller zstd initrd, matching head, preflight refused the active state |
 | da6dbd1 | 6.48 | 6.82 | Active ID confirmed by RM, paired transfer complete, later physical link assessment and training |
 | cf6c036 | 6.52 | 6.64 | No primary training or reset in the trace, operator saw black before Hexrain |
+| 3da4e57 | 10.27 | 10.39 | Fixed DP-3 timing, no recorded primary training, reset or Adaptive Sync request. Operator saw black into Hexrain and the right monitor lit first. |
 
 The XZ control spent 11.04 s between starting the unpack and freeing
 the initrd. On cf6c036 this took 0.325 s. NVIDIA registered at 5.302 s
@@ -168,3 +169,30 @@ The hosted trial leaves DP-3 at 59.951 Hz. The 120 Hz TEST_ONLY failed
 with EINVAL. The inherited four 2.7 Gbit/s lanes provide at most 8.64
 Gbit/s of encoded payload with 8b/10b. Even active RGB8 at 2560×1440
 and 120 Hz requires 10.62 Gbit/s. No live refresh change is requested.
+
+### Two displays and the remaining flash
+
+On 3da4e57 the initrd still unpacked in 0.330 s. This boot had an
+additional gap before userspace. The kernel freed the initrd at 2.829 s,
+ran init at 6.572 s and registered NVIDIA at 9.069 s. The cause of the
+extra delay is unknown. Both panels passed greeter cadence over 64 s.
+Only DP-2 received the driver's Adaptive Sync enable. The latest test
+still failed visually. Neither suppression of the delayed link assessment
+nor fixed refresh by itself demonstrates uninterrupted light from DP-3.
+
+The left GPU flip completed at 10.2735 s, the right at 10.3900 s.
+The compositor started the left dissolve at 10.3929 s and finished at
+12.4030 s. DP-2 had Hexrain from its first frame. These timestamps
+describe three different events, GPU completion, animation start and
+animation end. None is a measurement of when either panel lit up.
+
+A two-head atomic request is a separate driver path. The retained
+preflight requires requested head mask 1. A joint request with mask 3
+would take the ordinary modeset path today. It would also pair a boot
+window that must stay interlocked with a newly owned window that cannot
+yet participate in the same interlock. Test that allocation, lifetime
+and completion behavior in replay before a joint hardware commit.
+An atomic commit alone does not synchronize the two monitors' response
+to a new signal. A recording of both panels is needed to distinguish
+a missing logo frame from a monitor reacquiring video. Do not use
+greeter cadence or the lack of link training as a visual pass.
