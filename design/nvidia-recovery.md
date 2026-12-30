@@ -105,3 +105,28 @@ cannot establish when the GPU wrote DONE. Testing recovery still needs
 a held frame, accounting for unresolved core work, and a failed
 replacement that never completes. No firmware takeover code is enabled
 by this experiment.
+
+### Gnomon, 2026-12-30
+
+Matched run `20261230T220449Z-halmasuit-production` at `6fe975c` captured
+40 kernel records at 18.495–18.645 s, before the greeter. All eight
+submissions succeeded using existing driver semaphores (`dedicated=0`).
+The seven adjacent pairs changed surface handles and alternated slots 0
+and 1. All eight samples showed DONE absent at ages 0 and 1 and present
+at age 2. Each age-2 timestamp was fresh. Consecutive fresh timestamps
+were 16.6804 ms apart.
+
+Only **one of seven** pairs supplied both signals in the same check.
+Sample 1 had a fresh BEGUN at 18.530103 s. The driver logged sample 0
+as released 15 µs later. Those are CPU observation times. In the other
+six pairs the successor still showed FINISHED with the old timestamp
+when checked immediately before reading the outgoing release. All six
+later produced fresh timestamps. Treat a stale FINISHED as inconclusive
+and check again before dropping references. These observations do not
+establish the GPU write order or test the release-only path.
+
+The handoff timeline passed `greeter-cadence` with DP-3 at 59.95 and
+DP-2 at 119.97 flips/s. The boot connector's real powerdown request
+at 17.136231 s preceded successful link training at 17.355999 s by
+219.768 ms. That interval measures driver activity, not visible darkness.
+This experiment left the link teardown in place.
