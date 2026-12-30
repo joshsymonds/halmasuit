@@ -10,6 +10,9 @@ isolation. It leaves NVKMS tracking a firmware head.
 This is a separate obstacle to [first-core import](nvidia-boot-handoff.md#first-flip-import-experiment).
 Keep dual 120 Hz and normal validation, retraining and modeset fallback.
 
+For the measured four-lane link and the separate DP IMP result, see
+[the Gnomon link probe](nvidia-link-evidence.md).
+
 ## What the offline replay found
 
 The [test](../tests/hw/nvidia-transport.cpp) uses one external static root,
