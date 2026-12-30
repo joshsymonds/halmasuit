@@ -100,6 +100,7 @@ generated asset as the early writer, run
 
 ```sh
 patch --fuzz=0 -p1 < tests/lib/gnomon-continuity.patch
+patch --fuzz=0 -p1 < tests/lib/gnomon-continuity-preview.patch
 cargo nextest run -p halmasuit --bin halmasuit
 bundle=$(just hexrain-bundle)
 just preview target/early.bgr0 "$bundle" target/frames 2560x1440 stretch 0 1000 2000

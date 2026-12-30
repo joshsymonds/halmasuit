@@ -1,0 +1,26 @@
+--- a/crates/halmasuit/src/preview.rs
++++ b/crates/halmasuit/src/preview.rs
+@@ -213,7 +213,12 @@
+     }
+     let mut args = args.peekable();
+     let root = run.join("firmware");
+-    let mut pixels = firmware(&root.join("acpi/bgrt"), &root.join("boot_params/data"))?;
++    let early = run.extension().is_some_and(|ext| ext == "bgr0");
++    let mut pixels = if early {
++        crate::wallpaper::dissolve::first_frame(&run)?
++    } else {
++        firmware(&root.join("acpi/bgrt"), &root.join("boot_params/data"))?
++    };
+     if let Some(dims) = args.next_if(|arg| arg.to_string_lossy().contains('x')) {
+         let geometry = args.next().ok_or_else(|| io::Error::other(USAGE))?;
+         pixels = project(
+@@ -236,6 +241,9 @@
+     let output = output(size);
+     let mut renderer = preview_renderer()?;
+     let mut shader = Scene::load(&mut renderer, &wallpaper)?;
++    if early && let Scene::Hexrain(scene) = &mut shader {
++        scene.start_blue();
++    }
+     let dissolve = Dissolve::new(&mut renderer, &pixels)?;
+
+     fs::create_dir_all(&out)?;
