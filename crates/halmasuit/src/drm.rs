@@ -641,6 +641,12 @@ fn centered_origin(output: (i32, i32), surface: (i32, i32)) -> (i32, i32) {
 }
 
 impl DrmBackend {
+    pub fn scanout_card(&self) -> Option<u32> {
+        let fd = self.outputs.first()?.scanout.device_fd();
+        let node = DrmNode::from_dev_id(fd.dev_id().ok()?).ok()?;
+        (node.ty() == NodeType::Primary).then(|| node.minor())
+    }
+
     /// Clones of the shared snapshot slots (current composition +
     /// wallpaper-plane-only), to hand to the D-Bus server. The render
     /// loop publishes into both; `Snapshot(path, scene)` reads from one
@@ -1844,13 +1850,11 @@ impl DrmBackend {
     }
 
     pub fn set_wallpaper_phase(&mut self, phase: crate::wallpaper::Phase) {
+        self.clear_vrr();
         self.set_wallpaper_appearance(phase.into());
     }
 
     pub fn set_wallpaper_appearance(&mut self, appearance: crate::wallpaper::Appearance) {
-        for head in &mut self.outputs {
-            head.request_vrr(appearance.fullscreen_on(&head.output.name()));
-        }
         if self.wallpaper.set_appearance(appearance) {
             for head in &mut self.outputs {
                 head.feed.next_sample = None;

@@ -1078,8 +1078,9 @@ in
       };
 
       fullscreenVrr = lib.mkEnableOption ''
-        per-output variable refresh while a hosted fullscreen window is visible.
-        Only connectors supporting changes without a modeset are eligible
+        per-output variable refresh for visible fullscreen windows allowed
+        by hosted Niri's output and window rules. Only connectors supporting
+        changes without a modeset are eligible
       '';
 
       primaryOutput = lib.mkOption {

@@ -1,18 +1,46 @@
 # Fullscreen refresh and frame delivery
 
 The continuity profile enables `services.halmasuit.rendering.fullscreenVrr`.
-On an eligible output the foreground Niri desktop requests adaptive sync
-by reporting a **visible** fullscreen window. A pending request during the
-animation is insufficient. Moving the window changes only the affected
-heads. Ordinary desktop, lock, greeter and shutdown use fixed refresh.
-This is a host policy for all fullscreen windows, independent of wallpaper,
-Niri monitor identity and application rules. Set the option to `false` for
-a fixed-refresh comparison.
+This permits adaptive sync while a **visible** fullscreen window is on the
+active desktop. A pending animation alone cannot enable it. Niri decides
+which windows qualify using the same output configuration and window
+rules it uses on a TTY. For example, to enable fullscreen games on DP-3
+while keeping a terminal at fixed refresh, use:
+
+```kdl
+output "DP-3" {
+    variable-refresh-rate on-demand=true
+}
+
+window-rule {
+    variable-refresh-rate "fullscreen-only"
+}
+
+window-rule {
+    match app-id=r#"^kitty$"#
+    variable-refresh-rate false
+}
+```
+
+Put exceptions after the general rule. Use `niri msg outputs` to choose the
+connector or the make, model and serial. Hosted Niri reads the EDID for
+the host's scanout card via sysfs at startup. If EDID is unavailable, use
+the connector name. An unconfigured output stays fixed. An always-on
+output requests adaptive sync for all fullscreen windows. Use on-demand
+mode for per-window exceptions. The host keeps ordinary desktop, lock,
+greeter and shutdown at fixed refresh even if Niri would request VRR
+outside fullscreen. Set the host option to `false` to keep every head fixed.
+
+Version 2 of `halmasuit_refresh_v1` carries a preference per connector on
+the watched root. Niri can change this preference without generating any
+wallpaper events, and the host receives no inner window IDs or titles.
+Only the selected desktop can affect scanout. Version 1 peers retain the
+original fullscreen-only behavior. Upgrade both components for rule support.
 
 The renderer checks Smithay's connector support and tests the change before
 drawing. Software copy outputs, unsupported connectors and transitions
 requiring a modeset stay fixed. On a matching flip the renderer reads
-`VRR_ENABLED` from that CRTC. The read-only `halmasuit_refresh_v1` observer
+`VRR_ENABLED` from that CRTC. The `halmasuit_refresh_v1` observer
 is attached to a desktop root. Only the selected root gets live updates.
 Hosted Niri uses them for its frame clock, IPC and presentation feedback.
 The connector's advertised capability alone cannot confirm VRR is running.

@@ -79,8 +79,10 @@ wallpaper transport, additional sessions, lock behavior and console shortcuts.
 
 ## Fullscreen gaming
 
-The continuity profile enables adaptive sync independently on each
-eligible head while hosted Niri shows a fullscreen window. Use
+The continuity profile permits adaptive sync independently on each
+eligible display when a fullscreen window matches Niri’s VRR policy.
+Use on-demand refresh and window rules to keep terminals at fixed refresh.
+Use
 `nix run .#frame-report -- capture hosted DP-3 ~/frame-pair` inside
 Niri to chart frame delivery and submission-to-presentation timings.
 See [fullscreen refresh and frame delivery](design/frame-delivery.md)

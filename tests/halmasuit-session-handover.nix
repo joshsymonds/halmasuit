@@ -140,6 +140,14 @@ let
         }
     }
 
+    output "Virtual-2" {
+        variable-refresh-rate on-demand=true
+    }
+
+    window-rule {
+        variable-refresh-rate "fullscreen-only"
+    }
+
     layout {
     }
 
@@ -175,6 +183,12 @@ pkgs.testers.runNixOSTest {
         package = traceClient "niri" recordDisplay;
       };
       environment.etc."niri/config.kdl".text = niriConfig;
+      environment.etc."niri/fixed.kdl".text = niriConfig + ''
+        window-rule {
+            match app-id="^halmasuit[.]test[.]toplevel$"
+            variable-refresh-rate false
+        }
+      '';
 
       services.halmasuit = {
         enable           = true;
@@ -441,6 +455,23 @@ pkgs.testers.runNixOSTest {
             assert re.search(rf'halmasuit_refresh_v1[@#]\d+\.status\("{name}", 0, 0\)', trace), name
             assert not output["vrr_supported"] and not output["vrr_enabled"], output
         machine.succeed("journalctl -b -u halmasuit -o cat | grep 'fullscreen VRR request' | grep Virtual-2")
+        # Change only the window's refresh preference. Fullscreen and
+        # wallpaper coverage must survive both reloads without extra edges.
+        for config, expected in [("fixed", False), ("config", True)]:
+            machine.succeed(f"{msg} action load-config-file --path /etc/niri/{config}.kdl")
+            machine.wait_until_succeeds(
+                "journalctl -b -u halmasuit -o cat | grep 'fullscreen VRR request' "
+                f"| grep Virtual-2 | tail -1 | grep -F '\"requested\":{str(expected).lower()}'",
+                timeout=10,
+            )
+            assert wait_window(msg, target, size)["id"] == window_id
+        trace = wire("niri")
+        assert re.search(r'halmasuit_refresh_v1[@#]\d+\.scanout_card\(\d+\)', trace)
+        preferences = re.findall(
+            r'halmasuit_refresh_v1[@#]\d+\.prefer_vrr\(wl_surface[@#]\d+, "([^"]+)", ([01])\)',
+            trace,
+        )
+        assert preferences == [("Virtual-2", "1"), ("Virtual-2", "0"), ("Virtual-2", "1")], preferences
         machine.succeed(f"{msg} action close-window --id {window_id}")
         wait_for_event("halmasuit.fullscreen.left", 1, timeout=10)
         machine.wait_until_succeeds(

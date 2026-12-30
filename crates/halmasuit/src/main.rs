@@ -1306,6 +1306,7 @@ impl HalmasuitState {
             let appearance = self
                 .hosted_appearance()
                 .unwrap_or_else(|| wallpaper::Phase::Desktop.into());
+            self.apply_refresh_policy(Some(&appearance));
             if let Some(backend) = &mut self.drm_backend {
                 backend.set_wallpaper_appearance(appearance);
             }
@@ -2046,13 +2047,11 @@ impl XdgShellHandler for HalmasuitState {
     fn title_changed(&mut self, surface: ToplevelSurface) {
         if self.foreground_toplevel.as_ref() == Some(&surface) {
             let hint = self.hosted_appearance();
+            self.apply_refresh_policy(hint.as_ref());
             let Some(backend) = &mut self.drm_backend else {
                 return;
             };
-            let Some(hint) = hint else {
-                backend.clear_vrr();
-                return;
-            };
+            let Some(hint) = hint else { return };
             if backend.wallpaper_phase() != hint.phase {
                 let locked = matches!(hint.phase, wallpaper::Phase::Locked);
                 tracing::info!(locked, "hosted wallpaper hint");

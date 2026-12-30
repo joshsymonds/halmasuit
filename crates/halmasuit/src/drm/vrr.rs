@@ -65,11 +65,11 @@ fn read_enabled(surface: &DrmSurface) -> Option<bool> {
 }
 
 impl OutputSurface {
-    pub(super) fn request_vrr(&mut self, visible: bool) {
-        if self.vrr.requested != visible {
-            self.vrr.requested = visible;
+    pub(super) fn request_vrr(&mut self, requested: bool) {
+        if self.vrr.requested != requested {
+            self.vrr.requested = requested;
             self.vrr.refused = None;
-            tracing::info!(connector = %self.output.name(), visible, supported = self.vrr.supported, "fullscreen VRR request");
+            tracing::info!(connector = %self.output.name(), requested, supported = self.vrr.supported, "fullscreen VRR request");
             self.redraw.dirty |= self.vrr.supported;
         }
     }
@@ -175,6 +175,12 @@ impl DrmBackend {
             }
         }
         self.refresh_listener = listener;
+    }
+
+    pub fn update_vrr(&mut self, eligible: impl Fn(&str) -> bool) {
+        for head in &mut self.outputs {
+            head.request_vrr(eligible(&head.output.name()));
+        }
     }
 
     pub fn clear_vrr(&mut self) {

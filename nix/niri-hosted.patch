@@ -31,6 +31,16 @@
                  if let Some(ModKey::Alt) = config.input.mod_key {
                      ModKey::Super
                  } else {
+@@ -192,6 +198,9 @@
+     pub fn set_output_on_demand_vrr(&mut self, niri: &mut Niri, output: &Output, enable_vrr: bool) {
+         match self {
+             Backend::Tty(tty) => tty.set_output_on_demand_vrr(niri, output, enable_vrr),
++            Backend::Winit(winit) if winit.is_hosted() => {
++                niri.output_state.get_mut(output).unwrap().on_demand_vrr_enabled = enable_vrr;
++            }
+             Backend::Winit(_) => (),
+             Backend::Headless(_) => (),
+         }
 --- a/src/backend/tty.rs
 +++ b/src/backend/tty.rs
 @@ -1815,7 +1815,7 @@
@@ -214,7 +224,7 @@
 +                            name: output.name(),
 +                            make: physical_properties.make,
 +                            model: physical_properties.model,
-+                            serial: None,
++                            serial: output.user_data().get::<OutputName>().and_then(|n| n.serial.clone()),
 +                            physical_size: None,
 +                            modes: vec![niri_ipc::Mode {
 +                                width: mode.size.w.clamp(0, u16::MAX as i32) as u16,

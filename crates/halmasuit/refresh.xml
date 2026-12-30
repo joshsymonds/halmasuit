@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <protocol name="halmasuit_refresh">
-  <interface name="halmasuit_refresh_v1" version="1">
+  <interface name="halmasuit_refresh_v1" version="2">
     <description summary="per-output refresh feedback for a hosted desktop">
-      This interface only reports status. The system compositor chooses
-      refresh policy. The observer is tied to the client's desktop root.
+      The system compositor chooses refresh policy. A desktop can express
+      a preference but only status reports the actual hardware state.
     </description>
     <request name="watch">
       <description summary="observe this desktop while it owns the foreground">
@@ -19,5 +19,22 @@
       <arg name="supported" type="uint" summary="1 if seamless VRR is available under host policy"/>
       <arg name="enabled" type="uint" summary="1 after a variable refresh flip for this desktop"/>
     </event>
+    <event name="scanout_card" since="2">
+      <description summary="DRM primary node number for connector identification">
+        Sent once at bind when known. The desktop can look up display
+        identities in sysfs without opening a DRM device.
+      </description>
+      <arg name="minor" type="uint"/>
+    </event>
+    <request name="prefer_vrr" since="2">
+      <description summary="per-connector desktop preference">
+        Only the current observer of root can update this preference.
+        It defaults to fixed refresh. The host still requires an active
+        session, a visible fullscreen window and seamless hardware support.
+      </description>
+      <arg name="root" type="object" interface="wl_surface"/>
+      <arg name="connector" type="string"/>
+      <arg name="enabled" type="uint" summary="1 to opt in, 0 to withdraw"/>
+    </request>
   </interface>
 </protocol>

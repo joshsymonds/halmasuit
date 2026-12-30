@@ -80,6 +80,7 @@ pub(super) struct Target {
     role: WlSubsurface,
     submitted: bool,
     fullscreen: (bool, bool),
+    prefer_vrr: bool,
 }
 
 pub(super) struct Host {
@@ -90,7 +91,27 @@ pub(super) struct Host {
     warp: Option<WpPointerWarpV1>,
     mapped: bool,
     locked_title: bool,
+    refresh: Option<(HalmasuitRefreshV1, WlSurface)>,
     waker: Option<Waker>,
+}
+
+// The host and the session can use different GPUs. Resolve the exact
+// scanout connector, and fall back to its short name if EDID is unavailable.
+fn output_name(card: Option<u32>, connector: String) -> OutputName {
+    let info = card.and_then(|card| {
+        if connector.is_empty() || connector.contains('/') {
+            return None;
+        }
+        let path = format!("/sys/class/drm/card{card}-{connector}/edid");
+        let bytes = std::fs::read(path).ok()?;
+        libdisplay_info::info::Info::parse_edid(&bytes).ok()
+    });
+    OutputName {
+        connector,
+        make: info.as_ref().and_then(|i| i.make()),
+        model: info.as_ref().and_then(|i| i.model()),
+        serial: info.as_ref().and_then(|i| i.serial()),
+    }
 }
 
 impl Host {
@@ -112,7 +133,7 @@ impl Host {
                 .upgrade()
                 .context("Wayland display closed")?,
         );
-        let (globals, queue) = registry_queue_init::<Events>(&conn)?;
+        let (globals, mut queue) = registry_queue_init::<Events>(&conn)?;
         let qh = queue.handle();
         let compositor: WlCompositor = globals.bind(&qh, 1..=5, ())?;
         let sub: WlSubcompositor = globals.bind(&qh, 1..=1, ())?;
@@ -124,8 +145,15 @@ impl Host {
         if warp.is_some() {
             let _: wl_seat::WlSeat = globals.bind(&qh, 3..=7, parent.clone())?;
         }
-        if let Ok(observer) = globals.bind::<HalmasuitRefreshV1, _, _>(&qh, 1..=1, ()) {
+        let mut events = Events::default();
+        let mut refresh = None;
+        if let Ok(observer) = globals.bind::<HalmasuitRefreshV1, _, _>(&qh, 1..=2, ()) {
             observer.watch(&parent);
+            if observer.version() >= 2 {
+                // Startup only, before matching Niri's output configuration.
+                queue.roundtrip(&mut events)?;
+                refresh = Some((observer, parent.clone()));
+            }
         }
         let empty = compositor.create_region(&qh, ());
         // Winit seeds its list from the registry and can also append the
@@ -162,14 +190,15 @@ impl Host {
                     .get(),
             )?;
             let mode = Mode { size, refresh };
+            let identity = output_name(events.card, name.clone());
             let output = Output::new(
                 name.clone(),
                 PhysicalProperties {
                     size: (0, 0).into(),
                     subpixel: Subpixel::Unknown,
-                    make: "Halmasuit".into(),
-                    model: name.clone(),
-                    serial_number: "Unknown".into(),
+                    make: identity.make.clone().unwrap_or_else(|| "Unknown".into()),
+                    model: identity.model.clone().unwrap_or_else(|| "Unknown".into()),
+                    serial_number: identity.serial.clone().unwrap_or_else(|| "Unknown".into()),
                 },
             );
             let origin = (pos.x, pos.y).into();
@@ -178,12 +207,7 @@ impl Host {
                 wallpaper_hidden: Default::default(),
                 wallpaper_revealed: Default::default(),
             });
-            output.user_data().insert_if_missing(|| OutputName {
-                connector: name,
-                make: None,
-                model: None,
-                serial: None,
-            });
+            output.user_data().insert_if_missing(|| identity);
             output.change_current_state(Some(mode), None, None, Some(origin));
             output.set_preferred(mode);
 
@@ -218,6 +242,7 @@ impl Host {
                     role,
                     submitted: false,
                     fullscreen: (false, false),
+                    prefer_vrr: false,
                 }),
             });
         }
@@ -228,7 +253,8 @@ impl Host {
                 compositor,
                 waker: None,
                 queue,
-                events: Events::default(),
+                events,
+                refresh,
                 presentation,
                 warp,
                 mapped: false,
@@ -258,6 +284,7 @@ impl Host {
         niri: &Niri,
         locked: bool,
     ) {
+        let mut preference_changed = false;
         let mut changed = self.locked_title != locked;
         self.locked_title = locked;
         for head in &mut *heads {
@@ -277,10 +304,27 @@ impl Host {
                     )
                 })
                 .unwrap_or_default();
+            // Keep window rules inside Niri. The TTY and hosted paths share
+            // refresh_on_demand_vrr; the host confirms the actual flip.
+            if let Some((observer, root)) = &self.refresh {
+                let name = head.output.user_data().get::<OutputName>().unwrap();
+                let wanted = state.1 && niri.config.borrow().outputs.find(name).is_some_and(|config| {
+                    config.is_vrr_always_on()
+                        || (config.is_vrr_on_demand() && niri.output_state[&head.output].on_demand_vrr_enabled)
+                });
+                if target.prefer_vrr != wanted {
+                    observer.prefer_vrr(root, head.output.name(), u32::from(wanted));
+                    target.prefer_vrr = wanted;
+                    preference_changed = true;
+                }
+            }
             changed |= target.fullscreen != state;
             target.fullscreen = state;
         }
         if !changed {
+            if preference_changed {
+                let _ = self.queue.flush();
+            }
             return;
         }
         let mut title = if locked { LOCKED_TITLE } else { DESKTOP_TITLE }.to_owned();
@@ -576,6 +620,7 @@ struct OutputFeedback {
 
 #[derive(Default)]
 struct Events {
+    card: Option<u32>,
     pointer: Option<wl_pointer::WlPointer>,
     enter: Option<(WlSurface, u32)>,
     ready: Vec<Output>,
@@ -680,7 +725,13 @@ impl Dispatch<HalmasuitRefreshV1, ()> for Events {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        let halmasuit_refresh_v1::Event::Status { connector, supported, enabled } = event;
+        let (connector, supported, enabled) = match event {
+            halmasuit_refresh_v1::Event::ScanoutCard { minor } => {
+                state.card = Some(minor);
+                return;
+            }
+            halmasuit_refresh_v1::Event::Status { connector, supported, enabled } => (connector, supported, enabled),
+        };
         let variable = supported == 1 && enabled == 1;
         // The host queues status before presentation on the same connection.
         // Apply in wire order even if several flips drain in one dispatch.
