@@ -1,0 +1,615 @@
+--- a/crates/halmasuit/src/drm.rs
++++ b/crates/halmasuit/src/drm.rs
+@@ -61,6 +61,7 @@
+ mod background;
+ #[cfg(feature = "seat-lab")]
+ mod capture_indicator;
++mod continuity;
+ mod coverage;
+ pub mod feed;
+ mod presentation;
+@@ -534,6 +535,7 @@
+ /// lifetime in `HalmasuitState`. Dropping this value releases master,
+ /// tears down EGL, and lets the kernel reset every CRTC.
+ pub struct DrmBackend {
++    handoff: Option<continuity::Handoff>,
+     refresh_listener: Option<crate::refresh::Listener>,
+     /// One per connected connector — extended multi-output. The first
+     /// entry is the primary (leftmost, at x=0; honors
+@@ -1020,7 +1022,11 @@
+         return Err(io::Error::other("no connected DRM connector"));
+     }
+
+-    let inherited = takeover::inherit(&mut drm, &res, &connected)?;
++    let continuity = drm.is_atomic()
++        && matches!(wallpaper_config, Some(WallpaperConfig::Hexrain { .. }))
++        && std::env::var("HALMASUIT_LAB_CONTINUITY").as_deref() == Ok("1")
++        && connector_short_name(&connected[0]) == "DP-3";
++    let inherited = takeover::inherit(&mut drm, &res, &connected, continuity)?;
+
+     // With a render node, GBM and GLES run on the render node and every
+     // output is presented through the CPU-copy path. Without one, GBM
+@@ -1069,7 +1075,13 @@
+         };
+
+         let current = inherited.get(&info.handle());
+-        let mode = takeover::select_mode(current.and_then(crtc::Info::mode), desired);
++        let live = current.and_then(crtc::Info::mode);
++        // Never change an already routed head for this experiment.
++        let mode = match (continuity, name.as_str()) {
++            (true, "DP-3") => continuity::select(info, live)?,
++            (true, _) => live.unwrap_or(desired),
++            _ => takeover::select_mode(live, desired),
++        };
+         let crtc_handle = current.map(crtc::Info::handle).or_else(|| {
+             info.encoders()
+                 .iter()
+@@ -1214,6 +1226,9 @@
+         "DRM scanout: per-CRTC multi-output initialized"
+     );
+
++    let handoff = (continuity && outputs[0].name() == "DP-3")
++        .then(|| continuity::Handoff::new(&output_surfaces, connected[0].modes()));
++
+     // Build the wallpaper engine ONCE (shared across outputs; each
+     // output's scene renders the wallpaper element at its own size).
+     // Each backend's constructor decodes / compiles synchronously, so
+@@ -1226,9 +1241,14 @@
+                 WallpaperConfig::Image { source } => {
+                     Box::new(ImageBackend::new(&mut renderer, &source)?)
+                 }
+-                WallpaperConfig::Hexrain { source, uniforms } => Box::new(
+-                    crate::wallpaper::hexrain::Hexrain::new(&mut renderer, &source, uniforms)?,
+-                ),
++                WallpaperConfig::Hexrain { source, uniforms } => {
++                    let mut scene =
++                        crate::wallpaper::hexrain::Hexrain::new(&mut renderer, &source, uniforms)?;
++                    if handoff.is_some() {
++                        scene.start_blue();
++                    }
++                    Box::new(scene)
++                }
+                 WallpaperConfig::Shader { source, uniforms } => {
+                     Box::new(ShaderBackend::new(&mut renderer, &source, uniforms)?)
+                 }
+@@ -1261,7 +1281,14 @@
+                 u32::try_from(mode.size.h).ok()?,
+             ))
+         })
+-        .and_then(|size| Dissolve::from_env(&mut renderer, size, primary.inherited_flip));
++        .and_then(|size| {
++            Dissolve::from_env(
++                &mut renderer,
++                size,
++                primary.inherited_flip,
++                handoff.is_some(),
++            )
++        });
+
+     // Register the DRM event notifier with calloop. The notifier
+     // emits `DrmEvent::VBlank(crtc)` on every page-flip ack and
+@@ -1274,6 +1301,7 @@
+     Ok((
+         DrmBackend {
+             refresh_listener: None,
++            handoff,
+             outputs: output_surfaces,
+             commits: presentation::Commits::default(),
+             desktop_size: crate::desktop::Desktop::new(&outputs).size,
+@@ -1889,6 +1917,7 @@
+     /// All desktop surfaces and layers have already been retired. Never
+     /// carry a dissolve or an undamaged head across the lock boundary.
+     pub fn begin_lock(&mut self) {
++        self.handoff = None;
+         self.clear_vrr();
+         self.discard_presentations();
+         for head in &mut self.outputs {
+@@ -1936,6 +1965,7 @@
+     }
+
+     pub fn begin_shutdown(&mut self) {
++        self.handoff = None;
+         self.retire_wallpaper_feed();
+         self.set_wallpaper_phase(crate::wallpaper::Phase::Shutdown);
+         self.discard_presentations();
+@@ -2109,7 +2139,9 @@
+         let now = Instant::now();
+         self.outputs
+             .iter()
+-            .filter_map(|s| {
++            .enumerate()
++            .filter(|(i, _)| !self.waiting_for_primary(*i))
++            .filter_map(|(_, s)| {
+                 if s.prepared.is_some() {
+                     Some(render_sync::RECHECK)
+                 } else {
+@@ -2128,6 +2160,7 @@
+             .outputs
+             .iter()
+             .enumerate()
++            .filter(|(i, _)| !self.waiting_for_primary(*i))
+             .filter_map(|(i, head)| {
+                 let work = head.redraw.work(
+                     timing,
+@@ -2177,6 +2210,17 @@
+                 Work::Submit => surface.submit_prepared(),
+                 Work::Scene => {
+                     let next = *sample.get_or_insert_with(|| self.wallpaper.begin_frame());
++                    // Give DP-2 the same first-submit fence handling as
++                    // initial scanout even though it starts one turn later.
++                    let timing = if self
++                        .handoff
++                        .as_ref()
++                        .is_some_and(|h| h.starting_secondary(i))
++                    {
++                        Repaint::Immediate
++                    } else {
++                        timing
++                    };
+                     let drawn = self.draw_scene(i, foreground, clear_color, timing, next);
+                     let head = &self.outputs[i];
+                     // A covered head skipped its wallpaper. A visible cached
+@@ -2714,7 +2758,13 @@
+             return Ok(None);
+         }
+         let now = Instant::now();
+-        if let Some(dissolve) = &mut surface.dissolve {
++        let valid = !matches!(completion, presentation::Completion::Invalid);
++        if let Some(dissolve) = &mut surface.dissolve
++            && self
++                .handoff
++                .as_ref()
++                .is_none_or(|h| valid && !h.releasing_secondary())
++        {
+             dissolve.presented();
+         }
+         if std::mem::take(&mut surface.inherited_flip) {
+@@ -2736,6 +2786,9 @@
+         if animate && matches!(completion, presentation::Completion::Client) {
+             redraw.defer_wallpaper(now + reply);
+         }
++        if valid {
++            self.handoff_flip(i);
++        }
+         Ok(Some(output))
+     }
+ }
+@@ -2762,11 +2815,10 @@
+     }
+ }
+
+-/// A failed page flip has not shown the picture. Discard both the
+-/// animation and its already-built layer so the retry, recorder and
+-/// frame audit all see the same wallpaper without advancing it twice.
++/// Ordinarily discard the animation and its layer on a modeset retry.
++/// The lab keeps the same opaque image for both first-submit paths.
+ fn cancel_dissolve(dissolve: &mut Option<Dissolve>, elements: &mut Vec<SceneElement>) {
+-    if dissolve.take().is_some() {
++    if dissolve.take_if(|d| !d.keep_on_retry()).is_some() {
+         elements.retain(|element| !matches!(element, SceneElement::Firmware(_)));
+         tracing::info!("firmware dissolve skipped: modeset required");
+     }
+--- /dev/null
++++ b/crates/halmasuit/src/drm/continuity.rs
+@@ -0,0 +1,198 @@
++//! Gnomon only. Keep the boot raster on DP-3 through login. An inactive
++//! DP-2 gets its own first scene after the primary has actually flipped.
++use std::io;
++
++use smithay::reexports::drm::control::{
++    AtomicCommitFlags, Device as _, Mode, ModeFlags, atomic::AtomicModeReq, connector,
++};
++
++use super::{DrmBackend, OutputSurface};
++
++fn boot_mode(mode: &Mode) -> bool {
++    mode.size() == (2560, 1440)
++        && mode.clock() == 241_500
++        && mode.hsync() == (2608, 2640, 2720)
++        && mode.vsync() == (1443, 1448, 1481)
++        && mode.hskew() == 0
++        && mode.vscan() <= 1
++        && mode.flags() == (ModeFlags::PHSYNC | ModeFlags::NVSYNC)
++}
++
++pub(super) fn select(primary: &connector::Info, live: Option<Mode>) -> io::Result<Mode> {
++    let matched = primary.modes().iter().copied().find(boot_mode);
++    tracing::info!(
++        connector = "DP-3",
++        matched = matched.is_some(),
++        inherited = live.is_some(),
++        "lab firmware raster selection"
++    );
++    // Never fall through to an unverified preferred mode on a cold boot.
++    live.or(matched)
++        .ok_or_else(|| io::Error::other("DP-3 lacks the firmware raster"))
++}
++
++#[derive(Debug, PartialEq, Eq)]
++enum Stage {
++    Primary,
++    Secondary,
++    Running,
++}
++
++pub(super) struct Handoff {
++    stage: Stage,
++    secondary: Option<usize>,
++    desktop: Option<Mode>,
++}
++
++impl Handoff {
++    pub(super) fn new(outputs: &[OutputSurface], modes: &[Mode]) -> Self {
++        let secondary = outputs.iter().position(|head| head.output.name() == "DP-2");
++        let desktop = modes.iter().copied().find(|m| {
++            m.size() == (2560, 1440)
++                && m.clock() == 488_400
++                && m.hsync().2 == 2750
++                && m.vsync().2 == 1480
++                && !m
++                    .flags()
++                    .intersects(ModeFlags::INTERLACE | ModeFlags::DBLSCAN)
++        });
++        tracing::info!(
++            ?secondary,
++            candidate = desktop.is_some(),
++            "lab continuity armed"
++        );
++        Self {
++            stage: Stage::Primary,
++            secondary,
++            desktop,
++        }
++    }
++
++    // Hold progress zero through the second head's first blocking commit.
++    // The next valid primary flip starts the clock even if DP-2 failed.
++    pub(super) fn releasing_secondary(&self) -> bool {
++        self.stage == Stage::Primary && self.secondary.is_some()
++    }
++
++    pub(super) fn starting_secondary(&self, index: usize) -> bool {
++        self.stage == Stage::Secondary && self.secondary == Some(index)
++    }
++
++    pub(super) fn waiting(&self, index: usize) -> bool {
++        self.stage == Stage::Primary && self.secondary == Some(index)
++    }
++
++    // Return the head to wake, exactly once. A failed or unmatched cookie
++    // cannot release the secondary or authorize a refresh probe.
++    fn flipped(&mut self, index: usize) -> Option<usize> {
++        match self.stage {
++            Stage::Primary if index == 0 => {
++                if let Some(secondary) = self.secondary {
++                    self.stage = Stage::Secondary;
++                    return Some(secondary);
++                }
++                self.stage = Stage::Running;
++            }
++            Stage::Secondary if Some(index) == self.secondary => self.stage = Stage::Running,
++            _ => {}
++        }
++        None
++    }
++}
++
++impl DrmBackend {
++    pub(super) fn waiting_for_primary(&self, index: usize) -> bool {
++        self.handoff.as_ref().is_some_and(|h| h.waiting(index))
++    }
++
++    pub(super) fn handoff_flip(&mut self, index: usize) {
++        let Some(handoff) = &mut self.handoff else {
++            return;
++        };
++        if let Some(second) = handoff.flipped(index) {
++            self.outputs[second].redraw.dirty = true;
++            tracing::info!("lab continuity primary presented, releasing DP-2");
++            return;
++        }
++        // Wait for a quiet primary after the secondary is up. Never
++        // perturb Smithay's current or pending mode, even on test success.
++        let primary = &self.outputs[0];
++        if handoff.stage == Stage::Running
++            && index == 0
++            && primary.dissolve.is_none()
++            && !primary.presentation.in_flight()
++            && primary.prepared.is_none()
++        {
++            if let Some(mode) = handoff.desktop {
++                let result = test_refresh(primary, mode);
++                tracing::info!(
++                    connector = "DP-3",
++                    ?result,
++                    "lab 120 Hz TEST_ONLY, refresh deferred"
++                );
++            }
++            self.handoff = None;
++        }
++    }
++}
++
++fn test_refresh(primary: &OutputSurface, mode: Mode) -> io::Result<()> {
++    let fd = primary.scanout.device_fd();
++    let crtc = primary.crtc;
++    if !fd.get_crtc(crtc)?.mode().as_ref().is_some_and(boot_mode) {
++        return Err(io::Error::other("boot timing no longer active"));
++    }
++    let property = fd
++        .get_properties(crtc)?
++        .iter()
++        .find_map(|(&id, _)| {
++            (fd.get_property(id).ok()?.name().to_bytes() == b"MODE_ID").then_some(id)
++        })
++        .ok_or_else(|| io::Error::other("missing MODE_ID"))?;
++    let blob = fd.create_property_blob(&mode)?;
++    let mut request = AtomicModeReq::new();
++    request.add_property(crtc, property, blob);
++    let result = fd.atomic_commit(AtomicCommitFlags::TEST_ONLY, request);
++    fd.destroy_property_blob(blob.into())?;
++    result
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn only_primary_completion_releases_secondary_once() {
++        let mut h = Handoff {
++            stage: Stage::Primary,
++            secondary: Some(1),
++            desktop: None,
++        };
++        assert!(h.releasing_secondary());
++        assert!(!h.waiting(0));
++        assert_eq!(h.flipped(1), None);
++        assert!(h.waiting(1));
++        assert_eq!(h.flipped(0), Some(1));
++        assert!(!h.waiting(1));
++        assert!(!h.releasing_secondary());
++        assert!(h.starting_secondary(1));
++        assert!(!h.starting_secondary(0));
++        assert_eq!(h.flipped(0), None);
++        assert_eq!(h.stage, Stage::Secondary);
++        assert_eq!(h.flipped(1), None);
++        assert!(!h.starting_secondary(1));
++        assert_eq!(h.stage, Stage::Running);
++        assert_eq!(h.flipped(0), None);
++    }
++
++    #[test]
++    fn solo_primary_never_waits_for_a_missing_output() {
++        let mut h = Handoff {
++            stage: Stage::Primary,
++            secondary: None,
++            desktop: None,
++        };
++        assert_eq!(h.flipped(0), None);
++        assert_eq!(h.stage, Stage::Running);
++    }
++}
+--- a/crates/halmasuit/src/drm/takeover.rs
++++ b/crates/halmasuit/src/drm/takeover.rs
+@@ -15,6 +15,7 @@
+     drm: &mut DrmDevice,
+     resources: &ResourceHandles,
+     connected: &[connector::Info],
++    preserve: bool,
+ ) -> io::Result<Routes> {
+     let snapshot = if drm.is_atomic() {
+         read_routes(drm, resources, connected)
+@@ -23,6 +24,7 @@
+     };
+     match snapshot {
+         Ok(routes) => Ok(routes),
++        Err(error) if preserve => Err(error),
+         Err(error) => {
+             // Clones and stale bindings can't safely be split by independent
+             // per-output commits. Use Smithay's old initialization in this case.
+--- a/crates/halmasuit/src/preview.rs
++++ b/crates/halmasuit/src/preview.rs
+@@ -213,7 +213,12 @@
+     }
+     let mut args = args.peekable();
+     let root = run.join("firmware");
+-    let mut pixels = firmware(&root.join("acpi/bgrt"), &root.join("boot_params/data"))?;
++    let early = run.extension().is_some_and(|ext| ext == "bgr0");
++    let mut pixels = if early {
++        crate::wallpaper::dissolve::first_frame(&run)?
++    } else {
++        firmware(&root.join("acpi/bgrt"), &root.join("boot_params/data"))?
++    };
+     if let Some(dims) = args.next_if(|arg| arg.to_string_lossy().contains('x')) {
+         let geometry = args.next().ok_or_else(|| io::Error::other(USAGE))?;
+         pixels = project(
+@@ -236,6 +241,9 @@
+     let output = output(size);
+     let mut renderer = preview_renderer()?;
+     let mut shader = Scene::load(&mut renderer, &wallpaper)?;
++    if early && let Scene::Hexrain(scene) = &mut shader {
++        scene.start_blue();
++    }
+     let dissolve = Dissolve::new(&mut renderer, &pixels)?;
+
+     fs::create_dir_all(&out)?;
+--- a/crates/halmasuit/src/wallpaper/dissolve.rs
++++ b/crates/halmasuit/src/wallpaper/dissolve.rs
+@@ -94,6 +94,36 @@
+     Ok(target)
+ }
+
++// Trusted, generated GOP asset only. Never read an arbitrary framebuffer.
++pub fn first_frame(path: &Path) -> io::Result<RgbaImage> {
++    use std::os::unix::fs::OpenOptionsExt;
++
++    const BYTES: usize = 1024 * 768 * 4;
++    let mut file = fs::File::options()
++        .read(true)
++        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
++        .open(path)?;
++    let meta = file.metadata()?;
++    if !meta.is_file() || meta.len() != u64::try_from(BYTES).map_err(io::Error::other)? {
++        return Err(io::Error::other("expected a 1024x768 BGR0 file"));
++    }
++    let mut data = vec![0; BYTES];
++    file.read_exact(&mut data)?;
++    let mut visible = false;
++    for pixel in data.as_chunks_mut::<4>().0 {
++        if pixel[3] != 0 {
++            return Err(io::Error::other("nonzero BGR0 padding"));
++        }
++        visible |= pixel[..3] != [0; 3];
++        pixel.swap(0, 2);
++        pixel[3] = 255;
++    }
++    if !visible || file.read(&mut [0])? != 0 {
++        return Err(io::Error::other("empty or oversized GOP picture"));
++    }
++    RgbaImage::from_raw(1024, 768, data).ok_or_else(|| io::Error::other("invalid GOP geometry"))
++}
++
+ fn boot_picture() -> io::Result<RgbaImage> {
+     // Only the diagnostic build accepts a saved capture. The installed
+     // production compositor reads fixed kernel paths.
+@@ -113,6 +143,7 @@
+     program: GlesTexProgram,
+     size: Size<i32, Logical>,
+     start: Option<Instant>,
++    continuity: bool,
+ }
+
+ impl Dissolve {
+@@ -120,17 +151,33 @@
+         renderer: &mut GlesRenderer,
+         size: (u32, u32),
+         inherited_flip: bool,
++        continuity: bool,
+     ) -> Option<Self> {
+-        let geometry = std::env::var("HALMASUIT_FIRMWARE_DISSOLVE").ok()?;
+-        if !inherited_flip {
++        let geometry = std::env::var("HALMASUIT_FIRMWARE_DISSOLVE")
++            .ok()
++            .or_else(|| continuity.then(|| "stretch".to_owned()))?;
++        if !inherited_flip && !continuity {
+             tracing::info!("firmware dissolve skipped: modeset required");
+             return None;
+         }
+-        let result = boot_picture()
++        let picture =
++            if continuity && let Some(asset) = std::env::var_os("HALMASUIT_LAB_FIRST_FRAME") {
++                tracing::info!("lab continuity using GOP asset");
++                let path = Path::new(&asset);
++                if path.is_absolute() {
++                    first_frame(path)
++                } else {
++                    Err(io::Error::other("expected absolute GOP asset path"))
++                }
++            } else {
++                boot_picture()
++            };
++        let result = picture
+             .and_then(|pixels| project(pixels, size, &geometry))
+             .and_then(|pixels| Self::new(renderer, &pixels));
+         match result {
+-            Ok(overlay) => {
++            Ok(mut overlay) => {
++                overlay.continuity = continuity;
+                 tracing::info!(%geometry, ?size, "firmware dissolve ready");
+                 Some(overlay)
+             }
+@@ -168,9 +215,14 @@
+             program,
+             size,
+             start: None,
++            continuity: false,
+         })
+     }
+
++    pub const fn keep_on_retry(&self) -> bool {
++        self.continuity
++    }
++
+     pub fn presented(&mut self) {
+         if self.start.is_none() {
+             self.start = Some(Instant::now());
+@@ -208,6 +260,31 @@
+     use super::*;
+
+     #[test]
++    fn early_frame_is_top_down_opaque_and_exact_length() -> io::Result<()> {
++        let run = tempfile::tempdir()?;
++        let path = run.path().join("early.bgr0");
++        let mut bytes = vec![0; 1024 * 768 * 4];
++        fs::write(&path, &bytes)?;
++        assert!(first_frame(&path).is_err());
++        bytes[..4].copy_from_slice(&[1, 2, 3, 0]);
++        bytes[1024 * 767 * 4] = 77;
++        fs::write(&path, &bytes)?;
++        let frame = first_frame(&path)?;
++        assert_eq!(frame[(0, 0)], Rgba([3, 2, 1, 255]));
++        assert_eq!(frame[(0, 767)], Rgba([0, 0, 77, 255]));
++        fs::write(&path, &bytes[1..])?;
++        assert!(first_frame(&path).is_err());
++        bytes.push(0);
++        fs::write(&path, &bytes)?;
++        assert!(first_frame(&path).is_err());
++        bytes.pop();
++        bytes[3] = 255;
++        fs::write(&path, bytes)?;
++        assert!(first_frame(&path).is_err());
++        Ok(())
++    }
++
++    #[test]
+     fn maps_firmware_to_widescreen() -> io::Result<()> {
+         let white = Rgba([255; 4]);
+         let black = Rgba([0, 0, 0, 255]);
+--- a/crates/halmasuit/src/wallpaper/hexrain.rs
++++ b/crates/halmasuit/src/wallpaper/hexrain.rs
+@@ -97,6 +97,11 @@
+         })
+     }
+
++    pub const fn start_blue(&mut self) {
++        self.motion.start_blue();
++        self.stage = 1.;
++    }
++
+     #[cfg(feature = "preview")]
+     pub(crate) fn preview_stage(&mut self, stage: f32) -> io::Result<()> {
+         if !(0.0..=3.0).contains(&stage) {
+--- a/crates/halmasuit/src/wallpaper/hexrain/motion.rs
++++ b/crates/halmasuit/src/wallpaper/hexrain/motion.rs
+@@ -45,6 +45,12 @@
+         motion
+     }
+
++    // The GOP still and the live canvas must both start on the blue face.
++    // Otherwise half the tiles can turn back to black under the dissolve.
++    pub(super) const fn start_blue(&mut self) {
++        self.track = Track::new(1.);
++    }
++
+     pub(super) fn configure(
+         &mut self,
+         mut bindings: HashMap<String, UniformBinding>,
+@@ -161,6 +167,17 @@
+     use super::{Duration, Motion, Phase};
+
+     #[test]
++    fn continuity_skips_the_black_face_but_keeps_later_turns() {
++        let mut motion = Motion::for_display(None);
++        motion.start_blue();
++        assert_eq!(motion.position(Duration::ZERO), 1.);
++        let at = Duration::from_secs(1);
++        assert!(motion.retarget(at, Phase::Greeter));
++        assert_eq!(motion.position(at), 1.);
++        assert_eq!(motion.position(Duration::from_secs(4)), 2.);
++    }
++
++    #[test]
+     fn live_boot_is_already_visible_without_a_firmware_overlay() {
+         for idle in [None, Some(Duration::from_secs(20))] {
+             let mut motion = Motion::for_display(idle);
