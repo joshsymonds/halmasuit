@@ -1843,6 +1843,22 @@ impl DrmBackend {
         Ok(marked)
     }
 
+    /// Only the boot picture may postpone the initial greeter. If a flip
+    /// never arrives, retire the layer and recover on the next repaint.
+    pub fn wait_for_boot_reveal(&mut self, expired: bool) -> bool {
+        let primary = &mut self.outputs[0];
+        if primary.dissolve.is_none() {
+            return false;
+        }
+        if !expired {
+            return true;
+        }
+        primary.dissolve = None;
+        primary.redraw.dirty = true;
+        tracing::warn!("firmware dissolve timed out before greeter");
+        false
+    }
+
     pub fn greeter_activity(&mut self) {
         if self.wallpaper.activity() {
             self.request_repaint();
