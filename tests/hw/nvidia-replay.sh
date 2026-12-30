@@ -44,7 +44,7 @@ $(OUTPUT)-core.c $(OUTPUT)-transport.cpp $(OUTPUT)-validation.cpp:
 	    } close(file); if (!active || line !~ $$4) {print $$0 > "/dev/stderr"; exit 1} \
 	    print "#line " NR+1 " \"" FILENAME "\""; \
 	}' "$<" > "$@"
-$(OUTPUT)-core.o: $(OUTPUT)-core.c $(TEST)/nvidia-binding.h $(TEST)/nvidia-ownership.h
+$(OUTPUT)-core.o: $(OUTPUT)-core.c $(TEST)/nvidia-binding.h $(TEST)/nvidia-recovery.h $(TEST)/nvidia-ownership.h
 	$(CC) $(filter-out -m% -f%,$(CFLAGS)) -I. -I$(TEST) -Werror -ffunction-sections -fdata-sections $(LAB) -c "$<" -o "$@"
 # Full CA7D window flips use the driver's software floating-point LUT path.
 color_src := $(filter ../common/softfloat/%.c src/nvkms-pow.c,$(SRCS))

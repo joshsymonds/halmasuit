@@ -12,6 +12,12 @@ static NVSurfaceEvoPtr acquireConsole(void)
     return s;
 }
 
+/* Distinct storage for a release on the outgoing flip. All addresses
+ * and payloads here are for the userspace replay only. */
+static NVSurfaceEvoRec release;
+enum { SLOT_BYTES = 4096 };
+static NvU32 releaseWords[SLOT_BYTES / sizeof(NvU32)], sequence;
+
 static void checkBindingWords(NvBool paired)
 {
 #define WIN(method) single(winWords[0], &windows[0], NVCA7E_##method)
@@ -29,6 +35,15 @@ static void checkBindingWords(NvBool paired)
     CHECK(FLD_TEST_DRF(CA7E, _SET_SURFACE_ADDRESS_LO_NOTIFIER, _ENABLE, _ENABLE, eventWord));
     CHECK(DRF_VAL(CA7E, _SET_SURFACE_ADDRESS_LO_NOTIFIER, _ADDRESS_LO, eventWord) == (0x800000 >> 4));
     CHECK(FLD_TEST_DRF(CA7E, _SET_NOTIFIER_CONTROL, _MODE, _WRITE, WIN(SET_NOTIFIER_CONTROL)));
+    const NvU32 sema = WIN(SET_SURFACE_ADDRESS_LO_SEMAPHORE);
+    CHECK(!WIN(SET_SURFACE_ADDRESS_HI_SEMAPHORE));
+    CHECK(FLD_TEST_DRF(CA7E, _SET_SURFACE_ADDRESS_LO_SEMAPHORE, _ENABLE, _ENABLE, sema));
+    CHECK(DRF_VAL(CA7E, _SET_SURFACE_ADDRESS_LO_SEMAPHORE, _ADDRESS_LO, sema) == (0x900000 >> 4));
+    CHECK(FLD_TEST_DRF(CA7E, _SET_SEMAPHORE_CONTROL, _SKIP_ACQ, _TRUE, WIN(SET_SEMAPHORE_CONTROL)));
+    CHECK(FLD_TEST_DRF(CA7E, _SET_SEMAPHORE_CONTROL, _REL_MODE, _WRITE, WIN(SET_SEMAPHORE_CONTROL)));
+    CHECK(FLD_TEST_DRF(CA7E, _SET_SURFACE_ADDRESS_LO_ACQ_SEMAPHORE, _ENABLE, _DISABLE,
+                       WIN(SET_SURFACE_ADDRESS_LO_ACQ_SEMAPHORE)));
+    CHECK(WIN(SET_SEMAPHORE_RELEASE) == sequence);
     CHECK(WIN(SET_SIZE) == (1024 | (768u << 16)));
     CHECK(WIN(SET_SIZE_IN) == WIN(SET_SIZE) && WIN(SET_SIZE_OUT) == WIN(SET_SIZE));
     CHECK(WIN(SET_PLANAR_STORAGE(0)) == 4096 / 64);
@@ -57,7 +72,7 @@ static void checkBindingWords(NvBool paired)
  * device is permitted only after the final hold is dropped. */
 static NVSurfaceEvoPtr pending;
 static NVSurfaceEvoRec event;
-static NvU32 eventWords[4];
+static NvU32 eventWords[SLOT_BYTES / sizeof(NvU32)];
 
 static NvBool windowFinished(const NvU32 *words)
 {
@@ -75,40 +90,58 @@ static NvBool wouldBlank(NVSurfaceEvoPtr s)
     return usage.apiHead[0].layer[NVKMS_MAIN_LAYER].flipToNull;
 }
 
-/* No real completion can arrive. Exercise replacement after injected
- * completion, including taking the new flip reference before releasing
- * the previous one. The original registered console stays alive. */
-static void replaceBinding(NVFlipEvoHwState *previous, NVSurfaceEvoPtr held)
+/* A release-only semaphore is referenced by the flip, but the stock
+ * usage mask only recognizes it when acquire names the same surface.
+ * Keep an independent reference regardless of that mask. */
+static void checkReleaseTracking(void)
 {
-    static NVSurfaceEvoRec desktop;
-    static NVFlipEvoHwState request, current;
-    desktop = *held;
-    desktop.rmRefCnt = desktop.structRefCnt = 1;
-    desktop.planes[0].surfaceDesc.memOffset = 0x200400000ULL;
-    nvInitFlipEvoHwState(&dev, 0, 0, &request);
-    request.layer[0].pSurfaceEvo[NVKMS_LEFT] = &desktop;
-    request.dirty.layer[0] = TRUE;
-    memset(&request.layer[0].completionNotifier, 0, sizeof(request.layer[0].completionNotifier));
-    NVEvoUpdateState update = {0};
-    const NvU32 *start = windows[0].pb.buffer;
-    replayFlipEvoOneHead(&dev, 0, 0, NULL, &request, FALSE, &update);
-    CHECK(update.subdev[0].channelMask == windows[0].channelMask);
-    hal.Update(&dev, &update, TRUE);
-    CHECK(kicks == 1 && windowKicks == 2);
-    CHECK(single(start, &windows[0], NVCA7E_SET_SURFACE_ADDRESS_HI_ISO(0)) == 2);
-    CHECK(single(start, &windows[0], NVCA7E_UPDATE) == 1);
-    nvInitFlipEvoHwState(&dev, 0, 0, &current);
-    CHECK(current.layer[0].pSurfaceEvo[NVKMS_LEFT] == &desktop);
-    nvUpdateSurfacesFlipRefCount(&dev, 0, &current, TRUE);
-    CHECK(desktop.rmRefCnt == 2 && held->rmRefCnt == 2);
-    CHECK(wouldBlank(&desktop) && !wouldBlank(held) && !wouldBlank(&event));
-    nvUpdateSurfacesFlipRefCount(&dev, 0, previous, FALSE);
-    CHECK(held->rmRefCnt == 1 && held->structRefCnt == 1);
-    /* End of the fixture, with all simulated channels quiescent. */
-    memset(&dev.gpus[0].headState[0].layer[0], 0, sizeof(current.layer[0]));
-    nvUpdateSurfacesFlipRefCount(&dev, 0, &current, FALSE);
-    CHECK(desktop.rmRefCnt == 1 && desktop.structRefCnt == 1);
+    const NVFlipSyncObjectEvoHwState *sync = &dev.gpus[0].headState[0].layer[0].syncObject;
+    CHECK(!sync->usingSyncpt && !sync->u.semaphores.acquireSurface.pSurfaceEvo);
+    CHECK(sync->u.semaphores.releaseSurface.pSurfaceEvo == &release);
+    CHECK(sync->u.semaphores.releaseValue == sequence);
+    CHECK(nvCollectSurfaceUsageMaskOneApiHead(&disp, 0, &release) == 0);
+    CHECK(release.rmRefCnt == 2 && release.structRefCnt == 2);
 }
+
+static void registerSlot(unsigned id, NVSurfaceEvoPtr slot, NvU32 *words, NvU64 address)
+{
+    CHECK(id >= FIRST_EVENT && id <= NEXT_EVENT && !nonIso[id]);
+    *slot = (NVSurfaceEvoRec) {
+        .rmRefCnt = 1, .structRefCnt = 1, .requireDisplayHardwareAccess = TRUE,
+        .layout = NvKmsSurfaceMemoryLayoutPitch, .isoType = NVKMS_MEMORY_NISO,
+        .format = NvKmsSurfaceMemoryFormatX8R8G8B8,
+        .widthInPixels = 64, .heightInPixels = 16,
+    };
+    slot->planes[0].pitch = 256;
+    slot->planes[0].rmObjectSizeInBytes = SLOT_BYTES;
+    slot->planes[0].surfaceDesc.memAperture = NV0041_CTRL_CMD_GET_SURFACE_PHYS_ATTR_APERTURE_VIDMEM;
+    slot->planes[0].surfaceDesc.memOffset = address;
+    slot->cpuAddress[0] = words;
+    nonIso[id] = slot;
+}
+
+static NvBool assignNotifier(NVFlipChannelEvoHwState *layer, unsigned id)
+{
+    const struct NvKmsCompletionNotifierDescription desc = {
+        .surface = { .surfaceHandle = id, .format = NVKMS_NISO_FORMAT_FOUR_WORD_NVDISPLAY }
+    };
+    return nvAssignCompletionNotifierEvoHwState(&dev,
+        nvGetSurfaceHandlesFromOpenDevConst(dev.pNvKmsOpenDev), &desc, &layer->completionNotifier);
+}
+
+static NvBool assignRelease(NVFlipChannelEvoHwState *layer)
+{
+    const struct NvKmsChannelSyncObjects sync = {
+        .u.semaphores.release = {
+            .surface = { .surfaceHandle = RELEASE_SLOT, .format = NVKMS_NISO_FORMAT_FOUR_WORD_NVDISPLAY },
+            .value = sequence
+        }
+    };
+    return nvAssignSemaphoreEvoHwState(&dev, nvGetSurfaceHandlesFromOpenDevConst(dev.pNvKmsOpenDev),
+                                      0, &sync, &layer->syncObject);
+}
+
+#include "nvidia-recovery.h"
 
 static NvBool bindingAllowed(void)
 {
@@ -136,12 +169,13 @@ struct HsProposal hsPrepareBinding(void)
     console->planes[0].surfaceDesc.memOffset = 0x100400000ULL;
 
     NVFlipEvoHwState *flip = &proposed.sd[0].head[0].flip;
-    event = (NVSurfaceEvoRec){.rmRefCnt = 1, .structRefCnt = 1};
-    event.planes[0].surfaceDesc.memAperture = NV0041_CTRL_CMD_GET_SURFACE_PHYS_ATTR_APERTURE_VIDMEM;
-    event.planes[0].surfaceDesc.memOffset = 0x800000;
-    event.cpuAddress[0] = eventWords;
-    flip->layer[0].completionNotifier.surface.pSurfaceEvo = &event;
-    flip->layer[0].completionNotifier.surface.format = NVKMS_NISO_FORMAT_FOUR_WORD_NVDISPLAY;
+    registerSlot(FIRST_EVENT, &event, eventWords, 0x800000);
+    registerSlot(RELEASE_SLOT, &release, releaseWords, 0x900000);
+    CHECK(++sequence != 0);
+    nvKmsResetSemaphore(0, releaseWords, 0);
+    CHECK(assignNotifier(&flip->layer[0], FIRST_EVENT));
+    CHECK(assignRelease(&flip->layer[0]));
+    CHECK(!flip->layer[0].syncObject.u.semaphores.acquireSurface.pSurfaceEvo);
     prepareConsole();
     CHECK(bindingAllowed());
     return plan;
@@ -172,6 +206,8 @@ int hsCaptureBinding(enum HsBindingTrial test)
     CHECK(held && held == flip->layer[0].pSurfaceEvo[NVKMS_LEFT]);
     pending = held;
     nvEvoIncrementSurfaceRefCnts(&event);
+    nvEvoIncrementSurfaceRefCnts(&release);
+    CHECK(release.rmRefCnt == 2 && release.structRefCnt == 2);
     CHECK(event.rmRefCnt == 2 && event.structRefCnt == 2);
     CHECK(!wouldBlank(held) && !wouldBlank(&event));
     CHECK(held->rmRefCnt == 2 && held->structRefCnt == 2);
@@ -183,6 +219,7 @@ int hsCaptureBinding(enum HsBindingTrial test)
     replayFlipEvoOneHead(&dev, 0, 0, NULL, flip, FALSE, paired ? update : &split);
     CHECK(!windowKicks && kicks == !paired);
     CHECK(wouldBlank(held) && wouldBlank(&event));
+    checkReleaseTracking();
     CHECK(dev.gpus[0].headState[0].layer[0].pSurfaceEvo[NVKMS_LEFT] == held);
     hal.Update(&dev, paired ? update : &split, TRUE);
     checkBindingWords(paired);
@@ -207,9 +244,11 @@ int hsCaptureBinding(enum HsBindingTrial test)
 static void checkHeld(void)
 {
     CHECK(pending && pending->rmRefCnt == 2 && pending->structRefCnt == 2);
+    CHECK(release.rmRefCnt == 2 && release.structRefCnt == 2);
     CHECK(event.rmRefCnt == 2 && event.structRefCnt == 2);
     CHECK(dev.gpus[0].headState[0].layer[0].pSurfaceEvo[NVKMS_LEFT] == pending);
     CHECK(wouldBlank(pending) && wouldBlank(&event));
+    checkReleaseTracking();
 }
 
 void hsCheckQuarantine(void)
@@ -227,14 +266,9 @@ void hsCheckQuarantine(void)
 void hsDiscardQuiescentBinding(void)
 {
     checkHeld();
-    NVSurfaceEvoPtr held = pending;
-    pending = NULL;
     NVFlipChannelEvoHwState *layer = &dev.gpus[0].headState[0].layer[0];
     memset(layer, 0, sizeof(*layer));
-    nvEvoDecrementSurfaceRefCnts(&dev, &event);
-    nvEvoDecrementSurfaceRefCnts(&dev, held);
-    CHECK(event.rmRefCnt == 1 && event.structRefCnt == 1);
-    CHECK(held->rmRefCnt == 1 && held->structRefCnt == 1);
+    dropTemporaryHolds();
 }
 
 void hsPublishBinding(void)
@@ -248,19 +282,37 @@ void hsPublishBinding(void)
     nvUpdateSurfacesFlipRefCount(&dev, 0, next, TRUE);
     nvUpdateSurfacesFlipRefCount(&dev, 0, old, FALSE);
     CHECK(held->rmRefCnt == 3 && held->structRefCnt == 3);
+    CHECK(release.rmRefCnt == 3 && release.structRefCnt == 3);
     CHECK(event.rmRefCnt == 3 && event.structRefCnt == 3);
     nvEvoDecrementSurfaceRefCnts(&dev, &event);
+    nvEvoDecrementSurfaceRefCnts(&dev, &release);
     nvEvoDecrementSurfaceRefCnts(&dev, held);
     CHECK(held->rmRefCnt == 2 && held->structRefCnt == 2);
+    CHECK(release.rmRefCnt == 2 && release.structRefCnt == 2);
     CHECK(event.rmRefCnt == 2 && event.structRefCnt == 2);
     CHECK(wouldBlank(held) && wouldBlank(&event));
+    checkReleaseTracking();
     replaceBinding(next, held);
+    CHECK(release.rmRefCnt == 1 && release.structRefCnt == 1);
     CHECK(event.rmRefCnt == 1 && event.structRefCnt == 1);
 }
 
 static void bindingControls(void)
 {
     hsPrepareBinding();
+    NVFlipChannelEvoHwState *layer = &proposed.sd[0].head[0].flip.layer[0];
+    static NVEvoHAL coupled = { .caps.supportsIndependentAcqRelSemaphore = FALSE };
+    dev.hal = &coupled;
+    CHECK(!assignRelease(layer));
+    dev.hal = &hal;
+    release.planes[0].rmObjectSizeInBytes = 15;
+    CHECK(!assignRelease(layer));
+    release.planes[0].rmObjectSizeInBytes = SLOT_BYTES;
+    CHECK(assignRelease(layer));
+    event.requireDisplayHardwareAccess = FALSE;
+    CHECK(!assignNotifier(layer, FIRST_EVENT));
+    event.requireDisplayHardwareAccess = TRUE;
+    CHECK(assignNotifier(layer, FIRST_EVENT));
     nvDisableCoreInterlockUpdateState(&dev, &work.modesetUpdateState.updateState, &windows[0]);
     CHECK(!bindingAllowed() && !kicks && !windowKicks);
     hsPrepareBinding();

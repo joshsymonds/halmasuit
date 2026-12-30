@@ -66,12 +66,18 @@ void nvEvoClearSurfaceUsage(NVDevEvoPtr d, NVSurfaceEvoPtr s, NvBool skipSync) {
 //@src/nvkms-surface.c@^static NVSurfaceEvoPtr GetSurfaceFromHandle[(]@^}
 //@src/nvkms-surface.c@^NVSurfaceEvoPtr nvEvoGetSurfaceFromHandle[(]@^}
 
+//@src/nvkms-utils-flip.c@^static NvBool nvAssignNIsoEvoHwState@^}
+//@src/nvkms-utils-flip.c@^NvBool nvAssignCompletionNotifierEvoHwState@^}
+//@src/nvkms-utils-flip.c@^NvBool nvAssignSemaphoreEvoHwState@^}
+
 //@src/nvkms-flip.c@^NvU32 nvCollectSurfaceUsageMaskOneApiHead[(]@^}
 //@src/nvkms-surface.c@^struct ClearSurfaceUsageCache [{]@^}$
 
 enum { ROOT_ID = 0x2000, SOR = 1, WINDOWS = 8 };
 static NVDevEvoRec dev;
 static NVSurfaceEvoRec *console;
+enum { FIRST_EVENT = 2, RELEASE_SLOT, NEXT_EVENT };
+static NVSurfaceEvoPtr nonIso[NEXT_EVENT + 1];
 static NVDispEvoRec disp;
 static NVConnectorEvoRec connector;
 static NVDpyEvoRec dpy;
@@ -84,6 +90,7 @@ static NvU32 armed[NVCA7D_HEAD_SET_PIXEL_CLOCK_FREQUENCY_HI(0) / 4 + 1];
 static NvU32 coreWords[4096], winWords[WINDOWS][256];
 static unsigned idleQueries, kicks, windowKicks, commands;
 static NvBool bindingTrial;
+static NvU32 busyClass, failedClass;
 
 void *nvInternalAlloc(size_t size, NvBool zero) { return zero ? calloc(1, size) : malloc(size); }
 void nvInternalFree(void *ptr) { free(ptr); }
@@ -106,7 +113,11 @@ void nvEvoLogDisp(const NVDispEvoRec *d, NVEvoLogType type, const char *fmt, ...
     ++lostNotifications;
 }
 void nvEvoMakeRoom(NVEvoChannelPtr ch, NvU32 count) { abort(); }
-void nvEvoLogDev(const NVDevEvoRec *d, NVEvoLogType type, const char *fmt, ...) { abort(); }
+void nvEvoLogDev(const NVDevEvoRec *d, NVEvoLogType type, const char *fmt, ...)
+{
+    CHECK(failedClass && d == &dev && type == EVO_LOG_ERROR &&
+          strstr(fmt, "Failed to query display engine channel state"));
+}
 static unsigned windowLogs, viewportLogs, waitLogs, synthesized;
 #ifdef LAB
 static unsigned impQueries, impLogs, impFits, impSkips;
@@ -123,8 +134,10 @@ const NVEvoApiHandlesRec *nvGetSurfaceHandlesFromOpenDevConst(const struct NvKms
 
 void *nvEvoGetPointerFromApiHandle(const NVEvoApiHandlesRec *handles, NvKmsGenericHandle handle)
 {
-    CHECK(handles == (const void *)&dev && handle == 1);
-    return console;
+    CHECK(handles == (const void *)&dev);
+    if (handle == 1) return console;
+    CHECK(bindingTrial && handle >= FIRST_EVENT && handle <= NEXT_EVENT);
+    return nonIso[handle];
 }
 
 void nvEvoLog(NVEvoLogType type, const char *fmt, ...)
@@ -192,10 +205,13 @@ NvU32 nvRmApiControl(NvU32 client, NvU32 object, NvU32 cmd, void *data, NvU32 by
 #endif
     NVC370_CTRL_CMD_GET_CHANNEL_INFO_PARAMS *info = data;
     CHECK(cmd == NVC370_CTRL_CMD_GET_CHANNEL_INFO && bytes == sizeof(*info));
-    CHECK(info->channelClass == NVCA7D_CORE_CHANNEL_DMA && info->channelInstance == 0);
-    info->channelState = NVC370_CTRL_GET_CHANNEL_INFO_STATE_IDLE;
+    CHECK(info->channelInstance == 0 && info->base.subdeviceIndex == 0);
+    CHECK(info->channelClass == NVCA7D_CORE_CHANNEL_DMA ||
+          (bindingTrial && info->channelClass == NVCA7E_WINDOW_CHANNEL_DMA));
+    info->channelState = info->channelClass == busyClass ?
+        NVC370_CTRL_GET_CHANNEL_INFO_STATE_BUSY : NVC370_CTRL_GET_CHANNEL_INFO_STATE_IDLE;
     ++idleQueries;
-    return NV_OK;
+    return info->channelClass == failedClass ? NV_ERR_NOT_SUPPORTED : NV_OK;
 }
 
 void nvDmaKickoffEvo(NVEvoChannelPtr ch)
@@ -264,6 +280,7 @@ static void windowFlip(NVDevEvoPtr d, NVEvoChannelPtr ch, const NVFlipChannelEvo
 
 /* Selected nvEvoCA slots. No output LUT change in the binding trial. */
 static NVEvoHAL hal = {
+    .caps.supportsIndependentAcqRelSemaphore = TRUE,
     .InitChannel = EvoInitChannelC9,
     .InitWindowMapping = EvoInitWindowMappingCA,
     .InitHwHeadMultiTileConfig = EvoInitHwHeadMultiTileConfigCA,
@@ -304,6 +321,8 @@ static void fixture(NvBool ownerChanged)
     memset(armed, 0, sizeof(armed));
     idleQueries = kicks = windowKicks = 0;
     bindingTrial = FALSE;
+    busyClass = failedClass = 0;
+    memset(nonIso, 0, sizeof(nonIso));
     console = NULL;
     dev.hal = &hal;
     dev.pNvKmsOpenDev = (void *)&dev;
@@ -328,6 +347,7 @@ static void fixture(NvBool ownerChanged)
     for (NvU32 w = 0; w < WINDOWS; ++w) {
         NvU32 h = w / 2;
         windows[w] = (NVEvoChannel){
+            .hwclass = NVCA7E_WINDOW_CHANNEL_DMA,
             .instance = w, .channelMask = NVBIT64(1 + w),
             .pb = {.buffer = winWords[w], .fifo_free_count = ARRAY_LEN(winWords[w])},
         };

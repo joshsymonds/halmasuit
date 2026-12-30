@@ -856,6 +856,40 @@ void propertyReads() {
     std::puts("sst Linux: property reads leave the link guessed, equal cached tuple still requires training");
 }
 
+void recoveryControls() {
+    for (HsBindingTrial missed : {HS_CORE_TIMEOUT, HS_WINDOW_PENDING}) {
+        for (HsRecoveryTrial trial : {HS_CORE_BUSY, HS_WINDOW_BUSY, HS_QUERY_FAILED,
+                                      HS_EARLY_RELEASE, HS_INVALID_ROUTE, HS_CHANGED_ROUTE,
+                                      HS_CHANGED_HANDLE, HS_LATE_BUSY, HS_LATE_ERROR,
+                                      HS_MISSING_PRESENT, HS_TORN_TIMESTAMP, HS_WRONG_STATUS,
+                                      HS_MISSING_RELEASE, HS_STALE_RELEASE,
+                                      HS_RELEASE_FIRST, HS_PRESENT_FIRST}) {
+            Fixture f;
+            f.configure(hsPrepareBinding());
+            f.dp2 = true;
+            f.currentRate = dp2LinkRate_2_70Gbps;
+            f.boot(false);
+            CHECK(!hsCaptureBinding(missed));
+            const auto outcome = hsReplayRecovery(trial);
+            switch (trial) {
+            case HS_CORE_BUSY: case HS_WINDOW_BUSY: case HS_QUERY_FAILED:
+            case HS_EARLY_RELEASE: case HS_INVALID_ROUTE:
+                CHECK(outcome == HS_NO_REPLACEMENT);
+                break;
+            case HS_RELEASE_FIRST: case HS_PRESENT_FIRST:
+                CHECK(outcome == HS_DISPLACED);
+                break;
+            default:
+                CHECK(outcome == HS_STILL_HELD);
+            }
+            // Displacing a buffer cannot by itself transfer DP ownership.
+            CHECK(f.linkGuessed && !f.isLinkActive());
+            verifyTransfer(f, Result::PendingRecovery);
+        }
+    }
+    std::puts("recovery: two missed completions, 10 refused, 18 held, 4 displaced, no ownership change");
+}
+
 void refuseGuessedBinding() {
     Fixture f;
     f.configure(hsPrepareBinding());
@@ -887,6 +921,7 @@ int main() {
     CHECK(hsCoreControls() == 0);
     failedBegin();
     propertyReads();
+    recoveryControls();
     statusControls();
 #ifdef LAB
     inheritedStream();
