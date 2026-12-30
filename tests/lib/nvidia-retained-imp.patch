@@ -1,0 +1,171 @@
+--- a/src/nvidia-modeset/include/nvkms-evo3.h
++++ b/src/nvidia-modeset/include/nvkms-evo3.h
+@@ -108,6 +108,8 @@
+                         const NVEvoUpdateState *updateState,
+                         NvBool releaseElv);
+
++void nvHsRetainedImp(NVDispEvoPtr disp, const void *armed);
++
+ NvBool
+ nvEvoSetCtrlIsModePossibleParams3(NVDispEvoPtr pDispEvo,
+                                   const NVEvoIsModePossibleDispInput *pInput,
+--- a/src/nvidia-modeset/src/nvkms-evo3.c
++++ b/src/nvidia-modeset/src/nvkms-evo3.c
+@@ -1452,6 +1452,9 @@
+                      (NvU32)(pDevEvo->fbConsoleSurfaceHandle != 0),
+                      (NvU32)pDevEvo->vtFbInfo.width, (NvU32)pDevEvo->vtFbInfo.height,
+                      (NvU32)pDevEvo->vtFbInfo.depth, (NvU32)pDevEvo->vtFbInfo.pitch);
++            if (head == 0) {
++                nvHsRetainedImp(pDevEvo->pDispEvo[0], pCoreDma);
++            }
+             for (NvU32 w = 0; w < pDevEvo->numWindows; ++w) {
+                 NvU32 control, usage, formats, physical;
+                 if (NVCA7D_WINDOW_SET_PHYSICAL(w) + sizeof(NvU32) > dma->dmaArmedSize) {
+--- a/src/nvidia-modeset/src/nvkms-evo4.c
++++ b/src/nvidia-modeset/src/nvkms-evo4.c
+@@ -34,6 +34,7 @@
+ #include "nvkms-evo.h"
+ #include "nvkms-evo1.h"
+ #include "nvkms-evo3.h"
++#include "nvkms-private.h"
+ #include "nvkms-prealloc.h"
+ #include "nv-float.h"
+ #include "nvkms-dpy.h"
+@@ -2031,6 +2032,137 @@
+     }
+
+     return TRUE;
++}
++
++/*
++ * Matched Gnomon lab only. The caller already checked CA7D, idle,
++ * single subdevice, boot display ID, ARMED extent through CLOCK_HI
++ * and the one-shot latch. No channel methods, allocation commit, DP
++ * callbacks or changes to live state. Keep the query storage private.
++ */
++struct HsImpScratch {
++    NVHwModeTimingsEvo timing;
++    NVEvoIsModePossibleDispInput input;
++    NVC372_CTRL_IS_MODE_POSSIBLE_PARAMS imp;
++};
++
++static NvBool HsFitsTwoTiles(const NVC372_CTRL_IS_MODE_POSSIBLE_PARAMS *imp)
++{
++    return imp->bIsPossible && imp->numTilingAssignments > 0 &&
++           imp->numTilingAssignments <= NVC372_CTRL_MAX_POSSIBLE_TILES &&
++           imp->tilingAssignments[0].numTiles == 2 &&
++           imp->tileList[0].head == 0 && imp->tileList[1].head == 0 &&
++           imp->tileList[0].headDscSlices == 0;
++}
++
++void nvHsRetainedImp(NVDispEvoPtr disp, const void *armed)
++{
++    NVDevEvoPtr dev = disp->pDevEvo;
++    const NVDispHeadStateEvoRec *state = &disp->headState[0];
++    const NVSurfaceEvoRec *surface;
++    struct HsImpScratch *s;
++    NVC372_CTRL_IS_MODE_POSSIBLE_PARAMS *imp;
++    NVHwModeTimingsEvo *t;
++    struct NvKmsUsageBounds *usage;
++    NvU32 status, scaler, h, v;
++
++    if (state->activeRmId != 8192 || !dev->gpus ||
++        !dev->pNvKmsOpenDev || !dev->fbConsoleSurfaceHandle ||
++        !dev->numWindows || !dev->head[0].numLayers ||
++        !dev->head[0].layer[0] ||
++        NVCA7D_WINDOW_SET_PHYSICAL(0) + sizeof(NvU32) >
++            dev->coreChannelDma.dmaArmedSize) {
++        nvEvoLog(EVO_LOG_INFO, "HS-DP event=retained_imp skip=state");
++        return;
++    }
++    for (NvU32 i = 1; i < dev->numHeads; ++i) {
++        if (disp->headState[i].activeRmId ||
++            !nvDpyIdListIsEmpty(disp->vbiosDpyConfig[i])) {
++            nvEvoLog(EVO_LOG_INFO, "HS-DP event=retained_imp skip=multi");
++            return;
++        }
++    }
++
++    /* Same lookup as nvEvoRestoreConsole. A valid registration does not
++     * by itself prove the console is being scanned out. */
++    surface = nvEvoGetPointerFromApiHandle(
++        nvGetSurfaceHandlesFromOpenDevConst(dev->pNvKmsOpenDev),
++        dev->fbConsoleSurfaceHandle);
++    if (!surface || surface->format != NvKmsSurfaceMemoryFormatX8R8G8B8 ||
++        surface->layout != NvKmsSurfaceMemoryLayoutPitch ||
++        surface->widthInPixels != 1024 || surface->heightInPixels != 768 ||
++        surface->planes[0].pitch != 4096 ||
++        surface->planes[0].rmObjectSizeInBytes < 4096 * 768) {
++        nvEvoLog(EVO_LOG_INFO, "HS-DP event=retained_imp skip=surface");
++        return;
++    }
++
++#define HS_WORD(method) nvDmaLoadPioMethod(armed, NVCA7D_##method(0))
++    scaler = HS_WORD(HEAD_SET_CONTROL_OUTPUT_SCALER);
++    h = DRF_VAL(CA7D, _HEAD_SET_CONTROL_OUTPUT_SCALER, _HORIZONTAL_TAPS, scaler);
++    v = DRF_VAL(CA7D, _HEAD_SET_CONTROL_OUTPUT_SCALER, _VERTICAL_TAPS, scaler);
++    if (HS_WORD(HEAD_SET_TILE_MASK) != 3 ||
++        HS_WORD(WINDOW_SET_PHYSICAL) != 3 ||
++        DRF_VAL(CA7D, _WINDOW_SET_CONTROL, _OWNER, HS_WORD(WINDOW_SET_CONTROL)) != 0 ||
++        HS_WORD(HEAD_SET_PIXEL_CLOCK_FREQUENCY) != 241500000 ||
++        HS_WORD(HEAD_SET_PIXEL_CLOCK_FREQUENCY_HI) != 0 ||
++        HS_WORD(HEAD_SET_RASTER_SIZE) != (2720u | (1481u << 16)) ||
++        HS_WORD(HEAD_SET_RASTER_BLANK_START) != (2671u | (1477u << 16)) ||
++        HS_WORD(HEAD_SET_RASTER_BLANK_END) != (111u | (37u << 16)) ||
++        HS_WORD(HEAD_SET_RASTER_SYNC_END) != (31u | (4u << 16)) ||
++        HS_WORD(HEAD_SET_VIEWPORT_SIZE_IN) != (1024u | (768u << 16)) ||
++        HS_WORD(HEAD_SET_VIEWPORT_SIZE_OUT) != (2560u | (1440u << 16)) ||
++        (h != 1 && h != 4) || (v != 1 && v != 4)) {
++        nvEvoLog(EVO_LOG_INFO, "HS-DP event=retained_imp skip=cache h=%u v=%u", h, v);
++        return;
++    }
++#undef HS_WORD
++
++    s = nvCalloc(1, sizeof(*s));
++    if (!s) {
++        nvEvoLog(EVO_LOG_INFO, "HS-DP event=retained_imp skip=memory");
++        return;
++    }
++    t = &s->timing;
++    *t = (NVHwModeTimingsEvo) {
++        .pixelClock = 241500, .rasterSize = {2720, 1481}, .rasterSyncEnd = {31, 4},
++        .rasterBlankStart = {2671, 1477}, .rasterBlankEnd = {111, 37},
++        .vSyncPol = TRUE, .protocol = NVKMS_PROTOCOL_SOR_DP_A,
++        .viewPort = {.in = {.width = 1024, .height = 768},
++                     .out = {.width = 2560, .height = 1440},
++                     .hTaps = h == 1 ? NV_EVO_SCALER_2TAPS : NV_EVO_SCALER_5TAPS,
++                     .vTaps = v == 1 ? NV_EVO_SCALER_2TAPS : NV_EVO_SCALER_5TAPS},
++    };
++    usage = &t->viewPort.guaranteedUsage;
++    usage->layer[0].usable = TRUE;
++    usage->layer[0].supportedSurfaceMemoryFormats = NVBIT64(surface->format);
++    nvInitScalingUsageBounds(dev, &usage->layer[0].scaling);
++    s->input.head[0].pTimings = t;
++    s->input.head[0].pUsage = usage;
++    s->input.head[0].multiTileConfig.tilesMask = 3;
++    imp = &s->imp;
++    if (!EvoSetCtrlIsModePossibleParamsCA(disp, &s->input, imp) ||
++        imp->numHeads != 1 || imp->head[0].headIndex != 0 ||
++        imp->head[0].tileMask != 3 || imp->options ||
++        imp->numWindows != 1 || imp->window[0].windowIndex != 0 ||
++        imp->window[0].owningHead != 0 ||
++        imp->window[0].maxPixelsFetchedPerLine != 1046 ||
++        imp->window[0].formatUsageBound != NVC372_CTRL_FORMAT_RGB_PACKED_4_BPP) {
++        nvEvoLog(EVO_LOG_INFO, "HS-DP event=retained_imp skip=assembly");
++        nvFree(s);
++        return;
++    }
++    status = nvRmApiControl(nvEvoGlobal.clientHandle, dev->rmCtrlHandle,
++                            NVC372_CTRL_CMD_IS_MODE_POSSIBLE, imp, sizeof(*imp));
++    nvEvoLog(EVO_LOG_INFO,
++             "HS-DP event=retained_imp head=0 tiles=3 window=0 fetch=1046 "
++             "h=%u v=%u bound=%u status=0x%x possible=%u assignments=%u "
++             "required=%u fits=%u",
++             h, v, (NvU32)(dev->gpus[0].headState[0].layer[0].pSurfaceEvo[NVKMS_LEFT] == surface),
++             status, (NvU32)imp->bIsPossible, (NvU32)imp->numTilingAssignments,
++             (NvU32)imp->tilingAssignments[0].numTiles,
++             (NvU32)(status == NV_OK && HsFitsTwoTiles(imp)));
++    nvFree(s);
+ }
+
+ static NvBool RequiredScalerTiles(const NVHwModeTimingsEvo *pTimings)

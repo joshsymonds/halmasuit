@@ -12,3 +12,11 @@
      services.halmasuit.wallpaper = lib.mkForce {
        type = "hexrain";
        source = inputs.halmasuit.lib.mkHexrain {
+--- a/hosts/gnomon/lab.nix
++++ b/hosts/gnomon/lab.nix
+@@ -41,3 +41,4 @@
+       open = driver.open.overrideAttrs (o: {
+-        patches = (o.patches or []) ++ [labPatch] ++ inputs.halmasuit.lib.labPatches.nvidiaHandoff;
++        patches = (o.patches or []) ++ [labPatch] ++ inputs.halmasuit.lib.labPatches.nvidiaHandoff
++          ++ [ (inputs.halmasuit.outPath + "/tests/lib/nvidia-retained-imp.patch") ];
+       });

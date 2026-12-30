@@ -85,9 +85,44 @@ void nvEvoLogDisp(const NVDispEvoRec *d, NVEvoLogType type, const char *fmt, ...
 void nvEvoMakeRoom(NVEvoChannelPtr ch, NvU32 count) { abort(); }
 void nvEvoLogDev(const NVDevEvoRec *d, NVEvoLogType type, const char *fmt, ...) { abort(); }
 static unsigned windowLogs, viewportLogs, waitLogs, synthesized;
+#ifdef LAB
+static unsigned impQueries, impLogs, impFits, impSkips;
+static NvU32 impStatus;
+static NVC372_CTRL_IS_MODE_POSSIBLE_PARAMS answer;
+static NVSurfaceEvoRec *console;
+
+const NVEvoApiHandlesRec *nvGetSurfaceHandlesFromOpenDevConst(const struct NvKmsPerOpenDev *open)
+{
+    CHECK(open == dev.pNvKmsOpenDev);
+    return (const void *)&dev;
+}
+
+void *nvEvoGetPointerFromApiHandle(const NVEvoApiHandlesRec *handles, NvKmsGenericHandle handle)
+{
+    CHECK(handles == (const void *)&dev && handle == 1);
+    return console;
+}
+#endif
+
 void nvEvoLog(NVEvoLogType type, const char *fmt, ...)
 {
     CHECK(strstr(fmt, "HS-DP "));
+#ifdef LAB
+    if (strstr(fmt, "event=retained_imp ")) {
+        char msg[256];
+        va_list ap;
+        va_start(ap, fmt);
+        int n = vsnprintf(msg, sizeof(msg), fmt, ap);
+        va_end(ap);
+        CHECK(n > 0 && (size_t)n < sizeof(msg));
+        if (strstr(msg, "skip=")) ++impSkips;
+        else {
+            ++impLogs;
+            CHECK(strstr(msg, "head=0 tiles=3 window=0 fetch=1046 h=4 v=4 bound=1"));
+            impFits += strstr(msg, "fits=1") != NULL;
+        }
+    }
+#endif
     if (strstr(fmt, "event=armed_window ") || strstr(fmt, "event=boot_viewport ") ||
         strstr(fmt, "event=core_wait ")) {
         char line[256];
@@ -113,6 +148,20 @@ void nvEvoLog(NVEvoLogType type, const char *fmt, ...)
 
 NvU32 nvRmApiControl(NvU32 client, NvU32 object, NvU32 cmd, void *data, NvU32 bytes)
 {
+#ifdef LAB
+    if (cmd == NVC372_CTRL_CMD_IS_MODE_POSSIBLE) {
+        NVC372_CTRL_IS_MODE_POSSIBLE_PARAMS *imp = data;
+        CHECK(bytes == sizeof(*imp) && !kicks);
+        CHECK(client == nvEvoGlobal.clientHandle && object == dev.rmCtrlHandle);
+        CHECK(imp->numHeads == 1 && imp->head[0].tileMask == 3 && !imp->head[0].bEnableDsc);
+        CHECK(imp->head[0].maxPixelClkKHz == 241500 && imp->head[0].outputScalerVerticalTaps == 5);
+        CHECK(imp->numWindows == 1 && imp->window[0].maxPixelsFetchedPerLine == 1046);
+        CHECK(!imp->options && !imp->bIsPossible && !imp->numTilingAssignments);
+        ++impQueries;
+        *imp = answer;
+        return impStatus;
+    }
+#endif
     NVC370_CTRL_CMD_GET_CHANNEL_INFO_PARAMS *info = data;
     CHECK(cmd == NVC370_CTRL_CMD_GET_CHANNEL_INFO && bytes == sizeof(*info));
     CHECK(info->channelClass == NVCA7D_CORE_CHANNEL_DMA && info->channelInstance == 0);
@@ -676,6 +725,71 @@ static void inherited(void)
            CORE(UPDATE), bounds, CORE(WINDOW_SET_WINDOW_USAGE_BOUNDS(0)), FETCH(bounds), formats);
 }
 
+#ifdef LAB
+static void retainedImp(void)
+{
+    fixture(FALSE);
+    /* ApplyProposedModeSetHwState consumes this flag before window mapping. */
+    dev.coreInitMethodsPending = FALSE;
+    syntheticLayer(1024, 768);
+    console = dev.gpus[0].headState[0].layer[0].pSurfaceEvo[NVKMS_LEFT];
+    dev.fbConsoleSurfaceHandle = 1;
+    disp.vbiosDpyConfig[0] = disp.apiHeadState[0].activeDpys;
+    ARMED(HEAD_SET_VIEWPORT_SIZE_IN(0)) = 1024 | (768u << 16);
+    ARMED(HEAD_SET_VIEWPORT_SIZE_OUT(0)) = 2560 | (1440u << 16);
+    ARMED(HEAD_SET_TILE_MASK(0)) = ARMED(WINDOW_SET_PHYSICAL(0)) = 3;
+    ARMED(HEAD_SET_PIXEL_CLOCK_FREQUENCY(0)) = 241500000;
+    ARMED(HEAD_SET_RASTER_SIZE(0)) = 2720 | (1481u << 16);
+    ARMED(HEAD_SET_RASTER_BLANK_START(0)) = 2671 | (1477u << 16);
+    ARMED(HEAD_SET_RASTER_BLANK_END(0)) = 111 | (37u << 16);
+    ARMED(HEAD_SET_RASTER_SYNC_END(0)) = 31 | (4u << 16);
+    ARMED(HEAD_SET_CONTROL_OUTPUT_SCALER(0)) = 0x44;
+    CHECK(!impQueries);
+    unsigned skips = impSkips;
+    disp.headState[1].activeRmId = 2048;
+    nvHsRetainedImp(&disp, armed);
+    disp.headState[1].activeRmId = 0;
+    console->planes[0].rmObjectSizeInBytes--;
+    nvHsRetainedImp(&disp, armed);
+    console->planes[0].rmObjectSizeInBytes++;
+    ARMED(WINDOW_SET_PHYSICAL(0)) = 1;
+    nvHsRetainedImp(&disp, armed);
+    ARMED(WINDOW_SET_PHYSICAL(0)) = 3;
+    dev.head[0].layer[0] = &windows[1];
+    nvHsRetainedImp(&disp, armed);
+    dev.head[0].layer[0] = &windows[0];
+    CHECK(!impQueries && impSkips == skips + 4);
+    answer.bIsPossible = TRUE;
+    answer.numTilingAssignments = 1;
+    answer.tilingAssignments[0].numTiles = 2;
+    impStatus = NV_ERR_NOT_SUPPORTED;
+    nvHsRetainedImp(&disp, armed);
+    impStatus = NV_OK;
+    answer.bIsPossible = FALSE;
+    nvHsRetainedImp(&disp, armed);
+    answer.bIsPossible = TRUE;
+    answer.numTilingAssignments = 0;
+    nvHsRetainedImp(&disp, armed);
+    answer.numTilingAssignments = 1;
+    answer.tileList[1].head = 1;
+    nvHsRetainedImp(&disp, armed);
+    answer.tileList[1].head = 0;
+    answer.tileList[0].headDscSlices = 2;
+    nvHsRetainedImp(&disp, armed);
+    answer.tileList[0].headDscSlices = 0;
+    CHECK(impQueries == 5 && impLogs == 5 && !impFits);
+    dev.deviceId.rmDeviceId = 3;
+    dev.vtFbInfo.width = 1024;
+    dev.vtFbInfo.height = 768;
+    dev.vtFbInfo.pitch = 4096;
+    dev.vtFbInfo.depth = 32;
+    LogBootArmedRaster(&dev, armed, TRUE);
+    LogBootArmedRaster(&dev, armed, TRUE);
+    CHECK(impQueries == 6 && impLogs == 6 && impFits == 1);
+    CHECK(!kicks && core.pb.buffer == coreWords && !idleQueries);
+}
+#endif
+
 int hsCoreControls(void)
 {
 #ifdef LAB
@@ -703,6 +817,7 @@ int hsCoreControls(void)
     LogBootArmedRaster(&dev, armed, TRUE);
     LogBootArmedRaster(&dev, armed, TRUE);
     CHECK(windowLogs == WINDOWS && viewportLogs == 1);
+    retainedImp();
 #endif
     dispatch();
     ownerChange();
