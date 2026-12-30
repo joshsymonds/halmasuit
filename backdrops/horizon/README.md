@@ -15,7 +15,10 @@ halmasuit backdrop render backdrops/horizon horizon.png --size 1152x648 --heads 
 ```
 
 Try `--heads 2 --ms 5600` for a panorama in morning light. The heads share
-one skyline and one sun. The scene holds still between cues.
+one skyline and one sun. Between cues, the stars twinkle,
+clouds drift, the reflected light shifts and mist moves over the water.
+A trout breaks the surface occasionally. Its first leap starts at
+9.45 seconds in the replay. Later jumps vary in timing and direction.
 The flight track runs on the first desktop cue. It stays at its
 endpoint through lock and unlock so the flock never flies backward.
 

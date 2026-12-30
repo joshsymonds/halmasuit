@@ -1,10 +1,9 @@
 # Aurora
 
-Look straight up through the northern lights. A violet glow curls
-around a patch of stars at boot. Two veils of light turn in opposite
-directions. At sign-in a wave travels around the opening, pulling
-the ribbons out to the edges of the screen. Lock draws them in again.
-The sky keeps moving gently between cues.
+Two curtains of northern light drift across a field of stars.
+The far curtain stays violet while the nearer one turns green.
+At sign-in a wave lifts the nearer curtain from left to right.
+The colors cool at lock, and wind keeps the folds moving.
 
 Run these commands from the repository root.
 
@@ -17,8 +16,8 @@ halmasuit backdrop render backdrops/aurora aurora.png --size 1152x648 --heads 1 
 Use `--heads 2` for a panorama. The sky spans the entire desktop.
 Keep `wallpaper.json` and `main.glsl` together when copying the backdrop.
 The [event tracks](../../design/wallpaper-events.md) in the manifest
-control the radius (`uAperture`), light and color (`uCurrent`), and
-the outward wave (`uRelease`). Each runs from 0 to 1.
+control the lift (`uAperture`), light and color (`uCurrent`), and
+the traveling wave (`uRelease`). Each runs from 0 to 1.
 
 Original shader and choreography by the Halmasuit contributors.
 Available under [MIT](../../LICENSE-MIT) or

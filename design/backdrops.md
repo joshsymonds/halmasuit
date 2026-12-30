@@ -101,8 +101,8 @@ value. This example works even on machines that skip disk unlock.
 
 See [wallpaper events](wallpaper-events.md) for delayed targets, event
 timestamps, fullscreen cues and lifecycle timing. Study [Horizon](../backdrops/horizon/)
-for a scene that settles, and [Aurora](../backdrops/aurora/) for continuous
-motion. [Hexrain](hexrain/) uses a dedicated multipass renderer.
+for intermittent motion on a continuous clock, and [Aurora](../backdrops/aurora/)
+for a wave that travels across several displays. [Hexrain](hexrain/) uses a dedicated multipass renderer.
 
 ## Use it on NixOS
 

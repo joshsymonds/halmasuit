@@ -46,8 +46,10 @@ float stars(vec2 p, float px) {
     float mag = seed(id);
     vec2 center = 0.15 + 0.7 * vec2(seed(id + 43.0), seed(id + 79.0));
     float r = length(fract(grid) - center) / 21.0;
-    return smoothstep(0.72, 1.0, mag)
-         * (1.0 - smoothstep(0.0, max(0.0018, 1.1 * px), r));
+    float pulse = sin(iTime * (1.2 + 2.15 * seed(id + 6.0)) + id);
+    float glow = 0.77 + 0.35 * pulse + 0.15 * sin(1.73 * iTime - id);
+    return glow * smoothstep(0.72, 1.0, mag)
+         * (1.0 - smoothstep(0.0, max(0.0019 + 0.00035 * pulse, 1.1 * px), r));
 }
 
 // A shallow arc takes the sun from behind the ridge to the upper
@@ -91,7 +93,7 @@ vec3 sky(vec2 p, float px, float dawn, float day, float sunset, vec2 sun) {
     color += vec3(0.14, 0.14, 0.10) * dawn * exp2(-18.0 * abs(r - 0.1));
     vec3 disc = mix(vec3(1.0, 0.993, 0.895), light, smoothstep(0.015, 0.21, d.y));
     // The long cloud streaks slide across the sun as it rises.
-    float w = p.x + 0.085 * (uLight + uDusk);
+    float w = p.x + 0.085 * (uLight + uDusk) - 0.15 * sin(0.085 * iTime);
     float layer = y + 0.028 * w + 0.009 * fold(w * 5.0) + 0.003 * fold(w * 21.0);
     float streak = (1.0 - smoothstep(0.001, 0.009, abs(layer - 0.375))) * smoothstep(0.14, 0.40, -w);
     streak += (1.0 - smoothstep(0.0, 0.004, abs(layer - 0.352))) * smoothstep(0.18, 0.44, -w);
@@ -145,7 +147,7 @@ vec3 atmosphere(vec3 c, vec3 ink, float x, float y, float screenX, float px) {
     // silhouetted and the sun in place for the return to the desktop.
     if (uMist > 0.0) {
         float fog = smoothstep(0.0, 1.0, uMist);
-        float w = x + 0.26 * fog;
+        float w = x + 0.26 * fog + 0.17 * sin(0.18 * iTime);
         float line = 1.18 - 1.30 * fog + 0.078 * sin(6.5 * w) + 0.035 * sin(13.0 * w);
         float bank = smoothstep(line - 0.13, line + 0.09, y);
         vec3 vapor = mix(vec3(0.26, 0.38, 0.52), vec3(0.058, 0.13, 0.22),
@@ -155,6 +157,55 @@ vec3 atmosphere(vec3 c, vec3 ink, float x, float y, float screenX, float px) {
         vapor *= 0.50 + 0.50 * smoothstep(-0.12, 0.31, y);
         c = mix(min(c, vec3(1.0)), vapor, opacity * bank);
         c *= mix(vec3(1.0), vec3(0.55, 0.68, 0.86), fog);
+    }
+    return c;
+}
+
+// A short ballistic leap, two wakes and a few drops. Keep the long
+// quiet intervals cheap. The clock runs straight through lock and unlock.
+float wake(vec2 p, float age, float px) {
+    if (age < 0.0 || age > 1.56) return 0.0;
+    float d = length(p * vec2(1.0, 4.5));
+    float wave = d - 0.095 * age;
+    float fade = smoothstep(0.0, 0.08, age) * (1.0 - smoothstep(0.18, 1.56, age));
+    float rings = cos(280.0 * wave) * exp2(-105.0 * abs(wave));
+    return rings * fade * min(1.0, 0.002 / px);
+}
+
+vec3 trout(vec3 c, vec2 p, float px, vec3 ink) {
+    float cycle = floor(iTime / 19.0);
+    float t = mod(iTime, 19.0) - (9.45 + 6.0 * seed(cycle));
+    if (t < -0.07 || t > 2.10 || abs(p.x + 0.12) > 0.33 || abs(p.y - 0.758) > 0.09) return c;
+    p.x -= -0.126 + 0.066 * seed(cycle + 4.0);
+    p.x *= mix(-1.0, 1.0, step(0.5, seed(cycle + 2.0)));
+    p.y -= 0.755 + 0.013 * seed(cycle + 1.0);
+    const float span = 0.108;
+    const float launch = 0.52;
+    vec2 start = vec2(-0.5 * span, 0.0);
+    vec2 end = -start;
+    float rings = 0.65 * wake(p - start, t, px) + wake(p - end, t - launch, px);
+    c += vec3(0.51, 0.49, 0.40) * rings;
+    if (t > launch + 0.38) return c;
+
+    float f = t / launch;
+    vec2 arc = vec2(span * (f - 0.5), 0.245 * f * (f - 1.0));
+    vec2 tangent = normalize(vec2(span, 0.245 * (2.0 * f - 1.0)));
+    vec2 q = p - arc;
+    vec2 local = vec2(dot(q, tangent), dot(q, vec2(-tangent.y, tangent.x)));
+    local.y -= 0.0016 * sin(190.0 * local.x + t * 25.0);
+    float body = 0.0058 - length(local * vec2(0.36, 1.0));
+    float fin = min(local.x + 0.022, min(-0.010 - local.x, -0.50 * (local.x + 0.010) - abs(local.y)));
+    float edge = min(max(body, fin), -p.y);
+    c = mix(c, ink * 0.45, smoothstep(-px, px, edge));
+    float age = t > launch ? t - launch : t;
+    vec2 splash = p - (t > launch ? end : start);
+    if (age >= 0.0 && age < 0.38 && abs(splash.x) < 0.08) {
+        for (int i = 0; i < 5; i++) {
+            float n = float(i);
+            vec2 drop = vec2((n - 1.8) * 0.09, age - 0.21 - 0.16 * seed(n + 13.0)) * age;
+            float size = 0.0021 - 0.003 * age;
+            c += vec3(0.77, 0.85, 0.9) * smoothstep(-px, px, min(-p.y, size - length(splash - drop)));
+        }
     }
     return c;
 }
@@ -199,7 +250,7 @@ vec3 landscape(vec2 uv, float aspect, float px) {
     float depth = max(y - shore, 0.0);
     float row = floor(depth * 370.0);
     float ripple = seed(row + 2.0) - 0.5;
-    ripple += 0.21 * sin(row * 1.72 - 18.0 * (uLight + uDusk) + 6.0 * uMist);
+    ripple += 0.21 * sin(row * 1.72 - 18.0 * (uLight + uDusk) + 6.0 * uMist + iTime * 1.37);
     float h = y - depth * 2.05 + depth * 0.12 * ripple;
     float aa = px + depth * 0.075;
     float far = 0.405 + 0.244 * valley + ridge(x * 1.32 + 12.0) + 0.104 * fold(x * 1.8);
@@ -240,14 +291,17 @@ vec3 landscape(vec2 uv, float aspect, float px) {
         float reflection = 1.0 / (1.0 + 64.0 * path * path);
         c = mix(c, mist, 0.36 + 0.12 * reflection);
         c = mix(c, ink * 0.39, smoothstep(0.0, 0.41, depth));
-        c += ripple * 0.035;
+        float breeze = sin(43.0 * x + 0.87 * row - iTime * 1.88);
+        c += ripple * 0.035 + 0.014 * breeze;
         float band = abs(fract(depth * 370.0) - 0.5);
-        float glint = 1.0 - smoothstep(0.0, 0.018 + 0.10 * seed(row), abs(path));
-        glint *= 1.0 - smoothstep(0.04, 0.46, band);
+        float glint = 1.0 - smoothstep(0.0, 0.018 + 0.10 * seed(row), abs(path + 0.016 * breeze));
+        glint *= (0.84 + 0.16 * breeze) * (1.0 - smoothstep(0.04, 0.46, band));
         vec3 sheen = mix(vec3(0.14, 0.24, 0.36), vec3(1.0, 0.73, 0.38),
                          smoothstep(0.39, 0.57, uLight));
         c += sheen * (0.16 * reflection + glint) * (1.0 - 2.6 * depth);
     }
+
+    c = trout(c, vec2(x, y), px, ink);
 
     // A wooded spur reaches out from the left into the water.
     if (y > 0.46) {

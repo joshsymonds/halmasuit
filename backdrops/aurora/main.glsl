@@ -23,63 +23,75 @@ float stars(vec2 p) {
     vec2 cell = floor(grid);
     float seed = hash(hash(cell.y) * 71.0 + cell.x);
     vec2 offset = vec2(hash(seed + 5.0), hash(seed + 9.0));
-    vec2 d = fract(grid) - (0.24 + 0.52 * offset);
+    vec2 d = fract(grid) - (0.09 + 0.82 * offset);
     float r = dot(d, d);
-    return seed * seed * seed * (0.52 * exp2(-1450.0 * r) + 0.065 * exp2(-90.0 * r));
+    float glimmer = 0.86 + 0.14 * sin(cell.x + iTime * (0.7 + 1.2 * seed));
+    return glimmer * seed * seed * seed * seed * seed * (0.77 * exp2(-1120.0 * r) + 0.13 * exp2(-79.0 * r));
 }
 
-// Looking up along the field lines. Curl the rays as they climb away
-// from the zenith. All angular frequencies close over one revolution.
-vec3 veil(float angle, float r, float opening, float t, float current, float back) {
-    float a = angle + r * (1.35 + 0.55 * sin(angle * 2.0 - t)) - t
-            + 0.14 * sin(3.0 * angle + t + 3.0 * r);
-    float fold = a + 0.17 * sin(4.0 * a - t) + 0.055 * sin(7.0 * a + 1.7 * t);
-    float crest = sin(3.0 * fold + 0.6 * t);
-    float arc = 0.73 + 0.18 * sin(2.0 * a - t) + 0.14 * crest
-              + 0.065 * sin(8.0 * fold + t) + 0.019 * sin(17.0 * fold - t);
-    float hem = opening * arc;
-    float h = r - hem;
-    float density = 0.50 + 0.38 * cos(2.0 * a + t) + 0.12 * crest;
-    float tint = smoothstep(0.15, 1.0, current + 0.23 * sin(a + 0.6 * t) - 0.46 * back);
-    vec3 base = mix(vec3(0.34, 0.055, 0.95), vec3(0.015, 0.65, 0.91), tint);
-    vec3 glow = base * exp2(-12.0 * abs(h)) * 0.38;
-    if (h < -0.14) return density * glow;
+// Looking along a curtain from below. Wind bends the sheet, while
+// fine rays stay aligned with the local magnetic field. Light diffuses
+// above a soft lower edge. The far curtain catches the wind later.
+vec3 curtain(float x, float y, float wind, float lift, float energy, float far) {
+    float phase = x + 0.10 * sin(wind * 0.43 + x * 2.0);
+    phase += 0.024 * sin(6.5 * phase - wind * 0.83 + 3.0 * y);
+    float billow = phase + 0.143 * sin(5.3 * phase - wind)
+                         + 0.047 * sin(10.4 * phase + 0.73 * wind);
+    float fold = billow + 0.012 * sin(27.0 * billow - wind);
+    float broad = sin(2.55 * phase + 0.66 * wind + 1.3);
+    float curl = sin(6.7 * fold + 0.72 * wind);
+    float hem = 0.676 - 0.19 * lift - 0.167 * broad
+              + 0.109 * curl + 0.019 * sin(17.0 * fold + wind);
+    float h = hem - y;
+    float power = 0.53 + 0.17 * sin(4.8 * billow - wind)
+                + 0.12 * curl + 0.17 * sin(2.4 * x + wind);
+    float mint = smoothstep(-0.50, 0.75, energy + 0.29 * broad - 0.60 * far);
+    vec3 glow = mix(vec3(0.28, 0.19, 0.51), vec3(0.02, 0.44, 0.34), mint);
+    vec3 haze = glow * 0.52 * exp2(-8.0 * abs(h));
+    if (h < -0.09) return power * haze;
 
-    // Project a continuous 2D direction onto the strand field. Unlike
-    // noise on atan itself this has no seam across the negative X axis.
-    float u = sin(a + 0.16 * sin(5.0 * a + t)) + 0.014 * sin(12.0 * fold + t);
-    float ribs = 0.55 * noise1d(u * 36.0) + 0.32 * noise1d(u * 89.0)
-               + 0.13 * noise1d(u * 189.0);
-    float ray = smoothstep(-0.024, 0.038, h) * exp2(-max(h, 0.0) * (9.0 - 5.7 * ribs));
-    float rim = exp2(-62.0 * abs(h)) + 0.43 * exp2(-130.0 * abs(h + 0.012));
-    vec3 edge = mix(vec3(1.0, 0.26, 0.62), vec3(0.24, 1.0, 0.57), tint);
-    vec3 silk = mix(edge, base, smoothstep(0.0, 0.24, h));
-    return density * (glow + 0.55 * rim * edge * smoothstep(-0.14, -0.055, h) + ray * silk * (0.36 + 1.37 * ribs));
+    float strand = phase + 0.019 * curl + 0.016 * sin(wind + 11.0 * billow);
+    float silk = 0.46 * noise1d(strand * 16.0) + 0.36 * noise1d(strand * 58.0)
+               + 0.18 * noise1d(strand * 186.0);
+    float rise = max(h, 0.0);
+    float veil = smoothstep(-0.078, 0.086, h) * exp2(-(6.4 - 3.3 * silk) * rise);
+    float bank = smoothstep(-0.019, 0.036, h) * exp2(-24.0 * rise);
+    vec3 edge = mix(vec3(0.70, 0.48, 0.81), vec3(0.46, 1.0, 0.55), mint);
+    vec3 high = mix(vec3(0.37, 0.24, 0.52), vec3(0.12, 0.62, 0.58), mint);
+    vec3 ray = mix(edge, high, smoothstep(0.0, 0.19, h));
+    ray = mix(ray, vec3(0.65, 0.28, 0.48), smoothstep(0.17, 0.49, h));
+    return power * (haze + 0.61 * bank * edge
+                  + veil * (0.42 + 0.84 * silk) * ray);
 }
 
 void mainImage(out vec4 color, in vec2 pixel) {
-    vec2 p = (pixel - 0.5 * iResolution.xy) / iResolution.y;
-    float aspect = iResolution.x / iResolution.y;
-    float t = 0.054 * iTime;
-    float release = smoothstep(0.0, 1.0, uRelease);
-    float current = smoothstep(0.0, 1.0, uCurrent);
-    float open = smoothstep(0.0, 1.0, uAperture);
-    float surge = 4.0 * release * (1.0 - release);
+    vec2 p = (pixel - vec2(0.5 * iResolution.x, 0.0)) / iResolution.y;
+    float x = p.x * max(1.0, 1.28 * iResolution.y / iResolution.x);
+    float y = p.y;
+    float t = iTime * 0.118;
+    float light = smoothstep(0.0, 1.0, uCurrent);
+    float opening = smoothstep(0.0, 1.0, uAperture);
 
-    vec2 q = p;
-    q.x /= clamp(aspect * 0.72, 0.65, 2.8);
-    q.y += q.x * 0.24 + 0.036 * sin(t);
-    float r = length(q);
-    float angle = atan(q.y, q.x + 0.00001);
-    float radius = 0.056 + 0.44 * open + 0.085 * surge;
-    float wave = smoothstep(0.0, 1.0, (uRelease - 0.13 * (1.0 + cos(angle))) / 0.74);
-    float spin = angle + 0.54 * open + 0.51 * wave;
+    // The arriving current lifts the near veil from left to right.
+    float start = 0.26 * smoothstep(-0.94, 0.94, x);
+    float wave = smoothstep(start, start + 0.74, uRelease);
+    float surge = 4.0 * wave * (1.0 - wave);
+    float lift = 0.27 * opening + 0.62 * wave + 0.20 * surge;
 
-    vec3 sky = vec3(0.009, 0.013, 0.055) + vec3(0.073, 0.046, 0.16) * exp2(-4.0 * r);
-    sky += vec3(0.80, 0.90, 1.0) * stars(p);
-    vec3 lights = 0.65 * veil(spin + 1.64, r, radius * 1.39, -0.68 * t, current, 1.0);
-    lights += veil(spin, r, radius, t, current, 0.0);
-    sky += lights * (0.57 + 0.46 * current + 0.32 * surge) * smoothstep(0.0, 0.075, r);
+    vec3 sky = mix(vec3(0.005, 0.012, 0.044), vec3(0.032, 0.072, 0.137), y);
+    float dusk = 0.5 + 0.5 * sin(2.9 * x + 0.42 * t);
+    vec3 twilight = mix(vec3(0.25, 0.13, 0.146), vec3(0.017, 0.127, 0.17), dusk);
+    sky += twilight * exp2(-8.0 * (1.0 - y));
+    sky += vec3(0.89, 0.91, 1.0) * stars(p) * (1.0 - smoothstep(0.69, 0.99, y));
+
+    // The two curtains have different slopes and parallax. A low
+    // vapor layer catches the light after the main band has passed.
+    float lean = x + (0.42 * sin(1.26 * x) - 0.18) * (y - 0.48);
+    float vapor = 0.82 + 0.05 * sin(x * 3.4 + t) + 0.025 * sin(x * 6.8 - t);
+    sky += vec3(0.023, 0.064, 0.072) * exp2(-18.0 * abs(y - vapor)) * opening;
+    vec3 far = curtain(-0.82 * lean + 0.94, y + 0.22, t * 0.69, 0.50 * lift, 0.26 * light, 1.0);
+    vec3 near = curtain(lean - 0.41 + 0.21 * wave, y, t, lift, light - 0.35, 0.0);
+    sky += (0.39 + 0.31 * opening) * far + (0.21 + 0.78 * light + 0.12 * surge) * near;
     float grain = fract(43.7 * fract(dot(pixel, vec2(0.0791, 0.0137)))) - 0.5;
-    color = vec4((sky + grain / 255.0) * smoothstep(0.0, 0.19, uAperture), 1.0);
+    color = vec4((sky + grain / 255.0) * smoothstep(0.0, 0.13, uAperture), 1.0);
 }

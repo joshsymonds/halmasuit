@@ -53,22 +53,22 @@ All six rounds submitted 240 head draws with no disjoint results.
 
 | Backdrop | Round 1 (ns) | Round 2 (ns) | Round 3 (ns) | Median GPU ms per pair |
 | --- | ---: | ---: | ---: | ---: |
-| Aurora | 1,655,045,440 | 1,654,357,720 | 1,649,496,560 | 13.79 |
-| Horizon | 1,874,786,480 | 1,870,581,040 | 1,868,831,360 | 15.59 |
+| Aurora | 1,468,708,000 | 1,463,147,600 | 1,463,149,120 | 12.19 |
+| Horizon | 1,906,136,560 | 1,901,417,200 | 1,902,101,120 | 15.85 |
 
 At 60 Hz a refresh takes 16.67 ms. Both scenes fit inside that interval
 in these rounds, with little time left for other work. Both exceeded
-the 8.33 ms interval at 120 Hz. Horizon holds still after the flock
-passes. These offscreen numbers cover full redraws of the settled
-desktop. They do not measure sign-in or predict live frame rates.
+the 8.33 ms interval at 120 Hz. These offscreen numbers include the drifting
+curtains and water glints. The one-second profile ends before the trout
+jumps. It does not measure sign-in or predict live frame rates.
 
 Input SHA-256 sums for these runs and the gallery renders follow.
 
 ```text
 3af0bb672c269ba00250cb45f42ed83f24d632817f749e2a9ba179220313fe08  backdrops/aurora/wallpaper.json
-23a204fc7df5852e2af85472c2e5f0651ecac91c05c971908aa775a1e984177b  backdrops/aurora/main.glsl
+c297b25ca31598a528234383344f7714c6252a579850fcc9c636acb7a63e1531  backdrops/aurora/main.glsl
 3e24b74eca445f060bfa194b95fd93018579ff6973bde8d7cd31463be6254658  backdrops/horizon/wallpaper.json
-a487c07713dd415484a8f32720a06d9c77225c486f340b67e83ab32da93de33c  backdrops/horizon/main.glsl
+0b6c79a6231ca5882f4f09b644bbc19fb0e688bddc99d1a5d8c1268f53a5d213  backdrops/horizon/main.glsl
 ```
 
 ## Rebuild the gallery
