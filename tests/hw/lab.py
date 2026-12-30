@@ -542,7 +542,8 @@ class Lab:
         self.emit = emit
 
     def run_experiment(
-        self, name: str, attended: bool = False, *, handoff: bool = False, desktop: bool = False, gop: bool = False
+        self, name: str, attended: bool = False, *, handoff: bool = False, desktop: bool = False, gop: bool = False,
+        matched: bool = False
     ) -> None:
         plan = EXPERIMENTS[name]
         run = RunLog(self.state_root, self.clock.stamp(), name, self.emit)
@@ -553,8 +554,8 @@ class Lab:
             listener = self.layer.netconsole(self.netconsole_port, netconsole.record)
             head = self._head_rev()
             run.say(f"experiment {name} from halmasuit {head}")
-            if handoff or desktop or gop:
-                toplevel, uki = self._build_handoff(run, head, desktop, gop)
+            if handoff or desktop or gop or matched:
+                toplevel, uki = self._build_handoff(run, head, desktop, gop, matched)
             else:
                 toplevel = self._build(name, "toplevel", head)
                 uki = self._build(name, "uki", head)
@@ -671,7 +672,7 @@ class Lab:
             "git rev-parse HEAD",
         ).strip()
 
-    def _build_handoff(self, run: RunLog, head: str, desktop: bool, gop: bool) -> tuple[str, str]:
+    def _build_handoff(self, run: RunLog, head: str, desktop: bool, gop: bool, matched: bool) -> tuple[str, str]:
         command = ["bash", str(self.repo_root / "tests/hw/build-handoff.sh"), str(self.repo_root), head]
         if desktop:
             patch = self.layer.local(["git", "-C", str(self.repo_root), "show", f"{head}:tests/lib/desktop.patch"])
@@ -679,6 +680,8 @@ class Lab:
             command.append("--desktop")
         elif gop:
             command.append("--gop")
+        elif matched:
+            command.append("--matched")
         paths = _ok(self.layer.local(command), "Gnomon handoff build").splitlines()
         if desktop:
             if not paths or not re.fullmatch("[0-9a-f]{40}", paths[0]):
@@ -688,6 +691,8 @@ class Lab:
             raise LabError(f"expected handoff toplevel and UKI, got {paths!r}")
         toplevel, uki = paths
         mode = "desktop" if desktop else "GOP survival" if gop else "camera handoff"
+        if matched:
+            mode = "matched raster"
         run.say(f"{mode} build: {toplevel} {uki}")
         return toplevel, uki
 
@@ -1299,6 +1304,10 @@ def main(
     parser.add_argument("experiments", nargs="+", metavar="EXPERIMENT", choices=sorted(EXPERIMENTS))
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument(
+        "--matched", action="store_true",
+        help="try the advertised 241.5 MHz firmware raster on Gnomon's DP-3, then return",
+    )
+    modes.add_argument(
         "--gop", action="store_true",
         help="run the camera handoff with a measurement-only UKI stub and omit the BGRT bitmap",
     )
@@ -1349,6 +1358,8 @@ def main(
         help="user whose pam_unix authentication failure must appear in the lab boot journal for the probe to pass",
     )
     options = parser.parse_args(argv)
+    if options.matched and options.experiments != ["halmasuit-production"]:
+        parser.error("--matched requires just halmasuit-production")
     if options.gop and options.experiments != ["halmasuit-production"]:
         parser.error("--gop requires just halmasuit-production")
     if options.handoff and options.experiments != ["halmasuit-production"]:
@@ -1372,7 +1383,8 @@ def main(
     for name in options.experiments:
         try:
             runner.run_experiment(
-                name, attended=options.attended, handoff=options.handoff, desktop=options.desktop, gop=options.gop
+                name, attended=options.attended, handoff=options.handoff, desktop=options.desktop,
+                gop=options.gop, matched=options.matched
             )
         except LabError as err:
             print(f"lab-run: {name} failed: {err}; queue stopped", file=sys.stderr)

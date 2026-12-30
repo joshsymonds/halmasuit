@@ -27,6 +27,7 @@ extern __typeof__(nvFlipEvoOneHead) unusedFlipEvoOneHead;
 #include "lib/nvkms-format.c"
 #include "kapi/src/nvkms-kapi.c"
 #include "nvkms-ioctl.h"
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -44,7 +45,7 @@ static NVEvoChannel core, windows[WINDOWS];
 static NVProposedModeSetHwState proposed;
 static NVModeSetWorkArea work;
 static const struct NvKmsPerOpenDev *const external = (const void *)&disp;
-static NvU32 armed[NVCA7D_HEAD_SET_TILE_MASK(0) / 4 + 1];
+static NvU32 armed[NVCA7D_HEAD_SET_PIXEL_CLOCK_FREQUENCY_HI(0) / 4 + 1];
 #define ARMED(method) armed[NVCA7D_##method / 4]
 static NvU32 coreWords[4096], winWords[WINDOWS][256];
 static unsigned idleQueries, kicks, commands;
@@ -57,7 +58,23 @@ NvU32 nvKmsKapiGetDisplaySemaphoreOffset(NvU32 index) { abort(); }
 NvU64 nvkms_get_usec(void) { abort(); }
 void nvEvoMakeRoom(NVEvoChannelPtr ch, NvU32 count) { abort(); }
 void nvEvoLogDev(const NVDevEvoRec *d, NVEvoLogType type, const char *fmt, ...) { abort(); }
-void nvEvoLog(NVEvoLogType type, const char *fmt, ...) { CHECK(strstr(fmt, "HS-DP ")); }
+static unsigned windowLogs;
+void nvEvoLog(NVEvoLogType type, const char *fmt, ...)
+{
+    CHECK(strstr(fmt, "HS-DP "));
+    if (strstr(fmt, "event=armed_window ")) {
+        char line[256];
+        va_list ap;
+        va_start(ap, fmt);
+        int length = vsnprintf(line, sizeof(line), fmt, ap);
+        va_end(ap);
+        CHECK(length > 0 && (size_t)length < sizeof(line));
+        if (windowLogs++ == 0) {
+            CHECK(strstr(line, "head=0 connector=8192 tiles=0x1 window=0 owner=1 target=0 "));
+            CHECK(strstr(line, "physical=0x1 usage=0xa00 formats=0x20 fetch=2560"));
+        }
+    }
+}
 
 NvU32 nvRmApiControl(NvU32 client, NvU32 object, NvU32 cmd, void *data, NvU32 bytes)
 {
@@ -445,6 +462,25 @@ static void inherited(void)
 
 int main(void)
 {
+#ifdef LAB
+    fixture(FALSE);
+    disp.vbiosDpyConfig[0] = disp.apiHeadState[0].activeDpys;
+    ARMED(WINDOW_SET_CONTROL(0)) = 1;
+    ARMED(WINDOW_SET_WINDOW_USAGE_BOUNDS(0)) = 2560;
+    ARMED(WINDOW_SET_WINDOW_FORMAT_USAGE_BOUNDS(0)) = 0x20;
+    dev.deviceId.rmDeviceId = 1;
+    LogBootArmedRaster(&dev, armed, FALSE);
+    LogBootArmedRaster(&dev, armed, TRUE);
+    dev.deviceId.rmDeviceId = 2;
+    dev.coreChannelDma.dmaArmedSize = sizeof(armed) - 4;
+    LogBootArmedRaster(&dev, armed, TRUE);
+    CHECK(!windowLogs);
+    dev.deviceId.rmDeviceId = 0;
+    dev.coreChannelDma.dmaArmedSize = sizeof(armed);
+    LogBootArmedRaster(&dev, armed, TRUE);
+    LogBootArmedRaster(&dev, armed, TRUE);
+    CHECK(windowLogs == WINDOWS);
+#endif
     dispatch();
     ownerChange();
     inherited();

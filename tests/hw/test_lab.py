@@ -581,7 +581,7 @@ class FakeGnomon:
         if command == ("git", "-C", REPO, "show", f"{REV}:tests/lib/desktop.patch"):
             return _ok("desktop patch from HEAD\n")
         handoff = ("bash", f"{REPO}/tests/hw/build-handoff.sh", REPO, REV)
-        if command in (handoff, (*handoff, "--desktop"), (*handoff, "--gop")):
+        if command in (handoff, (*handoff, "--desktop"), (*handoff, "--gop"), (*handoff, "--matched")):
             revision = "d" * 40 + "\n" if command[-1] == "--desktop" else ""
             return _ok(revision + "/nix/store/aaaa-halmasuit-production-toplevel\n/nix/store/aaaa-halmasuit-production-uki\n")
         if len(command) == 3 and command[:2] == ("test", "-e") and Path(command[2]).is_absolute():
@@ -1832,6 +1832,18 @@ class LabRunnerTest(unittest.TestCase):
         code, _, err = self.run_queue([name], gnomon, ["--handoff"])
         self.assertEqual(code, 0, err)
         self.assertTrue(any(line.startswith("camera handoff build:") for line in self.run_log(name)))
+        self.assertIn(("remote", HOLD_NEWEST), gnomon.calls)
+        self.assertEqual(gnomon.probe_starts, [])
+        self.assertEqual(gnomon.selected, DEFAULT)
+        self.assertEqual(gnomon.events.count("reboot"), 2)
+
+    def test_matched_uses_the_production_hold_and_return(self) -> None:
+        name = "halmasuit-production"
+        gnomon = FakeGnomon(greeter_event_at=10, lab_journal_ends_at=40)
+        code, _, err = self.run_queue([name], gnomon, ["--matched"])
+        self.assertEqual(code, 0, err)
+        self.assertIn(("local", ("bash", f"{REPO}/tests/hw/build-handoff.sh", REPO, REV, "--matched")), gnomon.calls)
+        self.assertTrue(any(line.startswith("matched raster build:") for line in self.run_log(name)))
         self.assertIn(("remote", HOLD_NEWEST), gnomon.calls)
         self.assertEqual(gnomon.probe_starts, [])
         self.assertEqual(gnomon.selected, DEFAULT)

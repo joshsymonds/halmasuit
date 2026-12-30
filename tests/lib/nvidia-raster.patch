@@ -10,7 +10,7 @@ diff --git a/src/nvidia-modeset/src/nvkms-evo3.c b/src/nvidia-modeset/src/nvkms-
 
  #include <ctrl/ctrlc370/ctrlc370chnc.h>
  #include <ctrl/ctrlc370/ctrlc370rg.h>
-@@ -1353,6 +1355,85 @@
+@@ -1353,6 +1355,110 @@
      return pDevEvo->headForWindow[win];
  }
 
@@ -90,13 +90,38 @@ diff --git a/src/nvidia-modeset/src/nvkms-evo3.c b/src/nvidia-modeset/src/nvkms-
 +                 DRF_VAL(C97D, _HEAD_SET_CONTROL_OUTPUT_RESOURCE, _HSYNC_POLARITY, output),
 +                 DRF_VAL(C97D, _HEAD_SET_CONTROL_OUTPUT_RESOURCE, _VSYNC_POLARITY, output),
 +                 DRF_VAL(C97D, _HEAD_SET_CONTROL_OUTPUT_RESOURCE, _PIXEL_DEPTH, output));
++
++        /* The same idle core cache, CA7D only. These are allocation
++         * limits, not plane visibility. Never read a surface address. */
++        if (dma->coreChannelClass == NVCA7D_CORE_CHANNEL_DMA &&
++            NVCA7D_HEAD_SET_TILE_MASK(head) + sizeof(NvU32) <= dma->dmaArmedSize) {
++            const NvU32 tiles = nvDmaLoadPioMethod(pCoreDma, NVCA7D_HEAD_SET_TILE_MASK(head));
++            for (NvU32 w = 0; w < pDevEvo->numWindows; ++w) {
++                NvU32 control, usage, formats, physical;
++                if (NVCA7D_WINDOW_SET_PHYSICAL(w) + sizeof(NvU32) > dma->dmaArmedSize) {
++                    break;
++                }
++                control = nvDmaLoadPioMethod(pCoreDma, NVCA7D_WINDOW_SET_CONTROL(w));
++                usage = nvDmaLoadPioMethod(pCoreDma, NVCA7D_WINDOW_SET_WINDOW_USAGE_BOUNDS(w));
++                formats = nvDmaLoadPioMethod(pCoreDma, NVCA7D_WINDOW_SET_WINDOW_FORMAT_USAGE_BOUNDS(w));
++                physical = nvDmaLoadPioMethod(pCoreDma, NVCA7D_WINDOW_SET_PHYSICAL(w));
++                nvEvoLog(EVO_LOG_INFO,
++                         "HS-DP event=armed_window device=%u head=%u connector=%u "
++                         "tiles=0x%x window=%u owner=%u target=%u physical=0x%x "
++                         "usage=0x%x formats=0x%x fetch=%u",
++                         device, head, pState->activeRmId, tiles, w,
++                         DRF_VAL(CA7D, _WINDOW_SET_CONTROL, _OWNER, control),
++                         GetWindowOwnerHead(pDevEvo, w), physical, usage, formats,
++                         DRF_VAL(CA7D, _WINDOW_SET_WINDOW_USAGE_BOUNDS, _MAX_PIXELS_FETCHED_PER_LINE, usage));
++            }
++        }
 +    }
 +}
 +
  static void EvoInitWindowMapping3(NVDevEvoPtr pDevEvo,
                                    NVEvoModesetUpdateState *pModesetUpdateState)
  {
-@@ -1368,6 +1449,7 @@
+@@ -1368,6 +1474,7 @@
       */
      const NvU32 timeout = 100000;
      NvU64 startTime = 0;
@@ -104,7 +129,7 @@ diff --git a/src/nvidia-modeset/src/nvkms-evo3.c b/src/nvidia-modeset/src/nvkms-
 
      nvUpdateUpdateState(pDevEvo, updateState, pChannel);
 
-@@ -1382,7 +1464,7 @@
+@@ -1382,7 +1489,7 @@
 
      /* This core channel must be idle before reading state cache */
      do {
@@ -113,7 +138,7 @@ diff --git a/src/nvidia-modeset/src/nvkms-evo3.c b/src/nvidia-modeset/src/nvkms-
          if (!nvEvoIsChannelIdleC3(pDevEvo, pChannel, 0, &isIdle)) {
              nvEvoLogDevDebug(pDevEvo, EVO_LOG_ERROR, "nvEvoIsChannelIdleC3() failed!");
          }
-@@ -1395,6 +1477,8 @@
+@@ -1395,6 +1502,8 @@
              break;
          }
      } while (TRUE);

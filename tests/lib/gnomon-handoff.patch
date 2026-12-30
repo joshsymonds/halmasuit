@@ -2,12 +2,10 @@ diff --git a/hosts/gnomon/lab-halmasuit.nix b/hosts/gnomon/lab-halmasuit.nix
 index f3cd72fa..9733aa51 100644
 --- a/hosts/gnomon/lab-halmasuit.nix
 +++ b/hosts/gnomon/lab-halmasuit.nix
-@@ -49,5 +49,27 @@ in {
+@@ -49,5 +49,25 @@ in {
    halmasuit-production = {
      imports = [common];
      services.halmasuit.package = inputs.halmasuit.packages.x86_64-linux.halmasuit;
-+    boot.initrd.compressor = lib.mkForce "xz";
-+    boot.initrd.compressorArgs = lib.mkForce [ "-6" "--check=crc32" "-T8" ];
 +    services.halmasuit.wallpaper = lib.mkForce {
 +      type = "hexrain";
 +      source = inputs.halmasuit.lib.mkHexrain {

@@ -95,6 +95,10 @@ lab-nvidia-replay source="":
 lab-build-handoff:
     bash tests/hw/build-handoff.sh . "$(git rev-parse HEAD)"
 
+# Build the isolated DP-3 timing experiment on Gnomon, without installing it.
+lab-build-matched:
+    bash tests/hw/build-handoff.sh . "$(git rev-parse HEAD)" --matched
+
 # Launches one halmasuit-lab EC2 box from this checkout's HEAD, checks its greeter boot against
 # the ec2-greeter profile, and ends the box on every exit path. Pass --login to also log labuser
 # in at the greeter and check the ec2-login profile. Refuses while a halmasuit-lab box is already

@@ -1,0 +1,32 @@
+--- a/crates/halmasuit/src/drm.rs
++++ b/crates/halmasuit/src/drm.rs
+@@ -1068,6 +1068,29 @@
+             continue;
+         };
+
++        // Gnomon lab only. Never synthesize timings or modify the secondary.
++        let desired = if name == "DP-3" {
++            use smithay::reexports::drm::control::ModeFlags;
++            let matched = info.modes().iter().copied().find(|m| {
++                m.size() == (2560, 1440)
++                    && m.clock() == 241_500
++                    && m.hsync() == (2608, 2640, 2720)
++                    && m.vsync() == (1443, 1448, 1481)
++                    && m.hskew() == 0
++                    && m.vscan() <= 1
++                    && m.flags() == (ModeFlags::PHSYNC | ModeFlags::NVSYNC)
++            });
++            tracing::info!(
++                target: "halmasuit",
++                connector = %name,
++                matched = matched.is_some(),
++                "lab firmware raster selection"
++            );
++            matched.unwrap_or(desired)
++        } else {
++            desired
++        };
++
+         let current = inherited.get(&info.handle());
+         let mode = takeover::select_mode(current.and_then(crtc::Info::mode), desired);
+         let crtc_handle = current.map(crtc::Info::handle).or_else(|| {
