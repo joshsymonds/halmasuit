@@ -1,0 +1,448 @@
+--- a/src/common/displayport/inc/dp_configcaps.h
++++ b/src/common/displayport/inc/dp_configcaps.h
+@@ -294,4 +294,7 @@
+         //
+         virtual void notifyIRQ() = 0;
++        // Preserve read-to-clear events sampled by the live SST check
++        // until the ordinary interrupt path has parsed its own reply.
++        NvU8 hsPendingStatus = 0;
+         virtual void notifyHPD(bool status, bool bSkipDPCDRead = false) = 0;
+
+@@ -1014,4 +1017,9 @@
+         {
+             parseAndReadInterrupts();
++            if (hsPendingStatus & 0x40)
++                interrupts.laneStatusIntr.downstmPortChng = true;
++            if (hsPendingStatus & 0x80)
++                interrupts.laneStatusIntr.linkStatusUpdated = true;
++            hsPendingStatus = 0;
+         }
+
+--- a/src/common/displayport/inc/dp_connector.h
++++ b/src/common/displayport/inc/dp_connector.h
+@@ -610,4 +610,10 @@
+
+         virtual void dpPreModeset(const DpPreModesetParams &modesetParams) = 0;
++
++        // Matched Gnomon lab. Only the DP2 adapter implements this operation.
++        virtual bool hsLiveLink(Group *, Device *, const DpModesetParams &, bool)
++        {
++            return false;
++        }
+         virtual void dpPostModeset(void) = 0;
+
+--- a/src/common/displayport/inc/dp_connectorimpl.h
++++ b/src/common/displayport/inc/dp_connectorimpl.h
+@@ -96,4 +96,5 @@
+         // DPCD HAL Layer - We should use this in place of direct register accesses
+         DPCDHAL * hal;
++        bool hsLiveInterrupted = false;
+
+         MainLink * main;                        // Main link controls
+--- a/src/common/displayport/inc/dp_connectorimpl2x.h
++++ b/src/common/displayport/inc/dp_connectorimpl2x.h
+@@ -42,4 +42,10 @@
+     {
+         HsLinkEvidence hsEvidence;
++        LinkedList<Device> hsReservedMember;
++        Group *hsTarget = nullptr;
++        bool hsLiveRoute(GroupImpl *, DeviceImpl *);
++        bool hsLiveLink(Group *, Device *, const DpModesetParams &, bool) override;
++        void hsFillImp(HsLinkEvidence::Request &, const ModesetInfo &,
++                       const LinkConfiguration &, NvU32);
+         virtual void configInit();
+         virtual void populateAllDpConfigs();
+--- a/src/common/displayport/inc/dp_linkedlist.h
++++ b/src/common/displayport/inc/dp_linkedlist.h
+@@ -81,4 +81,10 @@
+         }
+
++        // Move the preallocated SST membership node without a second new.
++        void moveFrontTo(LinkedList &target)
++        {
++            target.list.insertFront(List::remove(list.front()));
++        }
++
+         // Remove an item from the list.
+         // O(n) to find the item to remove.
+--- a/src/common/displayport/inc/hs_link_evidence.h
++++ b/src/common/displayport/inc/hs_link_evidence.h
+@@ -59,5 +59,5 @@
+
+     template<class Provider, class Bus>
+-    void sample(Provider *provider, Bus *bus)
++    void sample(Provider *provider, Bus *bus, NvU8 *pendingStatus = nullptr)
+     {
+         if (sampled || provider->getDisplayId() != 8192)
+@@ -68,9 +68,22 @@
+             return;
+
+-        // Link setup, spread/coding and per-lane lock only. Stop before
+-        // 0x204 (alignment and latched status); do not consume an IRQ.
++        // The passive detach probe still stops before 0x204. Live use
++        // additionally requires D0 and one complete, quiet status read.
+         complete = readBytes(bus, 0x100, config, sizeof(config)) &&
+-                   readBytes(bus, 0x107, coding, sizeof(coding)) &&
+-                   readBytes(bus, 0x202, lock, sizeof(lock));
++                   readBytes(bus, 0x107, coding, sizeof(coding));
++        if (pendingStatus)
++        {
++            NvU8 power = 0, lanes[3] = {};
++            complete = complete && coding[0] == 0x10 &&
++                       readBytes(bus, 0x600, &power, 1) && power == 1 &&
++                       readBytes(bus, 0x202, lanes, sizeof(lanes));
++            *pendingStatus |= lanes[2] & 0xc0;
++            lock[0] = lanes[0];
++            lock[1] = lanes[1];
++            complete = complete && lanes[0] == 0x77 && lanes[1] == 0x77 &&
++                       lanes[2] == 1 && !*pendingStatus;
++        }
++        else
++            complete = complete && readBytes(bus, 0x202, lock, sizeof(lock));
+         last = current(provider, after);
+         if (!consistent() || request.displayId != before.displayId ||
+--- a/src/common/displayport/src/dp_configcaps.cpp
++++ b/src/common/displayport/src/dp_configcaps.cpp
+@@ -1106,4 +1106,5 @@
+     if (!status)
+     {
++        hsPendingStatus = 0;
+         // check if dpcd is alive
+         NvU8 buffer;
+--- a/src/common/displayport/src/dp_connectorimpl.cpp
++++ b/src/common/displayport/src/dp_connectorimpl.cpp
+@@ -1209,4 +1209,5 @@
+
+     bAttachOnResume = false;
++    hsLiveInterrupted = false;
+
+     if (firmwareDPActive)
+@@ -8169,4 +8170,5 @@
+ void ConnectorImpl::notifyLongPulse(bool statusConnected)
+ {
++    hsLiveInterrupted = true;
+     NvU32 muxState = 0;
+     NV_DPTRACE_INFO(HOTPLUG, statusConnected, connectorActive, previousPlugged);
+@@ -8896,4 +8898,5 @@
+ void ConnectorImpl::notifyShortPulse()
+ {
++    hsLiveInterrupted = true;
+     //
+     // Do nothing if device is not plugged or
+--- a/src/common/displayport/src/dp_connectorimpl2x.cpp
++++ b/src/common/displayport/src/dp_connectorimpl2x.cpp
+@@ -163,4 +163,37 @@
+ }
+
++// Share the driver's exact IMP input with the uncached live check.
++void ConnectorImpl2x::hsFillImp(HsLinkEvidence::Request &impParams,
++                                const ModesetInfo &modesetInfo,
++                                const LinkConfiguration &linkConfig,
++                                NvU32 headIndex)
++{
++    EvoInterface *provider = ((EvoMainLink *)main)->getProvider();
++    impParams.subDeviceInstance                 = provider->getSubdeviceIndex();
++    impParams.displayId                         = provider->getDisplayId();
++    impParams.headIndex                         = headIndex;
++
++    impParams.modesetInfo.twoChannelAudioHz     = modesetInfo.twoChannelAudioHz;
++    impParams.modesetInfo.eightChannelAudioHz   = modesetInfo.eightChannelAudioHz;
++    impParams.modesetInfo.pixelFrequencyKHz     = (NvU32)(modesetInfo.pixelClockHz / 1000);
++    impParams.modesetInfo.rasterWidth           = modesetInfo.rasterWidth;
++    impParams.modesetInfo.surfaceWidth          = modesetInfo.surfaceWidth;
++    impParams.modesetInfo.surfaceHeight         = modesetInfo.surfaceHeight;
++    impParams.modesetInfo.depth                 = modesetInfo.depth;
++    impParams.modesetInfo.rasterBlankStartX     = modesetInfo.rasterBlankStartX;
++    impParams.modesetInfo.rasterBlankEndX       = modesetInfo.rasterBlankEndX;
++    impParams.modesetInfo.bitsPerComponent      = modesetInfo.bitsPerComponent;
++    impParams.modesetInfo.colorFormat           = modesetInfo.colorFormat;
++    impParams.modesetInfo.bDSCEnabled           = modesetInfo.bEnableDsc;
++
++    impParams.linkConfig.linkRate10M            = (NvU32)linkConfig.peakRate;
++    impParams.linkConfig.laneCount              = linkConfig.lanes;
++    impParams.linkConfig.bEnhancedFraming       = linkConfig.enhancedFraming;
++    impParams.linkConfig.bDp2xChannelCoding     = linkConfig.bIs128b132bChannelCoding;
++    impParams.linkConfig.bFECEnabled            = linkConfig.bEnableFEC;
++    impParams.linkConfig.bMultiStreamTopology   = linkConfig.multistream;
++    impParams.linkConfig.bDisableEffBppSST8b10b = this->bDisableEffBppSST8b10b;
++}
++
+ bool ConnectorImpl2x::willLinkSupportModeSST
+ (
+@@ -289,28 +322,5 @@
+     dpMemZero(&impParams, sizeof(NV0073_CTRL_CMD_CALCULATE_DP_IMP_PARAMS));
+
+-    impParams.subDeviceInstance                 = provider->getSubdeviceIndex();
+-    impParams.displayId                         = provider->getDisplayId();
+-    impParams.headIndex                         = headIndex;
+-
+-    impParams.modesetInfo.twoChannelAudioHz     = modesetInfo.twoChannelAudioHz;
+-    impParams.modesetInfo.eightChannelAudioHz   = modesetInfo.eightChannelAudioHz;
+-    impParams.modesetInfo.pixelFrequencyKHz     = (NvU32)(modesetInfo.pixelClockHz / 1000);
+-    impParams.modesetInfo.rasterWidth           = modesetInfo.rasterWidth;
+-    impParams.modesetInfo.surfaceWidth          = modesetInfo.surfaceWidth;
+-    impParams.modesetInfo.surfaceHeight         = modesetInfo.surfaceHeight;
+-    impParams.modesetInfo.depth                 = modesetInfo.depth;
+-    impParams.modesetInfo.rasterBlankStartX     = modesetInfo.rasterBlankStartX;
+-    impParams.modesetInfo.rasterBlankEndX       = modesetInfo.rasterBlankEndX;
+-    impParams.modesetInfo.bitsPerComponent      = modesetInfo.bitsPerComponent;
+-    impParams.modesetInfo.colorFormat           = modesetInfo.colorFormat;
+-    impParams.modesetInfo.bDSCEnabled           = modesetInfo.bEnableDsc;
+-
+-    impParams.linkConfig.linkRate10M            = (NvU32)linkConfig.peakRate;
+-    impParams.linkConfig.laneCount              = linkConfig.lanes;
+-    impParams.linkConfig.bEnhancedFraming       = linkConfig.enhancedFraming;
+-    impParams.linkConfig.bDp2xChannelCoding     = linkConfig.bIs128b132bChannelCoding;
+-    impParams.linkConfig.bFECEnabled            = linkConfig.bEnableFEC;
+-    impParams.linkConfig.bMultiStreamTopology   = linkConfig.multistream;
+-    impParams.linkConfig.bDisableEffBppSST8b10b = this->bDisableEffBppSST8b10b;
++    hsFillImp(impParams, modesetInfo, linkConfig, headIndex);
+
+     if (pDscParams != NULL && pDscParams->forcedParams != NULL)
+@@ -2329,2 +2339,116 @@
+     return bAvoidShutdown;
+ }
++
++bool ConnectorImpl2x::hsLiveRoute(GroupImpl *target, DeviceImpl *dev)
++{
++    GroupImpl *boot = static_cast<GroupImpl *>(firmwareGroup);
++    if (!connectorActive || !previousPlugged || !bFromResumeToNAB ||
++        bIsUefiSystem || bClientForcedConnected || bIsDiscoveryDetectActive ||
++        !isDiscoveryDetectComplete || bNotifyDetectCompletePending ||
++        bDeferNotifyLostDevice || isLinkQuiesced || linkAwaitingTransition ||
++        linkState != DP_TRANSPORT_MODE_SINGLE_STREAM || messageManager ||
++        getSinkMultiStreamCap() || main->isEDP() || bPConConnected ||
++        hal->isDpcdOffline() || hal->isDpInTunnelingSupported() ||
++        hal->getPhyRepeaterCount() || !hal->getEnhancedFraming() ||
++        !linkGuessed || activeLinkConfig.lanes || activeLinkConfig.bEnableFEC ||
++        activeLinkConfig.multistream || activeLinkConfig.bIs128b132bChannelCoding || bFECEnable ||
++        bMitigateZombie || forcePreferredLinkConfig || isHDCPAuthOn ||
++        isHDCPReAuthPending || isHDCPAuthTriggered || !dscEnabledDevices.isEmpty() ||
++        inTransitionHeadMask || !intransitionGroups.isEmpty() ||
++        !addStreamMSTIntransitionGroups.isEmpty() || hsLiveInterrupted)
++        return false;
++
++    for (unsigned i = 0; i < NV_MAX_HEADS; ++i)
++        if (perHeadAttachedGroup[i])
++            return false;
++
++    return boot && activeGroups.size() == 1 && activeGroups.contains(boot) &&
++           boot->headInFirmware && boot->isHeadAttached() && !boot->hdcpEnabled &&
++           boot->headIndex == 0 && boot->streamIndex == 1 && boot->members.isEmpty() &&
++           target && inactiveGroups.contains(target) && target->parent == this &&
++           !target->headInFirmware && !target->isHeadAttached() && !target->hdcpEnabled &&
++           target->members.isEmpty() && target->dscModeActive == DSC_MODE_NONE &&
++           target->dscModeRequest == DSC_MODE_NONE && !target->isTimeslotAllocated() &&
++           target->singleHeadMultiStreamMode == DP_SINGLE_HEAD_MULTI_STREAM_MODE_NONE &&
++           dev && enumDevices(nullptr) == dev && !enumDevices(dev) &&
++           dev->isPlugged() && dev->isVideoSink() && !dev->isMultistream() &&
++           !dev->getParent() && !dev->activeGroup && !dev->isFakedMuxDevice() &&
++           dev->getConnectorType() == connectorDisplayPort &&
++           !dev->bApplyPclkWarBug4949066 && !dev->complianceDeviceEdidReadTest &&
++           !bApplyStuffDummySymbolsWAR && !dev->getApplyStuffDummySymbolsWAR();
++}
++
++bool ConnectorImpl2x::hsLiveLink(Group *group, Device *device,
++                                  const DpModesetParams &params, bool publish)
++{
++    GroupImpl *target = static_cast<GroupImpl *>(group);
++    DeviceImpl *dev = static_cast<DeviceImpl *>(device);
++    const ModesetInfo &m = params.modesetInfo;
++    // InitDpModesetParams zeroes the unused DSC mode field (DSC_SINGLE).
++    if ((m.mode != DSC_SINGLE && m.mode != DSC_MODE_NONE) || params.headIndex ||
++        params.colorFormat != dpColorFormat_RGB ||
++        m.colorFormat != dpColorFormat_RGB || m.pixelClockHz != 241500000 ||
++        m.rasterWidth != 2720 || m.rasterHeight != 1481 ||
++        m.rasterBlankStartX != 2671 || m.rasterBlankEndX != 111 ||
++        m.surfaceWidth != 2560 || m.surfaceHeight != 1440 ||
++        m.bitsPerComponent != 10 || m.depth != 30 || m.bEnableDsc ||
++        m.bEnablePassThroughForPCON || m.twoChannelAudioHz || m.eightChannelAudioHz ||
++        main->getRootDisplayId() != 8192 || hsEvidence.sampled)
++        return false;
++
++    if (publish && (hsTarget != group || !hsReservedMember.contains(device)))
++        return false;
++    if (!publish && !hsReservedMember.isEmpty())
++        return false;
++
++    LinkConfiguration live(&linkPolicy, 4, dp2LinkRate_2_70Gbps, true, false);
++    if (!hsLiveRoute(target, dev) || live.bIs128b132bChannelCoding ||
++        !validateLinkConfiguration(live) || !main->isSupportedDPLinkConfig(live))
++        return false;
++
++    HsLinkEvidence e;
++    hsFillImp(e.request, m, live, 0);
++    e.sample(static_cast<EvoMainLink *>(main)->getProvider(), auxBus, &hal->hsPendingStatus);
++    const bool ok = e.consistent() && e.before.subDeviceInstance == 0 &&
++                    e.after.subDeviceInstance == 0 && e.after.displayId == 8192 &&
++                    e.queried && e.status == NVOS_STATUS_SUCCESS &&
++                    e.request.watermark.bIsModePossible && hsLiveRoute(target, dev);
++    nvEvoLog(EVO_LOG_INFO,
++             "HS-DP event=live_sample connector=8192 publish=%d first=%u last=%u "
++             "complete=%d pending=%u queried=%d status=%u ok=%d",
++             publish, e.first, e.last, e.complete, hal->hsPendingStatus, e.queried, e.status, ok);
++    if (!ok)
++        return false;
++
++    if (!publish)
++    {
++        // GroupImpl::insert allocates. Reserve the sole membership node
++        // privately so fallback still sees an empty, detached native group.
++        hsReservedMember.insertFront(device);
++        hsTarget = group;
++        return hsReservedMember.contains(device);
++    }
++
++    // No allocation, I/O or callbacks from here through NVKMS publication.
++    // For an inactive SST group with HDCP off, GroupImpl::update is a no-op.
++    GroupImpl *boot = static_cast<GroupImpl *>(firmwareGroup);
++    hsReservedMember.moveFrontTo(target->members);
++    target->headIndex = boot->headIndex;
++    target->streamIndex = boot->streamIndex;
++    target->lastModesetInfo = m;
++    target->lastModesetInfo.mode = DSC_MODE_NONE;
++    target->colorFormat = params.colorFormat;
++    target->bIsHeadShutdownNeeded = false;
++    activeGroups.remove(boot);
++    inactiveGroups.remove(target);
++    boot->setHeadAttached(false);
++    boot->headInFirmware = false;
++    inactiveGroups.insertBack(boot);
++    activeGroups.insertBack(target);
++    target->setHeadAttached(true);
++    perHeadAttachedGroup[0] = target;
++    bFromResumeToNAB = false;
++    activeLinkConfig = live;
++    // Keep linkGuessed and highestAssessedLC for the next ordinary attach.
++    return true;
++}
+--- a/src/nvidia-modeset/src/dp/nvdp-connector-event-sink.hpp
++++ b/src/nvidia-modeset/src/dp/nvdp-connector-event-sink.hpp
+@@ -69,4 +69,6 @@
+
+     NvBool isActive;
++    bool hsLiveAttempted;
++    bool hsLiveReady;
+
+     // The VBIOS head is actively driving this connector.
+@@ -98,4 +100,6 @@
+
+ struct __nv_dplibmodesetstate {
++    mutable NVDPLibConnectorPtr hsLiveOwner;
++    mutable NvU32 hsLiveProtocol;
+     NVDpyIdList dpyIdList;
+     DisplayPort::DpModesetParams modesetParams;
+--- a/src/nvidia-modeset/src/dp/nvdp-connector.cpp
++++ b/src/nvidia-modeset/src/dp/nvdp-connector.cpp
+@@ -23,4 +23,5 @@
+
+ #include "dp/nvdp-connector.h"
++#include "nvdp-live-link.h"
+ #include "nvdp-timer.hpp"
+ #include "nvdp-connector-event-sink.hpp"
+@@ -1268,2 +1269,83 @@
+                                                               TRUE /* force */);
+ }
++
++static NvBool HsLiveLink(NVDPLibConnectorPtr c,
++                         const NVDPLibModesetStateRec *state, bool publish)
++{
++    const NVConnectorEvoRec *connector = c->pConnectorEvo;
++    if (!state || !connector || connector->pDpLibConnector != c ||
++        !c->connector || !c->isActive || !c->plugged || c->linkHandoffEnabled ||
++        !c->headInFirmware || c->headMask != 1 || !c->pGroup[0] ||
++        !nvDpyIdListIsEmpty(c->dpyIdList[0]) || !connector->detectComplete ||
++        connector->physicalIndex != 0 || connector->or.primary != 1 ||
++        (connector->or.protocol != NV0073_CTRL_SPECIFIC_OR_PROTOCOL_SOR_DP_A &&
++         connector->or.protocol != NV0073_CTRL_SPECIFIC_OR_PROTOCOL_SOR_DP_B) ||
++        (publish && state->hsLiveProtocol != connector->or.protocol) ||
++        connector->or.secondaryMask || nvConnectorGetAttachedHeadMaskEvo(connector) != 1 ||
++        nvDpyIdToNvU32(connector->displayId) != 8192 ||
++        nvDpyIdListToNvU32(state->dpyIdList) != 8192)
++        return FALSE;
++
++    const NVDispEvoRec *disp = connector->pDispEvo;
++    if (!disp || disp->displayOwner != 0 ||
++        !nvDpyIdListIsASubSetofDpyIdList(state->dpyIdList, disp->validDisplays))
++        return FALSE;
++    const NVDpyEvoRec *dpy = nvGetOneArbitraryDpyEvo(state->dpyIdList, disp);
++    if (!dpy || dpy->pConnectorEvo != connector || nvDpyEvoIsDPMST(dpy) ||
++        !dpy->dp.pDpLibDevice || !dpy->dp.pDpLibDevice->isPlugged ||
++        !dpy->dp.pDpLibDevice->device)
++        return FALSE;
++
++    // SetDPMSATiming may request the same vertical total for Adaptive Sync.
++    const auto &msa = state->modesetParams.msaparams;
++    const auto &mask = msa.featureMask;
++    if (msa.displayId != 8192 || msa.bStereoPhaseInverse ||
++        mask.miscMask[0] || mask.miscMask[1] || mask.bRasterTotalHorizontal ||
++        mask.bActiveStartHorizontal || mask.bActiveStartVertical ||
++        mask.bSurfaceTotalHorizontal || mask.bSurfaceTotalVertical ||
++        mask.bSyncWidthHorizontal || mask.bSyncHeightVertical ||
++        mask.bSyncPolarityHorizontal || mask.bSyncPolarityVertical ||
++        mask.bReservedEnable[0] || mask.bReservedEnable[1] || mask.bReservedEnable[2] ||
++        msa.bEnableMSA != msa.bCacheMsaOverrideForNextModeset ||
++        msa.bEnableMSA != mask.bRasterTotalVertical ||
++        (msa.bEnableMSA && msa.featureValues.rasterTotalVertical != 1481))
++        return FALSE;
++
++    return c->connector->hsLiveLink(c->pGroup[0], dpy->dp.pDpLibDevice->device,
++                                    state->modesetParams, publish);
++}
++
++NvBool nvDPPreflightLiveLink(NVDPLibConnectorPtr c,
++                             const NVDPLibModesetStateRec *state)
++{
++    if (!c)
++        return FALSE;
++    if (c->hsLiveAttempted) {
++        c->hsLiveReady = false;
++        return FALSE;
++    }
++    c->hsLiveAttempted = true;
++    if (!HsLiveLink(c, state, false))
++        return FALSE;
++    state->hsLiveOwner = c;
++    state->hsLiveProtocol = c->pConnectorEvo->or.protocol;
++    c->hsLiveReady = true;
++    return TRUE;
++}
++
++NvBool nvDPTakeOverLiveLink(NVDPLibConnectorPtr c,
++                            const NVDPLibModesetStateRec *state)
++{
++    if (!c)
++        return FALSE;
++    const bool armed = state && c->hsLiveReady && state->hsLiveOwner == c;
++    c->hsLiveReady = false;
++    if (!armed)
++        return FALSE;
++    state->hsLiveOwner = nullptr;
++    if (!HsLiveLink(c, state, true))
++        return FALSE;
++    c->dpyIdList[0] = state->dpyIdList;
++    c->headInFirmware = false;
++    return TRUE;
++}
+--- /dev/null
++++ b/src/nvidia-modeset/src/dp/nvdp-live-link.h
+@@ -0,0 +1,19 @@
++// SPDX-License-Identifier: MIT
++#ifndef NVDP_LIVE_LINK_H
++#define NVDP_LIVE_LINK_H
++
++#include "dp/nvdp-connector.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++NvBool nvDPPreflightLiveLink(NVDPLibConnectorPtr connector,
++                             const NVDPLibModesetStateRec *state);
++NvBool nvDPTakeOverLiveLink(NVDPLibConnectorPtr connector,
++                            const NVDPLibModesetStateRec *state);
++
++#ifdef __cplusplus
++}
++#endif
++#endif
