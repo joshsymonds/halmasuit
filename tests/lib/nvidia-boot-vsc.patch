@@ -1,0 +1,77 @@
+--- a/src/nvidia-modeset/include/nvkms-modeset-types.h
++++ b/src/nvidia-modeset/include/nvkms-modeset-types.h
+@@ -81,6 +81,9 @@
+
+ /* Opt-in, serialized first commit only, after normal validation and idle. */
+ NvBool nvHsLiveCorePrepare(NVDispEvoPtr disp, NVProposedModeSetHwState *proposed);
++NvBool nvHsPreserveVsc(const NVDispEvoRec *disp,
++                        const NVProposedModeSetStateOneApiHead *api,
++                        NvU32 head, const NVEvoUpdateState *update);
+
+ static inline void nvAssignHwHeadsMaskProposedApiHead(
+     NVProposedModeSetStateOneApiHead *pProposedApiHead,
+--- a/src/nvidia-modeset/src/nvkms-evo4.c
++++ b/src/nvidia-modeset/src/nvkms-evo4.c
+@@ -2407,6 +2407,47 @@
+     if (!nvDmaLoadPioMethod(armed, NVCA7D_HEAD_SET_DISPLAY_ID(0, 0))) {
+         dev->hal->HeadSetDisplayId(dev, 0, id, update);
+     }
++}
++
++/* Retaining the SST link is insufficient if the first UPDATE switches
++ * from the firmware's ordinary RGB MSA to new VSC color packets. Keep
++ * an inactive packet generator inactive only for this verified first
++ * full-range SDR transfer. Do not guess about an active firmware SDP. */
++NvBool nvHsPreserveVsc(const NVDispEvoRec *disp,
++                        const NVProposedModeSetStateOneApiHead *api,
++                        NvU32 head, const NVEvoUpdateState *update)
++{
++    const NVDevEvoRec *dev = disp->pDevEvo;
++    const NVDpyAttributeColor *color = &api->attributes.color;
++    const void *armed;
++    NvU32 ctrl, output;
++    NvBool keep;
++
++    if (!update->hsLiveCore || head != 0 ||
++        dev->coreChannelDma.coreChannelClass != NVCA7D_CORE_CHANNEL_DMA ||
++        !dev->pSubDevices[0] || !dev->pSubDevices[0]->pCoreDma ||
++        dev->coreChannelDma.dmaArmedSize <
++            NVCA7D_HEAD_SET_VSC_SDP_CTRL(0) + sizeof(NvU32)) {
++        return FALSE;
++    }
++
++    armed = dev->pSubDevices[0]->pCoreDma;
++    ctrl = nvDmaLoadPioMethod(armed, NVCA7D_HEAD_SET_VSC_SDP_CTRL(0));
++    output = nvDmaLoadPioMethod(armed, NVCA7D_HEAD_SET_CONTROL_OUTPUT_RESOURCE(0));
++    keep = ctrl == 0 && output == 0xfc000058u &&
++           api->timings.vrr.type == NVKMS_DPY_VRR_TYPE_NONE &&
++           !api->hdrInfoFrameOverride && !api->hdrStaticMetadataLayerMask &&
++           color->format == NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_RGB &&
++           color->bpc == NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_10 &&
++           color->range == NV_KMS_DPY_ATTRIBUTE_COLOR_RANGE_FULL &&
++           (color->colorimetry == NVKMS_OUTPUT_COLORIMETRY_DEFAULT ||
++            color->colorimetry == NVKMS_OUTPUT_COLORIMETRY_BT709);
++    nvEvoLog(EVO_LOG_INFO, "HS-DP event=boot_vsc ctrl=0x%x output=0x%x "
++             "range=%u colorimetry=%u hdr=%u mask=%u keep=%u",
++             ctrl, output, (NvU32)color->range, (NvU32)color->colorimetry,
++             (NvU32)api->hdrInfoFrameOverride, api->hdrStaticMetadataLayerMask,
++             (NvU32)keep);
++    return keep;
+ }
+
+ static NvBool HsLiveArmed(NVDevEvoPtr dev)
+--- a/src/nvidia-modeset/src/nvkms-modeset.c
++++ b/src/nvidia-modeset/src/nvkms-modeset.c
+@@ -2940,8 +2940,10 @@
+                                                    &pHeadState->multiTileConfig,
+                                                    pModesetUpdateState);
+     }
+-    nvEvoSetDpVscSdp(pDispEvo, head, &pProposedApiHead->infoFrame,
+-                     &pProposedApiHead->attributes.color, updateState);
++    if (!nvHsPreserveVsc(pDispEvo, pProposedApiHead, head, updateState)) {
++        nvEvoSetDpVscSdp(pDispEvo, head, &pProposedApiHead->infoFrame,
++                         &pProposedApiHead->attributes.color, updateState);
++    }
+
+     nvSetDitheringEvo(pDispEvo,
+                       head,

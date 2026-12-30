@@ -85,7 +85,7 @@ static NVEvoChannel core, windows[WINDOWS];
 static NVProposedModeSetHwState proposed;
 static NVModeSetWorkArea work;
 static const struct NvKmsPerOpenDev *const external = (const void *)&disp;
-static NvU32 armed[NVCA7D_HEAD_SET_RASTER_SIZE_FRACTION(0) / 4 + 1];
+static NvU32 armed[NVCA7D_HEAD_SET_VSC_SDP_CTRL(0) / 4 + 1];
 #define ARMED(method) armed[NVCA7D_##method / 4]
 static NvU32 coreWords[4096], winWords[WINDOWS][256];
 static unsigned idleQueries, kicks, windowKicks, commands;
@@ -990,6 +990,37 @@ static void liveWindow(void)
     CHECK(HsLiveRoute(&disp, next));
     CHECK(HsLiveImage(&dev, flip));
     CHECK(HsLiveArmed(&dev));
+    /* Give the replay the measured physical output resource. Only an
+     * inactive packet generator with matching SDR signaling may persist. */
+    {
+        NVProposedModeSetStateOneApiHead api = next->apiHead[0];
+        NVEvoUpdateState state = { 0 };
+        api.attributes.color.range = NV_KMS_DPY_ATTRIBUTE_COLOR_RANGE_FULL;
+        api.attributes.color.colorimetry = NVKMS_OUTPUT_COLORIMETRY_DEFAULT;
+        ARMED(HEAD_SET_CONTROL_OUTPUT_RESOURCE(0)) = 0xfc000058u;
+        CHECK(!nvHsPreserveVsc(&disp, &api, 0, &state));
+        state.hsLiveCore = TRUE;
+        CHECK(nvHsPreserveVsc(&disp, &api, 0, &state));
+        CHECK(!nvHsPreserveVsc(&disp, &api, 1, &state));
+        dev.coreChannelDma.dmaArmedSize = NVCA7D_HEAD_SET_VSC_SDP_CTRL(0);
+        CHECK(!nvHsPreserveVsc(&disp, &api, 0, &state));
+        dev.coreChannelDma.dmaArmedSize = sizeof(armed);
+        ARMED(HEAD_SET_VSC_SDP_CTRL(0)) = 1;
+        CHECK(!nvHsPreserveVsc(&disp, &api, 0, &state));
+        ARMED(HEAD_SET_VSC_SDP_CTRL(0)) = 0;
+        api.hdrInfoFrameOverride = TRUE;
+        CHECK(!nvHsPreserveVsc(&disp, &api, 0, &state));
+        api.hdrInfoFrameOverride = FALSE;
+        api.attributes.color.colorimetry = NVKMS_OUTPUT_COLORIMETRY_BT2100;
+        CHECK(!nvHsPreserveVsc(&disp, &api, 0, &state));
+        api.attributes.color.colorimetry = NVKMS_OUTPUT_COLORIMETRY_BT709;
+        CHECK(nvHsPreserveVsc(&disp, &api, 0, &state));
+        api.attributes.color.range = NV_KMS_DPY_ATTRIBUTE_COLOR_RANGE_LIMITED;
+        CHECK(!nvHsPreserveVsc(&disp, &api, 0, &state));
+        api.attributes.color.range = NV_KMS_DPY_ATTRIBUTE_COLOR_RANGE_FULL;
+        ARMED(HEAD_SET_CONTROL_OUTPUT_RESOURCE(0)) = 0x58;
+        CHECK(!nvHsPreserveVsc(&disp, &api, 0, &state));
+    }
     CHECK(!HsLiveId(&dev, 2048));
     CHECK(!HsLiveId(&dev, 0));
     activeId = 8192;

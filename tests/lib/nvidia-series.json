@@ -22,6 +22,7 @@
     "nvidia-live-core.patch",
     "nvidia-live-link.patch",
     "nvidia-live-modeset.patch",
-    "nvidia-fixed-stream.patch"
+    "nvidia-fixed-stream.patch",
+    "nvidia-boot-vsc.patch"
   ]
 }

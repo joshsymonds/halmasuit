@@ -231,3 +231,32 @@ boundary independently for confirmation. Secondary probing can occur
 before either first flip. A clean flip alone cannot establish wire or
 panel continuity. The diagnostic keeps the existing desktop and default
 boot policy and does not enable the intrusive CRC sampler.
+
+## First-commit control and return to normal timing
+
+The two filmed runs on December 30 used 6d7f1ee and 9a5a1cd. The second
+held the rendered logo for three seconds just before submitting DP-3.
+Frame readback finished at 10.656 and 10.688 seconds from kernel start.
+The flips completed at 10.717 and 13.774 seconds. Optical darkness began
+around 10.90 and 13.78 seconds and lasted 2.248 and 2.244 seconds.
+The delay followed the first commit to within about 0.18 seconds.
+DP-2 was still gated. Neither a missing logo in the submitted buffer nor
+the later dissolve explains the gap. Physical stream continuity during
+the update remains unknown.
+
+Use `--continuity-desktop` for the normal-speed trial. It has no startup
+sleep, readback, white pulse or timed holds. The greeter supervisor
+connection waits only while a boot dissolve is pending, bounded by the
+two-second dissolve plus 250 ms. A stalled animation retires permanently
+at that deadline. Disk unlock remains independent. The long, overlapping
+diagnostic sequence above can be reproduced from the original revisions.
+
+The new lab-only CA7D check covers one remaining source of stream change.
+NVIDIA normally enables a Video Stream Configuration (VSC) packet on
+DP even for ordinary RGB. For the retained head, preserve a disabled
+generator only with a readable zero control word, the observed boot
+output resource, fixed timing, full-range SDR RGB10 and no HDR override
+or metadata. All other cases run the regular NVIDIA packet setup.
+Check `HS-DP event=boot_vsc` for the actual decision. Only `keep=1`
+exercises this hypothesis. A successful flip still requires optical
+verification.
