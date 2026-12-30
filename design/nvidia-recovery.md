@@ -4,7 +4,9 @@
 without submitting a second core update. In the replay, a proposed
 retirement rule preserves both images until it sees independent evidence
 for release of the outgoing image and presentation of its replacement.
-The GPU has not demonstrated this ordering. Displacement also leaves
+[Held frames on Gnomon](#held-frames-on-gnomon) support this rule for
+ordinary flips. Release-only console recovery remains untested on hardware.
+Displacement also leaves
 [DisplayPort ownership](nvidia-link-evidence.md) unresolved.
 
 Run `just lab-nvidia-replay` with the [pinned NVIDIA source](nvidia-boot-handoff.md).
@@ -101,9 +103,9 @@ leaves the pair inconclusive. There are at most seven complete pairs.
 On Gnomon, six seconds of live DRM tracing on 615.78.08 counted 1,192
 atomic commits, 1,180 flip events and 1,148 plane fence callbacks across
 the desktop. The callback signals READY for acquisition. The counts
-cannot establish when the GPU wrote DONE. Testing recovery still needs
-a held frame, accounting for unresolved core work, and a failed
-replacement that never completes. No firmware takeover code is enabled
+cannot establish when the GPU wrote DONE. Recovery still needs to
+account for unresolved core work and a failed replacement that never
+completes. No firmware takeover code is enabled
 by this experiment.
 
 ### Gnomon, 2026-12-30
@@ -117,9 +119,10 @@ at age 2. Each age-2 timestamp was fresh. Consecutive fresh timestamps
 were 16.6804 ms apart.
 
 Only **one of seven** pairs supplied both signals in the same check.
-Sample 1 had a fresh BEGUN at 18.530103 s. The driver logged sample 0
-as released 15 µs later. Those are CPU observation times. In the other
-six pairs the successor still showed FINISHED with the old timestamp
+The journal received the two records 15 µs apart. Using kernel
+`_SOURCE_MONOTONIC_TIMESTAMP`, the driver logged a fresh BEGUN for
+sample 1 at 18.530275 s and release of sample 0 just 4 µs later.
+Neither interval measures GPU write order. In the other six pairs the successor still showed FINISHED with the old timestamp
 when checked immediately before reading the outgoing release. All six
 later produced fresh timestamps. Treat a stale FINISHED as inconclusive
 and check again before dropping references. These observations do not
@@ -130,3 +133,42 @@ DP-2 at 119.97 flips/s. The boot connector's real powerdown request
 at 17.136231 s preceded successful link training at 17.355999 s by
 219.768 ms. That interval measures driver activity, not visible darkness.
 This experiment left the link teardown in place.
+
+### Held frames on Gnomon
+
+Matched run `20261230T221419Z-halmasuit-production` at `baaa8ec` used
+the same driver modules. The [lab patch](../tests/lib/gnomon-held-frame.patch)
+defers the DP-3 wallpaper deadline on eligible completions 62–66.
+No kernel wait is involved. Client damage and immediate repaints can
+still interrupt the delay. Four holds were recorded on flips 63–66.
+Flip 62 supplied no hold evidence.
+
+| Driver sample | Requested delay | Submission to pre-replacement check | GPU timestamp to successor timestamp |
+| --- | ---: | ---: | ---: |
+| 1 | 96 ms | 112.668 ms | 100.082 ms |
+| 2 | 144 ms | 148.035 ms | 150.123 ms |
+| 3 | 96 ms | 102.189 ms | 100.082 ms |
+| 4 | 64 ms | 67.908 ms | 66.722 ms |
+
+Use the kernel source times of `flip_submit` and `flip_observe age=1`
+for the third column. The last column subtracts the two fresh age-2
+notifier timestamps in nanoseconds. Submission can precede presentation,
+and the requested delay starts at the compositor's flip callback.
+
+All four held frames had a fresh BEGUN with DONE absent at age 1.
+Each had DONE set at age 2 after a different surface was submitted.
+For 1→2, 2→3 and 3→4 the successor itself was held. Each check showed
+a fresh BEGUN on the successor and release of the outgoing frame.
+For 4→5 the successor still showed a stale FINISHED when checked just
+before observing the outgoing release. Keep both checks and retry later
+if either is missing. The observations bracket the change without
+establishing the exact GPU write order.
+
+All eight flips used existing acquire/release pairs. These results
+concern ordinary flips only. A release-only semaphore, an uncompleted
+replacement and a takeover of the boot link are separate experiments.
+
+DP-2 completed 120 intervals in 1.00008 s across the holds. The later
+greeter cadence check passed at 59.95 flips/s on DP-3 and 120.00 on
+DP-2. The boot connector still took 219.822 ms from the powerdown
+request to the end of training. This run did not measure visible light.
