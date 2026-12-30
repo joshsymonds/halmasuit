@@ -1,9 +1,10 @@
 # Coordinating the first NVIDIA display update
 
-**Experimental, offline only.** The [combined replay](../tests/hw/nvidia-transport.cpp)
+**Ownership transfer remains offline.** The [combined replay](../tests/hw/nvidia-transport.cpp)
 can hand a running stream to a native group under synthetic approvals.
-The observed Linux path fails its prerequisites. The only new code in
-the opt-in lab driver is [passive instrumentation](../tests/lib/nvidia-ownership.patch).
+The observed Linux path fails its prerequisites. The lab adds
+[passive instrumentation](../tests/lib/nvidia-ownership.patch) and a
+[matched-mode feasibility query](#asking-rm-about-the-inherited-head).
 Normal Gnomon generations do not load the lab driver.
 
 ## One proposal across both drivers
@@ -44,16 +45,16 @@ failure was injected on hardware.
 ## Deferred adoption
 
 1. Reject a guessed or changed link, loss of lock, D3, missing panel,
-   stale route, missing surface, missing allocation or insufficient fetch
-   budget before submission. All nine refusal cases retain firmware
+   stale route, missing or substituted surface, missing allocation or
+   insufficient fetch budget before submission. All ten cases retain firmware
    bookkeeping and exercise the regular detach path.
 2. Capture one core-only UPDATE on ordinary memory using the driver's
    notifier and update producers. Reject any SOR, display ID, tile,
    window 0 physical assignment or raster size rewrite. The kickoff
    stub counts the call and never contacts a device.
-3. Withhold publication if completion is missing, the surface disappears,
-   or the link, plug state or route changes after submission. These five
-   cases require recovery.
+3. Withhold publication if completion is missing, the surface disappears
+   or is replaced, or the link, plug state or route changes after submission.
+   These six cases require recovery.
    Keeping software ownership unchanged cannot undo a submitted update.
 4. With simulated confirmation, migrate group membership, display list,
    active group, per-head pointer and firmware flags together. The stable
@@ -117,3 +118,72 @@ for the allocation before submission. The driver also needs a reliable
 completion result and recovery path for changes during submission.
 Until then keep normal shutdown on mismatches. Even a successful first
 transfer would still need a separate test of the move to dual 120 Hz.
+
+## Asking RM about the inherited head
+
+Only the Gnomon [matched overlay](../tests/lib/gnomon-matched.patch)
+adds the [feasibility query](../tests/lib/nvidia-retained-imp.patch).
+The shared handoff trace stays passive. The matched lab now makes at most
+one extra `NVC372_CTRL_CMD_IS_MODE_POSSIBLE` call per device, before
+window mapping. It never changes the modeset decision. There is no new
+UPDATE, link request, bandwidth reservation or firmware modification.
+
+The pinned NVIDIA interface in `ctrlc372chnc.h` supports specifying
+`head.tileMask` explicitly for testing. The lab uses the driver's
+`EvoSetCtrlIsModePossibleParamsCA` builder with a private scratch buffer
+and a single unchanged head. It checks the idle CA7D cache against the
+recorded raster and viewport, reads the output scaler taps and resolves
+the console handle in the driver's own surface table. The input models
+an unscaled X8R8G8B8 window, with scaling at the head. Head 0 must retain
+tiles 0 and 1. Window 0 must request 1046 pixels per line.
+
+Read the `retained_imp` event alongside `boot_viewport` and `armed_window`.
+
+* `skip` means the prerequisites failed and there was no query.
+* `status` is the control return code. Interpret the outputs only on
+  success. `possible` is RM's answer. `fits` additionally requires a
+  two-tile first assignment for head 0 without DSC.
+* `bound` compares the imported surface pointer with the current left
+  layer in NVKMS software. It does not inspect a scanout address. A
+  registration alone cannot establish the firmware's current buffer.
+
+The query describes the head and fetch budget. It does not carry the
+physical window mask, the SOR routing, the running link state or a surface
+reference. A positive answer cannot guarantee a seamless transition.
+The [offline controls](../tests/hw/nvidia-core.c) check rejected inputs,
+an RM error with plausible output, a negative answer, missing or incorrect
+tiling, DSC, and a positive one-shot result with no channel submission.
+
+### Gnomon result, 2026-12-30
+
+Run `20261230T200802Z-halmasuit-production` used signed lab revision
+`4e7de06` with host revision `53df311d` and NVIDIA 615.78.08. The only
+query at 17.085139 s, before the first synchronous wait, returned
+
+```text
+retained_imp head=0 tiles=3 window=0 fetch=1046 h=1 v=1 bound=0 status=0x0 possible=1 assignments=1 required=2 fits=1
+```
+
+**RM found the modeled configuration feasible on the two existing tiles.**
+The 22 extra pixels in the driver's budget fit. The registered console
+was a 1024×768 pitched X8R8G8B8 surface backed by at least 4096 × 768
+bytes. The output scaler used two taps in both directions. NVKMS did
+not reference that surface through head 0's left layer 0 at this point.
+The comparison cannot distinguish a missing binding from another object,
+including another reference to the same memory. The replay now covers
+both a missing pointer and substitution of a different object with
+identical metadata.
+
+Normal shutdown and training still ran. The hardware head mask changed
+from 1 to 8, with DPLib, hardware remapping and physical window reassignment
+all cited. Powerdown at 17.122468 s to completed training at 17.342466 s
+took **219.998 ms**. All three waits reported zero timeouts. Both greeter
+cadence checks passed at 59.95 and 120.00 flips/s. The lab returned to
+generation 948 with matching boot file checksums.
+
+The next experiment is to model acquiring and releasing a real NVKMS
+reference to this registered object in the offline first-update path.
+Verify which window methods that requires and whether they can interlock
+with the retained head without moving any active physical window. Keep
+the stream transfer offline until link validation and recovery are also
+demonstrated. The feasibility query never submitted that transfer.

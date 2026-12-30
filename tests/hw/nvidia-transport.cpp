@@ -513,9 +513,9 @@ void failedBegin() {
 // can be inferred from the mere presence of the console surface handle.
 enum class Result { Stock, PendingRecovery, Adopted };
 enum class Trial {
-    NormalLinux, Reselected, NoSurface, NoBudget, NoAllocation, Lost,
+    NormalLinux, Reselected, NoSurface, WrongSurface, NoBudget, NoAllocation, Lost,
     Sleep, Unplugged, Stale, Timeout, LostAfterUpdate, UnplugAfterUpdate,
-    ChangedAfterUpdate, SurfaceGone, Confirmed
+    ChangedAfterUpdate, SurfaceGone, Rebound, Confirmed
 };
 
 bool firmwareOnly(Fixture &f) {
@@ -577,6 +577,7 @@ Result transfer(Fixture &f, Trial t) {
 
     // Simulated approvals and changes at the commit boundary.
     const unsigned approvedFetch = t == Trial::NoBudget ? 1024 : plan.fetch;
+    if (t == Trial::WrongSurface) hsReplaceSurface();
     if (t == Trial::NoSurface) hsDropSurface();
     if (t == Trial::NoAllocation || approvedFetch < plan.fetch)
         return Result::Stock;
@@ -586,6 +587,7 @@ Result transfer(Fixture &f, Trial t) {
 
     // Capture is not a completion. Once submitted, a timeout cannot
     // safely be treated as a request which never touched hardware.
+    if (t == Trial::Rebound) hsReplaceSurface();
     if (t == Trial::SurfaceGone) hsDropSurface();
     if (t == Trial::LostAfterUpdate) f.locked = false;
     if (t == Trial::UnplugAfterUpdate) f.previousPlugged = false;
@@ -634,11 +636,12 @@ void coordinated(Trial t, Result expected) {
 int main() {
     CHECK(hsCoreControls() == 0);
     failedBegin();
-    for (Trial trial : {Trial::NormalLinux, Trial::Reselected, Trial::NoSurface, Trial::NoBudget,
+    for (Trial trial : {Trial::NormalLinux, Trial::Reselected, Trial::NoSurface,
+                        Trial::WrongSurface, Trial::NoBudget,
                         Trial::NoAllocation, Trial::Lost, Trial::Sleep, Trial::Unplugged, Trial::Stale})
         coordinated(trial, Result::Stock);
     for (Trial trial : {Trial::Timeout, Trial::LostAfterUpdate, Trial::UnplugAfterUpdate,
-                        Trial::ChangedAfterUpdate, Trial::SurfaceGone})
+                        Trial::ChangedAfterUpdate, Trial::SurfaceGone, Trial::Rebound})
         coordinated(trial, Result::PendingRecovery);
     std::puts("transfer timeout: stock wait synthesized FINISHED; ownership withheld");
     coordinated(Trial::Confirmed, Result::Adopted);

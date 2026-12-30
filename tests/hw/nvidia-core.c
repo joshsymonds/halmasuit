@@ -50,6 +50,7 @@ static void advanceClock(void);
 
 enum { ROOT_ID = 0x2000, SOR = 1, WINDOWS = 8 };
 static NVDevEvoRec dev;
+static NVSurfaceEvoRec *console;
 static NVDispEvoRec disp;
 static NVConnectorEvoRec connector;
 static NVDpyEvoRec dpy;
@@ -89,7 +90,7 @@ static unsigned windowLogs, viewportLogs, waitLogs, synthesized;
 static unsigned impQueries, impLogs, impFits, impSkips;
 static NvU32 impStatus;
 static NVC372_CTRL_IS_MODE_POSSIBLE_PARAMS answer;
-static NVSurfaceEvoRec *console;
+static NvBool measuredImp;
 
 const NVEvoApiHandlesRec *nvGetSurfaceHandlesFromOpenDevConst(const struct NvKmsPerOpenDev *open)
 {
@@ -118,7 +119,12 @@ void nvEvoLog(NVEvoLogType type, const char *fmt, ...)
         if (strstr(msg, "skip=")) ++impSkips;
         else {
             ++impLogs;
-            CHECK(strstr(msg, "head=0 tiles=3 window=0 fetch=1046 h=4 v=4 bound=1"));
+            CHECK(strstr(msg, "head=0 tiles=3 window=0 fetch=1046"));
+            if (measuredImp) {
+                CHECK(strstr(msg, "h=1 v=1 bound=0 status=0x0 possible=1 assignments=1 required=2 fits=1"));
+            } else {
+                CHECK(strstr(msg, "h=4 v=4 bound=1"));
+            }
             impFits += strstr(msg, "fits=1") != NULL;
         }
     }
@@ -154,7 +160,7 @@ NvU32 nvRmApiControl(NvU32 client, NvU32 object, NvU32 cmd, void *data, NvU32 by
         CHECK(bytes == sizeof(*imp) && !kicks);
         CHECK(client == nvEvoGlobal.clientHandle && object == dev.rmCtrlHandle);
         CHECK(imp->numHeads == 1 && imp->head[0].tileMask == 3 && !imp->head[0].bEnableDsc);
-        CHECK(imp->head[0].maxPixelClkKHz == 241500 && imp->head[0].outputScalerVerticalTaps == 5);
+        CHECK(imp->head[0].maxPixelClkKHz == 241500 && imp->head[0].outputScalerVerticalTaps == (measuredImp ? 2 : 5));
         CHECK(imp->numWindows == 1 && imp->window[0].maxPixelsFetchedPerLine == 1046);
         CHECK(!imp->options && !imp->bIsPossible && !imp->numTilingAssignments);
         ++impQueries;
@@ -260,6 +266,7 @@ static void fixture(NvBool ownerChanged)
     memset(&work, 0, sizeof(work));
     memset(armed, 0, sizeof(armed));
     idleQueries = kicks = 0;
+    console = NULL;
     dev.hal = &hal;
     dev.pNvKmsOpenDev = (void *)&dev;
     dev.modesetOwner = external;
@@ -540,14 +547,26 @@ struct HsProposal hsPrepareCore(void)
     dev.vtFbInfo.pitch = 4096;
     dev.vtFbInfo.depth = 32;
     dev.fbConsoleSurfaceHandle = 1;
+    console = dev.gpus[0].headState[0].layer[0].pSurfaceEvo[NVKMS_LEFT];
     core.notifierDma.cpuAddress = notifier;
     core.pb.control = fakeControl;
     lostNotifications = 0;
     return plan;
 }
 
+/* Model a different object with identical metadata. A positive IMP
+ * reply says nothing about which object the window references. */
+void hsReplaceSurface(void)
+{
+    static NVSurfaceEvoRec other;
+    CHECK(console && dev.fbConsoleSurfaceHandle);
+    other = *console;
+    dev.gpus[0].headState[0].layer[0].pSurfaceEvo[NVKMS_LEFT] = &other;
+}
+
 void hsDropSurface(void)
 {
+    console = NULL;
     dev.fbConsoleSurfaceHandle = 0;
     dev.gpus[0].headState[0].layer[0].pSurfaceEvo[NVKMS_LEFT] = NULL;
 }
@@ -556,7 +575,8 @@ int hsSurfaceMatches(void)
 {
     const NVSurfaceEvoRec *surface = dev.gpus[0].headState[0].layer[0].pSurfaceEvo[NVKMS_LEFT];
     const NVHwModeViewPortEvo *vp = &proposed.disp[0].head[0].timings.viewPort;
-    return dev.fbConsoleSurfaceHandle && surface && dev.vtFbInfo.depth == 32 &&
+    return dev.fbConsoleSurfaceHandle && surface && surface == console &&
+           dev.vtFbInfo.depth == 32 &&
            surface->layout == NvKmsSurfaceMemoryLayoutPitch &&
            surface->format == NvKmsSurfaceMemoryFormatX8R8G8B8 &&
            surface->widthInPixels == dev.vtFbInfo.width && vp->in.width == dev.vtFbInfo.width &&
@@ -778,6 +798,11 @@ static void retainedImp(void)
     nvHsRetainedImp(&disp, armed);
     answer.tileList[0].headDscSlices = 0;
     CHECK(impQueries == 5 && impLogs == 5 && !impFits);
+    /* Gnomon reported a registered console, two-tap head scaling,
+     * and no matching software layer. Capacity is independent of binding. */
+    measuredImp = TRUE;
+    ARMED(HEAD_SET_CONTROL_OUTPUT_SCALER(0)) = 0x11;
+    dev.gpus[0].headState[0].layer[0].pSurfaceEvo[NVKMS_LEFT] = NULL;
     dev.deviceId.rmDeviceId = 3;
     dev.vtFbInfo.width = 1024;
     dev.vtFbInfo.height = 768;
