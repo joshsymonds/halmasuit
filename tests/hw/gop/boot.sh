@@ -28,6 +28,7 @@ grep -qx 'gop-report-complete' log
 if [[ ${1:-} == early ]]; then
     grep -Exq 'halmasuit-gop stage=entry width=1024 height=768 elapsed_us=[0-9]+ match=1 band=0 skip=0' log
     grep -Exq 'halmasuit-gop stage=initrd width=1024 height=768 elapsed_us=[0-9]+ match=0 band=1 skip=0' log
+    grep -qx 'halmasuit-early blt=ok rows=768' log
     echo 'Hexrain single write and full RGB readback passed'
     exit 0
 fi

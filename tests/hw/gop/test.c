@@ -5,12 +5,15 @@
 #include "memory-util.h"
 #include "probe.h"
 #include "fixture.h"
+#include "early.h"
 
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "line %d: %s\n", __LINE__, #c); exit(1); } } while (0)
 
 static _Alignas(4096) Fixture fixture;
 static GopScratch scratch;
-static GopPixel screen[600][800];
+static GopPixel screen[FRAME_H][FRAME_W];
+static unsigned writes, written_rows;
+static bool fail_write;
 static EFI_GRAPHICS_OUTPUT_MODE_INFORMATION info = { .HorizontalResolution = 800, .VerticalResolution = 600, .PixelsPerScanLine = 800 };
 static typeof(*((EFI_GRAPHICS_OUTPUT_PROTOCOL *)0)->Mode) mode = {
         .Info = &info, .SizeOfInfo = sizeof(info), .MaxMode = 1,
@@ -29,8 +32,15 @@ uint64_t time_usec(void) {
 static EFI_STATUS EFIAPI read_row(EFI_GRAPHICS_OUTPUT_PROTOCOL *gop, GopPixel *row,
                                  EFI_GRAPHICS_OUTPUT_BLT_OPERATION op, size_t x, size_t y,
                                  size_t dx, size_t dy, size_t w, size_t h, size_t delta) {
+        if (op == EfiBltBufferToVideo) {
+                CHECK(gop && row == (const GopPixel *)frame_pixels && !x && !y && !dx && !dy);
+                CHECK(w == FRAME_W && h <= FRAME_H && delta == FRAME_STRIDE);
+                writes++;
+                written_rows = h;
+                return fail_write ? EFI_DEVICE_ERROR : EFI_SUCCESS;
+        }
         CHECK(gop && op == EfiBltVideoToBltBuffer && dx == 0 && dy == 0 && h == 1 && delta == 0);
-        CHECK(w > 0 && w <= 800 && x <= 800 - w && y < 600);
+        CHECK(w > 0 && w <= info.HorizontalResolution && x <= info.HorizontalResolution - w && y < info.VerticalResolution);
         memcpy(row, &screen[y][x], w * sizeof(*row));
         return ++reads == fail_at ? EFI_DEVICE_ERROR : EFI_SUCCESS;
 }
@@ -114,6 +124,53 @@ static void expect(unsigned flags, unsigned count) {
                 CHECK(s.width == 800 && s.height == 600);
 }
 
+static void test_early(void) {
+        info.HorizontalResolution = FRAME_W;
+        info.VerticalResolution = FRAME_H;
+        info.PixelsPerScanLine = 1100;
+        EarlyTarget target = early_target();
+        GopSample entry;
+        gop_sample(&entry, GOP_ENTRY);
+        CHECK(entry.flags == GOP_MATCH);
+        early_present(&target, &entry, false);
+        info.PixelsPerScanLine++;
+        early_present(&target, &entry, true);
+        info.PixelsPerScanLine--;
+        outputs = 2;
+        early_present(&target, &entry, true);
+        outputs = 1;
+        screen[671][1023].Red = 1;
+        early_present(&target, &entry, true);
+        screen[671][1023].Red = 0;
+        screen[175][300].Red--;
+        early_present(&target, &entry, true);
+        screen[175][300].Red++;
+        fixture.bmp[38]++;
+        early_present(&target, &entry, true);
+        fixture.bmp[38]--;
+        fail_at = reads + 150 + 96 + 672;
+        early_present(&target, &entry, true);
+        CHECK(reads == fail_at && !writes && !allocated);
+        fail_at = 0;
+        screen[672][0].Blue = 1;
+        early_present(&target, &entry, true);
+        CHECK(!writes);
+        gop_sample(&entry, GOP_ENTRY);
+        early_present(&target, &entry, true);
+        CHECK(writes == 1 && written_rows == 672 && (entry.flags & GOP_WRITTEN));
+        screen[672][0].Blue = 0;
+        gop_sample(&entry, GOP_ENTRY);
+        fail_write = true;
+        early_present(&target, &entry, true);
+        early_present(&target, &entry, true);
+        CHECK(writes == 2 && written_rows == FRAME_H && (entry.flags & GOP_FAILED));
+        CHECK(!allocated);
+        info.HorizontalResolution = 800;
+        info.VerticalResolution = 600;
+        info.PixelsPerScanLine = 800;
+        puts("GOP early eligibility, background, footer, changed mode, read and write errors passed");
+}
+
 int main(void) {
         fixture_setup(&fixture);
         for (unsigned y = 0; y < 600; y++)
@@ -125,6 +182,7 @@ int main(void) {
                                 *p = (GopPixel){255, 224, 32, 0};
                         p->Reserved = 255;
                 }
+        test_early();
         screen[524][0].Blue = 1; /* Immediately above the prompt band. */
         expect(GOP_MATCH, 225);
         /* A top-down 32-bit BMP with unrelated reserved bytes. */

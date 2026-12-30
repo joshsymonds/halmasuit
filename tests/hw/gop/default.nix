@@ -4,13 +4,15 @@ let
   pkgs = (builtins.getFlake (toString ../../..)).inputs.nixpkgs.legacyPackages.x86_64-linux;
   fixture = import ../../lib/firmware-fixture.nix { inherit pkgs; };
   probe = ../../../nix/lab/gop;
-  stub = import (probe + "/stub.nix") { inherit (pkgs) systemd; };
+  stub = import (probe + "/stub.nix") {
+    inherit (pkgs) systemd;
+    frame = if frame == null then null else builtins.path { path = /. + frame; name = "early.bgr0"; };
+  };
   reporter = import (probe + "/reporter.nix") { inherit pkgs; };
   painted = stub.overrideAttrs (old: {
     pname = "synthetic-gop-stub";
     postPatch = old.postPatch + ''
-      bash ${./paint.sh} ${./.} ${fixture} ${pkgs.lib.optionalString (frame != null)
-        (builtins.path { path = /. + frame; name = "early.bgr0"; })}
+      bash ${./paint.sh} ${./.} ${fixture} ${pkgs.lib.optionalString (frame != null) "early"}
     '';
   });
 in
@@ -21,9 +23,13 @@ in
     chmod -R u+w src/boot
     ln -s ${pkgs.systemd.src}/src/fundamental src/fundamental
     patch -p1 --fuzz=0 < ${probe}/stub.patch
+    cp ${probe}/early.h early.h
+    cp ${./logo.h} logo.h
+    truncate -s 3145728 early.bgr0
+    $CC -std=gnu17 -O2 -DNDEBUG -DRELATIVE_SOURCE_PATH='""' -Isrc/fundamental -c src/fundamental/sha256.c
     $CC -std=gnu17 -O2 -Wall -Wextra -Werror -DRELATIVE_SOURCE_PATH='""' \
-      -Isrc/boot -Isrc/fundamental -I${probe} \
-      --embed-dir=${fixture}/acpi/bgrt ${./.}/test.c -o test-gop
+      -I. -Isrc/boot -Isrc/fundamental -I${probe} \
+      sha256.o --embed-dir=. --embed-dir=${fixture}/acpi/bgrt ${./test.c} -I${./.} -o test-gop
     ./test-gop
     touch "$out"
   '';

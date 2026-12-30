@@ -65,8 +65,7 @@ static EFI_HANDLE gop_device(uint32_t *reason) {
         return chosen;
 }
 
-static EFI_GRAPHICS_OUTPUT_PROTOCOL *gop_console(uint32_t *reason) {
-        EFI_HANDLE device = gop_device(reason);
+static EFI_GRAPHICS_OUTPUT_PROTOCOL *gop_protocol(EFI_HANDLE device, uint32_t *reason) {
         EFI_GRAPHICS_OUTPUT_PROTOCOL *gop = NULL;
         if (!device)
                 return NULL;
@@ -86,12 +85,16 @@ typedef struct {
         uint64_t descriptors[8192];
 } GopScratch;
 
-static void gop_sample(GopSample *result, uint32_t stage) {
+typedef bool (*GopCheck)(EFI_GRAPHICS_OUTPUT_PROTOCOL *, GopPixel *, const GopMemoryMap *, const uint8_t *);
+
+static bool gop_inspect(GopSample *result, uint32_t stage, EFI_GRAPHICS_OUTPUT_PROTOCOL *required, GopCheck check) {
+        bool accepted = false;
         uint64_t start = time_usec();
         *result = (GopSample){ .stage = stage, .flags = GOP_SKIP };
-        EFI_GRAPHICS_OUTPUT_PROTOCOL *gop = gop_console(&result->reason);
+        EFI_HANDLE device = gop_device(&result->reason);
+        EFI_GRAPHICS_OUTPUT_PROTOCOL *gop = gop_protocol(device, &result->reason);
         GopScratch *scratch = NULL;
-        if (!gop)
+        if (!gop || (required && gop != required))
                 goto finish;
         uint32_t w = gop->Mode->Info->HorizontalResolution, h = gop->Mode->Info->VerticalResolution;
         result->reason = GOP_DIMENSIONS;
@@ -116,8 +119,10 @@ static void gop_sample(GopSample *result, uint32_t stage) {
                 if (bgrt) {
                         result->reason = GOP_BITMAP;
                         result->flags = gop_compare(gop, scratch->row, &map, bgrt, w, h, &result->reason);
-                        if (result->flags != GOP_SKIP)
+                        if (result->flags != GOP_SKIP) {
                                 result->reason = GOP_OK;
+                                accepted = !check || check(gop, scratch->row, &map, bgrt);
+                        }
                 }
         }
         explicit_bzero_safe(scratch, sizeof(*scratch));
@@ -126,4 +131,9 @@ finish:
         uint64_t end = time_usec();
         if (start && end >= start && end - start <= UINT32_MAX)
                 result->elapsed_us = (uint32_t)(end - start);
+        return accepted;
+}
+
+static void gop_sample(GopSample *result, uint32_t stage) {
+        (void)gop_inspect(result, stage, NULL, NULL);
 }

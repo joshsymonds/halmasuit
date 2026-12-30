@@ -1,0 +1,15 @@
+--- a/src/boot/stub.c
++++ b/src/boot/stub.c
+@@ -34,1 +34,2 @@
+ #include "gop/probe.h"
++#include "gop/early.h"
+@@ -1209,2 +1210,3 @@
+         GopSample samples[GOP_STAGES];
++        EarlyTarget target = early_target();
+         gop_sample(&samples[GOP_ENTRY], GOP_ENTRY);
+@@ -1229,2 +1231,5 @@
+         /* Show splash screen as early as possible, but after measuring it */
++        early_present(&target, &samples[GOP_ENTRY], profile == 0 && isempty(cmdline) &&
++                      PE_SECTION_VECTOR_IS_SET(sections + UNIFIED_SECTION_CMDLINE) &&
++                      !PE_SECTION_VECTOR_IS_SET(sections + UNIFIED_SECTION_SPLASH));
+         display_splash(loaded_image, sections);

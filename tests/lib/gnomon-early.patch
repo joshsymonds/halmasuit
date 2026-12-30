@@ -1,0 +1,28 @@
+--- a/hosts/gnomon/lab-halmasuit.nix
++++ b/hosts/gnomon/lab-halmasuit.nix
+@@ -49,4 +49,7 @@
+   halmasuit-production = {
+-    imports = [common];
++    imports = [
++      common
++      (import (inputs.halmasuit.outPath + "/nix/lab/gop/early.nix") {inherit (inputs) halmasuit;})
++    ];
+     boot.initrd.compressor = lib.mkForce "xz";
+     boot.initrd.compressorArgs = lib.mkForce [ "-6" "--check=crc32" "-T8" ];
+@@ -60,10 +63,15 @@
+       type = "hexrain";
++      uniforms.stage = {
++        kind = "event_track";
++        initial = 1.0;
++        targets = {};
++      };
+       source = inputs.halmasuit.lib.mkHexrain {
+         dmsSource = inputs.dms;
+       };
+     };
+     halmasuit.lab.probe.enable = lib.mkForce false;
+     halmasuit.lab.crcSampler.enable = lib.mkForce false;
+-    services.halmasuit.rendering.firmwareDissolve = "fit";
++    services.halmasuit.rendering.firmwareDissolve = lib.mkForce null;
+     boot.initrd.systemd.services.halmasuit.environment.HALMASUIT_LAB_CAMERA_SYNC = "1";
+     halmasuit.lab.u2fOffServices = lib.mkForce [];
