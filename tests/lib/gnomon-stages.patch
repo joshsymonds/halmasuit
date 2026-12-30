@@ -1,5 +1,5 @@
 diff --git a/crates/halmasuit/src/drm.rs b/crates/halmasuit/src/drm.rs
-index f47f222..7a4005c 100644
+index f47f222..6fa8b65 100644
 --- a/crates/halmasuit/src/drm.rs
 +++ b/crates/halmasuit/src/drm.rs
 @@ -436,7 +436,7 @@
@@ -41,7 +41,7 @@ index f47f222..7a4005c 100644
          let mut sample = None;
          let mut exports = Vec::new();
          // Frame-audit needs the PRIMARY output's element set after the
-@@ -2824,6 +2831,49 @@
+@@ -2824,6 +2831,59 @@
      }
  }
 
@@ -77,6 +77,16 @@ index f47f222..7a4005c 100644
 +            PrimaryPlaneElement::Swapchain(slot) => {
 +                if let Err(error) = continuity::inspect(renderer, slot.buffer()) {
 +                    tracing::warn!(%error, "lab stage 2: primary readback unavailable");
++                } else if !can_defer && !synchronous_retry {
++                    // This build alone holds the first ready GBM slot before
++                    // queue_frame. The startup kick precedes calloop dispatch.
++                    // Never delay retries or wait inside a DRM ioctl.
++                    static FIRST: std::sync::Once = std::sync::Once::new();
++                    FIRST.call_once(|| {
++                        tracing::info!("lab control: holding ready primary");
++                        std::thread::sleep(Duration::from_secs(3));
++                        tracing::info!("lab control: submitting ready primary");
++                    });
 +                }
 +            }
 +            PrimaryPlaneElement::Element(_) => {
@@ -91,7 +101,7 @@ index f47f222..7a4005c 100644
  /// Composite `elements` over `clear_color` and queue the resulting frame
  /// for scanout on one output. Free function (not a method) so the caller
  /// can pass disjoint `&mut` borrows of `self.outputs[i]` and
-@@ -2863,16 +2913,13 @@
+@@ -2863,16 +2923,13 @@
                      timing::Primary::Gpu(submission.fallback(elements, &render_res.states))
                  });
              }
