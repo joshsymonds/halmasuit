@@ -747,6 +747,7 @@
       lib.loadBackdrop = import ./nix/backdrop.nix;
       lib.backdrops = {
         aurora = self.lib.loadBackdrop ./backdrops/aurora;
+        hanami = self.lib.loadBackdrop ./backdrops/hanami;
         horizon = self.lib.loadBackdrop ./backdrops/horizon;
       };
 

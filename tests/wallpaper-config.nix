@@ -53,6 +53,6 @@ pkgs.runCommand "wallpaper-config" { nativeBuildInputs = [ pkgs.jq ]; } ''
           cmp ${source} "$(jq -r .source ${cfg})"
         '';
     in check true + check false
-  ) [ "aurora" "horizon" ]}
+  ) [ "aurora" "hanami" "horizon" ]}
   touch "$out"
 ''

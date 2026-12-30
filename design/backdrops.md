@@ -100,7 +100,8 @@ value. This example works even on machines that skip disk unlock.
 ```
 
 See [wallpaper events](wallpaper-events.md) for delayed targets, event
-timestamps, fullscreen cues and lifecycle timing. Study [Horizon](../backdrops/horizon/)
+timestamps, fullscreen cues and lifecycle timing. Study [Hanami](../backdrops/hanami/)
+for growth that persists across lock and unlock, [Horizon](../backdrops/horizon/)
 for intermittent motion on a continuous clock, and [Aurora](../backdrops/aurora/)
 for a wave that travels across several displays. [Hexrain](hexrain/) uses a dedicated multipass renderer.
 
@@ -111,10 +112,10 @@ add one of the following modules to the host's `modules` list in the
 flake output where `halmasuit` is in scope.
 
 ```nix
-{ services.halmasuit.wallpaper = halmasuit.lib.backdrops.aurora; }
+{ services.halmasuit.wallpaper = halmasuit.lib.backdrops.hanami; }
 ```
 
-Substitute `horizon` for `aurora` to try the landscape. For your own
+Use `horizon` for the lake or `aurora` for northern lights. For your own
 backdrop, put the directory beside the flake and add both files to Git.
 
 ```nix

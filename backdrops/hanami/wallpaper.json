@@ -1,0 +1,59 @@
+{
+  "type": "shader",
+  "source": "main.glsl",
+  "uniforms": {
+    "uSeed": {
+      "kind": "event_track",
+      "targets": {
+        "halmasuit.visual.boot":    { "value": 1.0, "duration_ms": 840 },
+        "halmasuit.luks.prompt":    { "value": 1.0, "duration_ms": 350 },
+        "halmasuit.visual.greeter": { "value": 1.0, "duration_ms": 350 },
+        "halmasuit.visual.desktop": { "value": 1.0, "duration_ms": 350 }
+      }
+    },
+    "uRoots": {
+      "kind": "event_track",
+      "targets": {
+        "halmasuit.luks.prompt":    { "value": 1.0, "duration_ms": 1200 },
+        "halmasuit.visual.greeter": { "value": 1.0, "duration_ms": 780 },
+        "halmasuit.visual.desktop": { "value": 1.0, "duration_ms": 680 }
+      }
+    },
+    "uShoot": {
+      "kind": "event_track",
+      "targets": {
+        "halmasuit.visual.greeter": { "value": 1.0, "duration_ms": 1450 },
+        "halmasuit.visual.desktop": { "value": 1.0, "duration_ms": 650 }
+      }
+    },
+    "uCrown": {
+      "kind": "event_track",
+      "targets": {
+        "halmasuit.visual.desktop": { "value": 1.0, "duration_ms": 2050 }
+      }
+    },
+    "uBloom": {
+      "kind": "event_track",
+      "targets": {
+        "halmasuit.visual.desktop": { "value": 1.0, "delay_ms": 230, "duration_ms": 1450 },
+        "halmasuit.visual.locked":  { "value": 0.0, "duration_ms": 1300 },
+        "halmasuit.visual.greeter": { "value": 0.0, "duration_ms": 1250 }
+      }
+    },
+    "uNight": {
+      "kind": "event_track",
+      "targets": {
+        "halmasuit.visual.locked":   { "value": 1.0, "duration_ms": 1410 },
+        "halmasuit.visual.desktop":  { "value": 0.0, "duration_ms": 1170 },
+        "halmasuit.visual.greeter":  { "value": 0.0, "duration_ms": 1200 },
+        "halmasuit.visual.shutdown": { "value": 0.0, "duration_ms": 950 }
+      }
+    },
+    "uAutumn": {
+      "kind": "event_track",
+      "targets": {
+        "halmasuit.visual.shutdown": { "value": 1.0, "duration_ms": 1900 }
+      }
+    }
+  }
+}

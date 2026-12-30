@@ -90,7 +90,7 @@ for the matched standalone run, hardware checks and measurement limits.
 
 ## Explore
 
-- [Try a backdrop](design/backdrops.md) or study [Aurora](backdrops/aurora/)
+- [Try a backdrop](design/backdrops.md) or study [Hanami](backdrops/hanami/), [Aurora](backdrops/aurora/),
   and [Horizon](backdrops/horizon/). [Wallpaper events](design/wallpaper-events.md)
   let a shader respond to login, lock or a fullscreen window.
 - Read the [architecture and threat model](ARCHITECTURE.md), the

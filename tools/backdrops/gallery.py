@@ -12,7 +12,11 @@ END_MS = 12_500
 FRAMES = END_MS * FPS // 1000
 SIZE = (1152, 648)
 # File stem and the still to use when autoplay is disabled.
-GALLERY = {"aurora": ("aurora", 3400), "horizon": ("horizon-lifecycle", 5200)}
+GALLERY = {
+    "aurora": ("aurora", 3400),
+    "hanami": ("hanami", 6400),
+    "horizon": ("horizon-lifecycle", 5200),
+}
 
 
 def frame_ms(index):
@@ -143,13 +147,13 @@ def verify(file):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "source", type=Path, help="backdrops/aurora or backdrops/horizon"
+        "source", type=Path, help="gallery source directory under backdrops/"
     )
     parser.add_argument("output", type=Path)
     parser.add_argument("--binary", default="halmasuit")
     args = parser.parse_args()
     if args.source.name not in GALLERY:
-        parser.error("expected a gallery directory named aurora or horizon")
+        parser.error("expected a gallery directory named " + ", ".join(GALLERY))
     stem, poster_ms = GALLERY[args.source.name]
     args.output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=args.output) as tmp:
