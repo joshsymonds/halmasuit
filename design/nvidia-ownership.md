@@ -223,14 +223,15 @@ The active SOR, display ID, raster size, tile mask and physical window
 assignment get no replacement methods. The experiment does not validate
 the monitor's color, a subsequent resolution change or dual 120 Hz.
 
-### Keeping both objects alive
+### Keeping the image and synchronization objects alive
 
 The driver moves the requested layer into its software state before it
 submits the window update. That pointer cannot prove completion.
-The experiment holds the registered image and the window notifier through
-the decision. It rejects an orphan, missing display permission, bad pitch,
-an exhausted reference counter, insufficient usage and a forbidden
-interlock. A guessed DisplayPort link still takes ordinary teardown.
+The experiment holds the registered image, the window notifier and a
+release semaphore through the decision. It rejects an orphan, missing
+display permission, bad pitch, an exhausted reference counter,
+insufficient usage and a forbidden interlock. The stock Linux path still
+tears down a guessed DisplayPort link.
 
 The [combined transport test](../tests/hw/nvidia-transport.cpp) requires
 both completions, a matching registration and a still-valid stream.
@@ -240,7 +241,7 @@ Temporary references survive the decision. The test assumes quiescence
 when discarding its inert buffers. A hardware recovery procedure remains
 unproven.
 
-On success, both objects follow the same RM and structure counts.
+On success, all three objects follow the same RM and structure counts.
 
 | Stage | Count per object |
 | --- | ---: |
@@ -252,10 +253,12 @@ On success, both objects follow the same RM and structure counts.
 
 `nvEvoUnregisterSurface` in `nvkms-surface.c` invokes cleanup when
 other RM references remain. The real `ClearSurfaceUsageCollect` marks the
-main layer for a null flip for **either** object once the software layer
+main layer for a null flip for the image or notifier once the software layer
 is populated, even before the window kickoff. Neither object triggers
 that decision after replacement. The fixture inspects the decision only.
 It never unregisters the owner or programs a null flip on a device.
+The [replacement test](nvidia-recovery.md) separately tracks the release
+semaphore, which this usage check misses when there is no acquire.
 
 A live implementation must serialize console removal with the handoff,
 establish the actual link and active route before submission, and recover

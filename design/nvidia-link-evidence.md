@@ -167,6 +167,6 @@ equate IDLE with NO_METHOD_PENDING (`nvkms-evo3.c:6514–6548`). The last
 submitted framebuffer can still be displayed. Forcing idle through
 `EvoForceIdleSatelliteChannelsWithAccel` only handles windows and can
 submit a null flip. Neither operation by itself proves a safe transfer.
-The next recovery test should hold the old image until an independently
-confirmed replacement has taken over, including when the original
-core wait synthesized completion.
+The [replacement replay](nvidia-recovery.md) now tests independent
+signals for displacement, including when the original core wait
+synthesized completion. The hardware timing of those signals is open.
