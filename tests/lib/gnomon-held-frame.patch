@@ -1,0 +1,53 @@
+--- a/crates/halmasuit/src/drm.rs
++++ b/crates/halmasuit/src/drm.rs
+@@ -341,6 +341,7 @@
+     prepared: Option<PreparedFrame>,
+     presentation: presentation::Presentation,
+     redraw: Redraw,
++    lab_flips: u8,
+     desktop_damage: redraw::DesktopDamage,
+     /// True until the first flip on an unchanged atomic display completes.
+     inherited_flip: bool,
+@@ -1188,6 +1189,7 @@
+             prepared: None,
+             presentation: presentation::Presentation::new(output_mode.refresh),
+             redraw: Redraw::default(),
++            lab_flips: 0,
+             desktop_damage: redraw::DesktopDamage::default(),
+             inherited_flip,
+             dissolve: None,
+@@ -2731,8 +2733,33 @@
+         let animate = self.wallpaper_wants_continuous(&output) && !presentation.in_flight();
+         let wait = animate.then(|| presentation.callback_wait());
+         let reply = presentation.reply_window();
+-        let redraw = &mut self.outputs[i].redraw;
++        let surface = &mut self.outputs[i];
++        let redraw = &mut surface.redraw;
+         redraw.flipped(now, wait);
++        // Gnomon lab only. Leave client damage and explicit repaints free to
++        // interrupt the hold. The driver records the actual submission gaps.
++        surface.lab_flips = surface.lab_flips.saturating_add(1);
++        if (62..=66).contains(&surface.lab_flips)
++            && output.name() == "DP-3"
++            && animate
++            && !redraw.dirty
++            && redraw.animation.is_some()
++            && surface.prepared.is_none()
++        {
++            let hold_ms = match surface.lab_flips {
++                62 | 66 => 64,
++                63 | 65 => 96,
++                _ => 144,
++            };
++            redraw.defer_wallpaper(now + Duration::from_millis(hold_ms));
++            tracing::info!(
++                target: "halmasuit",
++                connector = %output.name(),
++                flip = surface.lab_flips,
++                hold_ms,
++                "lab wallpaper hold"
++            );
++        }
+         if animate && matches!(completion, presentation::Completion::Client) {
+             redraw.defer_wallpaper(now + reply);
+         }

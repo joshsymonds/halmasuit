@@ -1,13 +1,16 @@
 --- a/hosts/gnomon/lab-halmasuit.nix
 +++ b/hosts/gnomon/lab-halmasuit.nix
-@@ -49,6 +49,10 @@
+@@ -49,6 +49,13 @@
    halmasuit-production = {
      imports = [common];
 -    services.halmasuit.package = inputs.halmasuit.packages.x86_64-linux.halmasuit;
 +    boot.initrd.compressor = lib.mkForce "xz";
 +    boot.initrd.compressorArgs = lib.mkForce [ "-6" "--check=crc32" "-T8" ];
 +    services.halmasuit.package = inputs.halmasuit.packages.x86_64-linux.halmasuit.overrideAttrs (old: {
-+      patches = (old.patches or []) ++ [ (inputs.halmasuit.outPath + "/tests/lib/gnomon-raster.patch") ];
++      patches = (old.patches or []) ++ [
++        (inputs.halmasuit.outPath + "/tests/lib/gnomon-raster.patch")
++        (inputs.halmasuit.outPath + "/tests/lib/gnomon-held-frame.patch")
++      ];
 +    });
      services.halmasuit.wallpaper = lib.mkForce {
        type = "hexrain";
