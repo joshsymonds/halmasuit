@@ -88,8 +88,11 @@ old and proposed masks, accepted mode and link selection, status, power,
 current settings, flush and training responses. The test counts calls at
 the stream-deletion, reassessment and training boundaries. It records
 attach diagnostics and stops before training if reassessment was requested.
-There is no simulated attach completion, hardware update, RM/GSP, AUX,
-EDID or bandwidth validation. No result measures video or panel light.
+The [combined ownership experiment](nvidia-ownership.md) also exercises
+the attachment bookkeeping of the base completion path, a captured core
+UPDATE and simulated notification outcomes. It does not issue a real
+hardware update or perform RM/GSP, AUX, EDID or bandwidth validation.
+No result measures video or panel light.
 
 A real solution needs a validated, coherent route and stream transfer
 across the first core update, including the NVKMS group, display list,

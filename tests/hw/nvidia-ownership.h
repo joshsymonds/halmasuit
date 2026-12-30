@@ -12,6 +12,8 @@ struct HsProposal {
 int hsCoreControls(void);
 struct HsProposal hsPrepareCore(void);
 unsigned hsCapturedUpdates(void);
+void hsDropSurface(void);
+int hsSurfaceMatches(void);
 void hsCaptureUpdate(void);
 int hsReplayCompletion(int finished);
 

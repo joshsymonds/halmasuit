@@ -84,18 +84,27 @@ void nvEvoLogDisp(const NVDispEvoRec *d, NVEvoLogType type, const char *fmt, ...
 }
 void nvEvoMakeRoom(NVEvoChannelPtr ch, NvU32 count) { abort(); }
 void nvEvoLogDev(const NVDevEvoRec *d, NVEvoLogType type, const char *fmt, ...) { abort(); }
-static unsigned windowLogs;
+static unsigned windowLogs, viewportLogs, waitLogs, synthesized;
 void nvEvoLog(NVEvoLogType type, const char *fmt, ...)
 {
     CHECK(strstr(fmt, "HS-DP "));
-    if (strstr(fmt, "event=armed_window ")) {
+    if (strstr(fmt, "event=armed_window ") || strstr(fmt, "event=boot_viewport ") ||
+        strstr(fmt, "event=core_wait ")) {
         char line[256];
         va_list ap;
         va_start(ap, fmt);
         int length = vsnprintf(line, sizeof(line), fmt, ap);
         va_end(ap);
         CHECK(length > 0 && (size_t)length < sizeof(line));
-        if (windowLogs++ == 0) {
+        if (strstr(line, "event=core_wait ")) {
+            ++waitLogs;
+            CHECK(strstr(line, "offset=0 timeout="));
+            synthesized += strstr(line, "timeout=1") != NULL;
+        } else if (strstr(line, "event=boot_viewport ")) {
+            ++viewportLogs;
+            CHECK(strstr(line, "in_w=1024 in_h=768 out_w=2560 out_h=1440 console=1"));
+            CHECK(strstr(line, "width=1024 height=768 depth=32 pitch=4096"));
+        } else if (windowLogs++ == 0) {
             CHECK(strstr(line, "head=0 connector=8192 tiles=0x1 window=0 owner=1 target=0 "));
             CHECK(strstr(line, "physical=0x1 usage=0xa00 formats=0x20 fetch=2560"));
         }
@@ -371,7 +380,13 @@ static NvBool buildImp(NVC372_CTRL_IS_MODE_POSSIBLE_PARAMS *imp, NvU32 tileMask)
 
 static void syntheticLayer(NvU16 width, NvU16 height)
 {
-    static NVSurfaceEvoRec surface = {.format = NvKmsSurfaceMemoryFormatX8R8G8B8};
+    static NVSurfaceEvoRec surface;
+    surface = (NVSurfaceEvoRec) {
+        .format = NvKmsSurfaceMemoryFormatX8R8G8B8,
+        .layout = NvKmsSurfaceMemoryLayoutPitch,
+        .widthInPixels = width, .heightInPixels = height,
+        .planes[0] = {.pitch = width * 4u, .rmObjectSizeInBytes = (NvU64)width * height * 4},
+    };
     NVEvoSubDevHeadStateRec *gpu = &dev.gpus[0].headState[0];
     dev.caps.layerCaps[0].supportedSurfaceMemoryFormats = NVBIT64(surface.format);
     gpu->layer[0].pSurfaceEvo[NVKMS_LEFT] = &surface;
@@ -469,10 +484,38 @@ struct HsProposal hsPrepareCore(void)
 {
     struct HsProposal plan = recordedMapping(1024, 768, FALSE);
     CHECK(!kicks && dev.coreInitMethodsPending);
+    /* Measured import metadata at mapping time. The simulated handle
+     * is not an RM pin or evidence of an active hardware reference. */
+    dev.vtFbInfo.width = 1024;
+    dev.vtFbInfo.height = 768;
+    dev.vtFbInfo.pitch = 4096;
+    dev.vtFbInfo.depth = 32;
+    dev.fbConsoleSurfaceHandle = 1;
     core.notifierDma.cpuAddress = notifier;
     core.pb.control = fakeControl;
     lostNotifications = 0;
     return plan;
+}
+
+void hsDropSurface(void)
+{
+    dev.fbConsoleSurfaceHandle = 0;
+    dev.gpus[0].headState[0].layer[0].pSurfaceEvo[NVKMS_LEFT] = NULL;
+}
+
+int hsSurfaceMatches(void)
+{
+    const NVSurfaceEvoRec *surface = dev.gpus[0].headState[0].layer[0].pSurfaceEvo[NVKMS_LEFT];
+    const NVHwModeViewPortEvo *vp = &proposed.disp[0].head[0].timings.viewPort;
+    return dev.fbConsoleSurfaceHandle && surface && dev.vtFbInfo.depth == 32 &&
+           surface->layout == NvKmsSurfaceMemoryLayoutPitch &&
+           surface->format == NvKmsSurfaceMemoryFormatX8R8G8B8 &&
+           surface->widthInPixels == dev.vtFbInfo.width && vp->in.width == dev.vtFbInfo.width &&
+           surface->heightInPixels == dev.vtFbInfo.height && vp->in.height == dev.vtFbInfo.height &&
+           vp->out.width == 2560 && vp->out.height == 1440 &&
+           surface->planes[0].pitch == dev.vtFbInfo.pitch &&
+           dev.vtFbInfo.pitch >= surface->widthInPixels * 4 &&
+           surface->planes[0].rmObjectSizeInBytes >= (NvU64)dev.vtFbInfo.pitch * dev.vtFbInfo.height;
 }
 
 unsigned hsCapturedUpdates(void)
@@ -518,10 +561,16 @@ int hsReplayCompletion(int finished)
     if (finished) notifier[0] = DRF_DEF(_DISP, _NOTIFIER__0, _STATUS, _FINISHED);
     const NvBool beforeWait = nvEvoIsCompNotifierCompleteC3(&disp, 0);
     CHECK(beforeWait == !!finished);
+    const unsigned previousLogs = waitLogs, previousLost = synthesized;
     mockUsec = 1;
     nvEvoWaitForCompNotifierC3(&disp, 0);
     mockUsec = 0;
     CHECK(lostNotifications == !finished);
+#ifdef LAB
+    CHECK(waitLogs == previousLogs + 1 && synthesized == previousLost + !finished);
+#else
+    CHECK(waitLogs == previousLogs && synthesized == previousLost);
+#endif
     CHECK(nvEvoIsCompNotifierCompleteC3(&disp, 0));
     return beforeWait;
 }
@@ -641,12 +690,19 @@ int hsCoreControls(void)
     dev.deviceId.rmDeviceId = 2;
     dev.coreChannelDma.dmaArmedSize = sizeof(armed) - 4;
     LogBootArmedRaster(&dev, armed, TRUE);
-    CHECK(!windowLogs);
+    CHECK(!windowLogs && !viewportLogs);
+    dev.fbConsoleSurfaceHandle = 1;
+    dev.vtFbInfo.width = 1024;
+    dev.vtFbInfo.height = 768;
+    dev.vtFbInfo.pitch = 4096;
+    dev.vtFbInfo.depth = 32;
+    ARMED(HEAD_SET_VIEWPORT_SIZE_IN(0)) = 1024 | (768u << 16);
+    ARMED(HEAD_SET_VIEWPORT_SIZE_OUT(0)) = 2560 | (1440u << 16);
     dev.deviceId.rmDeviceId = 0;
     dev.coreChannelDma.dmaArmedSize = sizeof(armed);
     LogBootArmedRaster(&dev, armed, TRUE);
     LogBootArmedRaster(&dev, armed, TRUE);
-    CHECK(windowLogs == WINDOWS);
+    CHECK(windowLogs == WINDOWS && viewportLogs == 1);
 #endif
     dispatch();
     ownerChange();

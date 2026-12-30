@@ -228,7 +228,7 @@ struct ConnectorImpl : Port {
 #define DP_ASSERT(test) CHECK(test)
         inherited = target->isHeadAttached();
         if (assessments) return false;
-        // Only the RGB, non-DSC branch is in scope. Stop at the training decision.
+        // Exercise the RGB, non-DSC training decision and transition queue only.
         target->lastModesetInfo = modesetParams.modesetInfo;
         bool bLinkTrainingStatus = false;
         if (dp2) {
@@ -515,7 +515,7 @@ enum class Result { Stock, PendingRecovery, Adopted };
 enum class Trial {
     NormalLinux, Reselected, NoSurface, NoBudget, NoAllocation, Lost,
     Sleep, Unplugged, Stale, Timeout, LostAfterUpdate, UnplugAfterUpdate,
-    ChangedAfterUpdate, Confirmed
+    ChangedAfterUpdate, SurfaceGone, Confirmed
 };
 
 bool firmwareOnly(Fixture &f) {
@@ -528,7 +528,7 @@ bool firmwareOnly(Fixture &f) {
 }
 
 bool eligible(Fixture &f) {
-    return firmwareOnly(f) && f.bridge.headMask == 1 && f.sor.mask == 1 &&
+    return hsSurfaceMatches() && firmwareOnly(f) && f.bridge.headMask == 1 && f.sor.mask == 1 &&
            f.connectorActive && f.previousPlugged && !f.bIsDiscoveryDetectActive &&
            f.isDiscoveryDetectComplete && !f.linkGuessed && !f.isLinkQuiesced &&
            !f.linkUseMultistream() && !f.fec && !f.bFECEnable &&
@@ -577,7 +577,8 @@ Result transfer(Fixture &f, Trial t) {
 
     // Simulated approvals and changes at the commit boundary.
     const unsigned approvedFetch = t == Trial::NoBudget ? 1024 : plan.fetch;
-    if (t == Trial::NoSurface || t == Trial::NoAllocation || approvedFetch < plan.fetch)
+    if (t == Trial::NoSurface) hsDropSurface();
+    if (t == Trial::NoAllocation || approvedFetch < plan.fetch)
         return Result::Stock;
     if (t == Trial::Stale) f.sor.mask = 8;
     if (!eligible(f)) return Result::Stock;
@@ -585,6 +586,7 @@ Result transfer(Fixture &f, Trial t) {
 
     // Capture is not a completion. Once submitted, a timeout cannot
     // safely be treated as a request which never touched hardware.
+    if (t == Trial::SurfaceGone) hsDropSurface();
     if (t == Trial::LostAfterUpdate) f.locked = false;
     if (t == Trial::UnplugAfterUpdate) f.previousPlugged = false;
     if (t == Trial::ChangedAfterUpdate) f.sor.mask = 8;
@@ -635,7 +637,8 @@ int main() {
     for (Trial trial : {Trial::NormalLinux, Trial::Reselected, Trial::NoSurface, Trial::NoBudget,
                         Trial::NoAllocation, Trial::Lost, Trial::Sleep, Trial::Unplugged, Trial::Stale})
         coordinated(trial, Result::Stock);
-    for (Trial trial : {Trial::Timeout, Trial::LostAfterUpdate, Trial::UnplugAfterUpdate, Trial::ChangedAfterUpdate})
+    for (Trial trial : {Trial::Timeout, Trial::LostAfterUpdate, Trial::UnplugAfterUpdate,
+                        Trial::ChangedAfterUpdate, Trial::SurfaceGone})
         coordinated(trial, Result::PendingRecovery);
     std::puts("transfer timeout: stock wait synthesized FINISHED; ownership withheld");
     coordinated(Trial::Confirmed, Result::Adopted);

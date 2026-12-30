@@ -104,7 +104,9 @@ between heads is prohibited (3644–3675).
 ## Safety boundary
 
 The probe never calls the full modeset, clears pending, acknowledges DMA
-or simulates a successful flip. It models selected producers on ordinary
+or simulates a successful flip. The [combined ownership replay](nvidia-ownership.md)
+uses separate RAM to exercise real notifier helpers under an injected
+completion or timeout. It models selected producers on ordinary
 memory. The allocation-time hardware `init_no_update` methods described at
 `../include/nvkms-types.h:1118–1122` are outside this capture. A synthetic
 core-only UPDATE proves command generation. Its actual acceptance, any

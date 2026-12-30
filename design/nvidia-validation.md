@@ -189,3 +189,7 @@ surface lifetime and a valid allocation before the first UPDATE. The
 [transport replay](nvidia-transport.md) still shows separate ownership
 in DPLib and NVKMS. Keep normal shutdown on any mismatch. Do not disable
 the shutdown predicates or force a link-training skip on hardware.
+
+The [coordinated ownership replay](nvidia-ownership.md) combines those
+controls and records the next Gnomon trace, including viewport dimensions
+and completion results.
