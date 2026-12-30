@@ -14,7 +14,8 @@
 #   6. New greeter_spawned event with a DIFFERENT pid.
 #   7. The broker idle-exits. A second login swaps and retires the new greeter.
 #   8. Its primary desktop exits while the broker leader lives: the seat
-#      stays closed until the broker confirms SessionEnded.
+#      stays closed across a recovery console round trip until the
+#      broker confirms SessionEnded.
 #   9. No-flash invariant holds across the entire arc.
 # A separate process as Alice spans both logins. Its old Wayland
 # connection must close at logout and a fresh one must work on return.
@@ -171,6 +172,7 @@ pkgs.testers.runNixOSTest {
       ];
 
       virtualisation = {
+        qemu.options = [ "-device virtio-keyboard-pci" ];
         memorySize = 4096;
         cores      = 4;
         diskSize   = 4096;
@@ -410,6 +412,29 @@ pkgs.testers.runNixOSTest {
     assert greeter_pids() == [greeter_pid_1, greeter_pid_2], greeter_pids()
     machine.succeed("test ! -e $(cat /run/halmasuit-niri/upstream)")
     print("PASS: orphaned leader holds seat closed after primary loss")
+
+    # No Wayland client has focus. The system shortcut must still reach
+    # a normal console login without ending the session or reopening auth.
+    active_vt = "cat /sys/class/tty/tty0/active"
+    assert machine.succeed(active_vt).strip() == "tty1"
+    machine.send_key("ctrl-alt-f2")
+    machine.wait_until_succeeds(f'test "$({active_vt})" = tty2', timeout=30)
+    machine.wait_for_unit("getty@tty2.service", timeout=30)
+    machine.succeed("journalctl -b -u halmasuit -o cat | grep -F VT_RELSIG_HANDLED")
+    machine.succeed(f"test -d /proc/{leader}")
+    machine.send_key("ctrl-alt-f1")
+    machine.wait_until_succeeds(f'test "$({active_vt})" = tty1', timeout=30)
+    machine.wait_until_succeeds(
+        "journalctl -b -u halmasuit -o cat | grep -F VT_ACQSIG_HANDLED", timeout=30
+    )
+    machine.succeed(f"test -d /proc/{leader}", "systemctl is-active halmasuit-session.service")
+    machine.succeed(f"test $(systemctl show -P MainPID halmasuit.service) = {halmasuit_pid}")
+    assert greeter_pids() == [greeter_pid_1, greeter_pid_2], greeter_pids()
+    machine.succeed(
+        "runuser -u halmasuit-greeter -- ${pkgs.python3}/bin/python3 -c "
+        + shlex.quote(probe)
+    )
+    print("PASS: console round trip preserved the orphaned session and seat reservation")
 
     machine.succeed(f"kill -TERM {leader}")
     machine.wait_until_succeeds(

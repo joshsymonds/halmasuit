@@ -92,6 +92,27 @@ let
   };
 
   cfg = testEval.config;
+  restricted = (testEval.extendModules {
+    modules = [{
+      services.halmasuit.rendering.nvidiaDeviceGid = 912;
+      services.halmasuit.luks = {
+        passphraseRuntimePath = "/run/secret";
+        passphraseVolumes = [ "/dev/vdb" "/dev/disk/by-uuid/1234-abcd" ];
+      };
+    }];
+  }).config;
+  restrictedGroups = restricted.systemd.services."halmasuit-greeter@".serviceConfig.SupplementaryGroups;
+  restrictedRule = ''OWNER="998", GROUP="912", MODE="0660"'';
+  responder = restricted.boot.initrd.systemd.services.halmasuit-luks.serviceConfig.ExecStart;
+  missingVolumes = (testEval.extendModules {
+    modules = [{
+      services.halmasuit.luks.passphraseRuntimePath = "/run/secret";
+      users.users.gpu-client = { isNormalUser = true; extraGroups = [ "video" ]; };
+    }];
+  }).config;
+  collision = (testEval.extendModules {
+    modules = [{ services.halmasuit.rendering.nvidiaDeviceGid = cfg.users.groups.video.gid; }];
+  }).config;
   videoGid = toString cfg.users.groups.video.gid;
   svc = cfg.boot.initrd.systemd.services.halmasuit;
 
@@ -165,6 +186,18 @@ assert builtins.elem "halmasuit-greeter-setup.service" greeter.after;
 assert builtins.all (path: builtins.elem path initrdStorePaths) nonTextPaths;
 assert builtins.elem devnodesScriptPath scanPaths;
 assert accessTagPackage != null;
+assert restricted.users.groups.halmasuit-nvidia.gid == 912;
+assert builtins.elem "halmasuit-nvidia" restrictedGroups;
+assert !(builtins.elem "video" restrictedGroups);
+assert pkgs.lib.hasInfix restrictedRule restricted.services.udev.extraRules;
+assert pkgs.lib.hasInfix restrictedRule restricted.boot.initrd.services.udev.rules;
+assert pkgs.lib.hasInfix "NVreg_DeviceFileGID=912" restricted.boot.extraModprobeConfig;
+assert builtins.any (pkgs.lib.hasInfix "persistent access to the video group") missingVolumes.warnings;
+assert builtins.any (a: !a.assertion && pkgs.lib.hasInfix "nvidiaDeviceGid" a.message)
+  collision.assertions;
+assert pkgs.lib.hasSuffix '' --passphrase-from "/run/secret" --volume "/dev/vdb" --volume "/dev/disk/by-uuid/1234-abcd"'' responder;
+assert builtins.any (a: !a.assertion && pkgs.lib.hasInfix "passphraseVolumes" a.message)
+  missingVolumes.assertions;
 pkgs.runCommand "halmasuit-nvidia-egl-env-gate" { } ''
   set -eu
 

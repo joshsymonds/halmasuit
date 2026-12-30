@@ -215,11 +215,80 @@ impl Work {
     }
 }
 
+/// A successful queue is the recovery signal. Static scenes may legitimately
+/// stop queuing; an observed render error still needs a successful successor.
+/// A continuous scene must keep queuing while its output is active.
+#[derive(Default)]
+struct RenderHealth {
+    last_frames: Option<u64>,
+    stalled_since: Option<Instant>,
+    failed_frames: Option<u64>,
+}
+
+impl RenderHealth {
+    fn failed(&mut self, now: Instant, frames: u64) {
+        self.failed_frames = Some(frames);
+        self.stalled_since.get_or_insert(now);
+    }
+
+    fn should_ping(
+        &mut self,
+        now: Instant,
+        frames: u64,
+        continuous: bool,
+        vt_released: bool,
+        grace: Duration,
+    ) -> bool {
+        // DRM page flips can fail while another VT owns the device. The
+        // renderer has no scanout obligation until we reacquire it; the
+        // calloop timer still detects a frozen process during that time.
+        if vt_released {
+            *self = Self::default();
+            return true;
+        }
+        let advanced = self.last_frames.is_some_and(|last| last != frames);
+        self.last_frames = Some(frames);
+        let recovered = self.failed_frames.is_some_and(|failed| failed != frames);
+        if recovered || (self.failed_frames.is_none() && (advanced || !continuous)) {
+            self.stalled_since = None;
+            self.failed_frames = None;
+        } else if continuous || self.stalled_since.is_some() {
+            self.stalled_since.get_or_insert(now);
+        }
+        self.stalled_since
+            .is_none_or(|since| now.saturating_duration_since(since) < grace)
+    }
+}
+
+/// Sample every head even when a sibling is stalled, so each deadline
+/// reflects its own progress. Opaque coverage suspends animation only.
+fn watchdog_ready<'a>(
+    heads: impl IntoIterator<Item = &'a mut Redraw>,
+    now: Instant,
+    animated: bool,
+    vt_released: bool,
+    grace: Duration,
+) -> bool {
+    let mut healthy = true;
+    for head in heads {
+        healthy &= head.health.should_ping(
+            now,
+            head.frames,
+            animated && !head.covered,
+            vt_released,
+            grace,
+        );
+    }
+    healthy
+}
+
 /// One request per head, checked before scene construction. A dirty
 /// scene takes priority over an animation deadline. The scanout cookie
 /// queue is the authority on whether a flip is still outstanding.
 #[derive(Default)]
 struct Redraw {
+    frames: u64,
+    health: RenderHealth,
     dirty: bool,
     /// Last scene's opaque coverage, independent of one-shot exports.
     covered: bool,
@@ -229,6 +298,14 @@ struct Redraw {
 }
 
 impl Redraw {
+    const fn queued(&mut self) {
+        self.frames = self.frames.wrapping_add(1);
+    }
+
+    fn failed(&mut self, now: Instant) {
+        self.health.failed(now, self.frames);
+    }
+
     fn needs_tick<'a>(video: bool, mut heads: impl Iterator<Item = &'a Self>) -> bool {
         video || heads.any(|head| !head.covered)
     }
@@ -658,6 +735,26 @@ impl DrmBackend {
             current: self.snapshot_buf.clone(),
             wallpaper_only: self.wallpaper_only_buf.clone(),
         }
+    }
+
+    pub fn watchdog_ready(&mut self, now: Instant, vt_released: bool, grace: Duration) -> bool {
+        watchdog_ready(
+            self.outputs.iter_mut().map(|head| &mut head.redraw),
+            now,
+            self.wallpaper.wants_continuous_render(),
+            vt_released,
+            grace,
+        )
+    }
+
+    /// A device error has no CRTC attribution. Give every output, even
+    /// a static one, an opportunity to demonstrate recovery.
+    pub fn device_error(&mut self, now: Instant) {
+        self.discard_presentations();
+        for surface in &mut self.outputs {
+            surface.redraw.failed(now);
+        }
+        self.request_repaint();
     }
 
     /// Video drains the decoder and handles relay death even if every
@@ -2191,6 +2288,7 @@ impl DrmBackend {
             };
             match result {
                 Ok(Some(elements)) => {
+                    self.outputs[i].redraw.queued();
                     any = true;
                     #[cfg(feature = "frame_audit")]
                     {
@@ -2205,6 +2303,7 @@ impl DrmBackend {
                 }
                 Ok(None) => {}
                 Err(e) => {
+                    self.outputs[i].redraw.failed(now);
                     self.outputs[i].recover_vrr();
                     self.outputs[i].desktop_damage = redraw::DesktopDamage::default();
                     error.get_or_insert(e);
@@ -2707,6 +2806,7 @@ impl DrmBackend {
         // A failed deferred submission can strand even a static
         // transition. Try the current scene again at end of dispatch.
         if completed.is_err() {
+            surface.redraw.failed(Instant::now());
             surface.recover_vrr();
             surface.redraw.dirty = true;
         }
@@ -2922,6 +3022,141 @@ impl OutputSurface {
 mod tests {
     use super::*;
     use smithay::backend::renderer::element::Element;
+
+    #[test]
+    fn watchdog_requires_render_progress_when_continuous() {
+        let start = Instant::now();
+        let grace = Duration::from_secs(10);
+        let mut health = RenderHealth::default();
+        assert!(health.should_ping(start, 1, true, false, grace));
+        assert!(health.should_ping(start + Duration::from_secs(5), 1, true, false, grace));
+        assert!(!health.should_ping(start + grace, 1, true, false, grace));
+        assert!(health.should_ping(
+            start + grace + Duration::from_secs(1),
+            2,
+            true,
+            false,
+            grace
+        ));
+        assert!(health.should_ping(start + grace * 2, 2, false, false, grace));
+    }
+
+    #[test]
+    fn watchdog_recovers_only_after_successful_render() {
+        let start = Instant::now();
+        let grace = Duration::from_secs(10);
+        let mut health = RenderHealth::default();
+        assert!(health.should_ping(start, 1, false, false, grace));
+        health.failed(start + Duration::from_secs(1), 1);
+        assert!(health.should_ping(start + Duration::from_secs(2), 1, false, false, grace));
+        assert!(!health.should_ping(start + Duration::from_secs(11), 1, false, false, grace));
+        // A later failure before the next tick preserves the original deadline.
+        health.failed(start + Duration::from_secs(12), 2);
+        assert!(!health.should_ping(start + Duration::from_secs(12), 2, false, false, grace));
+        assert!(health.should_ping(start + Duration::from_secs(13), 3, false, false, grace));
+        health.failed(start + Duration::from_secs(14), 3);
+        assert!(health.should_ping(start + Duration::from_secs(15), 4, false, false, grace));
+    }
+
+    #[test]
+    fn watchdog_ignores_expected_drm_errors_while_vt_is_released() {
+        let start = Instant::now();
+        let grace = Duration::from_secs(10);
+        let mut health = RenderHealth::default();
+        health.failed(start, 1);
+        assert!(health.should_ping(start + grace, 1, false, true, grace));
+        assert!(health.should_ping(start + grace * 2, 1, false, true, grace));
+        assert!(health.should_ping(start + grace * 2, 1, true, false, grace));
+        assert!(!health.should_ping(start + grace * 3, 1, true, false, grace));
+        assert!(health.should_ping(start + grace * 3, 2, true, false, grace));
+    }
+
+    #[test]
+    fn watchdog_healthy_sibling_cannot_hide_a_stalled_head() {
+        let start = Instant::now();
+        let grace = Duration::from_secs(10);
+        for stalled in 0..2 {
+            let mut heads = [Redraw::default(), Redraw::default()];
+            let healthy = 1 - stalled;
+            assert!(watchdog_ready(&mut heads, start, true, false, grace));
+            heads[healthy].queued();
+            assert!(!watchdog_ready(
+                &mut heads,
+                start + grace,
+                true,
+                false,
+                grace
+            ));
+            // Even when the first output stalls, sample the second on every tick.
+            heads[stalled].queued();
+            heads[healthy].queued();
+            assert!(watchdog_ready(
+                &mut heads,
+                start + grace * 2,
+                true,
+                false,
+                grace
+            ));
+            heads[stalled].covered = true;
+            heads[healthy].queued();
+            assert!(watchdog_ready(
+                &mut heads,
+                start + grace * 3,
+                true,
+                false,
+                grace
+            ));
+            heads[healthy].queued();
+            assert!(watchdog_ready(
+                &mut heads,
+                start + grace * 4,
+                true,
+                false,
+                grace
+            ));
+        }
+    }
+
+    #[test]
+    fn watchdog_static_failure_needs_a_queue_on_that_output() {
+        let start = Instant::now();
+        let grace = Duration::from_secs(10);
+        let mut heads = [Redraw::default(), Redraw::default()];
+        heads[1].covered = true;
+        heads[1].failed(start);
+        heads[0].queued();
+        assert!(!watchdog_ready(
+            &mut heads,
+            start + grace,
+            false,
+            false,
+            grace
+        ));
+        heads[1].queued();
+        assert!(watchdog_ready(
+            &mut heads,
+            start + grace * 2,
+            false,
+            false,
+            grace
+        ));
+        heads[0].failed(start + grace * 2);
+        heads[1].failed(start + grace * 2);
+        assert!(watchdog_ready(
+            &mut heads,
+            start + grace * 3,
+            true,
+            true,
+            grace
+        ));
+        assert!(watchdog_ready(
+            &mut heads,
+            start + grace * 4,
+            false,
+            false,
+            grace
+        ));
+    }
 
     fn wallpaper_occluded(
         size: smithay::utils::Size<i32, smithay::utils::Physical>,

@@ -79,6 +79,7 @@ impl AskFile {
             match key.trim() {
                 "PID" => pid = Some(value.parse().map_err(|_| io::ErrorKind::InvalidData)?),
                 "NotAfter" => not_after = value.parse().map_err(|_| io::ErrorKind::InvalidData)?,
+                "Id" if id.is_some() => return Err(io::ErrorKind::InvalidData.into()),
                 "Id" => id = Some(value.to_owned()),
                 "Socket" => socket = Some(PathBuf::from(value)),
                 "Message" => value.clone_into(&mut message),
@@ -209,9 +210,11 @@ impl Request {
             .filter(|volume| !volume.is_empty())
     }
 
-    /// Automated replies are only for identified cryptsetup requests.
-    pub fn accepts_keyfile(&self) -> bool {
-        self.volume().is_some()
+    /// Match the request identifier literally. Device aliases do not
+    /// implicitly authorize each other.
+    pub fn accepts_keyfile(&self, volumes: &[String]) -> bool {
+        self.volume()
+            .is_some_and(|id| volumes.iter().any(|v| v == id))
     }
 
     pub fn question(&self) -> crate::prompt::Question<'_> {
@@ -232,8 +235,8 @@ impl Request {
 
     /// Read the key directly into the guarded frame. Even a partial
     /// read followed by an error leaves no unguarded copy.
-    pub fn send_keyfile(&self, key: &File) -> io::Result<()> {
-        if !self.accepts_keyfile() {
+    pub fn send_keyfile(&self, key: &File, volumes: &[String]) -> io::Result<()> {
+        if !self.accepts_keyfile(volumes) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         let len = usize::try_from(key.metadata()?.len()).map_err(|_| io::ErrorKind::InvalidData)?;
@@ -421,13 +424,24 @@ mod tests {
 
         let key = tempfile::tempfile().expect("key file");
         key.write_all_at(b"hunter2", 0).expect("write key");
-        assert!(ask.send_keyfile(&key).is_err());
+        let volumes = [String::from("/dev/vdb")];
+        assert!(ask.send_keyfile(&key, &volumes).is_err());
         let body = fs::read_to_string(&ask.path).expect("read request");
         fs::write(&ask.path, format!("{body}Id=cryptsetup:/dev/vdb\n")).expect("identify request");
         let identified = Request::open_owned(&ask.path, ask.uid).expect("load updated request");
-        identified.send_keyfile(&key).expect("send_keyfile");
+        for denied in [vec![], vec!["/dev/vdb1".into()], vec!["/dev/vd".into()]] {
+            let err = identified
+                .send_keyfile(&key, &denied)
+                .expect_err("unlisted volume");
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        }
+        identified
+            .send_keyfile(&key, &volumes)
+            .expect("send_keyfile");
         let (n, _) = listener.recv_from(&mut buf).expect("recv keyfile response");
         assert_eq!(&buf[..n], b"+hunter2");
+        let ambiguous = format!("{body}Id=cryptsetup:/dev/vdb\nId=cryptsetup:/dev/vdc\n");
+        assert!(AskFile::parse(&ambiguous).is_err());
     }
 
     #[test]
@@ -446,12 +460,13 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let (parsed, _listener) = request_in(tmp.path());
         assert_eq!(parsed.ask.message, "Test");
-        assert!(!parsed.accepts_keyfile());
+        let volumes = [String::from("/dev/vda"), String::from("/dev/vdb")];
+        assert!(!parsed.accepts_keyfile(&volumes));
         let mut identified = Request::open_owned(&parsed.path, parsed.uid).expect("request");
         identified.ask.id = Some("cryptsetup:/dev/vdb".into());
-        assert!(identified.accepts_keyfile());
+        assert!(identified.accepts_keyfile(&volumes));
         identified.ask.id = Some("other".into());
-        assert!(!identified.accepts_keyfile());
+        assert!(!identified.accepts_keyfile(&volumes));
         assert!(Request::open_owned(&parsed.path, parsed.uid.wrapping_add(1)).is_err());
 
         let body = fs::read_to_string(&parsed.path).expect("read request");

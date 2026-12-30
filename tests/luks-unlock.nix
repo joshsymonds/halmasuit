@@ -66,13 +66,15 @@ pkgs.testers.runNixOSTest {
     )
     print("PASS: /dev/vdb formatted with canonical passphrase")
 
+    machine.fail("halmasuit-luks --passphrase-from /run/halmasuit-luks-key")
+
     # Start halmasuit-luks in non-interactive responder mode as a
     # transient systemd unit. Backgrounded; we wait on its log for
     # readiness before triggering cryptsetup.
     machine.succeed(
         "systemd-run --unit=halmasuit-luks-test "
         "--description='halmasuit-luks responder for the LUKS test' "
-        "halmasuit-luks --passphrase-from /run/halmasuit-luks-key"
+        "halmasuit-luks --passphrase-from /run/halmasuit-luks-key --volume /dev/vdb"
     )
     machine.wait_until_succeeds(
         "journalctl -u halmasuit-luks-test --no-pager "

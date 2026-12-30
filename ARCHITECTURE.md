@@ -1096,6 +1096,14 @@ In the initramfs the renderer can reuse a bootstrap descriptor only after
 draining its nonblocking queue. The cooperative VT test checks that
 input from the other console never reaches the client on return.
 
+If the primary desktop disappears while its broker-launched leader
+is alive, the renderer retires the login's display and input access
+and keeps the seat reserved. The VT shortcuts still work without a
+focused client. An administrator can [sign in on a separate console](design/desktop-reference.md#recovering-a-missing-desktop)
+and inspect the session. Switching VTs neither ends the session nor
+authorizes another graphical login. Only broker teardown releases the
+reservation. There is no automatic timeout for a surviving leader.
+
 The release and acquire signals are **realtime signals**
 (`SIGRTMIN+4/+5`) on a dedicated `signalfd`, NOT `SIGUSR1`/`SIGUSR2` —
 those are process-directed and get stolen by Mesa/EGL worker threads
@@ -1155,6 +1163,13 @@ so the option defaults to off.
 
 In the rootfs-only deployment the compositor sends `WATCHDOG=1` from
 calloop at half the configured interval (30 seconds by default).
+Every output tracks its own successful frame submissions. An exposed
+animated wallpaper needs continued progress. A covered or static output
+can idle, but a failed submission needs a successful queue on that same
+output. Device-wide errors request a repaint on every output. If any
+required output stalls for a watchdog tick, the renderer withholds its
+ping. The global D-Bus counter still counts batches. While another VT
+owns the display, the watchdog checks event-loop liveness alone.
 Systemd restarts a failed compositor. In the initramfs deployment the
 rootfs adopts the surviving process with `Restart=no`. That path has no
 equivalent watchdog recovery. The VT controller restores its saved
@@ -1256,8 +1271,11 @@ password agent sends the disk secret to the requestor. The compositor
 relays PAM responses and must protect their transient buffers.
 
 For unattended unlock the agent reads a root-owned private file only
-for requests with a cryptsetup identifier. This applies to all volumes
-requesting unlock. The default interactive agent uses no key file.
+for a cryptsetup request whose device identifier matches an explicit
+`luks.passphraseVolumes` entry. Matching uses the literal request string
+without following aliases. This limits routing of the answer. The host
+must trust the initrd, request producer and device mapping. The default
+interactive agent uses no key file.
 
 The broker is the only production PAM consumer. The compositor remains
 trusted for credentials, input, display content and inherited device

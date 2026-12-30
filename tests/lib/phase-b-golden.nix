@@ -287,6 +287,7 @@ in
     # Interactive cells set null → the agent maps a Wayland prompt and
     # waits for typed input; non-interactive cells pass the file → the
     # agent auto-answers without a UI.
+    luks.passphraseVolumes = lib.optional (!interactive) "/dev/vdb";
     luks.insecureTestPassphraseFile = if interactive then null else passphraseFile;
     session.package = halmasuit-session;
     inherit wallpaper;

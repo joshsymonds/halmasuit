@@ -74,30 +74,47 @@ const ASK_DIR: &str = "/run/systemd/ask-password";
 /// `switch_root` complete.
 const INITRD_RELEASE: &str = "/etc/initrd-release";
 
-/// Argv shape: at most one optional flag, `--passphrase-from PATH`.
-/// Anything else is rejected loudly.
-struct Args {
-    /// If `Some`, run in non-interactive mode: skip Wayland connect
-    /// entirely and open the key file once at startup. Each response
-    /// reads from that descriptor into a fresh zeroizing wire buffer.
-    passphrase_from: Option<PathBuf>,
+enum UnlockMode {
+    Interactive,
+    Unattended { path: PathBuf, volumes: Vec<String> },
 }
 
-fn parse_args() -> anyhow::Result<Args> {
-    let mut argv = std::env::args().skip(1);
-    let mut passphrase_from: Option<PathBuf> = None;
+fn parse_args(mut argv: impl Iterator<Item = String>) -> anyhow::Result<UnlockMode> {
+    let mut path = None;
+    let mut volumes = Vec::new();
     while let Some(arg) = argv.next() {
         match arg.as_str() {
             "--passphrase-from" => {
-                let path = argv
+                anyhow::ensure!(path.is_none(), "duplicate --passphrase-from");
+                path = Some(PathBuf::from(
+                    argv.next().context("--passphrase-from requires a path")?,
+                ));
+            }
+            "--volume" => {
+                let volume = argv
                     .next()
-                    .context("--passphrase-from requires a PATH argument")?;
-                passphrase_from = Some(PathBuf::from(path));
+                    .context("--volume requires a device identifier")?;
+                anyhow::ensure!(
+                    volume.starts_with("/dev/")
+                        && volume.len() > "/dev/".len()
+                        && volume
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"_+./:@-".contains(&b)),
+                    "expected an exact /dev/ identifier for --volume"
+                );
+                volumes.push(volume);
             }
             other => anyhow::bail!("unknown argument: {other}"),
         }
     }
-    Ok(Args { passphrase_from })
+    match path {
+        None if volumes.is_empty() => Ok(UnlockMode::Interactive),
+        None => anyhow::bail!("--volume requires --passphrase-from"),
+        Some(_) if volumes.is_empty() => {
+            anyhow::bail!("--passphrase-from requires at least one --volume")
+        }
+        Some(path) => Ok(UnlockMode::Unattended { path, volumes }),
+    }
 }
 
 /// The initrd compositor may still be bringing up DRM when its
@@ -125,19 +142,20 @@ fn main() -> anyhow::Result<()> {
         .with_env_filter(env_filter)
         .init();
 
-    let args = parse_args()?;
+    let mode = parse_args(std::env::args().skip(1))?;
 
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
-        non_interactive = args.passphrase_from.is_some(),
+        non_interactive = matches!(mode, UnlockMode::Unattended { .. }),
         "halmasuit-luks starting"
     );
 
-    if let Some(path) = args.passphrase_from {
+    if let UnlockMode::Unattended { path, volumes } = mode {
         return run_noninteractive(
             &path,
-            &PathBuf::from(ASK_DIR),
-            &PathBuf::from(INITRD_RELEASE),
+            &volumes,
+            Path::new(ASK_DIR),
+            Path::new(INITRD_RELEASE),
         );
     }
 
@@ -212,11 +230,12 @@ fn main() -> anyhow::Result<()> {
 }
 
 /// Non-interactive mode: no Wayland UI. Poll `ask_dir` for outstanding
-/// ask-password requests, respond to each with the contents of
+/// ask-password requests, answer only configured volumes with
 /// `passphrase_path`, exit when `initrd_release` disappears. Keep the
 /// file open so a path replacement cannot change the key source.
 fn run_noninteractive(
     passphrase_path: &Path,
+    volumes: &[String],
     ask_dir: &Path,
     initrd_release: &Path,
 ) -> anyhow::Result<()> {
@@ -239,8 +258,8 @@ fn run_noninteractive(
             tracing::info!("pivot complete (/etc/initrd-release gone); exiting");
             return Ok(());
         }
-        for req in live_requests(ask_dir).filter(Request::accepts_keyfile) {
-            match req.send_keyfile(&key) {
+        for req in live_requests(ask_dir).filter(|req| req.accepts_keyfile(volumes)) {
+            match req.send_keyfile(&key, volumes) {
                 Ok(()) => tracing::info!(
                     request = %req.path.display(),
                     "responded to ask-password request"
@@ -679,6 +698,38 @@ fn accept_passphrase_byte(b: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::accept_passphrase_byte;
+
+    #[test]
+    fn unattended_unlock_requires_an_exact_volume_list() {
+        let parse = |args: &[&str]| super::parse_args(args.iter().map(ToString::to_string));
+        assert!(matches!(parse(&[]), Ok(super::UnlockMode::Interactive)));
+        assert!(parse(&["--passphrase-from", "/run/key"]).is_err());
+        assert!(parse(&["--volume", "/dev/vdb"]).is_err());
+        for invalid in [
+            "",
+            "*",
+            "/dev/vd*",
+            "cryptsetup:/dev/vdb",
+            "/dev/vdb ",
+            "--volume",
+        ] {
+            assert!(parse(&["--passphrase-from", "/run/key", "--volume", invalid]).is_err());
+        }
+        let mode = parse(&[
+            "--volume",
+            "/dev/vdb",
+            "--passphrase-from",
+            "/run/key",
+            "--volume",
+            "/dev/disk/by-uuid/abcd-1234",
+        ])
+        .expect("valid volumes");
+        let super::UnlockMode::Unattended { path, volumes } = mode else {
+            panic!("missing key")
+        };
+        assert_eq!(path, std::path::Path::new("/run/key"));
+        assert_eq!(volumes, ["/dev/vdb", "/dev/disk/by-uuid/abcd-1234"]);
+    }
 
     #[test]
     fn backspace_removes_a_whole_character_and_clears_the_mask() {

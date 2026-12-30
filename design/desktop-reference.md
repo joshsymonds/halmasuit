@@ -169,10 +169,9 @@ show no typing feedback. If cryptsetup asks again for the same volume,
 the panel returns with an empty field and a retry message.
 
 For unattended unlock, provision a root-only file in the initramfs before the agent starts
-and set `services.halmasuit.luks.passphraseRuntimePath` to its absolute
-path as a string. The old `passphraseFile` option copied its input into the
-world-readable Nix store. Only public test data belongs in its replacement
-`insecureTestPassphraseFile`.
+and configure both [the runtime path and exact volume identifiers](getting-started.md#unattended-unlock).
+The agent leaves other requests unanswered. Only public test data
+belongs in `insecureTestPassphraseFile`.
 
 ## Console shortcuts
 
@@ -186,3 +185,24 @@ only to root and returns an empty list to other users.
 `services.halmasuit.diagnostic.kernelLog = true;`. **Esc** closes either
 view. Kernel output is off by default because anyone at the keyboard
 can see it before login and while locked.
+
+## Recovering a missing desktop
+
+If the desktop closes and no greeter appears, its session leader may
+still be running. Halmasuit keeps the seat reserved to protect that work.
+
+1. Press **Ctrl+Alt+F2** to switch to a text login on tty2. If tty2
+   is your graphical VT, choose another configured text console. Sign
+   in with a normal administrator account.
+2. Run `loginctl list-sessions` and `loginctl session-status ID` for the
+   affected graphical login. Confirm the user, service and process tree.
+   The console login has its own ID. Leave the graphical session running
+   while you inspect it or recover work.
+3. Sign out of the text console before switching back. Press **Ctrl+Alt+F1**
+   for the default graphical VT, or the function key matching your
+   configured `homeVt`. The console round trip leaves the session running.
+   When its leader exits, the broker handles cleanup and releases the seat.
+
+Keep a separate text login enabled and test the round trip after installation.
+The shortcut requires a responsive compositor and a working VT controller.
+Use an independent administration channel if either is unavailable.

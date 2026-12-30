@@ -201,7 +201,6 @@ struct HalmasuitState {
     /// Each head then consumes it independently when ready for work.
     /// Swap, teardown and shutdown still render synchronously.
     frame_pending: bool,
-    render_health: RenderHealth,
     /// Cached logical output rectangles for pointer and touch events.
     desktop: desktop::Desktop,
     /// `wp_viewporter` state (Phase B). Smithay handles all the
@@ -1473,8 +1472,6 @@ impl HalmasuitState {
             && let Err(e) =
                 backend.render_layer_elements(fg_surface.as_ref(), HALMASUIT_BRAND_CLEAR)
         {
-            self.render_health
-                .failed(Instant::now(), backend.frame_counter());
             tracing::warn!(error = %e, "render_layer_elements on swap/revert failed");
         }
     }
@@ -1941,8 +1938,6 @@ impl HalmasuitState {
         if let Err(e) =
             backend.render_all(foreground, HALMASUIT_BRAND_CLEAR, drm::Repaint::Scheduled)
         {
-            self.render_health
-                .failed(Instant::now(), backend.frame_counter());
             tracing::warn!(error = %e, "scheduled repaint failed");
         }
     }
@@ -2032,8 +2027,6 @@ impl WlrLayerShellHandler for HalmasuitState {
         if let Some(backend) = self.drm_backend.as_mut()
             && let Err(e) = backend.render_layer_elements(fg.as_ref(), HALMASUIT_BRAND_CLEAR)
         {
-            self.render_health
-                .failed(Instant::now(), backend.frame_counter());
             tracing::warn!(error = %e, "render_layer_elements on layer_destroyed failed");
         }
         // R-honest.4: a layer surface left the map.
@@ -2156,8 +2149,6 @@ impl XdgShellHandler for HalmasuitState {
             if let Some(backend) = self.drm_backend.as_mut()
                 && let Err(e) = backend.render_layer_elements(None, HALMASUIT_BRAND_CLEAR)
             {
-                self.render_health
-                    .failed(Instant::now(), backend.frame_counter());
                 tracing::warn!(error = %e, "render on toplevel_destroyed failed");
             }
             // On a plain stop (`should_exit`) the session client closing
@@ -3898,51 +3889,6 @@ fn watchdog_interval() -> Option<Duration> {
     (usec > 0).then(|| Duration::from_micros(usec / 2))
 }
 
-/// A successful queue is the recovery signal. Static scenes may legitimately
-/// stop queuing; an observed render error still needs a successful successor.
-/// A continuous scene must keep queuing while its output is active.
-#[derive(Default)]
-struct RenderHealth {
-    last_frames: Option<u64>,
-    stalled_since: Option<Instant>,
-    failed_frames: Option<u64>,
-}
-
-impl RenderHealth {
-    fn failed(&mut self, now: Instant, frames: u64) {
-        self.failed_frames = Some(frames);
-        self.stalled_since.get_or_insert(now);
-    }
-
-    fn should_ping(
-        &mut self,
-        now: Instant,
-        frames: u64,
-        continuous: bool,
-        vt_released: bool,
-        grace: Duration,
-    ) -> bool {
-        // DRM page flips can fail while another VT owns the device. The
-        // renderer has no scanout obligation until we reacquire it; the
-        // calloop timer still detects a frozen process during that time.
-        if vt_released {
-            *self = Self::default();
-            return true;
-        }
-        let advanced = self.last_frames.is_some_and(|last| last != frames);
-        self.last_frames = Some(frames);
-        let recovered = self.failed_frames.is_some_and(|failed| failed != frames);
-        if recovered || (advanced && self.failed_frames.is_none()) {
-            self.stalled_since = None;
-            self.failed_frames = None;
-        } else if continuous || self.stalled_since.is_some() {
-            self.stalled_since.get_or_insert(now);
-        }
-        self.stalled_since
-            .is_none_or(|since| now.saturating_duration_since(since) < grace)
-    }
-}
-
 /// The transient GL clear color in XRGB8888 little-endian, derived
 /// from [`drm::CLEAR_RGB`]. Under epic amendment G1/R6 it is never
 /// visible: the wallpaper plane covers the entire output on every
@@ -4131,9 +4077,6 @@ fn graceful_shutdown(state: &mut HalmasuitState, reason: ShutdownReason) {
     if let Some(backend) = state.drm_backend.as_mut() {
         backend.begin_shutdown();
         if let Err(e) = backend.render_layer_elements(None, HALMASUIT_BRAND_CLEAR) {
-            state
-                .render_health
-                .failed(Instant::now(), backend.frame_counter());
             tracing::warn!(error = %e, "graceful_shutdown: render_layer_elements failed");
         }
     }
@@ -4615,9 +4558,6 @@ fn handle_drm_event(
             // vblank recovers.
             let flipped = state.drm_backend.as_mut().and_then(|backend| {
                 backend.frame_submitted(crtc, *meta).unwrap_or_else(|e| {
-                    state
-                        .render_health
-                        .failed(Instant::now(), backend.frame_counter());
                     tracing::warn!(error = %e, "DRM frame_submitted failed");
                     None
                 })
@@ -4633,13 +4573,8 @@ fn handle_drm_event(
             }
         }
         smithay::backend::drm::DrmEvent::Error(e) => {
-            let frames = state
-                .drm_backend
-                .as_ref()
-                .map_or(0, drm::DrmBackend::frame_counter);
-            state.render_health.failed(Instant::now(), frames);
             if let Some(backend) = &mut state.drm_backend {
-                backend.discard_presentations();
+                backend.device_error(Instant::now());
             }
             tracing::warn!(error = %e, "DRM device error");
         }
@@ -5370,7 +5305,6 @@ fn main() -> io::Result<()> {
         _presentation_state: presentation_state,
         cursor_status: CursorImageStatus::default_named(),
         frame_pending: false,
-        render_health: RenderHealth::default(),
         vt_released: false,
         suspended_input: Vec::new(),
         desktop,
@@ -5560,21 +5494,7 @@ fn main() -> io::Result<()> {
                             .as_ref()
                             .filter(|_| !state.shutting_down)
                             .map(ToplevelSurface::wl_surface);
-                        if action == drm::WallpaperTickAction::RenderAndSwapped {
-                            // A fallback swap renders immediately. Keep its
-                            // failure visible to watchdog health even if the
-                            // replacement wallpaper is static afterward.
-                            if let Err(e) =
-                                backend.render_layer_elements(foreground, HALMASUIT_BRAND_CLEAR)
-                            {
-                                state
-                                    .render_health
-                                    .failed(Instant::now(), backend.frame_counter());
-                                tracing::warn!(error = %e, "wallpaper fallback render failed");
-                            }
-                        } else {
-                            backend.recover_wallpaper(action, foreground, HALMASUIT_BRAND_CLEAR);
-                        }
+                        backend.recover_wallpaper(action, foreground, HALMASUIT_BRAND_CLEAR);
                         action
                     });
                     // Epic #42 R3 (gen-406 tightening): every ~1s emit a
@@ -5616,20 +5536,13 @@ fn main() -> io::Result<()> {
             .insert_source(
                 watchdog_tick,
                 move |_deadline, &mut (), state: &mut HalmasuitState| {
-                    let backend = state.drm_backend.as_ref();
-                    let frames = backend.map_or(0, drm::DrmBackend::frame_counter);
-                    let continuous = !state.vt_released
-                        && backend.is_some_and(|b| b.wallpaper_tick_needed(false));
-                    if state.render_health.should_ping(
-                        Instant::now(),
-                        frames,
-                        continuous,
-                        state.vt_released,
-                        interval,
-                    ) {
+                    let healthy = state.drm_backend.as_mut().is_none_or(|backend| {
+                        backend.watchdog_ready(Instant::now(), state.vt_released, interval)
+                    });
+                    if healthy {
                         notify_systemd_watchdog();
                     } else {
-                        tracing::error!(frames, "render health stalled; withholding watchdog ping");
+                        tracing::error!("render health stalled; withholding watchdog ping");
                     }
                     calloop::timer::TimeoutAction::ToDuration(interval)
                 },
@@ -5821,54 +5734,6 @@ fn main() -> io::Result<()> {
 mod tests {
     use super::*;
     use smithay::reexports::input::LibinputInterface as _;
-
-    #[test]
-    fn watchdog_requires_render_progress_when_continuous() {
-        let start = Instant::now();
-        let grace = Duration::from_secs(10);
-        let mut health = RenderHealth::default();
-        assert!(health.should_ping(start, 1, true, false, grace));
-        assert!(health.should_ping(start + Duration::from_secs(5), 1, true, false, grace));
-        assert!(!health.should_ping(start + grace, 1, true, false, grace));
-        assert!(health.should_ping(
-            start + grace + Duration::from_secs(1),
-            2,
-            true,
-            false,
-            grace
-        ));
-        assert!(health.should_ping(start + grace * 2, 2, false, false, grace));
-    }
-
-    #[test]
-    fn watchdog_recovers_only_after_successful_render() {
-        let start = Instant::now();
-        let grace = Duration::from_secs(10);
-        let mut health = RenderHealth::default();
-        assert!(health.should_ping(start, 1, false, false, grace));
-        health.failed(start + Duration::from_secs(1), 1);
-        assert!(health.should_ping(start + Duration::from_secs(2), 1, false, false, grace));
-        assert!(!health.should_ping(start + Duration::from_secs(11), 1, false, false, grace));
-        // A different output may still queue frames while one fails.
-        health.failed(start + Duration::from_secs(12), 2);
-        assert!(!health.should_ping(start + Duration::from_secs(12), 2, false, false, grace));
-        assert!(health.should_ping(start + Duration::from_secs(13), 3, false, false, grace));
-        health.failed(start + Duration::from_secs(14), 3);
-        assert!(health.should_ping(start + Duration::from_secs(15), 4, false, false, grace));
-    }
-
-    #[test]
-    fn watchdog_ignores_expected_drm_errors_while_vt_is_released() {
-        let start = Instant::now();
-        let grace = Duration::from_secs(10);
-        let mut health = RenderHealth::default();
-        health.failed(start, 1);
-        assert!(health.should_ping(start + grace, 1, false, true, grace));
-        assert!(health.should_ping(start + grace * 2, 1, false, true, grace));
-        assert!(health.should_ping(start + grace * 2, 1, true, false, grace));
-        assert!(!health.should_ping(start + grace * 3, 1, true, false, grace));
-        assert!(health.should_ping(start + grace * 3, 2, true, false, grace));
-    }
 
     const fn login(connection: usize) -> ActiveSession {
         ActiveSession {

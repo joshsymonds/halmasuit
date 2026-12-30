@@ -123,17 +123,51 @@ This example uses `hardware.nvidia.package` through the module default.
 For a VM with virtio GPU, set `services.halmasuit.rendering.backend = "software";`
 instead. Halmasuit still needs a connected DRM output.
 
+On NVIDIA, review the host's `video` group before deploying. By default,
+members have persistent device access. To separate that access, set
+`services.halmasuit.rendering.nvidiaDeviceGid` to an unused fixed GID.
+The module creates `halmasuit-nvidia` and assigns it to the greeter service.
+Add individual accounts only if they need persistent access, including
+clients using nodes without logind ACLs. Reboot and confirm the NVIDIA
+nodes have mode `0660`, the compositor UID and the intended GID. Check
+the active session ACLs and test login on the target hardware.
+
+#### Boot integrity
+
+Protect firmware settings, boot entries, kernel arguments, kernel and
+initrd against unauthorized changes. Use a verified boot chain that
+covers the initrd and its configuration. Review package sources, cache
+signing keys, the PAM stack and any custom greeter or agent. The host
+must enforce these policies before Halmasuit receives credentials.
+Keep a trusted fallback boot entry and a separate
+[recovery console](desktop-reference.md#recovering-a-missing-desktop).
+
 For interactive disk unlock, include your keyboard's host controller
 driver in the initrd too. The module includes common keyboard drivers.
 The prompt uses the host compositor's default XKB layout, which can
 differ from your Niri layout. Leave the LUKS file options unset for
 [interactive unlock](../tests/visual-phase-b-luks-interactive.nix).
 
-**Never put a passphrase in a Nix expression or store path.** For
-unattended unlock, `services.halmasuit.luks.passphraseRuntimePath`
-expects an absolute path string to a root-only file provisioned separately
-in the initrd before the password agent starts. Reserve
-`insecureTestPassphraseFile` for public test data.
+#### Unattended unlock
+
+**Never put a passphrase in a Nix expression or store path.** Provision
+a root-only runtime file separately in the initrd before the agent
+starts. Bind its release to the trusted boot configuration. Both file
+options now require an explicit volume list, including the public
+`insecureTestPassphraseFile` fixture. Existing unattended deployments
+must add that list before upgrading.
+
+```nix
+services.halmasuit.luks = {
+  passphraseRuntimePath = "/run/keys/root";
+  passphraseVolumes = [ "/dev/disk/by-uuid/12345678-1234-1234-1234-123456789abc" ];
+};
+```
+
+Replace the example with the exact device string following `cryptsetup:`
+in the initrd request. Every listed volume receives the same key. Aliases
+and patterns do not match. Other volumes need a separate unlock method.
+Test a cold boot with recovery access before relying on unattended boot.
 
 ### 4. Build for the next boot
 

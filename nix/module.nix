@@ -341,7 +341,9 @@ let
   greeterSetup = lib.optional (config.systemd.services ? halmasuit-greeter-setup)
     "halmasuit-greeter-setup.service";
   greeterGid = toString config.users.groups.${cfg.greeterGroup}.gid;
-  nvidiaDeviceGid = toString config.users.groups.video.gid;
+  separateNvidiaGroup = cfg.rendering.nvidiaDeviceGid != null;
+  nvidiaDeviceGroup = if separateNvidiaGroup then "halmasuit-nvidia" else "video";
+  nvidiaDeviceGid = toString config.users.groups.${nvidiaDeviceGroup}.gid;
   # 70 runs before systemd's 73-seat-late rule grants the active session
   # its ACL. 99 runs after the NVIDIA driver's own permission rules.
   nvidiaAccessTag = pkgs.writeTextDir "lib/udev/rules.d/70-halmasuit-nvidia-access.rules" ''
@@ -854,7 +856,9 @@ in
         becomes its `VT_PROCESS` controller, and brings it to the
         foreground; cooperative VT switching (Ctrl+Alt+F<n> to a text
         console and back) is then enabled via the kernel's relsig/acqsig
-        handshake. When null, VT switching is disabled.
+        handshake. When null, the managed compositor takes tty1 only
+        if it is already in the foreground. Reserve another VT with
+        a login prompt for recovery, for example tty2 (Ctrl+Alt+F2).
 
         The operator MUST ensure no getty runs on the home VT — it is
         halmasuit's, the way greetd owns its VT. The simplest way is to
@@ -1034,6 +1038,18 @@ in
         '';
       };
 
+      nvidiaDeviceGid = lib.mkOption {
+        type = lib.types.nullOr (lib.types.ints.between 1 4294967294);
+        default = null;
+        description = ''
+          Assign NVIDIA character devices to a dedicated halmasuit-nvidia
+          group with this unused, fixed GID in both boot stages. The greeter
+          service receives that group. Only add users needing persistent
+          GPU access. Active logind session ACLs still apply to tagged nodes.
+          When unset, the host video group retains access to these devices.
+        '';
+      };
+
       nvidiaPackage = lib.mkOption {
         type        = lib.types.nullOr lib.types.package;
         default     = config.hardware.nvidia.package or null;
@@ -1208,6 +1224,19 @@ in
         description = ''
           Public, disposable VM fixture only. This embeds the contents in the
           world-readable Nix store and initramfs. Never supply a real key.
+          Set passphraseVolumes to the devices used by the fixture.
+        '';
+      };
+
+      passphraseVolumes = lib.mkOption {
+        type = lib.types.listOf (lib.types.strMatching "/dev/[A-Za-z0-9_+./:@-]+");
+        default = [];
+        example = [ "/dev/disk/by-uuid/12345678-1234-1234-1234-123456789abc" ];
+        description = ''
+          Exact device identifiers following `cryptsetup:` in initrd
+          password requests eligible for the configured key. Required
+          with either file option. No alias resolution or pattern matching.
+          Other volumes need a separate unlock method.
         '';
       };
 
@@ -1217,7 +1246,8 @@ in
         description = ''
           Absolute path to a root-only file provisioned inside the initramfs
           before halmasuit-luks.service starts. The module never imports the
-          file. Leave both passphrase options unset for the interactive UI.
+          file. Set passphraseVolumes to the devices eligible for this key.
+          For interactive unlock, leave both file options and the list unset.
         '';
       };
     };
@@ -1593,11 +1623,11 @@ in
 
      # Path mode orders halmasuit after `dev-dri-cardN.device`.
      # The initrd has no logind session. The renderer owns the nodes,
-     # and the video group covers greeter and GPU-enabled session users.
+     # and the device group covers the greeter and persistent GPU clients.
      # On rootfs, tag udev-backed nodes early enough for logind to grant
      # the active session an ACL, and set base permissions after NVIDIA's
      # own rules. Manually mknod-created nodes may have no udev event,
-     # which is why video-group access is also necessary.
+     # so some clients still need explicit group access.
      services.udev.packages = lib.optionals (cfg.rendering.backend == "nvidia") [ nvidiaAccessTag ];
      services.udev.extraRules =
        lib.optionalString (drmCardMatch != null) drmCardSystemdTag
@@ -1703,7 +1733,7 @@ in
          ExecStart = "${cfg.package}/bin/halmasuit-greeter-supervisor";
          User = cfg.greeterUser;
          Group = cfg.greeterGroup;
-         SupplementaryGroups = lib.optionals (cfg.rendering.backend == "nvidia") [ "video" ];
+         SupplementaryGroups = lib.optionals (cfg.rendering.backend == "nvidia") [ nvidiaDeviceGroup ];
          NoNewPrivileges = true;
          CapabilityBoundingSet = "";
          LimitCORE = 0;
@@ -1772,7 +1802,21 @@ in
    # "enabled nvidia rendering on a host without hardware.nvidia.*"
    # misconfiguration before runtime.
    (lib.mkIf ((cfg.enable || cfg.fromInitrd.enable) && cfg.rendering.backend == "nvidia") {
+     users.groups.halmasuit-nvidia = lib.mkIf separateNvidiaGroup {
+       gid = cfg.rendering.nvidiaDeviceGid;
+     };
+     warnings = lib.optional (!separateNvidiaGroup && (
+       config.users.groups.video.members != []
+       || lib.any (user: user.group == "video" || builtins.elem "video" user.extraGroups)
+         (lib.attrValues config.users.users)
+     )) "Halmasuit NVIDIA nodes grant persistent access to the video group. Review membership or set services.halmasuit.rendering.nvidiaDeviceGid to an unused GID.";
      assertions = [
+       {
+         assertion = !separateNvidiaGroup || lib.all
+           (group: group.gid != cfg.rendering.nvidiaDeviceGid)
+           (lib.attrValues (removeAttrs config.users.groups [ "halmasuit-nvidia" ]));
+         message = "services.halmasuit.rendering.nvidiaDeviceGid must be reserved for halmasuit-nvidia.";
+       }
        {
          assertion = cfg.rendering.nvidiaPackage != null;
          message   = ''
@@ -1923,6 +1967,10 @@ in
    # composable. The assertion below enforces this.
    (lib.mkIf cfg.fromInitrd.enable {
      assertions = [
+       {
+         assertion = (unlockFile != null) == (cfg.luks.passphraseVolumes != []);
+         message = "Configure services.halmasuit.luks.passphraseVolumes together with a passphrase file. Interactive unlock takes neither.";
+       }
        {
          assertion = cfg.luks.passphraseRuntimePath == null || (
            cfg.luks.insecureTestPassphraseFile == null
@@ -2318,7 +2366,8 @@ in
      # systemd password-agent implementation; the user can override
      # `services.halmasuit.luks.package`.
      # When unlockFile is set, halmasuit-luks runs in
-     # non-interactive responder mode (--passphrase-from PATH).
+     # non-interactive mode (--passphrase-from PATH and one --volume
+     # argument for each eligible device).
      # halmasuit's Wayland socket is not used, so the Wayland-readiness
      # ordering relaxes to a no-op (the agent ignores WAYLAND_DISPLAY
      # and reads the passphrase file directly).
@@ -2379,6 +2428,7 @@ in
          ExecStart =
            if unlockFile != null
            then "${lib.getExe cfg.luks.package} --passphrase-from ${utils.escapeSystemdExecArg unlockFile}"
+             + lib.concatMapStrings (v: " --volume ${utils.escapeSystemdExecArg v}") cfg.luks.passphraseVolumes
            else lib.getExe cfg.luks.package;
          # The agent is allowed to die and respawn — Restart=on-failure
          # lets a wedged xkbcommon load or transient Wayland connect

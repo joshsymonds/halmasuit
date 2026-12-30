@@ -17,75 +17,77 @@ Examples include input or content reaching the wrong login, access to a
 parked desktop, exposed credentials, a session starting without successful
 PAM authentication, or unexpected privilege or device access.
 
-The [security model](ARCHITECTURE.md#security-analysis) places trust in the
-renderer for input and displayed content, including disk unlock. The
-greeter handles login credentials. The renderer runs with zero capabilities.
-The [session broker](crates/halmasuit-session/src/broker.rs) owns PAM,
-resolves the account and launches the session. Changes to that privileged
-boundary need explicit security review.
-
 For ordinary startup, rendering or compatibility problems, use the
 [public bug form](https://github.com/joshsymonds/halmasuit/issues/new/choose)
 with a short, redacted log excerpt. If unsure, report privately.
 
+## What Halmasuit protects
+
+The compositor handles input and displayed content from boot through
+logout. It runs without Linux capabilities. The session broker alone
+handles PAM, resolves the authenticated account and launches the session.
+Changes to this privileged boundary require security review.
+
+The compositor, greeter and disk unlock agent must be trusted with the
+input they receive. Processes running as the same admitted Linux user
+share that account's Wayland access. Logout closes existing connections.
+A later login by the same user can accept new connections from that
+user's processes.
+
 ## December 2026 security review
 
-We modeled 11 adversary goals from eight starting positions, ranging
-from someone at the keyboard to a compromised component or an untrusted
-deployment input. We considered what each actor could already do and
-which decisions still required independent authorization.
+We asked what someone could do from the keyboard, from another account,
+or with control of a component or deployment input. For each case we
+distinguished the access they already had from decisions that still
+required independent authorization.
 
-The review covered sign-in and disk unlock, account and session isolation,
-trusted prompts, credential handling, device access, logout, recovery
-and the integrity of software and configuration. We recorded 152 proposed
-properties. That count describes the scope of the model. Verification
-remains open for the full set.
+We modeled **11 adversary goals across eight starting positions** and
+recorded 152 proposed security properties. An AI-assisted code review
+covered all 11 goals. We checked the reported issues against the
+implementation and added regression tests for the corrections. The
+property count describes the scope of the model. We have not verified
+every property or obtained independent certification.
 
-### What changed
+### What we changed and why
 
-We closed a gap in the login regression test. A compositor can keep the
-same process ID without displaying the new desktop. The original check
-could therefore pass without observing the handover it described.
+| Area | Protection strengthened |
+| --- | --- |
+| Session launch and credentials | The broker isolates the user's standard streams and clears temporary environment data. Tighter service limits reduce the chance that sensitive data persists after use. |
+| Locking and logout | Halmasuit retires old display and input access during transitions and restores lock monitoring after interruptions. If a desktop disappears, the broker retains ownership of the session to protect work that may still be running. |
+| Devices and media | NVIDIA device access can be limited to a dedicated group. The audio provider must confirm a successful cutoff before reporting that playback has stopped. |
+| Boot and disk unlock | Unattended unlock requires an explicit list of eligible volumes. Boot prompts lose access when the normal system takes over. |
+| Availability | Bounded logging reduces work on the display thread. The watchdog checks each output independently so activity on one monitor cannot conceal a stall on another. |
 
-The [login check](tests/login-flash.nix) retains the production process
-check. A second guest uses real PAM and an instrumented renderer to check
-that the greeter stays in front until the broker opens the session and
-the desktop supplies its first frame. It checks the same process across
-that transition and every recorded frame from startup through the swap.
-[Negative tests](tests/lib/lifecycle_test.py) reject premature transitions
-and incomplete frame records. These checks cover compositor output in a
-VM. Physical display behavior still requires hardware testing.
+### Verification
 
-This correction changed test coverage. The initial review established no
-production vulnerability from this test discrepancy.
+We exercised real PAM sign-in, locking, logout, disk unlock and console
+recovery in Linux VMs. The login test checks process continuity in a
+production build. A second guest audits the frame stream through the
+handover. Negative tests check that premature transitions and incomplete
+frame records fail the audit.
 
-### Follow-up code audit
+The recovery test switches to a text login and back while the session
+leader survives. It checks that the compositor stays running and the
+seat stays reserved. Unit tests simulate one output stalling while
+another keeps rendering. They check frame submission in software.
 
-A separate code review of all 11 goals found and corrected implementation
-gaps in session child file descriptors, credential-bearing environment
-cleanup, broker and greeter service limits, NVIDIA device permissions,
-session and display teardown, recovery, logging, audio cutoff reporting,
-and render health reporting. The broker remains the sole privileged PAM
-surface. Focused guest checks exercise the changed boundaries, including
-real PAM sign-in.
+For this review, `just check` passed all 905 Rust tests. All 61 VM gates
+passed across the full run and a focused retry. One wallpaper guest
+timed out during VM startup and passed unchanged on retry.
 
-Processes with an admitted user's UID share account-wide Wayland authority;
-a process surviving logout may reconnect under that UID. Per-login process
-isolation is not a security claim of this release. Multi-output render
-faults and physical display, audio, and NVIDIA behavior still require
-hardware validation. An orphaned session holds the seat until its broker
-session ends.
+Run `just check` and `just test-vm` in the development shell to repeat
+the [CI checks](.github/workflows/ci.yml). Test results apply to the
+revision and configurations exercised. We keep detailed review notes
+and sensitive reproductions private.
 
-### How to check the evidence
+## Deployment responsibilities
 
-Both `login-flash` and `visual-lifecycle` passed in fresh VM runs.
-The follow-up passed `just check` (902 Rust tests) and all 61 VM gates.
-One guest initially failed before boot because a QEMU virtiofs socket was
-missing; it passed on retry, then the full suite passed using cached Nix
-results. No security assertion was weakened for the retry.
-
-Run `just check` and `just test-vm-only login-flash` in the development
-shell. [CI](.github/workflows/ci.yml) also runs the full VM suite.
-Results apply to the tested revision and configuration. Deployment
-choices such as the PAM stack, lock mode and host boot policy matter.
-We keep sensitive reports and reproduction details private.
+- Protect the [boot chain](design/getting-started.md#boot-integrity),
+  key provisioning and PAM configuration. Before upgrading an unattended
+  installation, [configure its volume list](design/getting-started.md#unattended-unlock).
+- Review GPU group membership. NVIDIA nodes use the host `video` group
+  unless the operator selects a dedicated group. Verify effective access,
+  display continuity and audio cutoff on the target hardware.
+- Keep a [recovery console](design/desktop-reference.md#recovering-a-missing-desktop)
+  available. Switching to it leaves a surviving session intact. The
+  graphical seat stays reserved until the broker finishes teardown.
