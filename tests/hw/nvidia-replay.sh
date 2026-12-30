@@ -72,10 +72,22 @@ MAKE
 }
 
 replay original ""
-jq -er '.crc, .handoff[], .matched[]' "$series" > "$tmp/patches"
+jq -er '.crc, .handoff[]' "$series" > "$tmp/patches"
 while IFS= read -r name; do
     patch --batch --forward -p1 --fuzz=0 < "$root/tests/lib/$name"
 done < "$tmp/patches"
-replay lab -DLAB
+cp -R "$tmp/driver" "$tmp/continuity"
+jq -er '.matched[]' "$series" > "$tmp/matched-patches"
+while IFS= read -r name; do
+    patch --batch --forward -p1 --fuzz=0 < "$root/tests/lib/$name"
+done < "$tmp/matched-patches"
+replay lab "-DLAB -DMATCHED"
 diff -u "$tmp/original.txt" "$tmp/lab.txt"
+cd "$tmp/continuity"
+jq -er '.continuity[]' "$series" > "$tmp/live-patches"
+while IFS= read -r name; do
+    patch --batch --forward -p1 --fuzz=0 < "$root/tests/lib/$name"
+done < "$tmp/live-patches"
+replay continuity "-DLAB -DCONTINUITY"
+diff -u "$tmp/original.txt" "$tmp/continuity.txt"
 cat "$tmp/lab.txt"

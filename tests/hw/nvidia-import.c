@@ -30,12 +30,12 @@ void *nvkms_memcpy(void *dst, const void *src, size_t n) { return memcpy(dst, sr
 NvU32 nvKmsKapiGetDisplaySemaphoreOffset(NvU32 index) { abort(); }
 
 static unsigned resultLogs;
-#ifdef LAB
+#ifdef MATCHED
 static NvBool sawCurrent, sawDisplaced;
 #endif
 void nvEvoLog(NVEvoLogType type, const char *format, ...)
 {
-#ifdef LAB
+#ifdef MATCHED
     if (strstr(format, "event=flip_arm ")) return;
     if (strstr(format, "event=flip_observe ")) {
         char line[512];
@@ -340,7 +340,7 @@ static void negativeCases(void)
     printf("import rejected=%u unchanged_output fallback=SET_MODE\n", fallbacks);
 }
 
-#ifdef LAB
+#ifdef MATCHED
 /* Drive the actual matched-image hook with in-memory KAPI pages.
  * Each normal notifier and the entire fence pool must survive unchanged. */
 static void flipObservation(void)
@@ -423,9 +423,42 @@ static void flipObservation(void)
 }
 #endif
 
+#ifdef CONTINUITY
+static void liveNotifier(void)
+{
+    static struct NvKmsKapiDevice device;
+    static NvU32 page[1024];
+    struct NvKmsNIsoSurface note = { };
+    NvU64 stamp = 0;
+    device.notifier.mapped = TRUE;
+    device.notifier.hKmsHandle = note.surfaceHandle = 10;
+    device.notifier.pLinearAddress = page;
+    device.notifier.format = note.format = NVKMS_NISO_FORMAT_FOUR_WORD_NVDISPLAY;
+    nvKmsSetNotifier(0, page, 0x110000010ULL);
+    CHECK(nvHsReadFirst(&device, &note, &stamp, TRUE));
+    CHECK(stamp == 0x110000010ULL);
+    CHECK(!nvHsReadFirst(&device, &note, &stamp, FALSE));
+    nvKmsSetNotifier(0, page, 0x110000020ULL);
+    CHECK(nvHsReadFirst(&device, &note, &stamp, FALSE));
+    note.offsetInWords = 4;
+    CHECK(!nvHsReadFirst(&device, &note, &stamp, TRUE));
+    note.offsetInWords = 1;
+    CHECK(!nvHsReadFirst(&device, &note, &stamp, TRUE));
+    note.offsetInWords = 0;
+    note.surfaceHandle++;
+    CHECK(!nvHsReadFirst(&device, &note, &stamp, FALSE));
+    note.surfaceHandle--;
+    device.notifier.mapped = FALSE;
+    CHECK(!nvHsReadFirst(&device, &note, &stamp, TRUE));
+}
+#endif
+
 int main(void)
 {
-#ifdef LAB
+#ifdef CONTINUITY
+    liveNotifier();
+#endif
+#ifdef MATCHED
     flipObservation();
 #endif
     struct BootRoute route;
