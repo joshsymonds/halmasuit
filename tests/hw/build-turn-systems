@@ -14,7 +14,6 @@ for variant in solid native reduced; do
         sys = builtins.getAttr (builtins.getEnv "TURN_HOST") host.nixosConfigurations;
         trial = import ./tests/hw/turn-lab.nix {
           inherit hs;
-          dmsSource = host.inputs.dms;
           variant = builtins.getEnv "TURN_VARIANT";
         };
       in

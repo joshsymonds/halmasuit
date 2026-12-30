@@ -1,6 +1,6 @@
 # Opt-in for a continuity system. Same module for a physical trial and
 # the disposable VM. Only the selected wallpaper enters the initrd.
-{ hs, dmsSource, variant }:
+{ hs, variant }:
 assert builtins.elem variant [ "solid" "native" "reduced" ];
 { lib, ... }:
 {
@@ -15,7 +15,7 @@ assert builtins.elem variant [ "solid" "native" "reduced" ];
       source = ./turn-control.glsl;
     } else {
       type = "hexrain";
-      source = hs.lib.mkHexrain { inherit dmsSource; nativeTurns = variant == "native"; };
+      source = hs.lib.mkHexrain { nativeTurns = variant == "native"; };
     }
   );
 }

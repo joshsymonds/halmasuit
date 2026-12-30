@@ -196,7 +196,7 @@ Clear CPU copies after upload and release the texture on completion or
 cancellation. Use the boot panel’s observed stretch or fit. The previous
 4∶3 fit made the logo visibly narrower. In [Hexrain](hexrain/README.md),
 bind the texture in the [color pass](../crates/halmasuit/src/wallpaper/hexrain/pipeline.rs#L218)
-and update the [pinned DMS shader source](../flake.nix#L758). Sample the
+and update the [Hexrain shader](../hexrain/frag/chrome_hexrain.frag). Sample the
 projected screen in each tile’s original coordinates on its outgoing boot
 face only. Match the first image exactly, including seams. Preserve shared
 motion, other outputs, client priority and black shutdown. Extend

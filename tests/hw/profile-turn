@@ -8,7 +8,6 @@ if [[ -z $bundles ]]; then
     bundles=$(nix build --impure --no-link --print-out-paths --expr '
       import ./tests/hw/turn-bundles.nix {
         hs = builtins.getFlake (toString ./.);
-        dmsSource = (builtins.getFlake (builtins.getEnv "HOME" + "/nix-config")).inputs.dms;
       }')
 fi
 cargo build --release --locked -p halmasuit --features preview --bin halmasuit

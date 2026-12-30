@@ -18,7 +18,7 @@ The arguments are output directory, pairs per sample, rounds and optionally
 the old single-pass scene directory (default
 `~/nix-config/modules/desktop/chrome-hexrain`). The recipe uses its Nix
 generator and forces the same 5120×1440 desktop geometry as the old trial.
-`just hexrain-bundle` uses the DMS revision pinned in `~/nix-config` and the
+`just hexrain-bundle` uses [this checkout’s shaders](../../hexrain/) and the
 same qsb extraction as the Android wallpaper. The profile directory contains
 both versions and the control shader.
 

@@ -1,6 +1,6 @@
 pkgname=dms-hosted
 pkgver=2.0.0.r2009c53
-pkgrel=1
+pkgrel=2
 pkgdesc='Hosted DMS shell, greeter and native Hexrain backdrop for Halmasuit'
 arch=(x86_64)
 url=https://github.com/joshsymonds/DankMaterialShell
@@ -19,21 +19,17 @@ sha256sums=('@SHA256@'
             '958e7344fc7f18daf7177827fd17dd9fda3d5a44d336f0d6e02e71194ee1037d')
 
 prepare() {
-    local patches="$srcdir/halmasuit/nix" part
+    local patches="$srcdir/halmasuit/nix"
     cd "DankMaterialShell-$_dms"
     patch -d quickshell -Np1 --fuzz=0 < "$patches/dms-system-lock.patch"
     (cd quickshell && python "$srcdir/halmasuit/packaging/arch/dms-hosted/hosted.py")
-    cp -r quickshell/Shaders ../shaders
-    for part in unlock scatter turn; do
-        patch -d ../shaders -Np1 --fuzz=0 < "$patches/hexrain-$part.patch"
-    done
     cd core
     GOTOOLCHAIN=local go mod download
     go mod verify
 }
 
 build() {
-    PATH="/usr/lib/qt6/bin:$PATH" bash shaders/compile-hexrain halmasuit hexrain
+    PATH="/usr/lib/qt6/bin:$PATH" bash "$srcdir/halmasuit/hexrain/compile-hexrain" halmasuit hexrain
     cd "DankMaterialShell-$_dms/core"
     GOTOOLCHAIN=local GOPROXY=off CGO_ENABLED=0 go build -trimpath -buildvcs=false \
         -mod=readonly -ldflags="-s -w -X main.Version=$pkgver" -o "$srcdir/dms" ./cmd/dms
@@ -54,6 +50,7 @@ package() {
     install -Dm755 halmasuit/packaging/arch/dms-hosted/dms "$pkgdir/usr/lib/halmasuit/bin/dms"
     mkdir -p "$data/dms"
     cp -r hexrain "$data/"
+    install -Dm644 halmasuit/hexrain/LICENSE-MIT "$licenses/Hexrain"
     cd "DankMaterialShell-$_dms"
     tar -C quickshell --exclude-from=scripts/shell-test-excludes.txt --exclude=./DCommon -cf - . |
         tar -C "$data/dms" -xf -

@@ -16,7 +16,6 @@ let
       imports = [ flake.nixosModules.continuity ../lib/test-user.nix ]
         ++ pkgs.lib.optional (turn != null) (import ../hw/turn-lab.nix {
           hs = flake;
-          dmsSource = flake.inputs.dms;
           variant = turn;
         });
       users.users.test.group = "test";

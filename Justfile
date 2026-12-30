@@ -20,7 +20,7 @@ vm-cache-check:
     python3 tests/rust-inputs.py --vm
 
 wallpaper-config:
-    nix build .#checks.x86_64-linux.wallpaper-config -L --print-build-logs --no-link
+    nix build .#checks.x86_64-linux.{wallpaper-config,hexrain-bundles} -L --print-build-logs --no-link
 
 # Pure Nix-eval structural gate: asserts the halmasuit module's
 # nvidia branch produces the expected unit shape — env vars, the
@@ -122,10 +122,9 @@ preview run shader out *args:
     if [[ "$1" != --wallpaper-dma ]]; then export LIBGL_ALWAYS_SOFTWARE=1; fi
     exec cargo run --quiet -p halmasuit --bin halmasuit --features preview -- --preview "$@"
 
-# Reuse the caller's pinned DMS revision, as in the Gnomon lab image.
+# Build the desktop bundle directly from this checkout.
 hexrain-bundle:
-    @nix build --impure --no-link --print-out-paths --expr \
-        'let hs = builtins.getFlake (toString ./.); host = builtins.getFlake (builtins.getEnv "HOME" + "/nix-config"); in hs.lib.mkHexrain { dmsSource = host.inputs.dms; }'
+    @nix build --no-link --print-out-paths .#hexrain
 
 # Sample the compiled shader's tile angles without drawing any pixels.
 test-hexrain-wave:
@@ -136,7 +135,8 @@ test-hexrain-wave:
         'let pkgs = (builtins.getFlake (toString ./.)).inputs.nixpkgs.legacyPackages.x86_64-linux;
          in pkgs.python3.withPackages (p: [ p.moderngl ])')
     export LD_LIBRARY_PATH="$(pkg-config --variable=libdir egl)${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-    exec "$python/bin/python" -B design/hexrain/test_wave.py "$bundle"
+    native=$(nix build --no-link --print-out-paths .#hexrain-native)
+    "$python/bin/python" -B design/hexrain/test_wave.py "$bundle" "$native"
 
 # Two 1440p heads. Sample one three-second turn or the settled desktop.
 [positional-arguments]

@@ -82,7 +82,7 @@ first core pending.
 
 ## Reproduce from the workspace root
 
-In the development shell, use the same DMS shader as the desktop.
+In the development shell, use the same Hexrain shader as the desktop.
 The [preview](hexrain/README.md#offline-preview) runs in software.
 Only use a generated frame here. The frame becomes a Nix store input
 and the synthetic stub can go to the configured build cache.

@@ -1,6 +1,6 @@
 # The desktop profile starts at Linux scanout. Firmware takeover, GPU
 # selection and bootloader policy remain independent host choices.
-{ self, dms }:
+{ self }:
 { config, lib, pkgs, ... }:
 let
   cfg = config.services.halmasuit;
@@ -46,7 +46,7 @@ in
     systemLock = true;
     wallpaper = lib.mkDefault {
       type = "hexrain";
-      source = self.lib.mkHexrain { dmsSource = dms; };
+      source = packages.hexrain;
     };
   };
 

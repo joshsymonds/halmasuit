@@ -32,12 +32,11 @@ the bevels and shines through the gaps as they open. Other stages retain
 their scattered timing and 0.90 to 1.74 second turns. Shutdown plays the
 same motion in reverse at twice the speed, so the gold wave travels inward.
 
-`lib.mkHexrain` applies the unlock, scatter and turn patches in `nix/` to
-the shaders in the pinned fork before compiling the Halmasuit bundle.
-Run `just test-hexrain-wave` in the development shell to sample the compiled
-cell function with GL transform feedback on six canvas shapes. This uses
-the same host flake as `just hexrain-bundle`. To check the Mesa software
-path too, run `LIBGL_ALWAYS_SOFTWARE=1 just test-hexrain-wave`.
+`lib.mkHexrain` compiles the [Hexrain sources](../../hexrain/) in this
+checkout. Run `just hexrain-bundle` to build the default bundle.
+Run `just test-hexrain-wave` in the development shell to sample both
+desktop variants with GL transform feedback on six canvas shapes.
+To check the Mesa software path too, run `LIBGL_ALWAYS_SOFTWARE=1 just test-hexrain-wave`.
 
 The moving tiles reveal light from the next face. A shared pass computes
 bloom and occasional shafts at one quarter of the canvas width and height.
@@ -59,17 +58,17 @@ keeps both color targets for reuse. Integer stages and bundles whose
 color program lacks `turnPitch` use native resolution. See the
 [GPU measurements](../../tests/hw/wallpaper-profile.md#reduced-color-pass-on-vermissian).
 
-The patched bundle declares `shader.scatterPitch` in canvas pixels. Both
+The desktop bundle declares `shader.scatterPitch` in canvas pixels. Both
 programs use the same pitch and round up at the far edge. Older bundles
 omit it and keep their original two-pixel blocks. Older renderers leave
 the uniform at zero, which the new shaders interpret as two pixels.
 
 At rest the renderer skips the bloom pass. The desktop also uses a
 separate program compiled from the same source with the stage fixed at 3.
-Josh Symonds created Hexrain. He keeps the Satin material, scene and
-build script in [his DankMaterialShell fork](https://github.com/joshsymonds/DankMaterialShell/tree/2009c53d8b667940baa093d25a89971b9e9fff35/quickshell/Shaders).
-Halmasuit and Shrike use the same pinned revision of that fork. The `halmasuit` build scatters across one desktop canvas.
-The `qt` and `android` builds use each surface’s oriented coordinates.
+Josh Symonds created Hexrain. The [shared compiler](../../hexrain/compile-hexrain)
+builds the desktop, Android and Qt variants from the same source.
+Both desktop variants scatter across one canvas. The Qt and Android
+builds use each surface’s oriented coordinates.
 
 ## Native turn detail
 
@@ -82,7 +81,6 @@ The lower resolution bloom and light shafts are shared by both bundles.
 services.halmasuit.wallpaper = {
   type = "hexrain";
   source = inputs.halmasuit.lib.mkHexrain {
-    dmsSource = inputs.dms;
     nativeTurns = true;
   };
 };

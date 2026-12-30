@@ -237,6 +237,11 @@
           # `nix build` with no attribute builds the compositor.
           default = self.packages.${system}.halmasuit;
 
+          hexrain = self.lib.mkHexrain { inherit pkgs; };
+          hexrain-native = self.lib.mkHexrain { inherit pkgs; nativeTurns = true; };
+          hexrain-android = import ./nix/hexrain.nix { inherit pkgs; target = "android"; };
+          hexrain-qt = import ./nix/hexrain.nix { inherit pkgs; target = "qt"; };
+
           # Opt-in timing comparison. Use the driver to get fresh samples.
           halmasuit-pacing = import ./tests/halmasuit-pacing.nix {
             inherit system nixpkgs;
@@ -732,7 +737,7 @@
       # NixOS modules halmasuit exports. Consumers (a user's nix-config, the
       # gnomon host config, VM tests) import these.
       nixosModules.halmasuit = ./nix/module.nix;
-      nixosModules.continuity = import ./nix/continuity.nix { inherit self dms; };
+      nixosModules.continuity = import ./nix/continuity.nix { inherit self; };
 
       # Adapt the caller's Niri package, including its source and build options.
       lib.mkHostedNiri = import ./nix/niri-hosted.nix;
@@ -751,28 +756,16 @@
         horizon = self.lib.loadBackdrop ./backdrops/horizon;
       };
 
-      # Use the caller's pinned DMS source. Only the generated GLES shaders
-      # and scene data enter the initrd, never Qt or its compilation tools.
+      lib.hexrainSource = ./hexrain;
       lib.mkHexrain = {
         pkgs ? nixpkgs.legacyPackages.x86_64-linux,
-        dmsSource,
+        # Older hosts pass this argument. Shader sources now ship here.
+        dmsSource ? null,
         nativeTurns ? false,
-      }:
-        pkgs.runCommand "halmasuit-hexrain" {
-          nativeBuildInputs = [ (pkgs.lib.getBin pkgs.qt6.qtshadertools) ];
-          dontWrapQtApps = true;
-        } ''
-          cp -r ${dmsSource}/quickshell/Shaders shaders
-          chmod -R u+w shaders
-          patch -d shaders -p1 --fuzz=0 < ${./nix/hexrain-unlock.patch}
-          patch -d shaders -p1 --fuzz=0 < ${./nix/hexrain-scatter.patch}
-          # The unscaled color program uses native pixel centers and full
-          # shading on both faces. Both variants retain shared scatter.
-          ${pkgs.lib.optionalString (!nativeTurns) ''
-            patch -d shaders -p1 --fuzz=0 < ${./nix/hexrain-turn.patch}
-          ''}
-          bash shaders/compile-hexrain halmasuit "$out"
-        '';
+      }: import ./nix/hexrain.nix {
+        inherit pkgs;
+        target = if nativeTurns then "halmasuit-native" else "halmasuit";
+      };
 
       # Opt-in local recording. The shader comes from the same Nix
       # module used by the desktop, without another flake input.
@@ -849,6 +842,10 @@
         then check.extend { modules = [ { globalTimeout = 600; } ]; }
         else check
       ) {
+        hexrain-bundles = import ./tests/hexrain-bundles.nix {
+          pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          packages = self.packages.x86_64-linux;
+        };
         login-flash = import ./tests/login-flash.nix {
           system               = "x86_64-linux";
           inherit nixpkgs;

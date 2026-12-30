@@ -8,7 +8,7 @@ import sys
 import moderngl
 
 
-def check(bundle):
+def check(bundle, *, scaled):
     gl = moderngl.create_standalone_context(backend="egl")
     print(gl.info["GL_RENDERER"])
     # Both programs must use the same pitch as the renderer's allocation.
@@ -26,7 +26,7 @@ def check(bundle):
             assert "ubuf.scatterPitch" in shader, name
         # The renderer detects reduced target support from the color
         # program. The cell pass must expand its neighbour bounds too.
-        assert "ubuf.turnPitch" in shader, name
+        assert ("ubuf.turnPitch" in shader) == scaled, name
         shader.release()
     cells = (bundle / "chrome_hexrain_cells.frag").read_text()
     # Reuse the actual qsb output up through the cell functions. Supply
@@ -71,4 +71,5 @@ def check(bundle):
 
 
 if __name__ == "__main__":
-    check(Path(sys.argv[1]))
+    check(Path(sys.argv[1]), scaled=True)
+    check(Path(sys.argv[2]), scaled=False)

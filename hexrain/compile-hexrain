@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# Build Qt Quick shader packs or extract GLES for native renderers.
+set -euo pipefail
+usage() {
+    echo "usage: $0 qt|android|halmasuit|halmasuit-native output-dir" >&2
+    exit 2
+}
+[[ $# == 2 ]] || usage
+case "$1" in
+    qt) flags=(--qt6) ;;
+    android) flags=(--glsl "300 es" -D HS_ANDROID -D HS_SCALED) ;;
+    halmasuit) flags=(--glsl "300 es" -D HS_CANVAS -D HS_SCALED) ;;
+    halmasuit-native) flags=(--glsl "300 es" -D HS_CANVAS) ;;
+    *) usage ;;
+esac
+src=$(dirname "$0")
+out=$2
+mkdir -p "$out"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+compile() {
+    local name="chrome_hexrain$1.frag" input="chrome_hexrain$2.frag"
+    shift 2
+    qsb "${flags[@]}" "$@" -o "$tmp/$name.qsb" "$src/frag/$input"
+    if [[ ${flags[0]} == --qt6 ]]; then
+        cp "$tmp/$name.qsb" "$out/"
+    else
+        qsb -x "glsl,300 es" -o "$out/$name" "$tmp/$name.qsb"
+    fi
+}
+compile _cells _cells
+compile _light _light
+compile _scatter "" -D HS_SCATTER
+compile _desktop "" -D HS_DESKTOP
+# The live preview watches the final shader for changes.
+compile "" ""
+case "$1" in
+    android) cp "$src/scenes/wallpaper.json" "$out/scene.json" ;;
+    halmasuit*)
+        # Only the desktop renderer reads the scatter pitch from the scene.
+        python3 - "$src/scenes/wallpaper.json" "$out/scene.json" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+scene = json.loads(Path(sys.argv[1]).read_text())
+scene["shader"] = {"scatterPitch": 4, **scene["shader"]}
+Path(sys.argv[2]).write_text(json.dumps(scene, indent=2) + "\n")
+PY
+        ;;
+esac
