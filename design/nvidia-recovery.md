@@ -4,9 +4,9 @@
 without submitting a second core update. In the replay, a proposed
 retirement rule preserves both images until it sees independent evidence
 for release of the outgoing image and presentation of its replacement.
-[Held frames on Gnomon](#held-frames-on-gnomon) support this rule for
-ordinary flips. Release-only console recovery remains untested on hardware.
-Displacement also leaves
+[Dedicated release signals on Gnomon](#dedicated-release-signals-on-gnomon)
+support this rule during ordinary flips. Console recovery after a missed
+completion remains untested on hardware. Displacement also leaves
 [DisplayPort ownership](nvidia-link-evidence.md) unresolved.
 
 Run `just lab-nvidia-replay` with the [pinned NVIDIA source](nvidia-boot-handoff.md).
@@ -81,8 +81,9 @@ retiring anything. No recovery case publishes a native DP group.
 ## Ordinary flip observation
 
 The matched lab image observes eight committed primary flips on API
-head 0 after skipping the first 60. It leaves existing synchronization
-intact. When neither an acquire nor a release was requested, it adds a
+head 0 after skipping the first 60. The observation hook preserves
+existing KAPI synchronization. On supported hardware, when neither
+an acquire nor a release was requested, it adds a
 release to a separate 16-byte slot in the unused tail of the driver's
 mapped notification page. Each of those test slots is used once. This
 changes the submitted work in that case. It never delays a flip to
@@ -122,7 +123,8 @@ Only **one of seven** pairs supplied both signals in the same check.
 The journal received the two records 15 µs apart. Using kernel
 `_SOURCE_MONOTONIC_TIMESTAMP`, the driver logged a fresh BEGUN for
 sample 1 at 18.530275 s and release of sample 0 just 4 µs later.
-Neither interval measures GPU write order. In the other six pairs the successor still showed FINISHED with the old timestamp
+Neither interval measures GPU write order. In the other six pairs the
+successor still showed FINISHED with the old timestamp
 when checked immediately before reading the outgoing release. All six
 later produced fresh timestamps. Treat a stale FINISHED as inconclusive
 and check again before dropping references. These observations do not
@@ -172,3 +174,45 @@ DP-2 completed 120 intervals in 1.00008 s across the holds. The later
 greeter cadence check passed at 59.95 flips/s on DP-3 and 120.00 on
 DP-2. The boot connector still took 219.822 ms from the powerdown
 request to the end of training. This run did not measure visible light.
+
+### Dedicated release signals on Gnomon
+
+Two matched runs of `7484d6f` on 2026-12-30 used the same system and
+boot image. The [compositor patch](../tests/lib/gnomon-held-frame.patch)
+polls render completion on the normal deferred path on DP-3 around
+the sampling window. It still passes the fence to DRM.
+
+The [driver patch](../tests/lib/nvidia-dedicated-release.patch) checks
+head 0 primary commits 57–74 outside modesets. It consumes an input
+fence before allocating a semaphore pair only when
+`dma_fence_get_status` reports success. Pending and failed fences
+still take the normal path. The two counters need not align exactly.
+The KAPI hook only adds a release to a request with neither acquire
+nor release and a device advertising independent acquire and release.
+Each sample uses a distinct word in the reserved tail of the notification
+page and its own 32-bit value. No test slot is recycled.
+
+| Run under `~/.local/state/halmasuit-lab/runs` | Dedicated samples | Sustained samples | Intervals between GPU timestamps (ms) |
+| --- | --- | --- | --- |
+| `20261230T222843Z-halmasuit-production` | 0–4, 6–7 | 0–3 | 66.722, 100.082, 150.124, 100.082 |
+| `20261230T223113Z-halmasuit-production` | 0–7 | 1–4 | 100.082, 150.123, 100.082, 66.722 |
+
+The first run failed the all-eight-dedicated check. Sample 5 used a
+normal pair. The log does not identify the reason. A requested 64 ms
+hold on the preceding sample produced a 33.361 ms timestamp interval.
+The repeat passed the same check. Count a sustained hold only when
+both the submission-to-age-1 gap and the GPU timestamp interval exceed
+50 ms. The earlier paired run at `baaa8ec` supplied zero dedicated
+samples as a control.
+
+All 15 dedicated samples read `released=0,0,1` at ages 0, 1 and 2.
+Every sustained hold showed fresh BEGUN with the release still clear
+at age 1. Across six adjacent pairs of sustained holds the successor
+had a fresh BEGUN and no release when the outgoing frame was observed
+released in the same check. Every adjacent pair changed surface handles.
+A short successor can still show a stale timestamp, so keep both tests
+before retiring a frame.
+
+These are sampled states during normal scanout. They cannot establish
+the exact order of GPU writes, prove recovery after a missed completion,
+or establish that the inherited DisplayPort link can be kept alive.
