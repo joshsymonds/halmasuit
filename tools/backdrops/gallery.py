@@ -12,7 +12,7 @@ END_MS = 12_500
 FRAMES = END_MS * FPS // 1000
 SIZE = (1152, 648)
 # File stem and the still to use when autoplay is disabled.
-GALLERY = {"aurora": ("aurora", 3400), "horizon": ("horizon-lifecycle", 3000)}
+GALLERY = {"aurora": ("aurora", 3400), "horizon": ("horizon-lifecycle", 5200)}
 
 
 def frame_ms(index):

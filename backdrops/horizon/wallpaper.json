@@ -4,20 +4,32 @@
   "uniforms": {
     "uLight": {
       "kind": "event_track",
-      "initial": 0.0,
       "targets": {
         "halmasuit.visual.boot":     { "value": 0.12, "duration_ms": 900 },
-        "halmasuit.luks.prompt":     { "value": 0.34, "duration_ms": 950 },
-        "halmasuit.visual.greeter":  { "value": 0.72, "duration_ms": 850 },
-        "halmasuit.visual.desktop":  { "value": 1.0,  "duration_ms": 1550 },
-        "halmasuit.visual.locked":   { "value": 0.12, "duration_ms": 1400 },
-        "halmasuit.visual.shutdown": { "value": 0.0,  "duration_ms": 1700 }
+        "halmasuit.luks.prompt":     { "value": 0.32, "duration_ms": 1050 },
+        "halmasuit.visual.greeter":  { "value": 0.63, "duration_ms": 1670 },
+        "halmasuit.visual.desktop":  { "value": 1.0,  "duration_ms": 2100 }
+      }
+    },
+    "uFlight": {
+      "kind": "event_track",
+      "targets": {
+        "halmasuit.visual.desktop": { "value": 1.0, "delay_ms": 160, "duration_ms": 2750 }
+      }
+    },
+    "uMist": {
+      "kind": "event_track",
+      "targets": {
+        "halmasuit.visual.locked":   { "value": 1.0, "duration_ms": 1400 },
+        "halmasuit.visual.desktop":  { "value": 0.0, "duration_ms": 1620 },
+        "halmasuit.visual.greeter":  { "value": 0.0, "duration_ms": 1600 },
+        "halmasuit.visual.shutdown": { "value": 0.0, "duration_ms": 1500 }
       }
     },
     "uDusk": {
       "kind": "event_track",
       "targets": {
-        "halmasuit.visual.shutdown": { "value": 1.0, "duration_ms": 2000 }
+        "halmasuit.visual.shutdown": { "value": 1.0, "duration_ms": 1900 }
       }
     }
   }

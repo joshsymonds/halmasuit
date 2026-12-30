@@ -33,7 +33,7 @@ their scattered timing and 0.90 to 1.74 second turns. Shutdown plays the
 same motion in reverse at twice the speed, so the gold wave travels inward.
 
 `lib.mkHexrain` applies the unlock, scatter and turn patches in `nix/` to
-the pinned DMS shaders before compiling the Halmasuit bundle.
+the shaders in the pinned fork before compiling the Halmasuit bundle.
 Run `just test-hexrain-wave` in the development shell to sample the compiled
 cell function with GL transform feedback on six canvas shapes. This uses
 the same host flake as `just hexrain-bundle`. To check the Mesa software
@@ -66,9 +66,9 @@ the uniform at zero, which the new shaders interpret as two pixels.
 
 At rest the renderer skips the bloom pass. The desktop also uses a
 separate program compiled from the same source with the stage fixed at 3.
-DMS owns the Satin material, scene and build script in
-`quickshell/Shaders`. Halmasuit and Shrike use the same pinned DMS
-revision. The `halmasuit` build scatters across one desktop canvas.
+Josh Symonds created Hexrain. He keeps the Satin material, scene and
+build script in [his DankMaterialShell fork](https://github.com/joshsymonds/DankMaterialShell/tree/2009c53d8b667940baa093d25a89971b9e9fff35/quickshell/Shaders).
+Halmasuit and Shrike use the same pinned revision of that fork. The `halmasuit` build scatters across one desktop canvas.
 The `qt` and `android` builds use each surface’s oriented coordinates.
 
 ## Native turn detail

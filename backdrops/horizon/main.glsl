@@ -5,6 +5,8 @@ precision highp float;
 
 uniform float uLight;
 uniform float uDusk;
+uniform float uFlight;
+uniform float uMist;
 
 const vec2 moonCenter = vec2(-0.073, 0.24);
 const float shore = 0.708;
@@ -48,14 +50,23 @@ float stars(vec2 p, float px) {
          * (1.0 - smoothstep(0.0, max(0.0018, 1.1 * px), r));
 }
 
-vec3 sky(vec2 p, float px, float dawn, float day, float sunset) {
+// A shallow arc takes the sun from behind the ridge to the upper
+// right. The reflection uses the same horizontal position.
+vec2 sunPosition(float aspect) {
+    float rise = smoothstep(0.24, 1.04, uLight);
+    float fall = smoothstep(0.08, 0.81, uDusk);
+    return vec2((-0.067 + 0.117 * rise + 0.115 * fall) * min(aspect, 1.0),
+                0.746 - 0.438 * rise + 0.44 * fall);
+}
+
+vec3 sky(vec2 p, float px, float dawn, float day, float sunset, vec2 sun) {
     float y = p.y;
     vec3 high = mix(vec3(0.014, 0.027, 0.090), vec3(0.065, 0.109, 0.278), dawn);
-    high = mix(high, vec3(0.040, 0.238, 0.455), day);
+    high = mix(high, vec3(0.065, 0.335, 0.455), day);
     vec3 middle = mix(vec3(0.114, 0.203, 0.370), vec3(0.591, 0.369, 0.593), dawn);
-    middle = mix(middle, vec3(0.380, 0.664, 0.797), day);
+    middle = mix(middle, vec3(0.98, 0.698, 0.418), day);
     vec3 low = mix(vec3(0.387, 0.483, 0.710), vec3(1.0, 0.565, 0.451), dawn);
-    low = mix(low, vec3(1.0, 0.825, 0.624), day);
+    low = mix(low, vec3(1.0, 0.857, 0.568), day);
     low = mix(low, vec3(1.0, 0.29, 0.185), sunset);
     vec3 color = mix(high, middle, smoothstep(-0.08, 0.48, y));
     color = mix(color, low, smoothstep(0.26, 0.64, y));
@@ -70,8 +81,7 @@ vec3 sky(vec2 p, float px, float dawn, float day, float sunset) {
                * (1.0 - dawn) * (1.0 - smoothstep(0.26, 0.55, y));
     }
 
-    float elevation = smoothstep(0.19, 1.0, uLight);
-    vec2 d = p - vec2(0.0, 0.730 - 0.34 * elevation);
+    vec2 d = p - sun;
     float r = length(d);
     vec3 light = mix(vec3(1.0, 0.668, 0.319), vec3(1.0, 0.784, 0.526), day);
     light.g -= 0.26 * sunset;
@@ -80,7 +90,14 @@ vec3 sky(vec2 p, float px, float dawn, float day, float sunset) {
     color += vec3(0.10, 0.08, 0.07) * day * halo;
     color += vec3(0.14, 0.14, 0.10) * dawn * exp2(-18.0 * abs(r - 0.1));
     vec3 disc = mix(vec3(1.0, 0.993, 0.895), light, smoothstep(0.015, 0.21, d.y));
-    return mix(color, disc, dawn * (1.0 - smoothstep(0.1 - px, 0.1 + px, r)));
+    // The long cloud streaks slide across the sun as it rises.
+    float w = p.x + 0.085 * (uLight + uDusk);
+    float layer = y + 0.028 * w + 0.009 * fold(w * 5.0) + 0.003 * fold(w * 21.0);
+    float streak = (1.0 - smoothstep(0.001, 0.009, abs(layer - 0.375))) * smoothstep(0.14, 0.40, -w);
+    streak += (1.0 - smoothstep(0.0, 0.004, abs(layer - 0.352))) * smoothstep(0.18, 0.44, -w);
+    streak += (1.0 - smoothstep(0.002, 0.011, abs(layer - 0.454))) * smoothstep(-0.08, 0.24, w);
+    vec3 result = mix(color, disc, dawn * (1.0 - smoothstep(0.1 - px, 0.1 + px, r)));
+    return mix(result, vec3(1.0, 0.79, 0.59), 0.39 * dawn * streak);
 }
 
 float treeLine(float x, float y, float px) {
@@ -96,46 +113,102 @@ float treeLine(float x, float y, float px) {
     return trees;
 }
 
+// Three pairs of swifts peel off from the headland. Evaluate the
+// silhouettes only within the flock's moving bounds.
+float swifts(vec2 p, float px) {
+    float t = uFlight;
+    vec2 lead = vec2(-0.61 + 1.09 * t, 0.58 - 0.41 * t - 0.085 * sin(3.14 * t));
+    vec2 q = p - lead;
+    if (abs(q.x + 0.14) > 0.20 || abs(q.y) > 0.14) return 0.0;
+    float birds = 0.0;
+    for (int i = 0; i < 6; i++) {
+        float id = float(i);
+        float side = mod(id, 2.0) * 2.0 - 1.0;
+        vec2 offset = vec2(-0.054 * id, 0.016 * id * side + 0.015 * sin(7.0 * t + id));
+        vec2 delta = q - offset * (0.48 + 0.61 * t);
+        float size = (0.020 - 0.0017 * id) * (0.56 + 0.60 * sin(2.64 * t));
+        float wing = abs(delta.x) / size;
+        float beat = sin(46.0 * t + 2.35 * id);
+        float lift = wing * (0.82 - 0.67 * wing + 0.53 * beat);
+        float edge = min(1.0 - wing, 0.15 - 0.12 * wing - abs(delta.y / size + lift));
+        birds = max(birds, smoothstep(-px, px, edge * size));
+    }
+    return birds * smoothstep(0.0, 0.18, t) * (1.0 - smoothstep(0.78, 1.0, t));
+}
+
+vec3 atmosphere(vec3 c, vec3 ink, float x, float y, float screenX, float px) {
+    if (uFlight > 0.0 && uFlight < 1.0) {
+        c = mix(c, ink * 0.19, swifts(vec2(screenX, y), px));
+    }
+
+    // Banks of cool mist climb the valley at lock. Keep near trees
+    // silhouetted and the sun in place for the return to the desktop.
+    if (uMist > 0.0) {
+        float fog = smoothstep(0.0, 1.0, uMist);
+        float w = x + 0.26 * fog;
+        float line = 1.18 - 1.30 * fog + 0.078 * sin(6.5 * w) + 0.035 * sin(13.0 * w);
+        float bank = smoothstep(line - 0.13, line + 0.09, y);
+        vec3 vapor = mix(vec3(0.26, 0.38, 0.52), vec3(0.058, 0.13, 0.22),
+                         smoothstep(0.22, 0.92, y + 0.07 * sin(w * 9.0)));
+        float opacity = (1.0 - 0.20 * smoothstep(0.31, 0.52, y)) * smoothstep(0.0, 0.48, fog);
+        vapor += vec3(0.10, 0.15, 0.18) * exp2(-28.0 * abs(y - 0.56 - 0.04 * sin(7.0 * w)));
+        vapor *= 0.50 + 0.50 * smoothstep(-0.12, 0.31, y);
+        c = mix(min(c, vec3(1.0)), vapor, opacity * bank);
+        c *= mix(vec3(1.0), vec3(0.55, 0.68, 0.86), fog);
+    }
+    return c;
+}
+
 vec3 landscape(vec2 uv, float aspect, float px) {
     // Frame a single sun in the right-hand valley. Extend the ranges on wide desktops.
     float wide = smoothstep(1.95, 3.4, aspect);
     float focus = 0.744 + 0.064 * wide;
     float span = max(1.48, 0.34 + 0.81 * aspect);
     float x = (uv.x - focus) * span;
+    float screenX = (uv.x - focus) * aspect;
     float y = uv.y;
     float dawn = smoothstep(0.1, 0.58, uLight);
-    float day = smoothstep(0.60, 1.0, uLight);
+    float day = smoothstep(0.64, 1.0, uLight) * (1.0 - smoothstep(0.0, 0.60, uDusk));
+    vec2 sun = sunPosition(aspect);
     float sunset = dawn * smoothstep(0.0, 0.32, uDusk);
 
     // Skip the reflected landscape where the foreground is opaque.
     vec3 ink = mix(vec3(0.048, 0.100, 0.227), vec3(0.238, 0.208, 0.394), dawn);
-    ink = mix(ink, vec3(0.095, 0.246, 0.426), day);
+    ink = mix(ink, vec3(0.045, 0.230, 0.267), day);
     float trees = treeLine(x, y, px);
     if (trees >= 1.0) return ink * 0.24;
 
     vec3 c = vec3(0.0);
     if (y <= shore) {
-        c = sky(vec2((uv.x - focus) * aspect, y), px, dawn, day, sunset);
+        c = sky(vec2(screenX, y), px, dawn, day, sunset, sun);
     }
 
-    if (y <= 0.20) return c;
+    // Bound the terrain before sampling it. The four octaves of
+    // ridge sum to at most 0.080 in either direction, the additional
+    // fold on the distant ridge contributes at most 0.052.
+    float valley = 1.0 / (1.0 + 9.0 * x * x);
+    float summit = x + 0.91 + 0.61 * wide;
+    float peak = 0.32 + max(summit * 0.52, -summit * 0.78);
+    float middle = min(peak, 0.465 + 0.162 * valley);
+    float top = min(0.273 + 0.244 * valley, middle - 0.080);
+    if (y < min(0.46, top - px)) {
+        return atmosphere(c, ink, x, y, screenX, px);
+    }
 
     // Reflect the ridges in short, offset horizontal strips.
     float depth = max(y - shore, 0.0);
     float row = floor(depth * 370.0);
     float ripple = seed(row + 2.0) - 0.5;
+    ripple += 0.21 * sin(row * 1.72 - 18.0 * (uLight + uDusk) + 6.0 * uMist);
     float h = y - depth * 2.05 + depth * 0.12 * ripple;
     float aa = px + depth * 0.075;
-    float valley = 1.0 / (1.0 + 9.0 * x * x);
     float far = 0.405 + 0.244 * valley + ridge(x * 1.32 + 12.0) + 0.104 * fold(x * 1.8);
-    float summit = x + 0.91 + 0.61 * wide;
-    float peak = 0.32 + max(summit * 0.52, -summit * 0.78);
-    float mid = min(peak, 0.465 + 0.162 * valley) + ridge(x - 2.0);
+    float mid = middle + ridge(x - 2.0);
     float near = 0.573 + 0.155 * valley + 0.083 * fold(x * 2.6 + 4.0)
                + 0.55 * ridge(x + 22.0);
 
     vec3 mist = mix(vec3(0.276, 0.390, 0.589), vec3(0.942, 0.515, 0.533), dawn);
-    mist = mix(mist, vec3(0.965, 0.798, 0.788), day);
+    mist = mix(mist, vec3(1.0, 0.794, 0.535), day);
     float lit = dawn * (1.0 - 0.55 * day) / (1.0 + 6.0 * x * x);
     mist += lit * vec3(0.28, 0.20, 0.01);
     mist.gb *= 1.0 - 0.33 * sunset;
@@ -143,11 +216,18 @@ vec3 landscape(vec2 uv, float aspect, float px) {
     vec3 midColor = mix(ink, mist, 0.02 + 0.76 * smoothstep(0.36, 0.75, h));
     vec3 nearColor = mix(ink * 0.63, mist, 0.48 * smoothstep(0.48, 0.74, h));
 
-    // A sunlit face descends from the high summit into the mist.
-    if (h < 0.50 && dawn > 0.0) {
-        float crease = summit - (h - 0.32) * 0.72 + 0.65 * ridge(1.78 * h);
-        midColor += vec3(0.30, 0.142, 0.075) * dawn * smoothstep(-px, px, crease)
-                  * (1.0 - smoothstep(0.31, 0.5, h));
+    // Alpenglow reaches the summit first, then follows the snow
+    // gullies down the east face. Mirror the same light in the lake.
+    if (h < 0.57 && abs(summit) < 0.50) {
+        float face = summit - (h - 0.32) * 0.60 + 0.62 * ridge(1.78 * h);
+        float slope = h + 0.052 * fold(20.0 * face) + 0.021 * fold(61.0 * face);
+        float snow = (1.0 - smoothstep(0.32, 0.45, slope)) * smoothstep(-0.11, 0.02, face);
+        float line = 0.245 + 0.36 * smoothstep(0.37, 0.95, uLight) * (1.0 - smoothstep(0.22, 0.75, uDusk));
+        float sunlit = smoothstep(-0.012, 0.012, face) * (1.0 - smoothstep(line - 0.016, line + 0.016, slope));
+        sunlit *= 1.0 - smoothstep(0.43, 0.57, h);
+        float shoulder = 1.0 - smoothstep(0.22, 0.49, abs(summit));
+        midColor += shoulder * snow * vec3(0.30, 0.28, 0.29);
+        midColor += shoulder * sunlit * mix(vec3(0.51, 0.19, 0.08), vec3(0.62, 0.39, 0.17), day);
     }
     if (depth > 0.0) c = mist;
     c = mix(c, farColor, smoothstep(far - aa, far + aa, h));
@@ -156,7 +236,7 @@ vec3 landscape(vec2 uv, float aspect, float px) {
 
     if (depth > 0.0) {
         float moonX = moonCenter.x * span / aspect;
-        float path = x - mix(moonX, 0.0, dawn) + ripple * (0.033 + depth * 0.5);
+        float path = x - mix(moonX, sun.x * span / aspect, dawn) + ripple * (0.033 + depth * 0.5);
         float reflection = 1.0 / (1.0 + 64.0 * path * path);
         c = mix(c, mist, 0.36 + 0.12 * reflection);
         c = mix(c, ink * 0.39, smoothstep(0.0, 0.41, depth));
@@ -176,6 +256,7 @@ vec3 landscape(vec2 uv, float aspect, float px) {
         vec3 bankColor = mix(ink * 0.52, mist, 0.19 * smoothstep(0.62, 0.82, bankY));
         c = mix(c, bankColor, smoothstep(bank - px, bank + px, bankY));
     }
+    c = atmosphere(c, ink, x, y, screenX, px);
     return mix(c, ink * 0.24, trees);
 }
 

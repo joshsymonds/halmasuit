@@ -53,21 +53,22 @@ All six rounds submitted 240 head draws with no disjoint results.
 
 | Backdrop | Round 1 (ns) | Round 2 (ns) | Round 3 (ns) | Median GPU ms per pair |
 | --- | ---: | ---: | ---: | ---: |
-| Aurora | 1,790,642,800 | 1,785,433,640 | 1,786,784,800 | 14.89 |
-| Horizon | 1,967,484,600 | 2,035,319,840 | 2,047,061,280 | 16.96 |
+| Aurora | 1,655,045,440 | 1,654,357,720 | 1,649,496,560 | 13.79 |
+| Horizon | 1,874,786,480 | 1,870,581,040 | 1,868,831,360 | 15.59 |
 
-At 60 Hz a refresh takes 16.67 ms. Aurora used most of that interval
-and Horizon exceeded it in two rounds. Both exceeded the 8.33 ms
-interval at 120 Hz. These numbers apply to redrawing both heads in full
-on this GPU. They do not predict a live desktop's frame rate.
+At 60 Hz a refresh takes 16.67 ms. Both scenes fit inside that interval
+in these rounds, with little time left for other work. Both exceeded
+the 8.33 ms interval at 120 Hz. Horizon holds still after the flock
+passes. These offscreen numbers cover full redraws of the settled
+desktop. They do not measure sign-in or predict live frame rates.
 
 Input SHA-256 sums for these runs and the gallery renders follow.
 
 ```text
-994d0463af941ed21c0715edab497d7a6ee8c94eac1b33193ed91450a6b39c64  backdrops/aurora/wallpaper.json
-757c6b56d61c7da31dbfb8f77572f5e885769feffebc65a9c87f1076eb6d11f1  backdrops/aurora/main.glsl
-ee9c3908917de4a5772ce12f2afc964da38e0dd846997ac2458bdb66726bf687  backdrops/horizon/wallpaper.json
-badb8a18b47b9d9cf89823333c38605a814d0a36fae0dc5ea2010f325f122336  backdrops/horizon/main.glsl
+3af0bb672c269ba00250cb45f42ed83f24d632817f749e2a9ba179220313fe08  backdrops/aurora/wallpaper.json
+23a204fc7df5852e2af85472c2e5f0651ecac91c05c971908aa775a1e984177b  backdrops/aurora/main.glsl
+3e24b74eca445f060bfa194b95fd93018579ff6973bde8d7cd31463be6254658  backdrops/horizon/wallpaper.json
+a487c07713dd415484a8f32720a06d9c77225c486f340b67e83ab32da93de33c  backdrops/horizon/main.glsl
 ```
 
 ## Rebuild the gallery
@@ -92,7 +93,7 @@ cue. Each movie lasts 12.5 seconds.
 | Movie | Poster from original PNG | Time |
 | --- | --- | ---: |
 | `aurora.mp4` | `aurora.webp` | 3400 ms |
-| `horizon-lifecycle.mp4` | `horizon-lifecycle.webp` | 3000 ms |
+| `horizon-lifecycle.mp4` | `horizon-lifecycle.webp` | 5200 ms |
 
 All four assets are 1152 × 648. The MP4s use silent H.264, 4:2:0 BT.709
 and fast start. The tool checks stream metadata before installing the
