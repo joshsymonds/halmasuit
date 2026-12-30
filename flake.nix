@@ -1608,7 +1608,7 @@
         # greeter, no libEGL warnings, and a retry through hosted niri
         # after real PAM rejection with U2F enabled.
         halmasuit-live-signin = import ./tests/halmasuit-live-signin.nix {
-          inherit (self.packages.x86_64-linux) halmasuit-layer-shell-test-client;
+          inherit (self.packages.x86_64-linux) halmasuit-layer-shell-test-client halmasuit-toplevel-test-client;
           inherit (self.packages.x86_64-linux) halmasuit-audio halmasuit-output;
           inherit (self.packages.x86_64-linux) niri-hosted;
           dmsShell = self.packages.x86_64-linux.dms-hosted;

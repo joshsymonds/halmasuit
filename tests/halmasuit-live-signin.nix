@@ -42,6 +42,7 @@
   halmasuit-audio,
   halmasuit-output,
   halmasuit-layer-shell-test-client,
+  halmasuit-toplevel-test-client,
   ssimulacra2-cli,
 }:
 
@@ -111,6 +112,24 @@ pkgs.testers.runNixOSTest {
 
       programs.niri.enable = true;
       programs.niri.package = niri;
+      environment.etc."niri/config.kdl".text = ''
+        hotkey-overlay { skip-at-startup; }
+        animations { off; }
+        window-rule {
+            match app-id=r#"^halmasuit[.]test[.]toplevel$"#
+            open-floating true
+            draw-border-with-background false
+            default-column-width { fixed 640; }
+            default-window-height { fixed 480; }
+            opacity 0.25
+            background-effect {
+                blur true
+                xray false
+                saturation 0.0
+                noise 0.0
+            }
+        }
+      '';
 
       programs.dms-greeter = {
         enable = true;
@@ -376,12 +395,6 @@ pkgs.testers.runNixOSTest {
         niri_pid = manager + " show -P MainPID halmasuit-niri.service"
         original = machine.succeed(niri_pid)
         run = f"{alice} systemd-run --user --quiet --collect"
-        machine.succeed(
-            f"{run} --setenv=QT_QUICK_BACKEND=software --setenv=QS_DISABLE_CRASH_HANDLER=1 "
-            "${dmsShell}/bin/dms run --session"
-        )
-        lock = f"{run} --pipe --wait ${dmsShell}/bin/dms ipc call lock "
-        machine.wait_until_succeeds(lock + "isLocked | grep -x false", timeout=60)
         # Hosted Niri must keep the live host visible through its output
         # while still drawing the system copy into its own screenshots.
         msg = f"{run} --pipe --wait ${niri-hosted}/bin/niri msg"
@@ -392,13 +405,64 @@ pkgs.testers.runNixOSTest {
                 sample = frame.convert("RGB").resize((64, 48), Image.Resampling.NEAREST)
                 return [sample.getpixel((x, y)) for x in (3, 5, 58, 60) for y in range(8, 44)]
 
-        def desktop_edges(name):
+        def desktop_capture(name):
             shot = f"/run/user/1001/{name}.png"
             machine.succeed(f"{msg} action screenshot-screen --path {shot}")
             machine.wait_until_succeeds(f"tail -c8 {shot} | head -c4 | grep -q IEND")
             machine.copy_from_vm(shot)
-            return edges(machine.out_dir / f"{name}.png")
+            return machine.out_dir / f"{name}.png"
 
+        def desktop_edges(name):
+            return edges(desktop_capture(name))
+
+        # Run the probe before DMS. Its welcome window covers the
+        # wallpaper on a new login and would give a false positive.
+        # Compare the live host with Niri's capture, which already includes
+        # the mirror. Desaturation makes a missing blur source measurable
+        # even over a smooth wallpaper. Avoid pointer and window edges.
+        machine.succeed(
+            f"{run} --unit=frost-probe ${halmasuit-toplevel-test-client}/bin/halmasuit-toplevel-test-client"
+        )
+        machine.wait_until_succeeds(f"{msg} windows | grep -F halmasuit.test.toplevel", timeout=20)
+        visual.wait_scene_settled(machine)
+
+        def interior(path):
+            with Image.open(path) as frame:
+                grid = frame.convert("RGB").resize((64, 48), Image.Resampling.NEAREST)
+                return [grid.getpixel((x, y)) for x in range(21, 43) for y in range(16, 32)]
+
+        def check_frost(label):
+            expected = interior(desktop_capture(label))
+            actual = interior(visual.capture(machine, "host-" + label))
+            # Pink foreground (255, 34, 170) at 25% over grayscale.
+            tinted = sum(abs(r - g - 55) <= 3 and abs(b - g - 34) <= 3 for r, g, b in expected)
+            assert tinted >= 300, (label, tinted, expected[:5], actual[:5])
+            matched = sum(max(abs(a - b) for a, b in zip(x, y)) <= 3 for x, y in zip(expected, actual))
+            assert matched >= 300, ("hosted blur missing", label, matched, expected[:5], actual[:5])
+            return actual
+
+        plain = check_frost("frosted")
+        # A bottom layer sits above the wallpaper and below the window.
+        # A wallpaper-only blur would ignore its edge completely.
+        machine.succeed(
+            f"{run} --unit=frost-underlay --setenv=HALMASUIT_TESTCLIENT_LAYER=bottom "
+            "--setenv=HALMASUIT_TESTCLIENT_SIZE=240x200 --setenv=HALMASUIT_TESTCLIENT_COLOR=ffffff "
+            "${halmasuit-layer-shell-test-client}/bin/halmasuit-layer-shell-test-client"
+        )
+        machine.wait_until_succeeds(f"{msg} layers | grep -F halmasuit-layer-shell-test-client", timeout=20)
+        visual.wait_scene_settled(machine)
+        stacked = check_frost("frosted-stacked")
+        changed = sum(y[1] - x[1] > 24 for x, y in zip(plain, stacked))
+        assert changed >= 40, ("blur lost the intervening layer", changed)
+        machine.succeed(f"{manager} stop frost-underlay.service frost-probe.service")
+        machine.wait_until_fails(f"{msg} windows | grep -F halmasuit.test.toplevel", timeout=20)
+
+        machine.succeed(
+            f"{run} --setenv=QT_QUICK_BACKEND=software --setenv=QS_DISABLE_CRASH_HANDLER=1 "
+            "${dmsShell}/bin/dms run --session"
+        )
+        lock = f"{run} --pipe --wait ${dmsShell}/bin/dms ipc call lock "
+        machine.wait_until_succeeds(lock + "isLocked | grep -x false", timeout=60)
         inside = desktop_edges("mirror")
         system = edges(visual.capture(machine, "host-mirror", "wallpaper-only"))
         matches = sum(max(abs(a - b) for a, b in zip(x, y)) <= 2 for x, y in zip(inside, system))

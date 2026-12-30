@@ -44,6 +44,12 @@ through its desktop. It keeps a copy for screenshots, screencasts and blur.
 This avoids showing a pre-lock wallpaper when the desktop resumes.
 [Record the transition](tests/film/) in a disposable VM.
 
+For frosted windows, set `blur true` in the Niri window rule's
+`background-effect` block. With `xray false`, Niri blurs the wallpaper
+and the windows underneath together. With `xray true`, only the wallpaper
+shows through the blur. The window must have transparent or translucent
+pixels for either effect to show.
+
 Hosted Niri starts `halmasuit-wallpaper` on the background layer. Run
 `halmasuit-wallpaper --provide /path/to/image.png` to share a still
 across this login's desktops. Stop the provider to restore the system

@@ -722,3 +722,242 @@
                  compute_scrolling_crop_bounds(
                      self.working_area,
                      scale,
+--- a/src/niri.rs
++++ b/src/niri.rs
+@@ -4963,6 +4963,15 @@
+         let state = self.output_state.get(output).unwrap();
+         let xray = &state.xray;
+         let layer_map = layer_map_for_output(output);
++        // Only hosted output skips the mirrored layer. Captures already
++        // draw it, and the lock screen must never sample the session.
++        xray.hosted_mirror.set(
++            ctx.target == RenderTarget::Output
++                && output.user_data().get::<Hosted>().is_some()
++                && !self.is_locked()
++                && layer_map.layers_on(Layer::Background)
++                    .any(|s| s.namespace() == "halmasuit-wallpaper-mirror"),
++        );
+
+         // FIXME: it would be cool to call this code on-demand. It's even relatively simple to do:
+         // move this function to after the render_inner() call, check if
+--- a/src/render_helpers/xray.rs
++++ b/src/render_helpers/xray.rs
+@@ -23,6 +23,7 @@
+
+ #[derive(Debug)]
+ pub struct Xray {
++    pub hosted_mirror: std::cell::Cell<bool>,
+     // The buffers are per-render-target to avoid constant rerendering when screencasting.
+     pub background: [Rc<RefCell<EffectBuffer>>; RenderTarget::COUNT],
+     pub backdrop: [Rc<RefCell<EffectBuffer>>; RenderTarget::COUNT],
+@@ -86,6 +87,7 @@
+ impl Xray {
+     pub fn new() -> Self {
+         Self {
++            hosted_mirror: Default::default(),
+             background: array::from_fn(|_| Rc::new(RefCell::new(EffectBuffer::new()))),
+             backdrop: array::from_fn(|_| Rc::new(RefCell::new(EffectBuffer::new()))),
+             backdrop_color: Color32F::TRANSPARENT,
+--- a/src/render_helpers/damage.rs
++++ b/src/render_helpers/damage.rs
+@@ -18,6 +18,13 @@
+             commit: Default::default(),
+             geometry: Default::default(),
+         }
++    }
++
++    pub fn from_buffer(
++        buffer: &super::effect_buffer::EffectBuffer,
++        geometry: Rectangle<f64, Logical>,
++    ) -> Self {
++        Self { id: buffer.id().clone(), commit: buffer.commit(), geometry }
+     }
+
+     pub fn damage_all(&mut self) {
+--- a/src/render_helpers/background_effect.rs
++++ b/src/render_helpers/background_effect.rs
+@@ -197,9 +197,27 @@
+             );
+         } else {
+             // Render non-xray effect.
+-            let elem = self
++            let geometry = params.geometry;
++            let mut elem = self
+                 .nonxray
+                 .render(ns, params, blur_options, noise, saturation);
++            // An ordinary framebuffer blur needs the scene behind the
++            // window, including the wallpaper below the transparent host
++            // surface. Keep the mirror out of the visible layer stack.
++            if blur && ctx.target == super::RenderTarget::Output {
++                if let Some(xray) = ctx.xray.filter(|x| x.hosted_mirror.get()) {
++                    let bg = &xray.background[ctx.target as usize];
++                    let mut buffer = bg.borrow_mut();
++                    if buffer.prepare(ctx.renderer, false) {
++                        elem.wallpaper = Some(bg.clone());
++                        // The mirror can advance without a window commit.
++                        // Damage only this effect, using the buffer's epoch.
++                        push(elem.into());
++                        push(ExtraDamage::from_buffer(&buffer, geometry).into());
++                        return;
++                    }
++                }
++            }
+             push(elem.into());
+         }
+     }
+--- a/src/render_helpers/framebuffer_effect.rs
++++ b/src/render_helpers/framebuffer_effect.rs
+@@ -28,6 +28,7 @@
+
+ #[derive(Debug)]
+ pub struct FramebufferEffectElement {
++    pub wallpaper: Option<std::rc::Rc<RefCell<super::effect_buffer::EffectBuffer>>>,
+     id: Id,
+     commit: CommitCounter,
+     geometry: Rectangle<f64, Logical>,
+@@ -79,6 +80,7 @@
+         }
+
+         FramebufferEffectElement {
++            wallpaper: None,
+             id,
+             commit: self.commit,
+             geometry: params.geometry,
+@@ -304,9 +306,25 @@
+             }
+
+             if let Some((blur, options)) = blur {
++                let wallpaper = self.wallpaper.as_ref().and_then(|buffer| {
++                    buffer.borrow_mut().render(frame, false).ok()
++                });
+                 let mut guard = frame.renderer();
+                 let renderer = guard.as_mut();
+-                match blur.render(renderer, framebuffer, options) {
++                let underlay = wallpaper.as_ref().map(|tex| {
++                    // dst is already in framebuffer coordinates. Hosted EGL
++                    // flips Y, but the effect buffer uses Transform::Normal.
++                    let w = tex.size().w as f32;
++                    let h = tex.size().h as f32;
++                    let mut y = dst.loc.y as f32 / h;
++                    let mut dy = dst.size.h as f32 / h;
++                    if transform == Transform::Flipped180 {
++                        y = 1. - y;
++                        dy = -dy;
++                    }
++                    (tex, [dst.loc.x as f32 / w, y, dst.size.w as f32 / w, dy])
++                });
++                match blur.render_with_wallpaper(renderer, framebuffer, options, underlay) {
+                     Ok(blurred) => inner.intermediate = Some(blurred),
+                     Err(err) => {
+                         warn!("error rendering blur: {err:?}");
+--- a/src/render_helpers/blur.rs
++++ b/src/render_helpers/blur.rs
+@@ -51,6 +51,8 @@
+     program: ffi::types::GLuint,
+     uniform_tex: ffi::types::GLint,
+     uniform_half_pixel: ffi::types::GLint,
++    uniform_wallpaper: ffi::types::GLint,
++    uniform_wallpaper_rect: ffi::types::GLint,
+     uniform_offset: ffi::types::GLint,
+     attrib_vert: ffi::types::GLint,
+ }
+@@ -66,6 +68,8 @@
+     Ok(BlurProgramInternal {
+         program,
+         uniform_tex: gl.GetUniformLocation(program, tex.as_ptr()),
++        uniform_wallpaper: gl.GetUniformLocation(program, c"wallpaper".as_ptr()),
++        uniform_wallpaper_rect: gl.GetUniformLocation(program, c"wallpaper_rect".as_ptr()),
+         uniform_half_pixel: gl.GetUniformLocation(program, half_pixel.as_ptr()),
+         uniform_offset: gl.GetUniformLocation(program, offset.as_ptr()),
+         attrib_vert: gl.GetAttribLocation(program, vert.as_ptr()),
+@@ -169,6 +173,16 @@
+         source: &GlesTexture,
+         options: BlurOptions,
+     ) -> anyhow::Result<GlesTexture> {
++        self.render_with_wallpaper(renderer, source, options, None)
++    }
++
++    pub fn render_with_wallpaper(
++        &mut self,
++        renderer: &mut GlesRenderer,
++        source: &GlesTexture,
++        options: BlurOptions,
++        wallpaper: Option<(&GlesTexture, [f32; 4])>,
++    ) -> anyhow::Result<GlesTexture> {
+         let _span = tracy_client::span!("Blur::render");
+         trace!("rendering blur");
+
+@@ -228,9 +242,24 @@
+                 vertices.as_ptr().cast(),
+             );
+
++            // Combine premultiplied scene and wallpaper in the first
++            // downsample. Later levels already contain the wallpaper.
++            if let Some((tex, [x, y, w, h])) = wallpaper {
++                gl.ActiveTexture(ffi::TEXTURE1);
++                gl.BindTexture(ffi::TEXTURE_2D, tex.tex_id());
++                // The effect buffer has only level zero and may never
++                // have been sampled through Smithay.
++                gl.TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_MIN_FILTER, ffi::LINEAR as i32);
++                gl.TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_MAG_FILTER, ffi::LINEAR as i32);
++                gl.TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_WRAP_S, ffi::CLAMP_TO_EDGE as i32);
++                gl.TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_WRAP_T, ffi::CLAMP_TO_EDGE as i32);
++                gl.ActiveTexture(ffi::TEXTURE0);
++                gl.Uniform1i(program.uniform_wallpaper, 1);
++                gl.Uniform4f(program.uniform_wallpaper_rect, x, y, w, h);
++            }
+             let src = once(source).chain(&self.textures[1..]);
+             let dst = &self.textures[1..];
+-            for (src, dst) in zip(src, dst) {
++            for (level, (src, dst)) in zip(src, dst).enumerate() {
+                 let dst_size = dst.size();
+                 let w = dst_size.w;
+                 let h = dst_size.h;
+@@ -266,6 +295,13 @@
+                 );
+
+                 gl.DrawArrays(ffi::TRIANGLES, 0, 6);
++                if level == 0 && wallpaper.is_some() {
++                    gl.Uniform4f(program.uniform_wallpaper_rect, 0., 0., 0., 0.);
++                    gl.Uniform1i(program.uniform_wallpaper, 0);
++                    gl.ActiveTexture(ffi::TEXTURE1);
++                    gl.BindTexture(ffi::TEXTURE_2D, 0);
++                    gl.ActiveTexture(ffi::TEXTURE0);
++                }
+             }
+
+             gl.DisableVertexAttribArray(program.attrib_vert as u32);
+--- a/src/render_helpers/shaders/blur_down.frag
++++ b/src/render_helpers/shaders/blur_down.frag
+@@ -8,14 +8,26 @@
+ uniform vec2 half_pixel;
+ uniform float offset;
+
++uniform sampler2D wallpaper;
++uniform vec4 wallpaper_rect;
++
++vec4 sample_scene(vec2 uv) {
++    vec4 pixel = texture2D(tex, uv);
++    if (wallpaper_rect.z > 0.0) {
++        vec2 pos = wallpaper_rect.xy + clamp(uv, 0.0, 1.0) * wallpaper_rect.zw;
++        pixel += (1.0 - pixel.a) * texture2D(wallpaper, pos);
++    }
++    return pixel;
++}
++
+ void main() {
+     vec2 o = half_pixel * offset;
+
+-    vec4 sum = texture2D(tex, v_coords) * 4.0;
+-    sum += texture2D(tex, v_coords + vec2(-o.x, -o.y));
+-    sum += texture2D(tex, v_coords + vec2( o.x, -o.y));
+-    sum += texture2D(tex, v_coords + vec2(-o.x,  o.y));
+-    sum += texture2D(tex, v_coords + vec2( o.x,  o.y));
++    vec4 sum = sample_scene(v_coords) * 4.0;
++    sum += sample_scene(v_coords + vec2(-o.x, -o.y));
++    sum += sample_scene(v_coords + vec2( o.x, -o.y));
++    sum += sample_scene(v_coords + vec2(-o.x,  o.y));
++    sum += sample_scene(v_coords + vec2( o.x,  o.y));
+
+     gl_FragColor = sum / 8.0;
+ }
