@@ -1,0 +1,31 @@
+--- a/hosts/gnomon/lab-halmasuit.nix
++++ b/hosts/gnomon/lab-halmasuit.nix
+@@ -60,6 +60,11 @@
+         files = map (pkgs.writeText "config.kdl") (builtins.filter (c: c != null) configs);
+         systemConfig = config.environment.etc."niri/config.kdl".source or null;
+       in {
++        # Run after NVIDIA device setup and before the first compositor frame.
++        boot.initrd.systemd.services.halmasuit.serviceConfig.ExecStartPre = lib.mkAfter [
++          "${pkgs.coreutils}/bin/echo lab stage 1: firmware hold"
++          "${pkgs.coreutils}/bin/sleep 4"
++        ];
+         services.halmasuit.niriSession.package = lib.mkForce hosted;
+         services.halmasuit.multipleDesktops = true;
+         # One login on seat0 so logind manages device access for this trial.
+@@ -87,6 +92,7 @@
+     services.halmasuit.package = inputs.halmasuit.packages.x86_64-linux.halmasuit.overrideAttrs (old: {
+       patches = (old.patches or []) ++ [
+         (inputs.halmasuit.outPath + "/tests/lib/gnomon-continuity.patch")
++        (inputs.halmasuit.outPath + "/tests/lib/gnomon-stages.patch")
+       ];
+     });
+     services.halmasuit.wallpaper = lib.mkForce {
+@@ -99,7 +105,7 @@
+     halmasuit.lab.crcSampler.enable = lib.mkForce false;
+     services.halmasuit.rendering.firmwareDissolve = "stretch";
+     boot.initrd.systemd.services.halmasuit.environment.HALMASUIT_LAB_CONTINUITY = "1";
+-    boot.initrd.systemd.services.halmasuit.environment.HALMASUIT_LAB_FLIP_TIMING = "1";
++    boot.initrd.systemd.services.halmasuit.environment.HALMASUIT_LAB_CAMERA_SYNC = "1";
+     halmasuit.lab.u2fOffServices = lib.mkForce [];
+     halmasuit.lab.displayManagerUnit = lib.mkForce "halmasuit.service";
+     fileSystems."/home".neededForBoot = true;

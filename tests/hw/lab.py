@@ -543,7 +543,7 @@ class Lab:
 
     def run_experiment(
         self, name: str, attended: bool = False, *, handoff: bool = False, desktop: bool = False, gop: bool = False,
-        matched: bool = False, continuity: bool = False
+        matched: bool = False, continuity: bool = False, staged: bool = False
     ) -> None:
         plan = EXPERIMENTS[name]
         run = RunLog(self.state_root, self.clock.stamp(), name, self.emit)
@@ -555,7 +555,7 @@ class Lab:
             head = self._head_rev()
             run.say(f"experiment {name} from halmasuit {head}")
             if handoff or desktop or gop or matched or continuity:
-                toplevel, uki = self._build_handoff(run, head, desktop, gop, matched, continuity)
+                toplevel, uki = self._build_handoff(run, head, desktop, gop, matched, continuity, staged)
             else:
                 toplevel = self._build(name, "toplevel", head)
                 uki = self._build(name, "uki", head)
@@ -673,12 +673,12 @@ class Lab:
         ).strip()
 
     def _build_handoff(self, run: RunLog, head: str, desktop: bool, gop: bool, matched: bool,
-                       continuity: bool = False) -> tuple[str, str]:
+                       continuity: bool = False, staged: bool = False) -> tuple[str, str]:
         command = ["bash", str(self.repo_root / "tests/hw/build-handoff.sh"), str(self.repo_root), head]
         if desktop:
             patch = self.layer.local(["git", "-C", str(self.repo_root), "show", f"{head}:tests/lib/desktop.patch"])
             (run.directory / "desktop.patch").write_text(_ok(patch, "read desktop patch"), encoding="utf-8")
-            command.append("--continuity-desktop" if continuity else "--desktop")
+            command.append("--staged-desktop" if staged else "--continuity-desktop" if continuity else "--desktop")
         elif gop:
             command.append("--gop")
         elif matched:
@@ -696,6 +696,8 @@ class Lab:
         mode = "desktop" if desktop else "GOP survival" if gop else "camera handoff"
         if matched:
             mode = "matched raster"
+        elif staged:
+            mode = "staged display timing desktop"
         elif continuity:
             mode = "firmware dissolve and retained DP-3" + (" desktop" if desktop else "")
         run.say(f"{mode} build: {toplevel} {uki}")
@@ -1309,6 +1311,10 @@ def main(
     parser.add_argument("experiments", nargs="+", metavar="EXPERIMENT", choices=sorted(EXPERIMENTS))
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument(
+        "--staged-desktop", action="store_true",
+        help="film the DP-3 handoff, DP-2 activation and dissolve with four-second holds and a sync pulse",
+    )
+    modes.add_argument(
         "--continuity-desktop", action="store_true",
         help="same retained DP-3 trial with hosted Niri, leave it running until the next reboot",
     )
@@ -1371,7 +1377,7 @@ def main(
         help="user whose pam_unix authentication failure must appear in the lab boot journal for the probe to pass",
     )
     options = parser.parse_args(argv)
-    if options.continuity_desktop:
+    if options.continuity_desktop or options.staged_desktop:
         options.continuity = options.desktop = True
     if options.continuity and options.experiments != ["halmasuit-production"]:
         parser.error("--continuity requires just halmasuit-production")
@@ -1401,7 +1407,7 @@ def main(
         try:
             runner.run_experiment(
                 name, attended=options.attended, handoff=options.handoff, desktop=options.desktop,
-                gop=options.gop, matched=options.matched, continuity=options.continuity
+                gop=options.gop, matched=options.matched, continuity=options.continuity, staged=options.staged_desktop
             )
         except LabError as err:
             print(f"lab-run: {name} failed: {err}; queue stopped", file=sys.stderr)

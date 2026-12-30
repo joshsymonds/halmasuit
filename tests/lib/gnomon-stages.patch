@@ -1,0 +1,364 @@
+diff --git a/crates/halmasuit/src/drm.rs b/crates/halmasuit/src/drm.rs
+index f47f222..7a4005c 100644
+--- a/crates/halmasuit/src/drm.rs
++++ b/crates/halmasuit/src/drm.rs
+@@ -436,7 +436,7 @@
+     fn wants_marker(&self) -> bool {
+         match self.phase {
+             CameraPhase::Startup | CameraPhase::Submitted => false,
+-            CameraPhase::Delay(start) => start.elapsed() >= Duration::from_secs(3),
++            CameraPhase::Delay(start) => start.elapsed() >= continuity::HOLD,
+             CameraPhase::Pulse(start) => start.elapsed() < Duration::from_millis(600),
+         }
+     }
+@@ -1862,7 +1862,7 @@
+                         .as_ref()
+                         .is_some_and(CameraSync::wants_marker)
+                 {
+-                    elements.push(camera_marker(&mut self.renderer, osize.w, osize.h)?);
++                    elements.insert(0, camera_marker(&mut self.renderer, osize.w, osize.h)?);
+                     marked = true;
+                 }
+                 elements.push(element);
+@@ -2150,6 +2150,12 @@
+                         .map(|t| t.saturating_duration_since(now))
+                 }
+             })
++            .chain(
++                self.handoff
++                    .as_ref()
++                    .and_then(continuity::Handoff::deadline)
++                    .map(|end| end.saturating_duration_since(now)),
++            )
+             .min()
+     }
+
+@@ -2191,6 +2197,7 @@
+         let mut error = None;
+         let mut any = false;
+         let now = Instant::now();
++        self.advance_trial(now);
+         let mut sample = None;
+         let mut exports = Vec::new();
+         // Frame-audit needs the PRIMARY output's element set after the
+@@ -2824,6 +2831,49 @@
+     }
+ }
+
++fn prepare_scanout<'a, E>(
++    renderer: &mut GlesRenderer,
++    render_res: &'a smithay::backend::drm::compositor::RenderFrameResult<
++        '_,
++        smithay::backend::allocator::gbm::GbmBuffer,
++        smithay::backend::drm::gbm::GbmFramebuffer,
++        E,
++    >,
++    dissolve: Option<&Dissolve>,
++    camera_sync: Option<&CameraSync>,
++    can_defer: bool,
++    synchronous_retry: bool,
++) -> io::Result<(
++    RenderSync,
++    Option<&'a smithay::backend::renderer::sync::SyncPoint>,
++)> {
++    let point = match &render_res.primary_element {
++        PrimaryPlaneElement::Swapchain(slot) => Some(&slot.sync),
++        PrimaryPlaneElement::Element(_) => None,
++    };
++    let sync = RenderSync::prepare(
++        point,
++        render_res.needs_sync() || (!can_defer && dissolve.is_some_and(Dissolve::keep_on_retry)),
++        can_defer && !synchronous_retry,
++    )?;
++    if dissolve.is_some()
++        && camera_sync.is_some_and(|sync| matches!(sync.phase, CameraPhase::Startup))
++    {
++        match &render_res.primary_element {
++            PrimaryPlaneElement::Swapchain(slot) => {
++                if let Err(error) = continuity::inspect(renderer, slot.buffer()) {
++                    tracing::warn!(%error, "lab stage 2: primary readback unavailable");
++                }
++            }
++            PrimaryPlaneElement::Element(_) => {
++                tracing::warn!("lab stage 2: unexpected direct scanout");
++            }
++        }
++    }
++
++    Ok((sync, point))
++}
++
+ /// Composite `elements` over `clear_color` and queue the resulting frame
+ /// for scanout on one output. Free function (not a method) so the caller
+ /// can pass disjoint `&mut` borrows of `self.outputs[i]` and
+@@ -2863,16 +2913,13 @@
+                     timing::Primary::Gpu(submission.fallback(elements, &render_res.states))
+                 });
+             }
+-            let point = match &render_res.primary_element {
+-                PrimaryPlaneElement::Swapchain(slot) => Some(&slot.sync),
+-                PrimaryPlaneElement::Element(_) => None,
+-            };
+-            let sync = RenderSync::prepare(
+-                point,
+-                render_res.needs_sync()
+-                    || (!submission.can_defer
+-                        && surface.dissolve.as_ref().is_some_and(Dissolve::keep_on_retry)),
+-                submission.can_defer && !synchronous_retry,
++            let (sync, point) = prepare_scanout(
++                renderer,
++                &render_res,
++                surface.dissolve.as_ref(),
++                surface.camera_sync.as_ref(),
++                submission.can_defer,
++                synchronous_retry,
+             )
+             .inspect_err(|_| compositor.reset_buffer_ages())?;
+             if sync == RenderSync::Pending {
+diff --git a/crates/halmasuit/src/drm/continuity.rs b/crates/halmasuit/src/drm/continuity.rs
+index 4f4414b..43cd61b 100644
+--- a/crates/halmasuit/src/drm/continuity.rs
++++ b/crates/halmasuit/src/drm/continuity.rs
+@@ -1,6 +1,13 @@
+ //! Gnomon only. Keep the boot raster on DP-3 through login. An inactive
+ //! DP-2 gets its own first scene after the primary has actually flipped.
+ use std::io;
++use std::time::{Duration, Instant};
++
++use smithay::backend::allocator::{Buffer, Fourcc, dmabuf::AsDmabuf, gbm::GbmBuffer};
++use smithay::backend::renderer::{Bind, ExportMem, gles::GlesRenderer};
++use smithay::utils::Rectangle;
++
++pub(super) const HOLD: Duration = Duration::from_secs(4);
+
+ use smithay::reexports::drm::control::{
+     AtomicCommitFlags, Device as _, Mode, ModeFlags, atomic::AtomicModeReq, connector,
+@@ -34,7 +41,9 @@
+ #[derive(Debug, PartialEq, Eq)]
+ enum Stage {
+     Primary,
+-    Secondary,
++    Logo(Instant),
++    Secondary(Instant),
++    Both(Instant),
+     Running,
+ }
+
+@@ -68,35 +77,59 @@
+         }
+     }
+
+-    // Hold progress zero through the second head's first blocking commit.
+-    // The next valid primary flip starts the clock even if DP-2 failed.
+     pub(super) fn releasing_secondary(&self) -> bool {
+-        self.stage == Stage::Primary && self.secondary.is_some()
++        self.stage != Stage::Running && self.secondary.is_some()
+     }
+
+     pub(super) fn starting_secondary(&self, index: usize) -> bool {
+-        self.stage == Stage::Secondary && self.secondary == Some(index)
++        matches!(self.stage, Stage::Secondary(_)) && self.secondary == Some(index)
++    }
++
++    fn waiting(&self, index: usize) -> bool {
++        matches!(self.stage, Stage::Primary | Stage::Logo(_)) && self.secondary == Some(index)
++    }
++
++    pub(super) const fn deadline(&self) -> Option<Instant> {
++        match self.stage {
++            Stage::Logo(end) | Stage::Both(end) | Stage::Secondary(end) => Some(end),
++            _ => None,
++        }
+     }
+
+-    pub(super) fn waiting(&self, index: usize) -> bool {
+-        self.stage == Stage::Primary && self.secondary == Some(index)
++    fn flipped(&mut self, index: usize, now: Instant) {
++        match self.stage {
++            Stage::Primary if index == 0 && self.secondary.is_some() => {
++                tracing::info!("lab stage 2: primary logo presented");
++                self.stage = Stage::Logo(now + HOLD);
++            }
++            Stage::Primary if index == 0 => self.stage = Stage::Running,
++            Stage::Secondary(_) if Some(index) == self.secondary => {
++                tracing::info!("lab stage 3: secondary presented");
++                self.stage = Stage::Both(now + HOLD);
++            }
++            _ => {}
++        }
+     }
+
+-    // Return the head to wake, exactly once. A failed or unmatched cookie
+-    // cannot release the secondary or authorize a refresh probe.
+-    fn flipped(&mut self, index: usize) -> Option<usize> {
++    fn advance(&mut self, now: Instant) -> Option<usize> {
++        if now < self.deadline()? {
++            return None;
++        }
+         match self.stage {
+-            Stage::Primary if index == 0 => {
+-                if let Some(secondary) = self.secondary {
+-                    self.stage = Stage::Secondary;
+-                    return Some(secondary);
++            Stage::Logo(_) => {
++                tracing::info!("lab stage 3: releasing DP-2");
++                self.stage = Stage::Secondary(now + HOLD);
++                self.secondary
++            }
++            Stage::Secondary(_) | Stage::Both(_) => {
++                if matches!(self.stage, Stage::Secondary(_)) {
++                    tracing::warn!("lab stage 3: missing DP-2 flip, trial invalid");
+                 }
+                 self.stage = Stage::Running;
++                Some(0)
+             }
+-            Stage::Secondary if Some(index) == self.secondary => self.stage = Stage::Running,
+-            _ => {}
++            _ => None,
+         }
+-        None
+     }
+ }
+
+@@ -105,15 +138,24 @@
+         self.handoff.as_ref().is_some_and(|h| h.waiting(index))
+     }
+
++    pub(super) fn advance_trial(&mut self, now: Instant) {
++        if let Some(index) = self.handoff.as_mut().and_then(|h| h.advance(now)) {
++            self.outputs[index].redraw.dirty = true;
++            if index == 0 {
++                tracing::info!("lab stage 4: releasing dissolve");
++                // Start the pulse timer on release, never on the first boot flip.
++                if let Some(sync) = &mut self.outputs[0].camera_sync {
++                    sync.phase = super::CameraPhase::Delay(now);
++                }
++            }
++        }
++    }
++
+     pub(super) fn handoff_flip(&mut self, index: usize) {
+         let Some(handoff) = &mut self.handoff else {
+             return;
+         };
+-        if let Some(second) = handoff.flipped(index) {
+-            self.outputs[second].redraw.dirty = true;
+-            tracing::info!("lab continuity primary presented, releasing DP-2");
+-            return;
+-        }
++        handoff.flipped(index, Instant::now());
+         // Wait for a quiet primary after the secondary is up. Never
+         // perturb Smithay's current or pending mode, even on test success.
+         let primary = &self.outputs[0];
+@@ -157,42 +199,89 @@
+     result
+ }
+
++// Inspect the actual swapchain slot after its render fence, before queue_frame.
++// Keep only aggregate RGB counts. No client frames or raw pixels are saved.
++pub(super) fn inspect(renderer: &mut GlesRenderer, buffer: &GbmBuffer) -> io::Result<()> {
++    let mut dma = buffer.export().map_err(io::Error::other)?;
++    let size = dma.size();
++    let target = renderer.bind(&mut dma).map_err(io::Error::other)?;
++    let mapping = renderer
++        .copy_framebuffer(&target, Rectangle::from_size(size), Fourcc::Abgr8888)
++        .map_err(io::Error::other)?;
++    drop(target);
++    let bytes = renderer.map_texture(&mapping).map_err(io::Error::other)?;
++    let bright = bright_pixels(bytes);
++    tracing::info!(?size, bright, "lab stage 2: primary swapchain readback");
++    if bright == 0 {
++        tracing::warn!("lab stage 2: no bright pixels in first buffer");
++    }
++    Ok(())
++}
++
++fn bright_pixels(bytes: &[u8]) -> usize {
++    bytes
++        .as_chunks::<4>()
++        .0
++        .iter()
++        .filter(|p| p[..3].iter().any(|&v| v >= 96))
++        .count()
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+
+-    #[test]
+-    fn only_primary_completion_releases_secondary_once() {
+-        let mut h = Handoff {
++    fn trial() -> Handoff {
++        Handoff {
+             stage: Stage::Primary,
+             secondary: Some(1),
+             desktop: None,
+-        };
+-        assert!(h.releasing_secondary());
++        }
++    }
++
++    #[test]
++    fn timed_holds_require_the_corresponding_flip_and_expire_once() {
++        let mut h = trial();
++        let t = Instant::now();
++        h.flipped(1, t);
++        assert_eq!(h.deadline(), None);
++        assert!(h.waiting(1));
+         assert!(!h.waiting(0));
+-        assert_eq!(h.flipped(1), None);
++        h.flipped(0, t);
++        h.flipped(0, t + HOLD / 2);
++        assert!(h.releasing_secondary());
++        assert_eq!(h.advance(t + Duration::from_millis(3999)), None);
+         assert!(h.waiting(1));
+-        assert_eq!(h.flipped(0), Some(1));
++        assert_eq!(h.advance(t + HOLD), Some(1));
++        assert!(h.starting_secondary(1));
+         assert!(!h.waiting(1));
++        h.flipped(0, t + HOLD);
++        let ack = t + HOLD + Duration::from_millis(120);
++        h.flipped(1, ack);
++        h.flipped(1, ack + HOLD / 2);
++        assert_eq!(h.advance(t + HOLD * 2), None);
++        assert!(h.releasing_secondary());
++        assert_eq!(h.advance(ack + HOLD), Some(0));
+         assert!(!h.releasing_secondary());
+-        assert!(h.starting_secondary(1));
+-        assert!(!h.starting_secondary(0));
+-        assert_eq!(h.flipped(0), None);
+-        assert_eq!(h.stage, Stage::Secondary);
+-        assert_eq!(h.flipped(1), None);
+-        assert!(!h.starting_secondary(1));
+-        assert_eq!(h.stage, Stage::Running);
+-        assert_eq!(h.flipped(0), None);
++        assert_eq!(h.advance(ack + HOLD), None);
+     }
+
+     #[test]
+-    fn solo_primary_never_waits_for_a_missing_output() {
+-        let mut h = Handoff {
+-            stage: Stage::Primary,
+-            secondary: None,
+-            desktop: None,
+-        };
+-        assert_eq!(h.flipped(0), None);
++    fn missing_secondary_does_not_strand_the_logo() {
++        let mut h = trial();
++        let t = Instant::now();
++        h.flipped(0, t);
++        assert_eq!(h.advance(t + HOLD), Some(1));
++        assert_eq!(h.advance(t + HOLD * 2), Some(0));
+         assert_eq!(h.stage, Stage::Running);
++        let mut solo = trial();
++        solo.secondary = None;
++        solo.flipped(0, t);
++        assert_eq!(solo.stage, Stage::Running);
++    }
++
++    #[test]
++    fn black_with_opaque_alpha_is_still_black() {
++        assert_eq!(bright_pixels(&[0, 0, 0, 255, 255, 0, 0, 0]), 1);
+     }
+ }

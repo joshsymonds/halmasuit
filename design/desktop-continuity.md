@@ -196,3 +196,38 @@ An atomic commit alone does not synchronize the two monitors' response
 to a new signal. A recording of both panels is needed to distinguish
 a missing logo frame from a monitor reacquiring video. Do not use
 greeter cadence or the lack of link training as a visual pass.
+
+## Filming separated events on Gnomon
+
+Run `just lab-run halmasuit-production --staged-desktop` from the controller
+for the diagnostic one-shot. The build alone is
+`bash tests/hw/build-handoff.sh . "$(git rev-parse HEAD)" --staged-desktop`.
+It layers `gnomon-stages.patch` on the existing continuity compositor.
+There are no extra NVIDIA changes. Leave the credentials UI alone during
+the recording. Include the entire left screen and both monitors until
+the small white square near the upper left disappears.
+
+1. The initrd service holds for four seconds after device setup, before
+   starting Halmasuit. Check the kernel's NVIDIA registration and early
+   connector probes separately in the monotonic journal.
+2. Halmasuit reconstructs the stretched BGRT logo (the BIOS key legend
+   may be absent). Before queuing DP-3 it reads back the primary swapchain
+   buffer once. The count of pixels with any RGB channel at least 96 can
+   rule out an all-black buffer. It cannot establish a visible scanout.
+   Readback errors make this evidence unavailable. The first valid DP-3
+   completion starts a four-second hold with DP-2 gated.
+3. The first valid DP-2 flip starts another four seconds with the logo
+   fully opaque. A missing secondary acknowledgement times out after four
+   seconds and invalidates the timing trial. Clients stay above the logo.
+4. The next valid primary flip starts the usual two-second dissolve.
+   Four seconds after release, a 600 ms white marker appears on DP-3.
+   Compare both camera edges with the corresponding `camera sync`
+   `flip_us` values. Check the journal again after the marker if SSH came
+   up before it. Use video presentation timestamps, not frame numbers
+   divided by the nominal rate. Allow for display latency and exposure.
+
+A blackout near a boundary identifies a candidate trigger. Move that
+boundary independently for confirmation. Secondary probing can occur
+before either first flip. A clean flip alone cannot establish wire or
+panel continuity. The diagnostic keeps the existing desktop and default
+boot policy and does not enable the intrusive CRC sampler.
