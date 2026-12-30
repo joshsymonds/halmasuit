@@ -30,8 +30,31 @@ void *nvkms_memcpy(void *dst, const void *src, size_t n) { return memcpy(dst, sr
 NvU32 nvKmsKapiGetDisplaySemaphoreOffset(NvU32 index) { abort(); }
 
 static unsigned resultLogs;
+#ifdef LAB
+static NvBool sawCurrent, sawDisplaced;
+#endif
 void nvEvoLog(NVEvoLogType type, const char *format, ...)
 {
+#ifdef LAB
+    if (strstr(format, "event=flip_arm ")) return;
+    if (strstr(format, "event=flip_observe ")) {
+        char line[512];
+        va_list args;
+        va_start(args, format);
+        int n = vsnprintf(line, sizeof(line), format, args);
+        va_end(args);
+        CHECK(n > 0 && (size_t)n < sizeof(line));
+        if (strstr(line, "sample=0 age=1 ")) {
+            CHECK(strstr(line, "begun=1 finished=0 fresh=1") && strstr(line, "released=0"));
+            sawCurrent = TRUE;
+        }
+        if (strstr(line, "sample=0 age=2 ")) {
+            CHECK(strstr(line, "begun=1 finished=0 fresh=1") && strstr(line, "released=1"));
+            sawDisplaced = TRUE;
+        }
+        return;
+    }
+#endif
     if (strstr(format, "event=kapi_result ")) {
         char line[512];
         va_list args;
@@ -317,8 +340,89 @@ static void negativeCases(void)
     printf("import rejected=%u unchanged_output fallback=SET_MODE\n", fallbacks);
 }
 
+#ifdef LAB
+/* Drive the actual matched-image hook with in-memory KAPI pages.
+ * Each normal notifier and the entire fence pool must survive unchanged. */
+static void flipObservation(void)
+{
+    static struct NvKmsKapiDevice device;
+    static struct NvKmsFlipRequestOneHead request;
+    static NvU32 page[1024], pool[1024];
+    struct NvKmsFlipCommonParams *f = &request.flip;
+    struct NvKmsChannelSyncObjects *sync = &f->layer[0].syncObjects.val;
+    struct NvKmsNIsoSurface *note = &f->layer[0].completionNotifier.val.surface;
+    device.notifier.mapped = TRUE;
+    device.notifier.hKmsHandle = 10;
+    device.notifier.pLinearAddress = page;
+    device.notifier.format = NVKMS_NISO_FORMAT_FOUR_WORD_NVDISPLAY;
+    device.semaphore.mapped = TRUE;
+    device.semaphore.hKmsHandle = 11;
+    device.semaphore.pLinearAddress = pool;
+    device.numDisplaySemaphores = 256;
+    f->layer[0].surface.specified = TRUE;
+    f->layer[0].completionNotifier.specified = TRUE;
+    f->layer[0].syncObjects.specified = TRUE;
+    note->surfaceHandle = 10;
+    note->format = device.notifier.format;
+    f->layer[0].surface.handle[0] = 20;
+    request.head = 1;
+    CHECK(HsObserveFlip(&device, &request, 1) == HS_FLIP_COUNT && !device.hsPrimaryFlips);
+    request.head = 0;
+    for (unsigned i = 0; i < 60; i++) {
+        CHECK(HsObserveFlip(&device, &request, 1) == HS_FLIP_COUNT);
+        CHECK(!sync->u.semaphores.release.surface.surfaceHandle);
+    }
+    for (unsigned i = 0; i < HS_FLIP_COUNT + 3; i++) {
+        const unsigned slot = i % 2;
+        f->layer[0].surface.handle[0] = 20 + slot;
+        note->offsetInWords = 4 * slot;
+        memset(sync, 0, sizeof(*sync));
+        if (i == 2) {
+            sync->u.semaphores.release.surface.surfaceHandle = 11;
+            sync->u.semaphores.release.surface.offsetInWords = 20;
+            sync->u.semaphores.release.value = NVKMS_KAPI_SEMAPHORE_VALUE_DONE;
+            sync->u.semaphores.acquire.surface = sync->u.semaphores.release.surface;
+            sync->u.semaphores.acquire.value = NVKMS_KAPI_SEMAPHORE_VALUE_READY;
+        }
+        if (i == 3) sync->u.semaphores.acquire.surface.surfaceHandle = 11;
+        if (i == 4) sync->useSyncpt = TRUE;
+        if (i == 5) note->offsetInWords = 1024;
+        NvU32 original[1024], fences[1024];
+        memcpy(original, page, sizeof(page));
+        memcpy(fences, pool, sizeof(pool));
+        struct NvKmsFlipRequestOneHead before = request;
+        const NvU32 index = HsObserveFlip(&device, &request, 1);
+        if (i < HS_FLIP_COUNT && (i < 2 || i >= 6)) {
+            CHECK(index == i && device.hsFlips[i].dedicated);
+            const struct NvKmsSemaphore *rel = &sync->u.semaphores.release;
+            CHECK(rel->surface.surfaceHandle == 10 && rel->value == 0x48530001U + i);
+            CHECK(rel->surface.offsetInWords == 4 * (HS_FLIP_BASE + i));
+            CHECK(!page[rel->surface.offsetInWords]);
+            before.flip.layer[0].syncObjects.val.u.semaphores.release = *rel;
+        } else if (i == 2) {
+            CHECK(index == i && !device.hsFlips[i].dedicated && device.hsFlips[i].releaseIndex == 5);
+        } else if (i == 3) {
+            CHECK(index == i && !device.hsFlips[i].value);
+        } else CHECK(index == HS_FLIP_COUNT);
+        CHECK(!memcmp(&before, &request, sizeof(request)));
+        CHECK(!memcmp(original, page, sizeof(page)) && !memcmp(fences, pool, sizeof(pool)));
+        if (i >= HS_FLIP_COUNT) continue;
+        if (device.hsFlips[i].dedicated) {
+            HsReadFlip(&device, i, 0);
+            nvKmsSetNotifier(slot, page, 0x110000010ULL + i * 32);
+            if (i == 1) page[4 * HS_FLIP_BASE] = device.hsFlips[0].value;
+        }
+    }
+    CHECK(device.hsPrimaryFlips == 60 + HS_FLIP_COUNT + 2);
+    CHECK(sawCurrent && sawDisplaced);
+}
+#endif
+
 int main(void)
 {
+#ifdef LAB
+    flipObservation();
+#endif
     struct BootRoute route;
     fixture();
     dev.coreInitMethodsPending = TRUE;
