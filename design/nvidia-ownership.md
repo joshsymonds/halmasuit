@@ -5,7 +5,9 @@ can hand a running stream to a native group under synthetic approvals.
 The observed Linux path fails its prerequisites. The lab adds
 [passive instrumentation](../tests/lib/nvidia-ownership.patch) and a
 [matched-mode feasibility query](#asking-rm-about-the-inherited-head).
-Normal Gnomon generations do not load the lab driver.
+Normal Gnomon generations do not load the lab driver. The
+[unbound console experiment](#binding-the-console-on-the-first-update)
+covers the missing software binding observed on Gnomon.
 
 ## One proposal across both drivers
 
@@ -42,7 +44,7 @@ stream programming, DSC, DFP cache and content-protection callbacks.
 This is a failure of the attempted shortcut in the fixture. No such
 failure was injected on hardware.
 
-## Deferred adoption
+## Deferred adoption with an already bound surface
 
 1. Reject a guessed or changed link, loss of lock, D3, missing panel,
    stale route, missing or substituted surface, missing allocation or
@@ -181,9 +183,81 @@ took **219.998 ms**. All three waits reported zero timeouts. Both greeter
 cadence checks passed at 59.95 and 120.00 flips/s. The lab returned to
 generation 948 with matching boot file checksums.
 
-The next experiment is to model acquiring and releasing a real NVKMS
-reference to this registered object in the offline first-update path.
-Verify which window methods that requires and whether they can interlock
-with the retained head without moving any active physical window. Keep
-the stream transfer offline until link validation and recovery are also
-demonstrated. The feasibility query never submitted that transfer.
+## Binding the console on the first update
+
+**Offline result.** NVIDIA 615.78.08 can generate reciprocal interlocks
+between the core and window 0 while excluding the seven windows whose
+owners change. This establishes that the command format can express the
+proposal. Gnomon has never executed this sequence.
+
+Run `just lab-nvidia-replay` against the pinned source. The
+[binding fixture](../tests/hw/nvidia-binding.h) starts with an empty
+software layer and a registered console. Gnomon's pointer mismatch could
+also mean a different object. The fixture assumes the head is retained and the link is known.
+It models the hardware references, descriptor addresses, neutral color
+pipeline and notifier writes. The [core fixture](../tests/hw/nvidia-core.c) extracts
+the original handle lookup, pitch checks, reference counters and teardown
+collector. It links the real flip producer, software floating-point math
+and notifier parser. All channel kickoffs terminate in RAM.
+
+### Two ways to submit the same image
+
+In `nvkms-modeset.c`, any change to the window mapping separates the
+modeset update from the flip. At a lower level, `EvoInitWindowMapping3`
+in `nvkms-evo3.c` excludes only the individual remapped windows from
+core interlock. The control reproduces the split with an explicit flip.
+The candidate passes one update state to both producers. Both grant a
+retained head and freshly computed usage before submission.
+
+| Captured method | Separate updates | Paired updates |
+| --- | ---: | ---: |
+| Core waits for window 0 | 0 | 1 |
+| Window 0 waits for core | 0 | 1 |
+| Window 0 includes itself | 1 | 1 |
+| Other window flips | 0 | 0 |
+
+There are two channel submissions even in the paired case. The replay
+decodes the X8R8G8B8 format, 4096-byte pitch, 1024×768 image and window
+dimensions, non-tearing presentation and a single enabled image plane.
+The active SOR, display ID, raster size, tile mask and physical window
+assignment get no replacement methods. The experiment does not validate
+the monitor's color, a subsequent resolution change or dual 120 Hz.
+
+### Keeping both objects alive
+
+The driver moves the requested layer into its software state before it
+submits the window update. That pointer cannot prove completion.
+The experiment holds the registered image and the window notifier through
+the decision. It rejects an orphan, missing display permission, bad pitch,
+an exhausted reference counter, insufficient usage and a forbidden
+interlock. A guessed DisplayPort link still takes ordinary teardown.
+
+The [combined transport test](../tests/hw/nvidia-transport.cpp) requires
+both completions, a matching registration and a still-valid stream.
+A lost core notification, unfinished window flip, invalidated registration
+or lost link leaves the stream in the firmware group in the replay.
+Temporary references survive the decision. The test assumes quiescence
+when discarding its inert buffers. A hardware recovery procedure remains
+unproven.
+
+On success, both objects follow the same RM and structure counts.
+
+| Stage | Count per object |
+| --- | ---: |
+| Registration | 1 |
+| Temporary hold | 2 |
+| New flip reference | 3 |
+| Temporary hold released | 2 |
+| Replacement takes over | 1 |
+
+`nvEvoUnregisterSurface` in `nvkms-surface.c` invokes cleanup when
+other RM references remain. The real `ClearSurfaceUsageCollect` marks the
+main layer for a null flip for **either** object once the software layer
+is populated, even before the window kickoff. Neither object triggers
+that decision after replacement. The fixture inspects the decision only.
+It never unregisters the owner or programs a null flip on a device.
+
+A live implementation must serialize console removal with the handoff,
+establish the actual link and active route before submission, and recover
+from uncertain completion without releasing memory still in use. The
+ordinary Linux owner change and guessed link still prevent a live trial.

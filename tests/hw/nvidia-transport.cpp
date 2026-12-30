@@ -527,8 +527,8 @@ bool firmwareOnly(Fixture &f) {
            !f.bridge.dpyIdList[0] && !f.native.member && !f.sink.activeGroup;
 }
 
-bool eligible(Fixture &f) {
-    return hsSurfaceMatches() && firmwareOnly(f) && f.bridge.headMask == 1 && f.sor.mask == 1 &&
+bool validStream(Fixture &f) {
+    return firmwareOnly(f) && f.bridge.headMask == 1 && f.sor.mask == 1 &&
            f.connectorActive && f.previousPlugged && !f.bIsDiscoveryDetectActive &&
            f.isDiscoveryDetectComplete && !f.linkGuessed && !f.isLinkQuiesced &&
            !f.linkUseMultistream() && !f.fec && !f.bFECEnable &&
@@ -537,6 +537,10 @@ bool eligible(Fixture &f) {
            !f.isLinkInD3() && !f.isLinkLost() && f.isLinkStatusValid(4) &&
            !f.isHeadShutDownNeeded(&f.native, 0, f.mode()) &&
            !f.isLinkTrainingNeededForModeset(f.mode());
+}
+
+bool eligible(Fixture &f) {
+    return hsSurfaceMatches() && validStream(f);
 }
 
 // Replace only the ownership bookkeeping, after the modeled completion
@@ -598,9 +602,7 @@ Result transfer(Fixture &f, Trial t) {
     return Result::Adopted;
 }
 
-void coordinated(Trial t, Result expected) {
-    Fixture f;
-    CHECK(transfer(f, t) == expected);
+void verifyTransfer(Fixture &f, Result expected) {
     CHECK(hsCapturedUpdates() == unsigned(expected != Result::Stock));
     CHECK(!f.attaches && !f.detaches && !f.skips && !f.training && !f.assessments);
     CHECK(!f.diagnostics && !f.zero && !f.d3 && !f.flushes && !f.completions);
@@ -628,7 +630,38 @@ void coordinated(Trial t, Result expected) {
     CHECK(f.detaches == 1 && f.d3 == 1 && f.zero == 1 && f.activeGroups.isEmpty());
     CHECK(!f.bridge.headMask && !f.bridge.dpyIdList[0] && !f.native.member);
     CHECK(!f.native.headAttached && !f.perHeadAttachedGroup[0] && !f.sink.activeGroup);
-    std::puts("transfer deferred: assumed approval/completion, 1 captured UPDATE, 0 LT, native detach once");
+}
+
+void coordinated(Trial t, Result expected) {
+    Fixture f;
+    CHECK(transfer(f, t) == expected);
+    verifyTransfer(f, expected);
+}
+
+void refuseGuessedBinding() {
+    Fixture f;
+    f.configure(hsPrepareBinding());
+    f.dp2 = true;
+    f.boot(false);
+    CHECK(!validStream(f) && !hsSurfaceMatches());
+    verifyTransfer(f, Result::Stock);
+}
+
+void bindConsole(HsBindingTrial trial) {
+    Fixture f;
+    f.configure(hsPrepareBinding());
+    f.dp2 = true;
+    f.matched(dp2LinkRate_2_70Gbps);
+    // Only the link is assumed known here. There is no previous binding.
+    CHECK(validStream(f) && !hsSurfaceMatches());
+    const bool completed = hsCaptureBinding(trial);
+    if (trial == HS_LINK_LOST) f.locked = false;
+    const bool publish = completed && eligible(f);
+    CHECK(publish == (trial == HS_PAIRED));
+    if (publish) adopt(f);
+    else CHECK(firmwareOnly(f));
+    hsRetireBinding(publish);
+    verifyTransfer(f, publish ? Result::Adopted : Result::PendingRecovery);
 }
 
 } // namespace
@@ -645,6 +678,13 @@ int main() {
         coordinated(trial, Result::PendingRecovery);
     std::puts("transfer timeout: stock wait synthesized FINISHED; ownership withheld");
     coordinated(Trial::Confirmed, Result::Adopted);
+    std::puts("transfer deferred: assumed approval/completion, 1 captured UPDATE, 0 LT, native detach once");
+    refuseGuessedBinding();
+    for (HsBindingTrial trial : {HS_CORE_TIMEOUT, HS_WINDOW_PENDING, HS_REGISTRATION_CHANGED,
+                                 HS_LINK_LOST, HS_PAIRED})
+        bindConsole(trial);
+    std::puts("console binding: split 0/0 vs paired 1/1 interlocks, X8R8G8B8 pitch 4096, unchanged route");
+    std::puts("console lifetime: two completions, four recovery cases, replacement releases old flip");
     stock();
     for (NvU64 rate : {dp2LinkRate_2_70Gbps, dp2LinkRate_5_40Gbps}) {
         std::printf("sst matched current and selected rate: %llu\n", (unsigned long long)rate);

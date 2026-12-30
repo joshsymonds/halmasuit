@@ -9,6 +9,14 @@ struct HsProposal {
     unsigned root, sor, headMask, tiles, physical, fetch;
     unsigned pixelKHz, hTotal, vTotal, blankStart, blankEnd, visibleHeight;
 };
+enum HsBindingTrial {
+    HS_SPLIT, HS_PAIRED, HS_CORE_TIMEOUT, HS_WINDOW_PENDING,
+    HS_REGISTRATION_CHANGED, HS_LINK_LOST
+};
+struct HsProposal hsPrepareBinding(void);
+int hsCaptureBinding(enum HsBindingTrial test);
+void hsRetireBinding(int published);
+
 int hsCoreControls(void);
 struct HsProposal hsPrepareCore(void);
 unsigned hsCapturedUpdates(void);

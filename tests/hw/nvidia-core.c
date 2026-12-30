@@ -18,13 +18,14 @@
 #pragma GCC diagnostic ignored "-Wunused-but-set-variable"
 #include "src/nvkms-evo.c"
 #pragma GCC diagnostic pop
-/* Keep the full flip submitter out of the link. Trap if the real modeset
- * flip pass ever tries to submit a flip for the unchanged head. */
-extern __typeof__(nvFlipEvoOneHead) unusedFlipEvoOneHead;
-#define nvFlipEvoOneHead unusedFlipEvoOneHead
+/* Call the real flip helper explicitly in the binding experiment. The
+ * original unchanged-head control still traps an unexpected flip. */
+extern __typeof__(nvFlipEvoOneHead) replayFlipEvoOneHead;
+#define nvFlipEvoOneHead replayFlipEvoOneHead
 #include "src/nvkms-hw-flip.c"
 #undef nvFlipEvoOneHead
 #include "lib/nvkms-format.c"
+#include "lib/nvkms-sync.c"
 #include "kapi/src/nvkms-kapi.c"
 #include "nvkms-ioctl.h"
 /* Retain the real notifier readers, never the device kickoff/space paths. */
@@ -48,6 +49,26 @@ static void advanceClock(void);
     fprintf(stderr, "core:%d failed: %s\n", __LINE__, #test); exit(1); \
 } } while (0)
 
+/* Use the pinned reference and lookup helpers verbatim. The simulated
+ * owner keeps its registration throughout. Reaching final teardown
+ * would mean the replay released a reference it didn't own. */
+static void FreeSurfaceEvoStruct(NVSurfaceEvoPtr s) { abort(); }
+static void FreeSurfaceEvoRm(NVDevEvoPtr d, NVSurfaceEvoPtr s) { abort(); }
+void nvDIFRNotifyFlip(NVDIFRStateEvoPtr d) { abort(); }
+void nvEvoMoveCursorInternal(NVDispEvoPtr d, NvU32 h, NvS16 x, NvS16 y) { abort(); }
+void nvEvoClearSurfaceUsage(NVDevEvoPtr d, NVSurfaceEvoPtr s, NvBool skipSync) { abort(); }
+//@src/nvkms-evo1.c@^NvU32 nvEvoGetHeadSetStoragePitchValue[(]@^}
+//@src/nvkms-surface.c@^void nvEvoDecrementSurfaceStructRefCnt[(]@^}
+//@src/nvkms-surface.c@^void nvEvoIncrementSurfaceRefCnts[(]@^}
+//@src/nvkms-surface.c@^void nvEvoDecrementSurfaceRefCnts[(]@^}
+//@src/nvkms-surface.c@^void nvEvoDecrementSurfaceRefCntsWithSync[(]@^}
+//@src/nvkms-surface.c@^NvBool nvEvoSurfaceRefCntsTooLarge[(]@^}
+//@src/nvkms-surface.c@^static NVSurfaceEvoPtr GetSurfaceFromHandle[(]@^}
+//@src/nvkms-surface.c@^NVSurfaceEvoPtr nvEvoGetSurfaceFromHandle[(]@^}
+
+//@src/nvkms-flip.c@^NvU32 nvCollectSurfaceUsageMaskOneApiHead[(]@^}
+//@src/nvkms-surface.c@^struct ClearSurfaceUsageCache [{]@^}$
+
 enum { ROOT_ID = 0x2000, SOR = 1, WINDOWS = 8 };
 static NVDevEvoRec dev;
 static NVSurfaceEvoRec *console;
@@ -61,7 +82,8 @@ static const struct NvKmsPerOpenDev *const external = (const void *)&disp;
 static NvU32 armed[NVCA7D_HEAD_SET_PIXEL_CLOCK_FREQUENCY_HI(0) / 4 + 1];
 #define ARMED(method) armed[NVCA7D_##method / 4]
 static NvU32 coreWords[4096], winWords[WINDOWS][256];
-static unsigned idleQueries, kicks, commands;
+static unsigned idleQueries, kicks, windowKicks, commands;
+static NvBool bindingTrial;
 
 void *nvInternalAlloc(size_t size, NvBool zero) { return zero ? calloc(1, size) : malloc(size); }
 void nvInternalFree(void *ptr) { free(ptr); }
@@ -91,6 +113,7 @@ static unsigned impQueries, impLogs, impFits, impSkips;
 static NvU32 impStatus;
 static NVC372_CTRL_IS_MODE_POSSIBLE_PARAMS answer;
 static NvBool measuredImp;
+#endif
 
 const NVEvoApiHandlesRec *nvGetSurfaceHandlesFromOpenDevConst(const struct NvKmsPerOpenDev *open)
 {
@@ -103,7 +126,6 @@ void *nvEvoGetPointerFromApiHandle(const NVEvoApiHandlesRec *handles, NvKmsGener
     CHECK(handles == (const void *)&dev && handle == 1);
     return console;
 }
-#endif
 
 void nvEvoLog(NVEvoLogType type, const char *fmt, ...)
 {
@@ -178,7 +200,12 @@ NvU32 nvRmApiControl(NvU32 client, NvU32 object, NvU32 cmd, void *data, NvU32 by
 
 void nvDmaKickoffEvo(NVEvoChannelPtr ch)
 {
-    CHECK(ch == &core && !kicks);
+    if (bindingTrial && ch == &windows[0]) {
+        CHECK(kicks == 1 && windowKicks < 2);
+        ++windowKicks;
+        return;
+    }
+    CHECK(ch == &core && !kicks && !windowKicks);
     ++kicks;
 }
 
@@ -221,16 +248,21 @@ static void blankLut(NVDevEvoPtr d, NvU32 sd, NvU32 head, const NVFlipLutHwState
     CHECK(!sd && !head && !lut->pLutSurfaceEvo && !bypass);
 }
 
-/* Isolate the disable path shared by nvEvoFlipC6 via EvoFlipC5Common.
- * Omit scan direction, tone mapping and semaphore programming. */
-static void blankWindow(NVDevEvoPtr d, NVEvoChannelPtr ch, const NVFlipChannelEvoHwState *flip,
+/* Use the complete CA7D flip producer for the new binding. Preserve the
+ * isolated disable control for the unchanged-head and shutdown probes. */
+static void windowFlip(NVDevEvoPtr d, NVEvoChannelPtr ch, const NVFlipChannelEvoHwState *flip,
                         NVEvoUpdateState *state, NvBool bypass)
 {
-    CHECK(!bypass && !flip->pSurfaceEvo[NVKMS_LEFT]);
+    if (flip->pSurfaceEvo[NVKMS_LEFT]) {
+        CHECK(bindingTrial && ch == &windows[0] && !bypass);
+        nvEvoFlipC6(d, ch, flip, state, bypass);
+        return;
+    }
+    CHECK(!bindingTrial && !bypass && !flip->pSurfaceEvo[NVKMS_LEFT]);
     CHECK(!EvoFlipC3Common(d, ch, flip, state));
 }
 
-/* Selected nvEvoCA slots. Observe LUT and window blanking as above. */
+/* Selected nvEvoCA slots. No output LUT change in the binding trial. */
 static NVEvoHAL hal = {
     .InitChannel = EvoInitChannelC9,
     .InitWindowMapping = EvoInitWindowMappingCA,
@@ -246,7 +278,12 @@ static NVEvoHAL hal = {
     .ORSetControl = nvEvoORSetControlC3,
     .SetCursorImage = EvoSetCursorImageC9,
     .SetOutputLut = blankLut,
-    .Flip = blankWindow,
+    .Flip = windowFlip,
+    .FlipTransitionWAR = nvEvoFlipTransitionWARC6,
+    .SetILUTSurfaceAddress = EvoSetILUTSurfaceAddressC9,
+    .SetTmoLutSurfaceAddress = EvoSetTmoLutSurfaceAddressC9,
+    .SetSemaphoreSurfaceAddressAndControl = EvoSetSemaphoreSurfaceAddressAndControlC9,
+    .SetAcqSemaphoreSurfaceAddressAndControl = EvoSetAcqSemaphoreSurfaceAddressAndControlC9,
     .SetISOSurfaceAddress = EvoSetISOSurfaceAddressC9,
     .SetWinNotifierSurfaceAddressAndControl = EvoSetWinNotifierSurfaceAddressAndControlC9,
 };
@@ -265,7 +302,8 @@ static void fixture(NvBool ownerChanged)
     memset(&disp, 0, sizeof(disp));
     memset(&work, 0, sizeof(work));
     memset(armed, 0, sizeof(armed));
-    idleQueries = kicks = 0;
+    idleQueries = kicks = windowKicks = 0;
+    bindingTrial = FALSE;
     console = NULL;
     dev.hal = &hal;
     dev.pNvKmsOpenDev = (void *)&dev;
@@ -329,8 +367,8 @@ static void stageShutdown(void)
         &disp, 0, &proposed.disp[0], &work);
 }
 
-/* These paths use one data word per packet. Reject unexpected encodings,
- * duplicate writes and missing writes, including missing zero-valued ones. */
+/* The window path also emits incrementing multi-word packets. Keep the
+ * original single-word contract for the other producers. */
 static unsigned countWrites(const NvU32 *p, const NVEvoChannel *ch, NvU32 method,
                             NvU32 *value)
 {
@@ -338,12 +376,16 @@ static unsigned countWrites(const NvU32 *p, const NVEvoChannel *ch, NvU32 method
     while (p < ch->pb.buffer) {
         CHECK(ch->pb.buffer - p >= 2);
         CHECK(DRF_VAL(_UDISP, _DMA, _OPCODE, p[0]) == NV_UDISP_DMA_OPCODE_METHOD);
-        CHECK(DRF_VAL(_UDISP, _DMA, _METHOD_COUNT, p[0]) == 1);
-        if (4 * DRF_VAL(_UDISP, _DMA, _METHOD_OFFSET, p[0]) == method) {
-            if (value) *value = p[1];
+        const NvU32 words = DRF_VAL(_UDISP, _DMA, _METHOD_COUNT, p[0]);
+        const NvU32 base = 4 * DRF_VAL(_UDISP, _DMA, _METHOD_OFFSET, p[0]);
+        CHECK(words && ch->pb.buffer - p > words);
+        CHECK(words == 1 || (bindingTrial && ch == &windows[0]));
+        for (NvU32 i = 0; i < words; ++i) {
+            if (base + 4 * i != method) continue;
+            if (value) *value = p[1 + i];
             ++count;
         }
-        p += 2;
+        p += words + 1;
     }
     return count;
 }
@@ -464,7 +506,8 @@ static void syntheticLayer(NvU16 width, NvU16 height)
 /* The cache records limits, not a surface. Grant a synthetic X8R8G8B8
  * layer with no window scaling and vary the input to the head scaler.
  * Stop at method generation. Never submit or assume RM permission. */
-static struct HsProposal recordedMapping(NvU16 width, NvU16 height, NvBool report)
+static struct HsProposal recordedMapping(NvU16 width, NvU16 height, NvBool report,
+                                         NvBool unbound)
 {
     fixture(FALSE);
     ARMED(HEAD_SET_TILE_MASK(0)) = 3;
@@ -478,6 +521,21 @@ static struct HsProposal recordedMapping(NvU16 width, NvU16 height, NvBool repor
     }
     hal.InitHwHeadMultiTileConfig(&dev);
     syntheticLayer(width, height);
+    if (unbound) {
+        /* Preserve the registration but give the driver's initial
+         * snapshot no active window surface. */
+        /* Keep these six waits on a separate synthetic device. The lab
+         * trace records at most twelve synchronous waits per device. */
+        dev.deviceId.rmDeviceId = 1;
+        bindingTrial = TRUE;
+        NVFlipChannelEvoHwState *layer = &dev.gpus[0].headState[0].layer[0];
+        console = layer->pSurfaceEvo[NVKMS_LEFT];
+        memset(layer, 0, sizeof(*layer));
+        console->requireDisplayHardwareAccess = TRUE;
+        console->rmRefCnt = console->structRefCnt = 1;
+        dev.fbConsoleSurfaceHandle = 1;
+        dev.caps.maxPitchValue = 16;
+    }
     disp.apiHeadState[0].attributes.color.bpc = NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_10;
     InitProposedModeSetHwState(&dev, external, &proposed);
     CHECK(!proposed.disp[0].apiHead[0].changed);
@@ -486,6 +544,7 @@ static struct HsProposal recordedMapping(NvU16 width, NvU16 height, NvBool repor
     CHECK(disp.headState[0].multiTileConfig.phywinsMask[1] == 0);
 
     NVEvoModesetUpdateState *m = &work.modesetUpdateState;
+    if (unbound) dev.coreInitMethodsPending = FALSE;
     hal.InitWindowMapping(&disp, m);
     CHECK(m->windowMappingChanged && m->updateState.subdev[0].noCoreInterlockMask == remapped);
     CHECK(CORE(WINDOW_SET_CONTROL(0)) == ARMED(WINDOW_SET_CONTROL(0)));
@@ -500,6 +559,22 @@ static struct HsProposal recordedMapping(NvU16 width, NvU16 height, NvBool repor
      * empty usage shadow at mapping time. Request a fresh allocation
      * through the driver's own producer before any UPDATE. */
     NVFlipEvoHwState *flip = &proposed.sd[0].head[0].flip;
+    if (unbound) {
+        CHECK(!flip->layer[0].pSurfaceEvo[NVKMS_LEFT]);
+        NVFlipChannelEvoHwState *layer = &flip->layer[0];
+        layer->pSurfaceEvo[NVKMS_LEFT] = nvEvoGetSurfaceFromHandle(
+            &dev, nvGetSurfaceHandlesFromOpenDevConst(dev.pNvKmsOpenDev),
+            dev.fbConsoleSurfaceHandle, FALSE, TRUE);
+        CHECK(layer->pSurfaceEvo[NVKMS_LEFT] == console);
+        layer->sizeIn.width = layer->sizeOut.width = width;
+        layer->sizeIn.height = layer->sizeOut.height = height;
+        layer->hTaps = layer->vTaps = NV_EVO_SCALER_2TAPS;
+        layer->cscMatrix = NVKMS_IDENTITY_CSC_MATRIX;
+        layer->tf = NVKMS_INPUT_TF_LINEAR;
+        layer->rrParams.rotation = NVKMS_ROTATION_0;
+        layer->minPresentInterval = 1;
+        flip->dirty.layer[0] = TRUE;
+    }
     CHECK(AssignUsageBounds(&dev, 0, flip));
     CHECK(flip->usage.layer[0].usable);
     const NvU32 *afterMapping = core.pb.buffer;
@@ -534,12 +609,8 @@ static struct HsProposal recordedMapping(NvU16 width, NvU16 height, NvBool repor
     };
 }
 
-/* Deliberately grant inherited ownership, a retained console surface and
- * an empty usage shadow. The owner-change control exercises stock NVKMS. */
-struct HsProposal hsPrepareCore(void)
+static void prepareConsole(void)
 {
-    struct HsProposal plan = recordedMapping(1024, 768, FALSE);
-    CHECK(!kicks && dev.coreInitMethodsPending);
     /* Measured import metadata at mapping time. The simulated handle
      * is not an RM pin or evidence of an active hardware reference. */
     dev.vtFbInfo.width = 1024;
@@ -547,10 +618,19 @@ struct HsProposal hsPrepareCore(void)
     dev.vtFbInfo.pitch = 4096;
     dev.vtFbInfo.depth = 32;
     dev.fbConsoleSurfaceHandle = 1;
-    console = dev.gpus[0].headState[0].layer[0].pSurfaceEvo[NVKMS_LEFT];
     core.notifierDma.cpuAddress = notifier;
     core.pb.control = fakeControl;
     lostNotifications = 0;
+}
+
+/* Deliberately grant inherited ownership, a retained console surface and
+ * an empty usage shadow. The owner-change control exercises stock NVKMS. */
+struct HsProposal hsPrepareCore(void)
+{
+    struct HsProposal plan = recordedMapping(1024, 768, FALSE, FALSE);
+    CHECK(!kicks && dev.coreInitMethodsPending);
+    console = dev.gpus[0].headState[0].layer[0].pSurfaceEvo[NVKMS_LEFT];
+    prepareConsole();
     return plan;
 }
 
@@ -815,6 +895,8 @@ static void retainedImp(void)
 }
 #endif
 
+#include "nvidia-binding.h"
+
 int hsCoreControls(void)
 {
 #ifdef LAB
@@ -844,11 +926,12 @@ int hsCoreControls(void)
     CHECK(windowLogs == WINDOWS && viewportLogs == 1);
     retainedImp();
 #endif
+    bindingControls();
     dispatch();
     ownerChange();
     inherited();
-    recordedMapping(1024, 768, TRUE);
-    recordedMapping(2560, 1440, TRUE);
+    recordedMapping(1024, 768, TRUE, FALSE);
+    recordedMapping(2560, 1440, TRUE, FALSE);
     fixture(FALSE);
     ARMED(WINDOW_SET_CONTROL(0)) = 1;
     hal.InitWindowMapping(&disp, &work.modesetUpdateState);
