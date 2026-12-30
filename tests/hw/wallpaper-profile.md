@@ -282,8 +282,10 @@ Keep connector modes, session, wall power and startup applications the
 same. Keep lock/resume trials separate from cold sign-in.
 
 ```sh
-journalctl -b -u halmasuit -o cat --no-pager | grep -E 'turn flip|turn trace end' > native.jsonl
-python3 -B tests/hw/turn_trace.py < native.jsonl
+journalctl -b -u halmasuit -o cat --no-pager | grep -E 'turn flip|turn render|turn trace end' > native.jsonl
+systemctl --user show -p Id -p ExecMainStartTimestampMonotonic -p ActiveEnterTimestampMonotonic \
+    halmasuit-niri.service dms.service > services.txt
+python3 -B tests/hw/turn_trace.py --services services.txt < native.jsonl
 ```
 
 Save each variant under its own name. Compare the same connectors. The
@@ -293,6 +295,24 @@ the post window. Inspect missing records, connector count, overflow,
 p95 and maximum gaps, the worst interval's offset and its overlapping
 stage times. A head that goes idle can have few or no flips. Separate
 the active turn from the settled 30 Hz desktop using the raw timestamps.
+
+The optional service timestamps must come from the same boot and login.
+Save them before restarting a service. Zero is the compositor's desktop
+promotion. The `startup` summary isolates the first 600 ms, before the
+steady desktop rate can dominate the maximum. For its longest gap,
+`dispatch_overlaps` intersects each head's render calls with the delay
+between the preceding physical flip and its callback. Older logs use
+`draw_us` from completed frames as an estimate.
+
+With turn tracing enabled, the DRM compositor records each Smithay
+`render_frame` call lasting at least 2 ms, even on a retry or an empty
+frame. `render_calls` gives elapsed and calling-thread CPU microseconds
+alongside voluntary and involuntary context switches. A large wall-to-CPU
+difference suggests time off CPU. Voluntary switches can indicate a wait,
+involuntary switches can indicate preemption. Neither identifies the
+specific driver or wait. Counters are omitted if thread usage is unavailable.
+These samples exclude later fence handling and KMS submission. Keep the
+`turn render` lines with the flips so the trailer counts can be checked.
 
 For a virtual rehearsal use `tests/hw/trace-turn-vm /tmp/new-turn-run`.
 This boots a disposable virgl guest per variant using the recording

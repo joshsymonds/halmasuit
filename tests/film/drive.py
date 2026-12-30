@@ -103,7 +103,7 @@ def run(machine, volume, turn=""):
     ) == renderer
     if turn:
         machine.wait_until_succeeds(journal + " | grep -F 'turn trace end'", timeout=minute)
-        machine.succeed(journal + " | grep -E 'turn flip|turn trace end' >/tmp/turn.jsonl")
+        machine.succeed(journal + " | grep -E 'turn flip|turn render|turn trace end' >/tmp/turn.jsonl")
         machine.copy_from_vm("/tmp/turn.jsonl")
         return
     if mode == "login":

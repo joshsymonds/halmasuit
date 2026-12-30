@@ -2790,9 +2790,10 @@ fn render_one_output(
     let mut synchronous_retry = false;
     let states = match &mut surface.scanout {
         Scanout::Compositor(compositor) => loop {
-            let render_res = compositor
-                .render_frame::<_, SceneElement>(renderer, elements, color, submission.flags())
-                .map_err(|e| io::Error::other(format!("render_frame: {e}")))?;
+            let render_res = timing::measure_render(surface.cadence.as_deref(), || {
+                compositor.render_frame(renderer, elements, color, submission.flags())
+            })
+            .map_err(|e| io::Error::other(format!("render_frame: {e}")))?;
 
             if render_res.is_empty {
                 return Ok(false);

@@ -13,6 +13,13 @@ use super::render_sync::RenderSync;
 
 mod turn;
 
+pub(super) fn measure_render<T>(timing: Option<&Timing>, render: impl FnOnce() -> T) -> T {
+    match timing.and_then(|timing| timing.trace.as_ref()) {
+        Some(trace) => trace.measure(render),
+        None => render(),
+    }
+}
+
 pub(super) fn now_us() -> u64 {
     Clock::<Monotonic>::new().now().as_micros()
 }
