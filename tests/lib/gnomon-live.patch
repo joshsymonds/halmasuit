@@ -32,7 +32,7 @@
        wantedBy = [ "timers.target" ];
 --- a/hosts/gnomon/lab.nix
 +++ b/hosts/gnomon/lab.nix
-@@ -46,7 +46,7 @@
+@@ -46,6 +46,6 @@
          patches = assert driver.version == inputs.halmasuit.lib.labPatches.nvidiaVersion;
            assert toString o.src == inputs.halmasuit.lib.labPatches.nvidiaSource;
            (o.patches or []) ++ [labPatch] ++ inputs.halmasuit.lib.labPatches.nvidiaHandoff
@@ -40,4 +40,3 @@
 +          ++ inputs.halmasuit.lib.labPatches.nvidiaContinuity;
        });
      });
-

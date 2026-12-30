@@ -29,7 +29,11 @@ pWorkArea->modesetUpdateState.updateState.hsLiveCore = TRUE;
   hardware and API shadow assignments, SetMultiTileConfig, viewport,
   color, LUT, vblank and other normal state setup. Call nvEvoAttachConnector
   normally. The core patch handles its already-owned case, keeping the
-  DP pre/post bookkeeping without reprogramming SOR or display ID.
+  DP pre/post bookkeeping without reprogramming the SOR. The firmware left the hardware
+  display ID zero on Gnomon. For zero only, check the active head again
+  with RM, reject stale or conflicting routes and associate the verified
+  display ID during the paired update. An existing matching ID stays
+  untouched.
 * Use `windowMappingChanged && !pModesetUpdateState->updateState.hsLiveCore`
   for decoupleFlipUpdates. Keep ApplyProposedModeSetStateOneDispFlip and
   KickoffModesetUpdateState intact. The patch keeps window 0 interlocked,
@@ -71,8 +75,8 @@ tile mask and the union of guaranteed and proposed usage. Look for
 `live_imp` and `live_core`. A positive result only authorizes staging.
 The caller must still approve transport.
 
-A focused userspace extension of `tests/hw/nvidia-core.c` exercised the
-patched HAL in RAM with simulated RM responses. Eighteen negative cases
+`just lab-nvidia-replay` exercises the patched HAL in RAM with simulated
+RM responses. Negative cases
 covered route, idle, image, acquire and IMP failures. The paired case
 produced reciprocal interlocks, a 2582-pixel fetch despite a matching
 usage shadow, physical mask 12 on window 1, and no other window flips.

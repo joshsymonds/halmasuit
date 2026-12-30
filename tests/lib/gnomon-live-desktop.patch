@@ -27,7 +27,7 @@
      halmasuit.lab.displayManagerUnit = lib.mkForce "halmasuit.service";
 --- a/hosts/gnomon/lab.nix
 +++ b/hosts/gnomon/lab.nix
-@@ -45,7 +45,8 @@
+@@ -45,6 +45,7 @@
        open = driver.open.overrideAttrs (o: {
          patches = assert driver.version == inputs.halmasuit.lib.labPatches.nvidiaVersion;
            assert toString o.src == inputs.halmasuit.lib.labPatches.nvidiaSource;
@@ -36,4 +36,3 @@
 +          ++ inputs.halmasuit.lib.labPatches.nvidiaContinuity;
        });
      });
-

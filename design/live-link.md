@@ -30,8 +30,11 @@ No cancellation call is needed on abandonment. Never reuse a preflight.
 
 The transport target is connector mask 8192, direct SST, 2560×1440 RGB10
 at 241.5 MHz, totals 2720×1481, no DSC or audio, four enhanced 2.7 Gbit/s
-lanes, 8b/10b and no FEC. Keep the maximum assessment and guessed flag
-intact so later changes follow ordinary training policy.
+lanes, 8b/10b and no FEC. Publish this measured configuration as the highest verified speed for
+the retained attachment. Leaving the guessed flag set caused a compound
+query for DP-2 to reset DP-3 34 ms after the first frame. In the absence
+of a link event, detach restores ordinary assessment. Hotplug and fault
+handling remain with the driver.
 
 ## What the patch checks
 

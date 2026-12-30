@@ -6,6 +6,27 @@ the later DP-3 refresh change without enabling it. **Physical continuity
 remains unproven.** The [matched run](nvidia-validation.md) still saw
 the driver detach and retrain DP-3 even at 59.951 Hz.
 
+## Repeat the Gnomon trial
+
+The lab builds from the signed Git HEAD and an archive of the host
+configuration on Gnomon. The default boot entry stays in place. The
+unattended image returns automatically. The hosted image stays running
+until the next reboot. Do one or the other from a controller with the
+usual lab access, after logging out of the graphical session.
+
+```sh
+just lab-build-continuity  # build only
+just lab-run halmasuit-production --continuity
+# For a real login instead of automatic return
+just lab-run halmasuit-production --continuity-desktop
+```
+
+Both builds keep the firmware picture until the first real GPU frame.
+They omit the optional GOP writer and camera pulses. The initial
+filesystem uses zstd and includes the EGL/GBM runtime at its original
+store paths. The ordinary stage-two driver package stays intact.
+See [core](live-core.md) and [transport](live-link.md) for the limits.
+
 ## Wire the lab package
 
 Use [gnomon-continuity.patch](../tests/lib/gnomon-continuity.patch)
@@ -24,7 +45,7 @@ services.halmasuit.rendering.primaryOutput = "DP-3";
 services.halmasuit.rendering.firmwareDissolve = "stretch";
 boot.initrd.systemd.services.halmasuit.environment = {
   HALMASUIT_LAB_CONTINUITY = "1";
-  HALMASUIT_LAB_CAMERA_SYNC = "1";
+  HALMASUIT_LAB_FLIP_TIMING = "1";
 };
 ```
 
@@ -114,3 +135,36 @@ Its last must equal the bare wallpaper at the same instant. A synthetic
 BGRT run directory exercises the original preview path. These software
 checks cover pixels and ordering logic, leaving driver behavior and
 physical panel response for separate measurement.
+
+## Gnomon results, December 30
+
+Times are seconds since Linux started. The first frame is the compositor's
+DP-3 flip timestamp. The dissolve starts after the second display is ready.
+Both are software observations. The operator's report is the visibility
+test. There was no GOP still, camera pulse or firmware modification in
+the continuity images.
+
+| Boot revision | First frame | Dissolve start | Result |
+| --- | ---: | ---: | --- |
+| 7484d6f | 17.36 | — | XZ control, primary detached and retrained |
+| 60122bf | 6.75 | 6.87 | Smaller zstd initrd, matching head, preflight refused the active state |
+| da6dbd1 | 6.48 | 6.82 | Active ID confirmed by RM, paired transfer complete, later physical link assessment and training |
+| cf6c036 | 6.52 | 6.64 | No primary training or reset in the trace, operator saw black before Hexrain |
+
+The XZ control spent 11.04 s between starting the unpack and freeing
+the initrd. On cf6c036 this took 0.325 s. NVIDIA registered at 5.302 s
+and Halmasuit started at 5.303 s. This is a large reduction relative
+to the space-constrained XZ lab image. Older production runs were
+already near seven seconds to the first frame.
+
+On da6dbd1 the primary transfer completed at 6.483310 s. At 6.517337 s
+the driver assessed four 5.4 Gbit/s lanes, then trained two at 6.627825 s.
+Both calls were outside the first UPDATE. Inspect the entire trace,
+including delayed requests on 8192 while bringing up 2048. An unknown
+timeline field alone does not prove an uninterrupted signal. In particular,
+greeter cadence passed on this boot despite the two physical requests.
+
+The hosted trial leaves DP-3 at 59.951 Hz. The 120 Hz TEST_ONLY failed
+with EINVAL. The inherited four 2.7 Gbit/s lanes provide at most 8.64
+Gbit/s of encoded payload with 8b/10b. Even active RGB8 at 2560×1440
+and 120 Hz requires 10.62 Gbit/s. No live refresh change is requested.
