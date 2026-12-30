@@ -70,7 +70,7 @@ MAKE
 }
 
 replay original ""
-for name in crc-vblank-wait nvidia-{boot-heads,modeset,link,raster,validation,ownership,retained-imp,link-evidence}; do
+for name in crc-vblank-wait nvidia-{boot-heads,modeset,link,raster,validation,ownership,retained-imp,link-evidence,observe}; do
     patch --batch --forward -p1 --fuzz=0 < "$root/tests/lib/$name.patch"
 done
 replay lab -DLAB

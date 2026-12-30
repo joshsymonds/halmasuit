@@ -1,0 +1,154 @@
+--- a/src/nvidia-modeset/kapi/include/nvkms-kapi-internal.h
++++ b/src/nvidia-modeset/kapi/include/nvkms-kapi-internal.h
+@@ -78,7 +78,20 @@
+
+ };
+
++/* Matched lab only. Each sample owns one otherwise unused 16-byte
++ * slot after all normal KAPI notifier slots. Never recycle a sample. */
++#define HS_FLIP_COUNT 8
++#define HS_FLIP_BASE (NVKMS_KAPI_MAX_HEADS * NVKMS_MAX_LAYERS_PER_HEAD * 2)
++struct HsFlipSample {
++    NvU32 slot, releaseIndex, value;
++    NvKmsSurfaceHandle image;
++    NvU64 before;
++    NvBool dedicated;
++};
++
+ struct NvKmsKapiDevice {
++    NvU32 hsPrimaryFlips;
++    struct HsFlipSample hsFlips[HS_FLIP_COUNT];
+
+     NvU32 gpuId;
+
+--- a/src/nvidia-modeset/kapi/src/nvkms-kapi-notifiers.c
++++ b/src/nvidia-modeset/kapi/src/nvkms-kapi-notifiers.c
+@@ -203,6 +203,8 @@
+     ct_assert((NVKMS_KAPI_MAX_NOTIFIERS * NVKMS_KAPI_NOTIFIER_SIZE) <=
+               NVKMS_KAPI_NOTIFIERS_SURFACE_SIZE);
+
++    ct_assert(HS_FLIP_BASE == NVKMS_KAPI_MAX_NOTIFIERS);
++    ct_assert((HS_FLIP_BASE + HS_FLIP_COUNT) * 16 <= NVKMS_KAPI_NOTIFIERS_SURFACE_SIZE);
+     ct_assert(NVKMS_KAPI_NOTIFIER_SIZE >= sizeof(NvNotification));
+     nvAssert(NVKMS_KAPI_NOTIFIER_SIZE >= nvKmsSizeOfNotifier());
+
+--- a/src/nvidia-modeset/kapi/src/nvkms-kapi.c
++++ b/src/nvidia-modeset/kapi/src/nvkms-kapi.c
+@@ -3561,6 +3561,91 @@
+     return NV_TRUE;
+ }
+
++/* Observe head 0 at the ioctl boundary. No sleeps, status writes to
++ * ordinary slots, modesets, retries or changes to incoming fences. */
++static void HsReadFlip(struct NvKmsKapiDevice *d, NvU32 index, NvU32 age)
++{
++    const struct HsFlipSample *s = &d->hsFlips[index];
++    struct nvKmsParsedNotifier n = { };
++    struct nvKmsParsedSemaphore sem = { };
++    if (!s->value) return;
++    nvKmsParseNotifier(s->slot, d->notifier.pLinearAddress, &n);
++    nvKmsParseSemaphore(s->releaseIndex, s->dedicated ? d->notifier.pLinearAddress :
++                        d->semaphore.pLinearAddress, &sem);
++    nvEvoLog(EVO_LOG_INFO,
++             "HS-DP event=flip_observe head=0 sample=%u age=%u slot=%u dedicated=%d "
++             "begun=%d finished=%d fresh=%d timestamp=%llu released=%d",
++             index, age, s->slot, s->dedicated,
++             n.status == NVKMS_NOTIFIER_STATUS_BEGUN,
++             n.status == NVKMS_NOTIFIER_STATUS_FINISHED,
++             n.timeStampValid && n.timeStamp != s->before,
++             (unsigned long long)n.timeStamp, sem.payload == s->value);
++}
++
++static NvU32 HsObserveFlip(struct NvKmsKapiDevice *d, struct NvKmsFlipRequestOneHead *heads,
++                           NvU32 count)
++{
++    NvU32 i;
++    ct_assert(NVKMS_KAPI_MAX_NOTIFERS_PER_LAYER == 2);
++    ct_assert(NVKMS_KAPI_NOTIFIER_SIZE == 16);
++    if (d->hsPrimaryFlips >= 60 + HS_FLIP_COUNT + 2 ||
++        !d->notifier.mapped || !d->notifier.pLinearAddress ||
++        d->notifier.format != NVKMS_NISO_FORMAT_FOUR_WORD_NVDISPLAY)
++        return HS_FLIP_COUNT;
++    for (i = 0; i < count; i++) {
++        struct NvKmsFlipCommonParams *f = &heads[i].flip;
++        struct NvKmsChannelSyncObjects *sync = &f->layer[NVKMS_MAIN_LAYER].syncObjects.val;
++        struct NvKmsNIsoSurface *note = &f->layer[NVKMS_MAIN_LAYER].completionNotifier.val.surface;
++        struct NvKmsSemaphore *rel = &sync->u.semaphores.release;
++        struct nvKmsParsedNotifier n = { };
++        struct HsFlipSample *s;
++        NvU32 index, number;
++        if (heads[i].head != 0 || heads[i].sd != 0 ||
++            !f->layer[NVKMS_MAIN_LAYER].surface.specified) continue;
++        number = d->hsPrimaryFlips++;
++        if (number < 60) break;
++        index = number - 60;
++        if (index > 0 && index <= HS_FLIP_COUNT) HsReadFlip(d, index - 1, 1);
++        if (index > 1) HsReadFlip(d, index - 2, 2);
++        if (index >= HS_FLIP_COUNT) break;
++        s = &d->hsFlips[index];
++        s->image = f->layer[NVKMS_MAIN_LAYER].surface.handle[0];
++        if (!s->image || !f->layer[NVKMS_MAIN_LAYER].completionNotifier.specified ||
++            !f->layer[NVKMS_MAIN_LAYER].syncObjects.specified || sync->useSyncpt ||
++            !note->surfaceHandle || note->surfaceHandle != d->notifier.hKmsHandle ||
++            note->format != d->notifier.format || note->offsetInWords % 4 ||
++            note->offsetInWords / 4 >= NVKMS_KAPI_MAX_NOTIFERS_PER_LAYER) break;
++        s->slot = note->offsetInWords / 4;
++        nvKmsParseNotifier(s->slot, d->notifier.pLinearAddress, &n);
++        s->before = n.timeStamp;
++        if (!rel->surface.surfaceHandle && !sync->u.semaphores.acquire.surface.surfaceHandle) {
++            /* Use the reserved tail of the mapped internal NISO page.
++             * No acquire, and never overwrite a client sync request. */
++            s->dedicated = NV_TRUE;
++            s->releaseIndex = HS_FLIP_BASE + index;
++            s->value = 0x48530001U + index;
++            nvKmsResetSemaphore(s->releaseIndex, d->notifier.pLinearAddress, 0);
++            rel->surface.surfaceHandle = d->notifier.hKmsHandle;
++            rel->surface.offsetInWords = 4 * s->releaseIndex;
++            rel->surface.format = d->notifier.format;
++            rel->value = s->value;
++        } else if (d->semaphore.mapped && d->semaphore.pLinearAddress &&
++                   rel->surface.surfaceHandle == d->semaphore.hKmsHandle &&
++                   rel->surface.surfaceHandle && rel->surface.offsetInWords % 4 == 0 &&
++                   rel->surface.offsetInWords / 4 < d->numDisplaySemaphores &&
++                   rel->value == NVKMS_KAPI_SEMAPHORE_VALUE_DONE) {
++            s->releaseIndex = rel->surface.offsetInWords / 4;
++            s->value = rel->value;
++        }
++        nvEvoLog(EVO_LOG_INFO,
++                 "HS-DP event=flip_arm head=0 sample=%u slot=%u changed=%d dedicated=%d tracked=%d",
++                 index, s->slot, index && d->hsFlips[index-1].image != s->image,
++                 s->dedicated, !!s->value);
++        return index;
++    }
++    return HS_FLIP_COUNT;
++}
++
+ static NvBool KmsFlip(
+     struct NvKmsKapiDevice *device,
+     const struct NvKmsKapiRequestedModeSetConfig *requestedConfig,
+@@ -3570,6 +3655,7 @@
+     struct NvKmsFlipParams *params = NULL;
+     struct NvKmsFlipRequestOneHead *pFlipHead = NULL;
+     NvBool status = NV_TRUE;
++    NvU32 hsSample = HS_FLIP_COUNT;
+     NvU32 i, head;
+
+     /* Allocate space for the params structure, plus space for each possible
+@@ -3717,10 +3803,17 @@
+         goto done;
+     }
+
++    if (commit) hsSample = HsObserveFlip(device, pFlipHead, params->request.numFlipHeads);
+     status = nvkms_ioctl_from_kapi_try_pmlock(device->pKmsOpen,
+                                               NVKMS_IOCTL_FLIP,
+                                               params, sizeof(*params));
+
++    if (hsSample < HS_FLIP_COUNT) {
++        nvEvoLog(EVO_LOG_INFO, "HS-DP event=flip_submit head=0 sample=%u ok=%d result=%u",
++                 hsSample, status, (unsigned)params->reply.flipResult);
++        if (!status || params->reply.flipResult != NV_KMS_FLIP_RESULT_SUCCESS) device->hsPrimaryFlips = 60 + HS_FLIP_COUNT + 2;
++        else HsReadFlip(device, hsSample, 0);
++    }
+     replyConfig->flipResult = params->reply.flipResult;
+
+     if (!status) {

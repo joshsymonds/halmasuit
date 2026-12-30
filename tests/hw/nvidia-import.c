@@ -2,6 +2,7 @@
  * conversion and pending-core rejection. Never issue or acknowledge an IOCTL. */
 #include "src/nvkms-modeset.c"
 #include "src/nvkms-evo4.c"
+#include "lib/nvkms-sync.c"
 #include "kapi/src/nvkms-kapi.c"
 #include "nvkms-ioctl.h"
 #include "nvidia-boot-import.h"
