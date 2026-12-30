@@ -85,7 +85,7 @@ static NVEvoChannel core, windows[WINDOWS];
 static NVProposedModeSetHwState proposed;
 static NVModeSetWorkArea work;
 static const struct NvKmsPerOpenDev *const external = (const void *)&disp;
-static NvU32 armed[NVCA7D_HEAD_SET_PIXEL_CLOCK_FREQUENCY_HI(0) / 4 + 1];
+static NvU32 armed[NVCA7D_HEAD_SET_RASTER_SIZE_FRACTION(0) / 4 + 1];
 #define ARMED(method) armed[NVCA7D_##method / 4]
 static NvU32 coreWords[4096], winWords[WINDOWS][256];
 static unsigned idleQueries, kicks, windowKicks, commands;
@@ -187,8 +187,23 @@ void nvEvoLog(NVEvoLogType type, const char *fmt, ...)
     }
 }
 
+#ifdef CONTINUITY
+static NvU32 activeId = 2048;
+static NvBool staleId;
+#endif
+
 NvU32 nvRmApiControl(NvU32 client, NvU32 object, NvU32 cmd, void *data, NvU32 bytes)
 {
+#ifdef CONTINUITY
+    if (cmd == NV0073_CTRL_CMD_SYSTEM_GET_ACTIVE) {
+        NV0073_CTRL_SYSTEM_GET_ACTIVE_PARAMS *a = data;
+        CHECK(!a->head && bytes == sizeof(*a) && object == dev.displayCommonHandle);
+        CHECK(a->flags == DRF_DEF(0073, _CTRL_SYSTEM_GET_ACTIVE_FLAGS, _CLIENT, _DISABLE));
+        a->displayId = activeId;
+        a->flags |= DRF_NUM(0073, _CTRL_SYSTEM_GET_ACTIVE_FLAGS, _GOP_STALE_HEAD_NEEDS_CLEANUP, staleId);
+        return NVOS_STATUS_SUCCESS;
+    }
+#endif
 #ifdef LAB
     if (cmd == NVC372_CTRL_CMD_IS_MODE_POSSIBLE) {
         NVC372_CTRL_IS_MODE_POSSIBLE_PARAMS *imp = data;
@@ -196,7 +211,7 @@ NvU32 nvRmApiControl(NvU32 client, NvU32 object, NvU32 cmd, void *data, NvU32 by
         CHECK(client == nvEvoGlobal.clientHandle && object == dev.rmCtrlHandle);
         CHECK(imp->numHeads == 1 && imp->head[0].tileMask == 3 && !imp->head[0].bEnableDsc);
         CHECK(imp->head[0].maxPixelClkKHz == 241500 && imp->head[0].outputScalerVerticalTaps == (measuredImp ? 2 : 5));
-        CHECK(imp->numWindows == 1 && imp->window[0].maxPixelsFetchedPerLine == 1046);
+        CHECK(imp->numWindows == 1 && imp->window[0].maxPixelsFetchedPerLine == (bindingTrial ? 2582 : 1046));
         CHECK(!imp->options && !imp->bIsPossible && !imp->numTilingAssignments);
         ++impQueries;
         *imp = answer;
@@ -919,6 +934,144 @@ static void retainedImp(void)
 
 #include "nvidia-binding.h"
 
+#ifdef CONTINUITY
+/* Run the real retained HAL methods into in-memory command buffers.
+ * The active head and IMP answer are synthetic. No ioctls or devices. */
+static void liveWindow(void)
+{
+    hsPrepareBinding();
+    NVProposedModeSetHwStateOneDisp *next = &proposed.disp[0];
+    NVFlipEvoHwState *flip = &proposed.sd[0].head[0].flip;
+    NVEvoModesetUpdateState *m = &work.modesetUpdateState;
+    NVEvoUpdateState *u = &m->updateState;
+    static NVSurfaceEvoRec replacement;
+    replacement = *console;
+    replacement.widthInPixels = 2560;
+    replacement.heightInPixels = 1440;
+    replacement.planes[0].pitch = 2560 * 4;
+    replacement.planes[0].surfaceDesc.memOffset = 0x100900000ULL;
+    replacement.planes[0].rmObjectSizeInBytes = 2560 * 4 * 1440;
+    flip->layer[0].pSurfaceEvo[0] = &replacement;
+    flip->layer[0].sizeIn = flip->layer[0].sizeOut = (struct NvKmsSize){2560, 1440};
+    flip->dirty.layer[1] = TRUE;
+    CHECK(AssignUsageBounds(&dev, 0, flip));
+    dev.gpus[0].headState[0].usage = flip->usage;
+    next->head[0].timings.viewPort.in.width = 2560;
+    next->head[0].timings.viewPort.in.height = 1440;
+    next->apiHead[0].timings = next->head[0].timings;
+    next->apiHead[0].changed = TRUE;
+    next->apiHead[0].activeRmId = 8192;
+    next->head[0].pDpLibModesetState = (void *)&dev;
+    next->head[0].multiTileConfig = (NVHwHeadMultiTileConfigRec){.tilesMask = 4};
+    connector.or.protocol = NV0073_CTRL_SPECIFIC_OR_PROTOCOL_SOR_DP_A;
+    disp.headState[0].timings.pixelClock = 0;
+    dev.deviceId.rmDeviceId = 0;
+    dev.numHwTiles = 4;
+    dev.numHwPhywins = 8;
+    for (unsigned i = 0; i < 4; i++) {
+        dev.capabilities.hwPhywin[i].supportMultiTile = TRUE;
+        dev.capabilities.hwTile[i].usable = dev.capabilities.hwTile[i].supportMultiTile = TRUE;
+    }
+    dev.modesetOwnerOrSubOwnerChanged = dev.coreInitMethodsPending = TRUE;
+    disp.vbiosDpyConfig[0] = disp.apiHeadState[0].activeDpys;
+    ARMED(SOR_SET_CONTROL(1)) = 0x801;
+    ARMED(HEAD_SET_DISPLAY_ID(0, 0)) = 8192;
+    ARMED(HEAD_SET_CONTROL_OUTPUT_RESOURCE(0)) = 0x58;
+    ARMED(HEAD_SET_VIEWPORT_SIZE_IN(0)) = 1024 | (768u << 16);
+    ARMED(HEAD_SET_VIEWPORT_SIZE_OUT(0)) = 2560 | (1440u << 16);
+    ARMED(HEAD_SET_PIXEL_CLOCK_FREQUENCY(0)) = 241500000;
+    ARMED(HEAD_SET_RASTER_SIZE(0)) = 2720 | (1481u << 16);
+    ARMED(HEAD_SET_RASTER_BLANK_START(0)) = 2671 | (1477u << 16);
+    ARMED(HEAD_SET_RASTER_BLANK_END(0)) = 111 | (37u << 16);
+    ARMED(HEAD_SET_RASTER_SYNC_END(0)) = 31 | (4u << 16);
+    ARMED(HEAD_SET_CONTROL_OUTPUT_SCALER(0)) = 0x11;
+    memset(m, 0, sizeof(*m));
+    core.pb.buffer = coreWords;
+    CHECK(HsLiveRoute(&disp, next));
+    CHECK(HsLiveImage(&dev, flip));
+    CHECK(HsLiveArmed(&dev));
+    CHECK(!HsLiveId(&dev, 2048));
+    CHECK(!HsLiveId(&dev, 0));
+    activeId = 8192;
+    CHECK(HsLiveId(&dev, 0));
+    staleId = TRUE;
+    CHECK(!HsLiveId(&dev, 0));
+    staleId = FALSE;
+    ARMED(HEAD_SET_RASTER_SIZE_FRACTION(0)) = 1u << 22;
+    CHECK(HsLiveArmed(&dev));
+#define REJECT(field, value)                                                                                 \
+    do {                                                                                                     \
+        __typeof__(field) saved = (field);                                                                   \
+        (field) = (value);                                                                                   \
+        CHECK(!nvHsLiveCorePrepare(&disp, &proposed));                                                       \
+        (field) = saved;                                                                                     \
+        CHECK(!kicks && !windowKicks && core.pb.buffer == coreWords &&                                       \
+              next->head[0].multiTileConfig.tilesMask == 4);                                                 \
+    } while (0)
+    REJECT(ARMED(WINDOW_SET_PHYSICAL(0)), 1);
+    REJECT(ARMED(WINDOW_SET_CONTROL(0)), 1);
+    REJECT(ARMED(WINDOW_SET_CONTROL(1)), 0);
+    REJECT(ARMED(SOR_SET_CONTROL(1)), 0);
+    REJECT(ARMED(HEAD_SET_DISPLAY_ID(0, 0)), 2048);
+    REJECT(ARMED(HEAD_SET_RASTER_SIZE_FRACTION(0)), 1);
+    REJECT(ARMED(HEAD_SET_RASTER_SIZE(0)), 1);
+    REJECT(ARMED(HEAD_SET_TILE_MASK(0)), 1);
+    REJECT(dev.coreChannelDma.dmaArmedSize, 32);
+    REJECT(next->apiHead[0].hwHeadsMask, 8);
+    REJECT(flip->layer[0].pSurfaceEvo[0], NULL);
+    REJECT(flip->layer[1].pSurfaceEvo[0], console);
+    REJECT(replacement.rmRefCnt, 0);
+    REJECT(flip->layer[0].tearing, TRUE);
+    REJECT(busyClass, core.hwclass);
+    REJECT(failedClass, core.hwclass);
+    flip->layer[0].syncObject.u.semaphores.acquireSurface =
+        flip->layer[0].syncObject.u.semaphores.releaseSurface;
+    flip->layer[0].syncObject.u.semaphores.acquireValue = 42;
+    CHECK(!nvHsLiveCorePrepare(&disp, &proposed));
+    nvKmsResetSemaphore(0, releaseWords, 42);
+    CHECK(HsLiveImage(&dev, flip));
+    REJECT(impStatus, NV_ERR_NOT_SUPPORTED);
+    REJECT(answer.bIsPossible, FALSE);
+    REJECT(answer.tilingAssignments[0].numTiles, 1);
+    CHECK(nvHsLiveCorePrepare(&disp, &proposed));
+    CHECK(next->head[0].multiTileConfig.phywinsMask[1] == 12);
+    CHECK(disp.headState[0].multiTileConfig.phywinsMask[1] == 0);
+    dev.coreInitMethodsPending = FALSE;
+    u->hsLiveCore = TRUE;
+    hal.InitWindowMapping(&disp, m);
+    CHECK(m->windowMappingChanged && u->subdev[0].noCoreInterlockMask == 0x1fc);
+    disp.headState[0].timings = next->head[0].timings;
+    disp.headState[0].multiTileConfig = next->head[0].multiTileConfig;
+    hal.SetMultiTileConfig(&disp, 0, &next->head[0].timings, &next->apiHead[0].dscInfo,
+                           &next->head[0].multiTileConfig, m);
+    nvEvoAttachConnector(&connector, 0, TRUE, next->head[0].pDpLibModesetState, m);
+    CHECK(nvDpyIdIsInDpyIdList(dpy.id, m->connectorIds));
+    CHECK(m->pDpLibModesetState[0] == next->head[0].pDpLibModesetState);
+    EvoSetViewportInOutC9(&dev, 0, &next->head[0].timings.viewPort, &next->head[0].timings.viewPort,
+                          &next->head[0].timings.viewPort, u);
+    const NvU32 *start = core.pb.buffer;
+    CHECK(nvSetUsageBoundsEvo(&dev, 0, 0, &flip->usage, u));
+    CHECK(FETCH(single(start, &core, NVCA7D_WINDOW_SET_WINDOW_USAGE_BOUNDS(0))) == 2582);
+    CHECK(CORE(WINDOW_SET_WINDOW_FORMAT_USAGE_BOUNDS(0)) == 4);
+    replayFlipEvoOneHead(&dev, 0, 0, NULL, flip, FALSE, u);
+    CHECK(dev.gpus[0].headState[0].layer[0].pSurfaceEvo[0] == &replacement);
+    hal.SetNotifier(&dev, TRUE, TRUE, 0, u);
+    hal.Update(&dev, u, TRUE);
+    CHECK(kicks == 1 && windowKicks == 1);
+    CHECK(CORE(SET_WINDOW_INTERLOCK_FLAGS) == 1);
+    CHECK(single(winWords[0], &windows[0], NVCA7E_SET_INTERLOCK_FLAGS) == 1);
+    CHECK(single(winWords[0], &windows[0], NVCA7E_SET_SIZE) == (2560 | (1440u << 16)));
+    CHECK(CORE(WINDOW_SET_PHYSICAL(1)) == 12);
+    ABSENT(WINDOW_SET_CONTROL(0));
+    ABSENT(SOR_SET_CONTROL(1));
+    ABSENT(HEAD_SET_DISPLAY_ID(0, 0));
+    ABSENT(HEAD_SET_TILE_MASK(0));
+    ABSENT(WINDOW_SET_PHYSICAL(0));
+    for (int w = 1; w < 8; w++)
+        CHECK(windows[w].pb.buffer == winWords[w]);
+}
+#endif
+
 int hsCoreControls(void)
 {
 #ifdef LAB
@@ -931,7 +1084,7 @@ int hsCoreControls(void)
     LogBootArmedRaster(&dev, armed, FALSE);
     LogBootArmedRaster(&dev, armed, TRUE);
     dev.deviceId.rmDeviceId = 2;
-    dev.coreChannelDma.dmaArmedSize = sizeof(armed) - 4;
+    dev.coreChannelDma.dmaArmedSize = NVCA7D_HEAD_SET_PIXEL_CLOCK_FREQUENCY_HI(0);
     LogBootArmedRaster(&dev, armed, TRUE);
     CHECK(!windowLogs && !viewportLogs);
     dev.fbConsoleSurfaceHandle = 1;
@@ -961,5 +1114,8 @@ int hsCoreControls(void)
     CHECK(work.modesetUpdateState.updateState.subdev[0].noCoreInterlockMask ==
           windows[0].channelMask);
     puts("core synthetic owner mismatch: window_mapping_changed=1 window0 excluded from interlock");
+#ifdef CONTINUITY
+    liveWindow();
+#endif
     return 0;
 }
