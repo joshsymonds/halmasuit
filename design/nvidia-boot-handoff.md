@@ -155,6 +155,29 @@ Redundant training avoidance (6491) requires compatible active settings,
 link health, power, FEC and head constraints. A guessed link can trigger
 assessment again. None of these establishes continuous active video.
 
+## Maintaining the lab driver
+
+[The series](../tests/lib/nvidia-series.json) pins the NVIDIA open module
+source and orders the patches. The host uses its normal driver package
+and overrides only the open kernel module build in a temporary copy of
+the lab configuration. No NVIDIA source tree or driver binary is vendored.
+The handoff build checks the driver version and fixed-output source path
+before applying the CRC and handoff patches. Only the matched image adds
+the last group, including the [flip observation](nvidia-recovery.md#ordinary-flip-observation).
+The default Halmasuit package has no dependency on these patches.
+
+For a driver update, change the version and source pin together on a lab
+branch. Review each changed hunk against the new driver. Run the default
+replay below, inspect any offsets even with zero fuzz, build the matched
+image and repeat the hardware measurements. Keep the previous pin usable
+until the new measurements pass. The replay compares the outputs of
+selected driver routines on the same inputs. A behavioral fix needs an
+explicit test of the expected difference alongside those controls.
+
+If a fix works, separate the minimal behavior change from the logging
+and Gnomon-specific experiments before proposing it upstream. Keep any
+downstream opt-in build tied to tested driver releases.
+
 ## Local reproduction and decision
 
 The replay prefers the pinned store path above. If it has been collected,

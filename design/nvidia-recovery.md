@@ -76,11 +76,32 @@ retiring anything. No recovery case publishes a native DP group.
   while the release-only surface is still referenced. The owner must
   keep that allocation and registration alive independently.
 
-The next measurement should observe an ordinary flip on an already
-running display, leaving firmware handoff and timeout behavior untouched.
-Compare the outgoing release with the next window notification across
-a deliberately held frame. Check for a release before displacement,
-a missing signal and slot reuse. Use a dedicated test allocation if
-the normal flip has no release slot. Never overwrite a client's
-synchronization storage. Live recovery also needs to account for
-unresolved core work and a failed replacement that never completes.
+## Ordinary flip observation
+
+The matched lab image observes eight committed primary flips on API
+head 0 after skipping the first 60. It leaves existing synchronization
+intact. When neither an acquire nor a release was requested, it adds a
+release to a separate 16-byte slot in the unused tail of the driver's
+mapped notification page. Each of those test slots is used once. This
+changes the submitted work in that case. It never delays a flip to
+create a longer measurement window.
+
+Read the kernel journal in order. Require a tracked `flip_arm`, a
+successful `flip_submit` and fresh notification timestamps. For each
+adjacent pair check that the second arm reports a changed surface.
+Compare `flip_observe` for the first sample immediately after submission
+(age 0), before the next submission (age 1) and before the one after that
+(age 2). A release already present at age 1 would contradict the proposed
+rule. A release absent at age 1 and present at age 2, alongside fresh
+presentation evidence for the successor, is consistent with displacement.
+It cannot establish which event happened first between reads. A stale
+notification, reused semaphore, missing release or untracked successor
+leaves the pair inconclusive. There are at most seven complete pairs.
+
+On Gnomon, six seconds of live DRM tracing on 615.78.08 counted 1,192
+atomic commits, 1,180 flip events and 1,148 plane fence callbacks across
+the desktop. The callback signals READY for acquisition. The counts
+cannot establish when the GPU wrote DONE. Testing recovery still needs
+a held frame, accounting for unresolved core work, and a failed
+replacement that never completes. No firmware takeover code is enabled
+by this experiment.

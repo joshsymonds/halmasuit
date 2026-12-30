@@ -799,6 +799,7 @@
           patch = file: ./tests/lib + ("/" + file);
         in {
           nvidiaVersion = series.version;
+          nvidiaSource = series.source;
           nvidiaCrcVblankWait = patch series.crc;
           nvidiaHandoff = map patch series.handoff;
           nvidiaMatched = map patch series.matched;

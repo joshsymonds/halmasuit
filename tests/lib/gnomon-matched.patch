@@ -14,8 +14,8 @@
        source = inputs.halmasuit.lib.mkHexrain {
 --- a/hosts/gnomon/lab.nix
 +++ b/hosts/gnomon/lab.nix
-@@ -42,3 +42,4 @@
-         patches = assert driver.version == inputs.halmasuit.lib.labPatches.nvidiaVersion;
+@@ -43,3 +43,4 @@
+           assert toString o.src == inputs.halmasuit.lib.labPatches.nvidiaSource;
 -          (o.patches or []) ++ [labPatch] ++ inputs.halmasuit.lib.labPatches.nvidiaHandoff;
 +          (o.patches or []) ++ [labPatch] ++ inputs.halmasuit.lib.labPatches.nvidiaHandoff
 +          ++ inputs.halmasuit.lib.labPatches.nvidiaMatched;

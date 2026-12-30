@@ -31,12 +31,13 @@ index f3cd72fa..9733aa51 100644
 diff --git a/hosts/gnomon/lab.nix b/hosts/gnomon/lab.nix
 --- a/hosts/gnomon/lab.nix
 +++ b/hosts/gnomon/lab.nix
-@@ -39,6 +39,7 @@ in {
+@@ -39,6 +39,8 @@ in {
    hardware.nvidia.package = lib.mkForce (driver
      // {
        open = driver.open.overrideAttrs (o: {
 -        patches = (o.patches or []) ++ [labPatch];
 +        patches = assert driver.version == inputs.halmasuit.lib.labPatches.nvidiaVersion;
++          assert toString o.src == inputs.halmasuit.lib.labPatches.nvidiaSource;
 +          (o.patches or []) ++ [labPatch] ++ inputs.halmasuit.lib.labPatches.nvidiaHandoff;
        });
      });
