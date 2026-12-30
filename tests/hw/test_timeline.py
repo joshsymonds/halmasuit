@@ -1592,6 +1592,38 @@ class HandoffTest(unittest.TestCase):
             for i, row in enumerate(events)
         ]))
 
+    SST = ("sst_check connector=8192 sample=1 check=watermark ok=1 "
+           "width=2560 height=1440 htotal=2720 vtotal=1481 pixel_khz=241500 "
+           "bpc=8 depth=24 format=0 dsc=0 audio2=0 audio8=0 lanes=4 rate_10mbps=270 "
+           "coding132=0 fec=0 enhanced=1 mst=0")
+    KAPI = ("kapi_result display=8192 head=0 requested_mask=1 commit=0 width=2560 "
+            "height=1440 htotal=2720 vtotal=1481 pixel_khz=241500 ioctl_ok=1 "
+            "status=0 disp_status=0 head_status=0")
+
+    def test_candidate_is_independent_of_modeset_result(self):
+        rows = [self.SST, self.SST.replace("sample=1", "sample=2").replace("ok=1", "ok=0"),
+                self.SST.replace("sample=1", "sample=64").replace("mbps=270", "mbps=540"),
+                self.KAPI, self.KAPI.replace("commit=0", "commit=1").replace(" status=0", " status=2")]
+        out = self.dp_report(rows)
+        self.assertIn("SST candidate connector=8192 2560x1440@59.951", out)
+        self.assertIn("4x2700Mbps", out)
+        self.assertIn("pass=1 fail=1", out)
+        self.assertIn("4x5400Mbps", out)
+        self.assertIn("sample limit reached", out)
+        self.assertIn("KMS validate display=8192", out)
+        self.assertIn("result=accepted", out)
+        self.assertIn("KMS commit display=8192", out)
+        self.assertIn("result=rejected status=2", out)
+
+    def test_missing_or_failed_validation_never_counts_as_acceptance(self):
+        out = self.dp_report([self.KAPI.replace("ioctl_ok=1", "ioctl_ok=0"),
+                              self.KAPI.replace(" status=0", ""),
+                              self.SST.replace("ok=1", "ok=3"), self.SST.replace("lanes=4", "")])
+        self.assertNotIn("result=accepted", out)
+        self.assertIn("result=ioctl_failed", out)
+        self.assertNotIn("SST candidate", out)
+        self.assertIn("incomplete validation records=3", out)
+
     def test_boot_link_excludes_native_refresh_even_at_eight_bits(self):
         # Gnomon boot 313caa10. Precommit readback and the first proposal.
         link = "rm_link connector=8192 status=0 lanes=4 rate_10mbps=270 fec=0"

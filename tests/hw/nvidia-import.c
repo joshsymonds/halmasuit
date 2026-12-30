@@ -5,6 +5,7 @@
 #include "kapi/src/nvkms-kapi.c"
 #include "nvkms-ioctl.h"
 #include "nvidia-boot-import.h"
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,9 +28,21 @@ void *nvkms_memset(void *p, NvU8 c, size_t n) { return memset(p, c, n); }
 void *nvkms_memcpy(void *dst, const void *src, size_t n) { return memcpy(dst, src, n); }
 NvU32 nvKmsKapiGetDisplaySemaphoreOffset(NvU32 index) { abort(); }
 
+static unsigned resultLogs;
 void nvEvoLog(NVEvoLogType type, const char *format, ...)
 {
-    CHECK(strstr(format, "event=kapi_modeset ") != NULL);
+    if (strstr(format, "event=kapi_result ")) {
+        char line[512];
+        va_list args;
+        va_start(args, format);
+        int n = vsnprintf(line, sizeof(line), format, args);
+        va_end(args);
+        CHECK(n > 0 && (size_t)n < sizeof(line));
+        CHECK(strstr(line, "ioctl_ok=0 status=-1 disp_status=-1 head_status=-1"));
+        ++resultLogs;
+    } else {
+        CHECK(strstr(format, "event=kapi_modeset ") != NULL);
+    }
 }
 
 static NVDevEvoRec dev;
@@ -189,9 +202,17 @@ static void dispatch(const struct NvKmsKapiHeadModeSetConfig *old, NvU32 expecte
         static struct NvKmsKapiModeSetReplyConfig reply;
         memset(&device, 0, sizeof(device));
         command = 0;
+        resultLogs = 0;
         committing = i;
         CHECK(!ApplyModeSetConfig(&device, &req, &reply, committing));
         CHECK(command == (invalidSync && committing ? 0 : expected));
+#ifdef LAB
+        CHECK(resultLogs == (unsigned)(command == NVKMS_IOCTL_SET_MODE &&
+              target.bActive && target.numDisplays == 1 &&
+              target.mode.timings.hVisible == 2560 && target.mode.timings.vVisible == 1440));
+#else
+        CHECK(!resultLogs);
+#endif
     }
 }
 

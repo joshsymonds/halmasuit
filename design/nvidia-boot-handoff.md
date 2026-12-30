@@ -274,6 +274,9 @@ demonstrate the refresh transition and second head through dual 120 Hz.
 
 ## Hardware evidence still needed
 
+See [the validation probe](nvidia-validation.md) for per-link candidate
+checks and whole-request results from the lab driver.
+
 The existing opt-in lab stack now distinguishes `boot_api_head`,
 `firmware_link`, `boot_mst_check`, `console_import`, the first triggering
 head in a committed KAPI request, all independent `shutdown_reason` hits,

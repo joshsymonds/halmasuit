@@ -1,0 +1,129 @@
+diff --git a/src/common/displayport/inc/dp_connectorimpl.h b/src/common/displayport/inc/dp_connectorimpl.h
+--- a/src/common/displayport/inc/dp_connectorimpl.h
++++ b/src/common/displayport/inc/dp_connectorimpl.h
+@@ -206,4 +206,9 @@
+         bool compoundQueryResult;
+         unsigned compoundQueryCount;
++
++        // Lab only. The same serialization as compound queries applies.
++        unsigned hsSstCount = 0;
++        bool hsSstResult(const LinkConfiguration &, const ModesetInfo &,
++                         const char *check, bool result);
+         unsigned compoundQueryLocalLinkPBN;
+         NvU64 compoundQueryUsedTunnelingBw;
+diff --git a/src/common/displayport/src/dp_connectorimpl.cpp b/src/common/displayport/src/dp_connectorimpl.cpp
+--- a/src/common/displayport/src/dp_connectorimpl.cpp
++++ b/src/common/displayport/src/dp_connectorimpl.cpp
+@@ -5132,5 +5132,5 @@
+
+     if (linkConfig.lanes == 0 || linkConfig.peakRate == 0)
+-        return false;
++        return hsSstResult(linkConfig, modesetInfo, "invalid_link", false);
+
+     Watermark water;
+@@ -5141,5 +5141,5 @@
+         {
+             // Verify audio
+-            return false;
++            return hsSstResult(linkConfig, modesetInfo, "watermark", false);
+         }
+     }
+@@ -5149,8 +5149,36 @@
+         {
+             // Verify audio
+-            return false;
+-        }
+-    }
+-    return true;
++            return hsSstResult(linkConfig, modesetInfo, "watermark", false);
++        }
++    }
++    return hsSstResult(linkConfig, modesetInfo, "watermark", true);
++}
++
++// Observe only candidates already checked by the driver. The candidate
++// can differ from both the active link and the eventual training request.
++bool ConnectorImpl::hsSstResult(const LinkConfiguration &lc,
++                                const ModesetInfo &m,
++                                const char *check, bool result)
++{
++    if (m.surfaceWidth == 2560 && m.surfaceHeight == 1440 &&
++        m.pixelClockHz != 0 && hsSstCount < 64)
++    {
++        ++hsSstCount;
++        nvEvoLog(EVO_LOG_INFO,
++                 "HS-DP event=sst_check connector=%u sample=%u check=%s ok=%u "
++                 "width=%u height=%u htotal=%u vtotal=%u pixel_khz=%u "
++                 "bpc=%u depth=%u format=%u dsc=%u audio2=%u audio8=%u "
++                 "lanes=%u rate_10mbps=%u "
++                 "coding132=%u fec=%u enhanced=%u mst=%u",
++                 main->getRootDisplayId(), hsSstCount, check, (unsigned)result,
++                 m.surfaceWidth, m.surfaceHeight, m.rasterWidth, m.rasterHeight,
++                 (unsigned)(m.pixelClockHz / 1000), m.bitsPerComponent,
++                 m.depth, (unsigned)m.colorFormat, (unsigned)m.bEnableDsc,
++                 m.twoChannelAudioHz, m.eightChannelAudioHz,
++                 lc.lanes, (unsigned)lc.peakRate,
++                 (unsigned)lc.bIs128b132bChannelCoding, (unsigned)lc.bEnableFEC,
++                 (unsigned)lc.enhancedFraming, (unsigned)lc.multistream);
++    }
++    return result;
+ }
+
+diff --git a/src/common/displayport/src/dp_connectorimpl2x.cpp b/src/common/displayport/src/dp_connectorimpl2x.cpp
+--- a/src/common/displayport/src/dp_connectorimpl2x.cpp
++++ b/src/common/displayport/src/dp_connectorimpl2x.cpp
+@@ -172,5 +172,5 @@
+     LinkConfiguration lc = linkConfig;
+     if (!main->isSupportedDPLinkConfig(lc))
+-        return false;
++        return hsSstResult(linkConfig, modesetInfo, "link_config", false);
+
+     if (linkConfig.bIs128b132bChannelCoding)
+@@ -180,10 +180,11 @@
+         if (slots_pbn > lc.pbnTotal())
+         {
+-            return false;
++            return hsSstResult(linkConfig, modesetInfo, "slots", false);
+         }
+     }
+
+     // no headIndex (default 0) for mode enumeration.
+-    return willLinkSupportMode(linkConfig, modesetInfo, 0, NULL, pDscParams);
++    return hsSstResult(linkConfig, modesetInfo, "dp2",
++                       willLinkSupportMode(linkConfig, modesetInfo, 0, NULL, pDscParams));
+ }
+
+diff --git a/src/nvidia-modeset/kapi/src/nvkms-kapi.c b/src/nvidia-modeset/kapi/src/nvkms-kapi.c
+--- a/src/nvidia-modeset/kapi/src/nvkms-kapi.c
++++ b/src/nvidia-modeset/kapi/src/nvkms-kapi.c
+@@ -3494,4 +3494,30 @@
+                                               NVKMS_IOCTL_SET_MODE,
+                                               params, sizeof(*params));
++
++    /* The reply covers the entire request. Never interpret the zeroed
++     * reply as a successful validation when the ioctl itself failed. */
++    {
++        NvU32 head;
++        for (head = 0; head < ARRAY_LEN(requestedConfig->headRequestedConfig); head++) {
++            const struct NvKmsKapiHeadModeSetConfig *cfg =
++                &requestedConfig->headRequestedConfig[head].modeSetConfig;
++            if (!(requestedConfig->headsMask & NVBIT(head)) ||
++                !cfg->bActive || cfg->numDisplays != 1 ||
++                cfg->mode.timings.hVisible != 2560 || cfg->mode.timings.vVisible != 1440) {
++                continue;
++            }
++            nvEvoLog(EVO_LOG_INFO,
++                     "HS-DP event=kapi_result display=%u head=%u requested_mask=%u "
++                     "commit=%u width=%u height=%u htotal=%u vtotal=%u pixel_khz=%u "
++                     "ioctl_ok=%u status=%d disp_status=%d head_status=%d",
++                     (NvU32)cfg->displays[0], head, requestedConfig->headsMask,
++                     (NvU32)commit, (NvU32)cfg->mode.timings.hVisible,
++                     (NvU32)cfg->mode.timings.vVisible, (NvU32)cfg->mode.timings.hTotal,
++                     (NvU32)cfg->mode.timings.vTotal, (NvU32)(cfg->mode.timings.pixelClockHz / 1000),
++                     (NvU32)status, status ? (int)params->reply.status : -1,
++                     status ? (int)params->reply.disp[0].status : -1,
++                     status ? (int)params->reply.disp[0].head[head].status : -1);
++        }
++    }
+
+     replyConfig->flipResult =

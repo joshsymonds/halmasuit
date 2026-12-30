@@ -801,6 +801,7 @@
           ./tests/lib/nvidia-modeset.patch
           ./tests/lib/nvidia-link.patch
           ./tests/lib/nvidia-raster.patch
+          ./tests/lib/nvidia-validation.patch
         ];
       };
 

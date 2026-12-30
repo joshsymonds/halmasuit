@@ -168,3 +168,66 @@ def boot_dp_summary(markers):
         f"powerdown_us={requests(commit, 'powerdown')} "
         f"train_us={requests(commit, 'train')} later_powerdown_us={requests(events[end:], 'powerdown')}",
     ]
+
+
+def validation_summary(markers):
+    """Summarize observed trials independently. No inference from silence or timing proximity."""
+    candidates = {}
+    requests = []
+    incomplete = 0
+    capped = set()
+    for event in markers:
+        kind = event["detail"]
+        if event["source"] != "kernel" or kind not in ("sst_check", "kapi_result"):
+            continue
+        f = event["fields"]
+        width, height, ht, vt, clock = (number(f, k) for k in (
+            "width", "height", "htotal", "vtotal", "pixel_khz"))
+        if ((width, height) != (2560, 1440) or not ht or not vt or not clock
+                or ht < width or vt < height):
+            incomplete += 1
+            continue
+        timing = f"{width}x{height}@{clock * 1000 / (ht * vt):.3f} {clock}kHz totals={ht}x{vt}"
+        if kind == "sst_check":
+            connector, sample, ok, lanes, rate = (number(f, k) for k in (
+                "connector", "sample", "ok", "lanes", "rate_10mbps"))
+            check = f.get("check")
+            keys = ("bpc", "depth", "format", "dsc", "audio2", "audio8", "coding132", "fec", "enhanced", "mst")
+            if (not connector or not sample or sample > 64 or ok not in (0, 1)
+                    or check not in ("invalid_link", "watermark", "link_config", "slots", "dp2")
+                    or lanes not in (0, 1, 2, 4) or rate is None or (ok and (not lanes or not rate))
+                    or any(number(f, k) is None for k in keys)):
+                incomplete += 1
+                continue
+            if sample == 64:
+                capped.add(connector)
+            details = " ".join(f"{k}={f[k]}" for k in keys)
+            label = f"SST candidate connector={connector} {timing} {lanes}x{rate * 10}Mbps {check} {details}"
+            counts = candidates.setdefault(label, [0, 0])
+            counts[ok] += 1
+        else:
+            display, head, mask, commit, ioctl = (number(f, k) for k in (
+                "display", "head", "requested_mask", "commit", "ioctl_ok"))
+            if (not display or head is None or head >= 32 or not mask or not mask & (1 << head)
+                    or commit not in (0, 1) or ioctl not in (0, 1)):
+                incomplete += 1
+                continue
+            result = "ioctl_failed"
+            if ioctl:
+                status, disp_status, head_status = (number(f, k) for k in (
+                    "status", "disp_status", "head_status"))
+                if None in (status, disp_status, head_status):
+                    incomplete += 1
+                    continue
+                # KmsSetMode returns the whole request's top-level result.
+                result = "accepted" if status == 0 else "rejected"
+                result += f" status={status} disp_status={disp_status} head_status={head_status}"
+            phase = "commit" if commit else "validate"
+            requests.append(f"KMS {phase} display={display} {timing} head={head} mask={mask} "
+                            f"at_us={event['mono_us']} result={result}")
+
+    lines = [f"{key} pass={passed} fail={failed}" for key, (failed, passed) in candidates.items()]
+    lines.extend(f"SST sample limit reached connector={c}" for c in sorted(capped))
+    if incomplete:
+        lines.append(f"incomplete validation records={incomplete}")
+    return lines + requests

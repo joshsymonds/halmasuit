@@ -31,8 +31,8 @@ cd "$tmp/driver"
 replay() {
     make -s -j1 -C src/nvidia-modeset -f Makefile -f - replay \
         TEST="$root/tests/hw" OUTPUT="$tmp/$1" LAB="$2" <<'MAKE'
-replay: $(OUTPUT)-replay $(OUTPUT)-import $(OUTPUT)-core $(OUTPUT)-transport
-$(OUTPUT)-transport: $(TEST)/nvidia-transport.cpp
+replay: $(OUTPUT)-replay $(OUTPUT)-import $(OUTPUT)-core $(OUTPUT)-transport $(OUTPUT)-validation
+$(OUTPUT)-transport $(OUTPUT)-validation: $(OUTPUT)-%: $(TEST)/nvidia-%.cpp
 	awk -F@ '$$1 != "//" || NF != 4 {print; next} { \
 	    file = ($$2 ~ /^nv/ ? "src/dp/" : "../common/displayport/" ($$2 ~ /[.]h$$/ ? "inc/" : "src/")) $$2; \
 	    n = 0; active = 0; while ((getline line < file) > 0) { \
@@ -53,11 +53,12 @@ MAKE
         "$tmp/$1-import"
         "$tmp/$1-core"
         "$tmp/$1-transport"
+        "$tmp/$1-validation"
     } > "$tmp/$1.txt"
 }
 
 replay original ""
-for name in crc-vblank-wait nvidia-{boot-heads,modeset,link,raster}; do
+for name in crc-vblank-wait nvidia-{boot-heads,modeset,link,raster,validation}; do
     patch --batch --forward -p1 --fuzz=0 < "$root/tests/lib/$name.patch"
 done
 replay lab -DLAB
