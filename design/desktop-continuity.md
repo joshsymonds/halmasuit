@@ -254,9 +254,12 @@ diagnostic sequence above can be reproduced from the original revisions.
 The new lab-only CA7D check covers one remaining source of stream change.
 NVIDIA normally enables a Video Stream Configuration (VSC) packet on
 DP even for ordinary RGB. For the retained head, preserve a disabled
-generator only with a readable zero control word, the observed boot
-output resource, fixed timing, full-range SDR RGB10 and no HDR override
-or metadata. All other cases run the regular NVIDIA packet setup.
+generator only with a readable reset word or Gnomon’s exact disabled
+word, the observed boot output resource, fixed timing, full-range SDR
+RGB10 and no HDR override or metadata. The first trial (2911a2a) logged
+`keep=0` because the word was `0x02000040`. VSYNC location and SU
+override were set while enable and self-refresh were clear. Any other
+word takes the regular NVIDIA packet setup.
 Check `HS-DP event=boot_vsc` for the actual decision. Only `keep=1`
 exercises this hypothesis. A successful flip still requires optical
 verification.

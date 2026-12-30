@@ -1005,6 +1005,14 @@ static void liveWindow(void)
         dev.coreChannelDma.dmaArmedSize = NVCA7D_HEAD_SET_VSC_SDP_CTRL(0);
         CHECK(!nvHsPreserveVsc(&disp, &api, 0, &state));
         dev.coreChannelDma.dmaArmedSize = sizeof(armed);
+        /* Measured at the first commit of 2911a2a. The generator is
+         * disabled with VSYNC location and SU override configured. */
+        ARMED(HEAD_SET_VSC_SDP_CTRL(0)) = 0x02000040;
+        CHECK(nvHsPreserveVsc(&disp, &api, 0, &state));
+        ARMED(HEAD_SET_VSC_SDP_CTRL(0)) = 0x02000041;
+        CHECK(!nvHsPreserveVsc(&disp, &api, 0, &state));
+        ARMED(HEAD_SET_VSC_SDP_CTRL(0)) = 0x02000042;
+        CHECK(!nvHsPreserveVsc(&disp, &api, 0, &state));
         ARMED(HEAD_SET_VSC_SDP_CTRL(0)) = 1;
         CHECK(!nvHsPreserveVsc(&disp, &api, 0, &state));
         ARMED(HEAD_SET_VSC_SDP_CTRL(0)) = 0;

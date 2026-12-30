@@ -12,7 +12,7 @@
      NVProposedModeSetStateOneApiHead *pProposedApiHead,
 --- a/src/nvidia-modeset/src/nvkms-evo4.c
 +++ b/src/nvidia-modeset/src/nvkms-evo4.c
-@@ -2407,6 +2407,47 @@
+@@ -2407,6 +2407,50 @@
      if (!nvDmaLoadPioMethod(armed, NVCA7D_HEAD_SET_DISPLAY_ID(0, 0))) {
          dev->hal->HeadSetDisplayId(dev, 0, id, update);
      }
@@ -30,6 +30,9 @@
 +    const NVDpyAttributeColor *color = &api->attributes.color;
 +    const void *armed;
 +    NvU32 ctrl, output;
++    const NvU32 bootCtrl =
++        DRF_DEF(CA7D, _HEAD_SET_VSC_SDP_CTRL, _LOCATION, _VSYNC) |
++        DRF_DEF(CA7D, _HEAD_SET_VSC_SDP_CTRL, _OVERRIDE_SU_VSC, _ENABLE);
 +    NvBool keep;
 +
 +    if (!update->hsLiveCore || head != 0 ||
@@ -43,7 +46,7 @@
 +    armed = dev->pSubDevices[0]->pCoreDma;
 +    ctrl = nvDmaLoadPioMethod(armed, NVCA7D_HEAD_SET_VSC_SDP_CTRL(0));
 +    output = nvDmaLoadPioMethod(armed, NVCA7D_HEAD_SET_CONTROL_OUTPUT_RESOURCE(0));
-+    keep = ctrl == 0 && output == 0xfc000058u &&
++    keep = (ctrl == 0 || ctrl == bootCtrl) && output == 0xfc000058u &&
 +           api->timings.vrr.type == NVKMS_DPY_VRR_TYPE_NONE &&
 +           !api->hdrInfoFrameOverride && !api->hdrStaticMetadataLayerMask &&
 +           color->format == NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_FORMAT_RGB &&
