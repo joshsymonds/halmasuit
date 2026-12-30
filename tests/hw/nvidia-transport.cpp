@@ -2,6 +2,7 @@
 // Expand //@file@first@last ranges from the disposable tree before compiling.
 // Each range includes both matching lines. Full methods and selected blocks
 // run on fixture objects. There is no display driver or kernel entry point.
+#include "nvidia-ownership.h"
 #include <cstdio>
 #include <cstdlib>
 #include <initializer_list>
@@ -47,7 +48,10 @@ struct GroupImpl : ListElement {
     bool isHeadAttached() { return headAttached; }
     void setHeadAttached(bool);
     void insert(Device *dev) { CHECK(!member && !headInFirmware); member = dev; }
-    void remove(Device *) { std::abort(); }
+    void remove(Device *dev) {
+        CHECK(!isHeadAttached() && !headInFirmware && dev == member && !dev->activeGroup);
+        member = nullptr;
+    }
 };
 //@dp_groupimpl.cpp@^void GroupImpl::setHeadAttached@^}
 //@dp_connector.h@^    struct DpModesetParams@^    };
@@ -124,7 +128,17 @@ struct ConnectorImpl : Port {
     unsigned zero = 0, skips = 0, training = 0;
     bool rejectSkip = false, flushOk = true;
     bool inherited = false, dp2 = false;
+    bool attachOk = false, bFromResumeToNAB = false;
+    unsigned completions = 0;
+    // Single SST head. Keep a separate queue slot from the active list.
+    struct Transition {
+        Group *value = nullptr;
+        void insertFront(Group *g) { CHECK(!value); value = g; }
+        bool isEmpty() { return !value; }
+        Group *pop() { CHECK(value); Group *g = value; value = nullptr; return g; }
+    } intransitionGroups;
     unsigned diagnostics = 0;
+    unsigned hsPolicyCount = 0;
 
     Device *enumDevices(Device *prev) { return prev ? nullptr : &sink; }
     enum { DP_TRANSPORT_MODE_SINGLE_STREAM, DP_TRANSPORT_MODE_MULTI_STREAM } linkState{};
@@ -223,17 +237,25 @@ struct ConnectorImpl : Port {
             LinkConfiguration maxLinkConfig = getMaxLinkConfig();
 //@dp_connectorimpl.cpp@^    bLinkTrainingStatus = trainLinkOptimized@;
         }
+        // Each driver puts the target on the transition queue. The
+        // stream programming between these blocks is outside the replay.
+        GroupImpl *targetImpl = target;
+        if (dp2) {
+//@dp_connectorimpl2x.cpp@^    intransitionGroups.insertFront.targetImpl@;
+        } else {
+//@dp_connectorimpl.cpp@^    intransitionGroups.insertFront.targetImpl@;
+        }
+        attachOk = bLinkTrainingStatus;
         return bLinkTrainingStatus;
     }
-    // Stop before attach completion. A native flag alone cannot prove success.
-    void notifyAttachEnd(bool) { std::abort(); }
+    void notifyAttachEnd(bool modesetCancelled);
     Group *pending = nullptr;
     void notifyDetachBegin(Group *target) {
 //@dp_connectorimpl.cpp@^    if .!target.$@^        target = firmwareGroup;
-        CHECK(target == firmwareGroup && target->isHeadAttached());
+        CHECK((target == firmwareGroup || target == &native) && target->isHeadAttached());
         pending = target;
     }
-    void afterDeleteStream(Group *group) { CHECK(group == &firmware); ++detaches; }
+    void afterDeleteStream(Group *group) { CHECK(group == pending); ++detaches; }
 //@dp_connectorimpl.h@virtual void notifyDetachEnd@;
     void dpPreModeset(const DpPreModesetParams &);
     void dpPostModeset();
@@ -245,6 +267,14 @@ struct ConnectorImpl : Port {
     bool isLinkTrainingNeededForModeset(ModesetInfo);
     bool trainLinkOptimized(LinkConfiguration);
 };
+
+// 8b/10b uses the base completion path even on ConnectorImpl2x.
+// Stop at the attachment bookkeeping, before DFP cache and stream callbacks.
+#undef NV_DPTRACE_INFO
+#define NV_DPTRACE_INFO(...) ((void)0)
+//@dp_connectorimpl.cpp@^void ConnectorImpl::notifyAttachEnd[(]bool modesetCancelled@^    currentModesetDeviceGroup->setHeadAttached.true
+    ++completions;
+}
 
 void ConnectorImpl::notifyDetachEnd(bool bKeepOdAlive, bool bKeepLinkOn) {
     Group *currentModesetDeviceGroup = pending;
@@ -307,6 +337,17 @@ struct Fixture : Connector {
                     false, DSC_MODE_NONE, false, dpColorFormat_RGB), dpColorFormat_RGB)};
     NVEvoModesetUpdateState update{{&request}};
 
+    void configure(const HsProposal &plan) {
+        CHECK(plan.root == mock.getDisplayId() && plan.sor == 1 && plan.headMask == sor.mask);
+        CHECK(plan.tiles == 3 && plan.physical == 3 && plan.fetch == 1046);
+        CHECK(plan.pixelKHz == 241500 && plan.hTotal == 2720 && plan.vTotal == 1481);
+        CHECK(plan.blankStart == 2671 && plan.blankEnd == 111 && plan.visibleHeight == 1440);
+        request.modesetParams.modesetInfo = ModesetInfo(
+            0, 0, plan.pixelKHz * 1000ULL, plan.hTotal, plan.vTotal,
+            plan.blankStart - plan.blankEnd, plan.visibleHeight, 30,
+            plan.blankStart, plan.blankEnd, false, DSC_MODE_NONE, false, dpColorFormat_RGB);
+        request.modesetParams.modesetInfo.bitsPerComponent = 10;
+    }
     ModesetInfo mode() { return request.modesetParams.modesetInfo; }
     void matched(NvU64 rate) {
         currentRate = rate;
@@ -436,9 +477,168 @@ void direct(Case test, bool dp2) {
     CHECK(f.flushes == unsigned(test != Case::Match && test != Case::LocalSkip));
     CHECK(f.training == unsigned(f.flushes && f.flushOk) && !f.bSkipLt);
 }
+// Supply the missing same-mask edge explicitly. Do not change the
+// observed SOR mask, which must stay at one throughout the attempt.
+void beginTransfer(Fixture &f) {
+    DpPreModesetParams pre{};
+    CHECK(f.bridge.headInFirmware && f.bridge.headMask == 1 && f.sor.mask == 1);
+    DPAttachBeginOneHead(&f.bridge, 0, &f.request, &pre);
+    f.dpPreModeset(pre);
+}
+
+// Isolation control: DPLib records the new per-head group even when
+// notifyAttachBegin fails. The ordinary post path has no success argument.
+void failedBegin() {
+    Fixture f;
+    f.configure(hsPrepareCore());
+    f.dp2 = true;
+    f.matched(dp2LinkRate_2_70Gbps);
+    f.rejectSkip = true;
+    f.flushOk = false;
+    beginTransfer(f);
+    CHECK(f.attaches == 1 && f.skips == 1 && f.flushes == 1 && !f.attachOk);
+    CHECK(f.inTransitionHeadMask == 1 && f.perHeadAttachedGroup[0] == &f.native);
+    CHECK(f.bridge.headInFirmware && f.bridge.dpyIdList[0] && !f.firmware.headInFirmware);
+    CHECK(f.native.headAttached && f.sink.activeGroup == &f.native);
+    CHECK(!hsCapturedUpdates() && !f.detaches && !f.training);
+    nvDPPostSetMode(&f.bridge, &f.update);
+    CHECK(f.completions == 1 && !f.inTransitionHeadMask && f.native.headAttached);
+    CHECK(!f.attachOk && f.bridge.headInFirmware && !hsCapturedUpdates());
+    std::puts("transfer negative: refused RM skip + refused flush, post still attaches; split ownership");
+}
+
+// Proposed software-only alternative for an *already running* SST stream.
+// No attach/training callbacks here: no change to the stream is permitted.
+// The model grants a pinned surface and an external RM decision. Neither
+// can be inferred from the mere presence of the console surface handle.
+enum class Result { Stock, PendingRecovery, Adopted };
+enum class Trial {
+    NormalLinux, Reselected, NoSurface, NoBudget, NoAllocation, Lost,
+    Sleep, Unplugged, Stale, Timeout, LostAfterUpdate, UnplugAfterUpdate,
+    ChangedAfterUpdate, Confirmed
+};
+
+bool firmwareOnly(Fixture &f) {
+    return f.bridge.headInFirmware && f.firmware.headInFirmware &&
+           f.firmware.isHeadAttached() && !f.native.isHeadAttached() &&
+           f.activeGroups.contains(&f.firmware) && f.inactiveGroups.contains(&f.native) &&
+           !f.activeGroups.contains(&f.native) && !f.inactiveGroups.contains(&f.firmware) &&
+           !f.perHeadAttachedGroup[0] && !f.inTransitionHeadMask &&
+           !f.bridge.dpyIdList[0] && !f.native.member && !f.sink.activeGroup;
+}
+
+bool eligible(Fixture &f) {
+    return firmwareOnly(f) && f.bridge.headMask == 1 && f.sor.mask == 1 &&
+           f.connectorActive && f.previousPlugged && !f.bIsDiscoveryDetectActive &&
+           f.isDiscoveryDetectComplete && !f.linkGuessed && !f.isLinkQuiesced &&
+           !f.linkUseMultistream() && !f.fec && !f.bFECEnable &&
+           f.activeLinkConfig.lanes == 4 && f.activeLinkConfig.peakRate == dp2LinkRate_2_70Gbps &&
+           f.activeLinkConfig == f.selected && f.isLinkActive() &&
+           !f.isLinkInD3() && !f.isLinkLost() && f.isLinkStatusValid(4) &&
+           !f.isHeadShutDownNeeded(&f.native, 0, f.mode()) &&
+           !f.isLinkTrainingNeededForModeset(f.mode());
+}
+
+// Replace only the ownership bookkeeping, after the modeled completion
+// boundary. Use the NVKMS helpers for display membership and mask updates.
+// All operations on the one preallocated member are serialized here.
+void adopt(Fixture &f) {
+    DpPreModesetParams pre{};
+    DPAttachBeginOneHead(&f.bridge, 0, &f.request, &pre);
+    CHECK(pre.headMask == 1 && pre.head[0].pTarget == &f.native);
+    f.native.headIndex = f.firmware.headIndex;
+    f.native.streamIndex = f.firmware.streamIndex;
+    f.native.lastModesetInfo = pre.head[0].pModesetParams->modesetInfo;
+    f.activeGroups.remove(&f.firmware);
+    f.inactiveGroups.remove(&f.native);
+    f.firmware.setHeadAttached(false);
+    f.firmware.headInFirmware = false;
+    f.inactiveGroups.insertBack(&f.firmware);
+    f.activeGroups.insertBack(&f.native);
+    f.native.setHeadAttached(true);
+    f.perHeadAttachedGroup[0] = &f.native;
+    f.bridge.headInFirmware = false;
+    DPAttachEndOneHead(&f.bridge, 0);
+}
+
+Result transfer(Fixture &f, Trial t) {
+    const HsProposal plan = hsPrepareCore();
+    f.configure(plan);
+    f.dp2 = true;
+    if (t == Trial::NormalLinux) f.boot(false);
+    else f.matched(dp2LinkRate_2_70Gbps);
+
+    // Recorded stock link selection is a different, equal-bandwidth link.
+    if (t == Trial::Reselected) f.selected.setLaneRate(dp2LinkRate_5_40Gbps, 2);
+    if (t == Trial::Lost) f.locked = false;
+    if (t == Trial::Sleep) f.power = Port::PowerStateD3;
+    if (t == Trial::Unplugged) f.previousPlugged = false;
+    if (!eligible(f)) return Result::Stock;
+
+    // Simulated approvals and changes at the commit boundary.
+    const unsigned approvedFetch = t == Trial::NoBudget ? 1024 : plan.fetch;
+    if (t == Trial::NoSurface || t == Trial::NoAllocation || approvedFetch < plan.fetch)
+        return Result::Stock;
+    if (t == Trial::Stale) f.sor.mask = 8;
+    if (!eligible(f)) return Result::Stock;
+    hsCaptureUpdate();
+
+    // Capture is not a completion. Once submitted, a timeout cannot
+    // safely be treated as a request which never touched hardware.
+    if (t == Trial::LostAfterUpdate) f.locked = false;
+    if (t == Trial::UnplugAfterUpdate) f.previousPlugged = false;
+    if (t == Trial::ChangedAfterUpdate) f.sor.mask = 8;
+    if (!hsReplayCompletion(t != Trial::Timeout) || !eligible(f))
+        return Result::PendingRecovery;
+    adopt(f);
+    return Result::Adopted;
+}
+
+void coordinated(Trial t, Result expected) {
+    Fixture f;
+    CHECK(transfer(f, t) == expected);
+    CHECK(hsCapturedUpdates() == unsigned(expected != Result::Stock));
+    CHECK(!f.attaches && !f.detaches && !f.skips && !f.training && !f.assessments);
+    CHECK(!f.diagnostics && !f.zero && !f.d3 && !f.flushes && !f.completions);
+    if (expected != Result::Adopted) {
+        CHECK(firmwareOnly(f));
+        // A pre-submit refusal must still admit the ordinary teardown.
+        if (expected == Result::Stock) {
+            f.dispatch(0);
+            CHECK(!f.bridge.headInFirmware && !f.bridge.headMask);
+            CHECK(f.detaches == 1 && f.zero == 1);
+        }
+        return;
+    }
+    CHECK(f.activeGroups.contains(&f.native) && f.inactiveGroups.contains(&f.firmware));
+    CHECK(!f.firmware.headAttached && !f.firmware.headInFirmware && !f.bridge.headInFirmware);
+    CHECK(f.bridge.dpyIdList[0] && f.native.member == &f.sink && f.native.isHeadAttached());
+    CHECK(f.native.headIndex == 0 && f.native.streamIndex == 1);
+    CHECK(f.native.lastModesetInfo.pixelClockHz == 241500000 && f.native.lastModesetInfo.depth == 30);
+    CHECK(f.sink.activeGroup == &f.native && f.perHeadAttachedGroup[0] == &f.native);
+    f.dispatch(1);
+    CHECK(!f.attaches && !f.detaches && f.native.member == &f.sink);
+    // A subsequent full modeset must be able to detach the *native*
+    // group exactly once. This endpoint is deliberately destructive.
+    f.dispatch(0);
+    CHECK(f.detaches == 1 && f.d3 == 1 && f.zero == 1 && f.activeGroups.isEmpty());
+    CHECK(!f.bridge.headMask && !f.bridge.dpyIdList[0] && !f.native.member);
+    CHECK(!f.native.headAttached && !f.perHeadAttachedGroup[0] && !f.sink.activeGroup);
+    std::puts("transfer deferred: assumed approval/completion, 1 captured UPDATE, 0 LT, native detach once");
+}
+
 } // namespace
 
 int main() {
+    CHECK(hsCoreControls() == 0);
+    failedBegin();
+    for (Trial trial : {Trial::NormalLinux, Trial::Reselected, Trial::NoSurface, Trial::NoBudget,
+                        Trial::NoAllocation, Trial::Lost, Trial::Sleep, Trial::Unplugged, Trial::Stale})
+        coordinated(trial, Result::Stock);
+    for (Trial trial : {Trial::Timeout, Trial::LostAfterUpdate, Trial::UnplugAfterUpdate, Trial::ChangedAfterUpdate})
+        coordinated(trial, Result::PendingRecovery);
+    std::puts("transfer timeout: stock wait synthesized FINISHED; ownership withheld");
+    coordinated(Trial::Confirmed, Result::Adopted);
     stock();
     for (NvU64 rate : {dp2LinkRate_2_70Gbps, dp2LinkRate_5_40Gbps}) {
         std::printf("sst matched current and selected rate: %llu\n", (unsigned long long)rate);

@@ -1,5 +1,5 @@
 /* Userspace only. Inspect NVIDIA's queued first-update methods on ordinary
- * memory. No ioctl, DMA, successful commit or notifier completion. */
+ * memory. No ioctl, DMA, real commit or hardware completion. */
 #include "src/nvkms-modeset.c"
 /* These private names collide when the two HALs share a translation unit. */
 #define SetOLUTSurfaceAddress SetOLUTSurfaceAddress3
@@ -27,6 +27,18 @@ extern __typeof__(nvFlipEvoOneHead) unusedFlipEvoOneHead;
 #include "lib/nvkms-format.c"
 #include "kapi/src/nvkms-kapi.c"
 #include "nvkms-ioctl.h"
+/* Retain the real notifier readers, never the device kickoff/space paths. */
+extern __typeof__(nvDmaKickoffEvo) unusedDeviceKickoff;
+extern __typeof__(nvEvoMakeRoom) unusedDeviceMakeRoom;
+#define nvDmaKickoffEvo unusedDeviceKickoff
+#define nvEvoMakeRoom unusedDeviceMakeRoom
+static void advanceClock(void);
+#define nvkms_yield() advanceClock()
+#include "src/nvkms-dma.c"
+#undef nvkms_yield
+#undef nvEvoMakeRoom
+#undef nvDmaKickoffEvo
+#include "nvidia-ownership.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -55,7 +67,21 @@ void nvInternalFree(void *ptr) { free(ptr); }
 void *nvkms_memset(void *p, NvU8 c, size_t n) { return memset(p, c, n); }
 void *nvkms_memcpy(void *dst, const void *src, size_t n) { return memcpy(dst, src, n); }
 NvU32 nvKmsKapiGetDisplaySemaphoreOffset(NvU32 index) { abort(); }
-NvU64 nvkms_get_usec(void) { abort(); }
+static NvU64 mockUsec;
+static unsigned lostNotifications;
+static NvU32 notifier[NV_DISP_NOTIFIER_SIZEOF / sizeof(NvU32)];
+static NvU32 fakeControl[NVC57D_GET / sizeof(NvU32) + 1];
+NvU64 nvkms_get_usec(void) { CHECK(mockUsec); return mockUsec; }
+static void advanceClock(void)
+{
+    CHECK(mockUsec == 1);
+    mockUsec += NV_EVO_NOTIFIER_SHORT_TIMEOUT_USEC + 1;
+}
+void nvEvoLogDisp(const NVDispEvoRec *d, NVEvoLogType type, const char *fmt, ...)
+{
+    CHECK(d == &disp && type == EVO_LOG_WARN && strstr(fmt, "Lost display notification"));
+    ++lostNotifications;
+}
 void nvEvoMakeRoom(NVEvoChannelPtr ch, NvU32 count) { abort(); }
 void nvEvoLogDev(const NVDevEvoRec *d, NVEvoLogType type, const char *fmt, ...) { abort(); }
 static unsigned windowLogs;
@@ -367,7 +393,7 @@ static void syntheticLayer(NvU16 width, NvU16 height)
 /* The cache records limits, not a surface. Grant a synthetic X8R8G8B8
  * layer with no window scaling and vary the input to the head scaler.
  * Stop at method generation. Never submit or assume RM permission. */
-static void recordedMapping(NvU16 width, NvU16 height)
+static struct HsProposal recordedMapping(NvU16 width, NvU16 height, NvBool report)
 {
     fixture(FALSE);
     ARMED(HEAD_SET_TILE_MASK(0)) = 3;
@@ -422,9 +448,82 @@ static void recordedMapping(NvU16 width, NvU16 height)
     CHECK(imp.window[0].maxPixelsFetchedPerLine == FETCH(bounds));
     CHECK(imp.window[0].formatUsageBound == NVC372_CTRL_FORMAT_RGB_PACKED_4_BPP);
     ABSENT(UPDATE);
-    printf("core recorded mapping: owner0 stable, 7 remapped, fetch 1024->0; "
+    if (report) printf("core recorded mapping: owner0 stable, 7 remapped, fetch 1024->0; "
            "synthetic %ux%u fresh usage + IMP fetch=%u formats=0x%x before UPDATE\n",
            width, height, FETCH(bounds), formats);
+    const NVHwModeTimingsEvo *t = &proposed.disp[0].head[0].timings;
+    return (struct HsProposal) {
+        .root = disp.headState[0].activeRmId, .sor = connector.or.primary,
+        .headMask = proposed.disp[0].apiHead[0].hwHeadsMask,
+        .tiles = imp.head[0].tileMask, .physical = disp.headState[0].multiTileConfig.phywinsMask[0],
+        .fetch = imp.window[0].maxPixelsFetchedPerLine,
+        .pixelKHz = t->pixelClock, .hTotal = t->rasterSize.x, .vTotal = t->rasterSize.y,
+        .blankStart = t->rasterBlankStart.x, .blankEnd = t->rasterBlankEnd.x,
+        .visibleHeight = t->rasterBlankStart.y - t->rasterBlankEnd.y,
+    };
+}
+
+/* Deliberately grant inherited ownership, a retained console surface and
+ * an empty usage shadow. The owner-change control exercises stock NVKMS. */
+struct HsProposal hsPrepareCore(void)
+{
+    struct HsProposal plan = recordedMapping(1024, 768, FALSE);
+    CHECK(!kicks && dev.coreInitMethodsPending);
+    core.notifierDma.cpuAddress = notifier;
+    core.pb.control = fakeControl;
+    lostNotifications = 0;
+    return plan;
+}
+
+unsigned hsCapturedUpdates(void)
+{
+    return kicks;
+}
+
+void hsCaptureUpdate(void)
+{
+    NVEvoModesetUpdateState *m = &work.modesetUpdateState;
+    CHECK(!proposed.disp[0].apiHead[0].changed && m->windowMappingChanged);
+    stageShutdown();
+    CHECK(nvHeadIsActive(&disp, 0) && nvApiHeadIsActive(&disp, 0));
+    CHECK(nvDpyIdListIsEmpty(m->connectorIds) && connector.or.ownerHeadMask[SOR] == 1);
+    CHECK(dev.gpus[0].headState[0].layer[0].pSurfaceEvo[NVKMS_LEFT]);
+    ABSENT(SOR_SET_CONTROL(SOR));
+    ABSENT(HEAD_SET_DISPLAY_ID(0, 0));
+    ABSENT(HEAD_SET_TILE_MASK(0));
+    ABSENT(WINDOW_SET_PHYSICAL(0));
+    ABSENT(HEAD_SET_RASTER_SIZE(0));
+    CHECK(windows[0].pb.buffer == winWords[0]);
+    CHECK(!kicks && m->updateState.subdev[0].channelMask == core.channelMask);
+    /* Prime with stale success. The real init must discard it. */
+    notifier[0] = DRF_DEF(_DISP, _NOTIFIER__0, _STATUS, _FINISHED);
+    nvEvoInitCompNotifierC3(&disp, 0);
+    CHECK(!nvEvoIsCompNotifierCompleteC3(&disp, 0));
+    hal.SetNotifier(&dev, TRUE, TRUE, 0, &m->updateState);
+    hal.Update(&dev, &m->updateState, TRUE);
+    CHECK(kicks == 1 && CORE(UPDATE) == 1 && dev.coreInitMethodsPending);
+    CHECK(!CORE(SET_WINDOW_INTERLOCK_FLAGS) && !CORE(SET_INTERLOCK_FLAGS));
+    CHECK(DRF_VAL(CA7D, _SET_NOTIFIER_CONTROL, _NOTIFY, CORE(SET_NOTIFIER_CONTROL)));
+}
+
+/* Feed ordinary RAM, not a notifier mapped by a GPU. Model an empty
+ * pushbuffer and a missing completion, then contrast a normal completion.
+ * The real wait helper can synthesize success. Never infer provenance
+ * from the status word after it has returned. */
+int hsReplayCompletion(int finished)
+{
+    CHECK(kicks == 1 && !mockUsec && !lostNotifications);
+    notifier[0] = DRF_DEF(_DISP, _NOTIFIER__0, _STATUS, _BEGUN);
+    CHECK(!nvEvoIsCompNotifierCompleteC3(&disp, 0));
+    if (finished) notifier[0] = DRF_DEF(_DISP, _NOTIFIER__0, _STATUS, _FINISHED);
+    const NvBool beforeWait = nvEvoIsCompNotifierCompleteC3(&disp, 0);
+    CHECK(beforeWait == !!finished);
+    mockUsec = 1;
+    nvEvoWaitForCompNotifierC3(&disp, 0);
+    mockUsec = 0;
+    CHECK(lostNotifications == !finished);
+    CHECK(nvEvoIsCompNotifierCompleteC3(&disp, 0));
+    return beforeWait;
 }
 
 static void inherited(void)
@@ -528,7 +627,7 @@ static void inherited(void)
            CORE(UPDATE), bounds, CORE(WINDOW_SET_WINDOW_USAGE_BOUNDS(0)), FETCH(bounds), formats);
 }
 
-int main(void)
+int hsCoreControls(void)
 {
 #ifdef LAB
     fixture(FALSE);
@@ -552,8 +651,8 @@ int main(void)
     dispatch();
     ownerChange();
     inherited();
-    recordedMapping(1024, 768);
-    recordedMapping(2560, 1440);
+    recordedMapping(1024, 768, TRUE);
+    recordedMapping(2560, 1440, TRUE);
     fixture(FALSE);
     ARMED(WINDOW_SET_CONTROL(0)) = 1;
     hal.InitWindowMapping(&disp, &work.modesetUpdateState);

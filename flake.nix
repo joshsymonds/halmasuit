@@ -802,6 +802,7 @@
           ./tests/lib/nvidia-link.patch
           ./tests/lib/nvidia-raster.patch
           ./tests/lib/nvidia-validation.patch
+          ./tests/lib/nvidia-ownership.patch
         ];
       };
 

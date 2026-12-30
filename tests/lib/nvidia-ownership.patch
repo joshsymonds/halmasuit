@@ -1,0 +1,82 @@
+--- a/src/nvidia-modeset/src/nvkms-evo3.c
++++ b/src/nvidia-modeset/src/nvkms-evo3.c
+@@ -1438,4 +1438,19 @@
+             NVCA7D_HEAD_SET_TILE_MASK(head) + sizeof(NvU32) <= dma->dmaArmedSize) {
+             const NvU32 tiles = nvDmaLoadPioMethod(pCoreDma, NVCA7D_HEAD_SET_TILE_MASK(head));
++            /* Both viewport words precede the checked TILE_MASK. No
++             * addresses, handles, pixel data or new hardware requests. */
++            const NvU32 inSize = nvDmaLoadPioMethod(pCoreDma, NVCA7D_HEAD_SET_VIEWPORT_SIZE_IN(head));
++            const NvU32 outSize = nvDmaLoadPioMethod(pCoreDma, NVCA7D_HEAD_SET_VIEWPORT_SIZE_OUT(head));
++            nvEvoLog(EVO_LOG_INFO,
++                     "HS-DP event=boot_viewport device=%u head=%u connector=%u "
++                     "in_w=%u in_h=%u out_w=%u out_h=%u console=%u width=%u height=%u depth=%u pitch=%u",
++                     device, head, pState->activeRmId,
++                     DRF_VAL(CA7D, _HEAD_SET_VIEWPORT_SIZE_IN, _WIDTH, inSize),
++                     DRF_VAL(CA7D, _HEAD_SET_VIEWPORT_SIZE_IN, _HEIGHT, inSize),
++                     DRF_VAL(CA7D, _HEAD_SET_VIEWPORT_SIZE_OUT, _WIDTH, outSize),
++                     DRF_VAL(CA7D, _HEAD_SET_VIEWPORT_SIZE_OUT, _HEIGHT, outSize),
++                     (NvU32)(pDevEvo->fbConsoleSurfaceHandle != 0),
++                     (NvU32)pDevEvo->vtFbInfo.width, (NvU32)pDevEvo->vtFbInfo.height,
++                     (NvU32)pDevEvo->vtFbInfo.depth, (NvU32)pDevEvo->vtFbInfo.pitch);
+             for (NvU32 w = 0; w < pDevEvo->numWindows; ++w) {
+                 NvU32 control, usage, formats, physical;
+--- a/src/nvidia-modeset/src/nvkms-dma.c
++++ b/src/nvidia-modeset/src/nvkms-dma.c
+@@ -189,4 +189,19 @@
+ }
+
++/* Serialized with core programming. Trace only the first synchronous
++ * waits. A normal match observes the status word, not panel light. */
++static void LogCoreWait(const NVDevEvoRec *dev, NvU32 offset, NvBool timeout)
++{
++    static NvU32 samples[NV_MAX_DEVICES];
++    const NvU32 id = dev->deviceId.rmDeviceId;
++
++    if (id < NV_MAX_DEVICES && samples[id] < 12) {
++        samples[id]++;
++        nvEvoLog(EVO_LOG_INFO,
++                 "HS-DP event=core_wait device=%u sample=%u offset=%u timeout=%u",
++                 id, samples[id], offset, (NvU32)timeout);
++    }
++}
++
+ static NvBool EvoCheckNotifier(const NVDispEvoRec *pDispEvo,
+                                NvU32 offset, NvU32 done_base_bit,
+@@ -210,4 +225,7 @@
+
+         if ((val & done_mask) == done_val) {
++            if (wait) {
++                LogCoreWait(pDevEvo, offset, FALSE);
++            }
+             return TRUE;
+         }
+@@ -226,4 +244,5 @@
+                          "Lost display notification (%d:0x%08x); "
+                          "continuing.", sd, val);
++            LogCoreWait(pDevEvo, offset, TRUE);
+             EvoWriteNotifier(pNotifier, done_value << done_base_bit);
+             return TRUE;
+--- a/src/common/displayport/inc/dp_connectorimpl.h
++++ b/src/common/displayport/inc/dp_connectorimpl.h
+@@ -209,4 +209,5 @@
+         // Lab only. The same serialization as compound queries applies.
+         unsigned hsSstCount = 0;
++        unsigned hsPolicyCount = 0;
+         bool hsSstResult(const LinkConfiguration &, const ModesetInfo &,
+                          const char *check, bool result);
+--- a/src/common/displayport/src/dp_connectorimpl.cpp
++++ b/src/common/displayport/src/dp_connectorimpl.cpp
+@@ -6513,4 +6513,13 @@
+         }
+
++        if (hsPolicyCount < 4)
++        {
++            ++hsPolicyCount;
++            nvEvoLog(EVO_LOG_INFO,
++                     "HS-DP event=sst_policy connector=%u sample=%u skip_redundant=%u skip_lowest=%u",
++                     main->getRootDisplayId(), hsPolicyCount,
++                     (unsigned)bSkipRedundantLt, (unsigned)bSkipLowestConfigCheck);
++        }
++
+         // If the flag is set, simply neglect downgrading to lowest possible linkConfig
+         if (!bSkipLowestConfigCheck)

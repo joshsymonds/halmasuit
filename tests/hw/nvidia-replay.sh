@@ -31,7 +31,10 @@ cd "$tmp/driver"
 replay() {
     make -s -j1 -C src/nvidia-modeset -f Makefile -f - replay \
         TEST="$root/tests/hw" OUTPUT="$tmp/$1" LAB="$2" <<'MAKE'
-replay: $(OUTPUT)-replay $(OUTPUT)-import $(OUTPUT)-core $(OUTPUT)-transport $(OUTPUT)-validation
+replay: $(OUTPUT)-replay $(OUTPUT)-import $(OUTPUT)-transport $(OUTPUT)-validation
+$(OUTPUT)-core.o: $(TEST)/nvidia-core.c
+	$(CC) $(filter-out -m% -f%,$(CFLAGS)) -I. -Werror -ffunction-sections -fdata-sections $(LAB) -c "$<" -o "$@"
+$(OUTPUT)-transport: $(OUTPUT)-core.o
 $(OUTPUT)-transport $(OUTPUT)-validation: $(OUTPUT)-%: $(TEST)/nvidia-%.cpp
 	awk -F@ '$$1 != "//" || NF != 4 {print; next} { \
 	    file = ($$2 ~ /^nv/ ? "src/dp/" : "../common/displayport/" ($$2 ~ /[.]h$$/ ? "inc/" : "src/")) $$2; \
@@ -41,8 +44,8 @@ $(OUTPUT)-transport $(OUTPUT)-validation: $(OUTPUT)-%: $(TEST)/nvidia-%.cpp
 	    } close(file); if (!active || line !~ $$4) {print $$0 > "/dev/stderr"; exit 1} \
 	    print "#line " NR+1 " \"" FILENAME "\""; \
 	}' "$<" > "$@.cpp"
-	$(CXX) $(filter-out -m% -f%,$(CFLAGS)) $(CXX_ONLY_CFLAGS) -I. -Werror \
-	    -ffunction-sections -fdata-sections -Wl,--gc-sections $(LAB) "$@.cpp" -o "$@"
+	$(CXX) $(filter-out -m% -f%,$(CFLAGS)) $(CXX_ONLY_CFLAGS) -I. -I$(TEST) -Werror \
+	    -ffunction-sections -fdata-sections -Wl,--gc-sections $(LAB) "$@.cpp" $(filter %.o,$^) -o "$@"
 $(OUTPUT)-%: $(TEST)/nvidia-%.c
 	$(CC) $(filter-out -m% -f%,$(CFLAGS)) -I. -Werror \
 	    -ffunction-sections -fdata-sections -Wl,--gc-sections $(LAB) \
@@ -51,14 +54,13 @@ MAKE
     {
         "$tmp/$1-replay"
         "$tmp/$1-import"
-        "$tmp/$1-core"
         "$tmp/$1-transport"
         "$tmp/$1-validation"
     } > "$tmp/$1.txt"
 }
 
 replay original ""
-for name in crc-vblank-wait nvidia-{boot-heads,modeset,link,raster,validation}; do
+for name in crc-vblank-wait nvidia-{boot-heads,modeset,link,raster,validation,ownership}; do
     patch --batch --forward -p1 --fuzz=0 < "$root/tests/lib/$name.patch"
 done
 replay lab -DLAB
