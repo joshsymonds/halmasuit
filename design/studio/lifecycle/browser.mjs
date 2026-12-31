@@ -1,17 +1,21 @@
 // Use Chromium's private DevTools pipe, with no listening port or shared profile.
 import {spawn} from 'node:child_process'
 import {mkdtemp, rm} from 'node:fs/promises'
-import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {once} from 'node:events'
 
 export async function browser(run) {
-  const profile = await mkdtemp(join(tmpdir(), 'studio-lifecycle-'))
+  // Nested Nix shell TMPDIRs can exceed the Unix socket path limit.
+  const scratch = await mkdtemp('/tmp/studio-lifecycle-')
+  const profile = join(scratch, 'profile')
   const child = spawn('chromium', [
     '--headless', '--disable-background-networking', '--disable-extensions',
     '--no-first-run', '--no-default-browser-check', '--user-data-dir=' + profile,
     '--remote-debugging-pipe', 'about:blank'
-  ], {stdio: ['ignore', 'ignore', 'inherit', 'pipe', 'pipe']})
+  ], {
+    env: {...process.env, TMPDIR: scratch},
+    stdio: ['ignore', 'ignore', 'inherit', 'pipe', 'pipe']
+  })
   const pending = new Map()
   const exited = once(child, 'exit')
   let buffer = '', id = 0, sessionId
@@ -59,6 +63,6 @@ export async function browser(run) {
   } finally {
     child.kill()
     await exited
-    await rm(profile, {recursive: true})
+    await rm(scratch, {recursive: true})
   }
 }
