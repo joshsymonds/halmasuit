@@ -283,11 +283,16 @@ fn source_is_local_until_applied() {
     assert!(string(&apply[0]["text"]).contains('X'));
 }
 
-fn step_with_edit(status: &Value, edit: impl FnOnce(&e::FullOutput) -> Vec<Event>) -> Value {
+fn editor(
+    drawer: Option<&'static str>,
+) -> impl FnMut(&Value, Vec<Event>) -> (e::FullOutput, Vec<Value>) {
     let ctx = Context::default();
     ctx.set_fonts(super::super::fonts::load().unwrap());
-    let mut ui = Ui::default();
-    let mut draw = |status: &Value, events| {
+    let mut ui = Ui {
+        drawer,
+        ..Ui::default()
+    };
+    move |status: &Value, events| {
         let mut commands = vec![];
         let input = RawInput {
             events,
@@ -298,7 +303,19 @@ fn step_with_edit(status: &Value, edit: impl FnOnce(&e::FullOutput) -> Vec<Event
             commands = ui.show(root, &[], status);
         });
         (output, commands)
-    };
+    }
+}
+
+fn step_with_edit(status: &Value, edit: impl FnOnce(&e::FullOutput) -> Vec<Event>) -> Value {
+    step_in_drawer(status, None, edit)
+}
+
+fn step_in_drawer(
+    status: &Value,
+    drawer: Option<&'static str>,
+    edit: impl FnOnce(&e::FullOutput) -> Vec<Event>,
+) -> Value {
+    let mut draw = editor(drawer);
     draw(status, vec![]);
     let (output, idle) = draw(status, vec![]);
     assert_eq!(idle, Vec::<Value>::new());
@@ -338,14 +355,9 @@ fn step_with_edit(status: &Value, edit: impl FnOnce(&e::FullOutput) -> Vec<Event
 #[test]
 fn inspector_edits_keep_the_pre_step_revision() {
     // At 120 Hz a single step crosses from Desktop to Lock before dispatching the edit.
-    let mut status = json!({
-        "revision":17,"phase":"desktop","ms":12999,"hz":120,"playing":false,"active":"a",
-        "manifest":{"controls":{"count":{"type":"integer","label":"Count",
-            "min":0,"max":10,"step":1,"default":2}}},
-        "draft":{"phases":[null,null,null,
-            {"type":"shader","source":"a"},{"type":"shader","source":"b"}],
-            "assets":{"a":{"type":"shader"},"b":{"type":"shader"}}}
-    });
+    let mut status = boundary_status();
+    status["manifest"] = json!({"controls":{"count":{"type":"integer","label":"Count",
+            "min":0,"max":10,"step":1,"default":2}}});
     let set = step_with_edit(&status, |output| {
         let label = text_center(output, "Count");
         let mut style = e::Style::default();
@@ -385,4 +397,54 @@ fn inspector_edits_keep_the_pre_step_revision() {
     }
     let clip = step_with_edit(&status, |output| click_at(text_center(output, "Loop clip")));
     assert_eq!(clip, json!({"op":"video","loop":false,"revision":17}));
+}
+
+fn boundary_status() -> Value {
+    json!({
+        "revision":17,"phase":"desktop","ms":12999,"hz":120,"playing":false,"active":"a",
+        "source_text":"float old;","file":"main","files":["main"],
+        "draft":{"phases":[null,null,null,
+            {"type":"shader","source":"a","ms":800},{"type":"shader","source":"b","ms":900}],
+            "assets":{"a":{"type":"shader"},"b":{"type":"shader"}}}
+    })
+}
+
+#[test]
+fn import_stays_on_the_displayed_cue_when_stepping() {
+    let command = step_in_drawer(&boundary_status(), Some("Open asset"), |frame| {
+        click_at(text_center(frame, "Import"))
+    });
+    assert_eq!(command["op"], "import");
+    assert_eq!(command["phase"], "desktop");
+    assert_eq!(command["revision"], 17);
+}
+
+#[test]
+fn reload_checks_the_source_drawer_revision_when_stepping() {
+    let command = step_in_drawer(&boundary_status(), Some("Source"), |frame| {
+        click_at(text_center(frame, "Reload from disk"))
+    });
+    assert_eq!(command, json!({"op":"reload","revision":17}));
+}
+
+#[test]
+fn held_duration_drag_cannot_move_into_the_next_cue() {
+    let mut draw = editor(None);
+    let mut status = boundary_status();
+    draw(&status, vec![]);
+    let pos = text_center(&draw(&status, vec![]).0, "800");
+    let mut down = click_at(pos);
+    down.pop();
+    draw(&status, down);
+    let moved = |dx| vec![Event::PointerMoved(pos + vec2(dx, 0.))];
+    let (_, edit) = draw(&status, moved(18.));
+    assert_eq!(edit.len(), 1);
+    assert_eq!(edit[0]["phase"], "desktop");
+    assert_eq!(edit[0]["op"], "assign");
+    assert!(edit[0]["ms"].as_u64().unwrap() > 800);
+    status["phase"] = json!("lock");
+    status["active"] = json!("b");
+    status["ms"] = json!(13001);
+    status["revision"] = json!(18);
+    assert_eq!(draw(&status, moved(35.)).1, Vec::<Value>::new());
 }
