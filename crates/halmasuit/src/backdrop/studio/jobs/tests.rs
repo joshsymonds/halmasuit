@@ -170,6 +170,7 @@ fn replay_rejects_ctime_change_on_same_inode() -> io::Result<()> {
     assert!(snapshot.replay(0, 0).is_err());
     Ok(())
 }
+
 #[test]
 fn dispatch_freezes_visible_input_before_worker_planning() -> io::Result<()> {
     let dir = tempfile::tempdir()?;

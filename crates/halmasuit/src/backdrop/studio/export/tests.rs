@@ -313,7 +313,7 @@ fn shared_float_targets_compare_numbers_and_preserve_timing() -> io::Result<()> 
     assert_eq!(desktop["value"].as_f64(), Some(1.));
     assert_eq!(desktop["duration_ms"], 432);
     assert_eq!(desktop["delay_ms"], 32);
-    draft["controls"]["local"]["phases"]["unlock"]["glow"]["value"] = json!(0.999999999);
+    draft["controls"]["local"]["phases"]["unlock"]["glow"]["value"] = json!(0.999_999_999);
     assert!(diagnostics(&draft).join(" ").contains("Unlock"));
     Ok(())
 }
@@ -331,7 +331,7 @@ fn edited_boot_needs_an_explicit_luks_stage_turn() -> io::Result<()> {
     let boot = &mut draft["controls"]["hexrain"]["phases"]["boot"]["stage"];
     boot["value"] = json!(1.0);
     boot["duration_ms"] = json!(3000);
-    assert!(diagnostics(&draft).is_empty());
+    assert_eq!(diagnostics(&draft), Vec::<String>::new());
     draft["controls"]["hexrain"]["phases"]["boot"]["stage"]["delay_ms"] = json!(1);
     assert!(diagnostics(&draft).join(" ").contains("LUKS"));
     draft["controls"]["hexrain"]["phases"]["luks"]["stage"] =

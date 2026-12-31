@@ -63,6 +63,17 @@ pub(super) fn contributing(
         .map(|layer| layer.index))
 }
 
+fn checked_layout(layout: [u32; 3]) -> io::Result<Layout> {
+    let [width, height, heads] = layout.map(u16::try_from);
+    Layout::new(
+        (
+            width.map_err(io::Error::other)?,
+            height.map_err(io::Error::other)?,
+        ),
+        heads.map_err(io::Error::other)?,
+    )
+}
+
 impl Scene {
     pub(crate) fn new(mut renderer: GlesRenderer) -> io::Result<Self> {
         let gradient = renderer
@@ -119,7 +130,7 @@ impl Scene {
         self.replay = true;
     }
 
-    pub(super) fn poll_exact(&mut self) {
+    pub(super) const fn poll_exact(&mut self) {
         self.media.set_poll_exact(true);
     }
 
@@ -159,7 +170,7 @@ impl Scene {
             super::jobs::check(cancel)?;
             match result {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(5))
+                    std::thread::sleep(Duration::from_millis(5));
                 }
                 other => return other,
             }
@@ -216,18 +227,11 @@ impl Scene {
         layout: [u32; 3],
         exact: bool,
     ) -> io::Result<()> {
-        let [wide, high, count] = layout.map(u16::try_from);
         let Layout {
             width,
             height,
             heads,
-        } = Layout::new(
-            (
-                wide.map_err(io::Error::other)?,
-                high.map_err(io::Error::other)?,
-            ),
-            count.map_err(io::Error::other)?,
-        )?;
+        } = checked_layout(layout)?;
         let at = Duration::try_from_secs_f64(ms / 1000.).map_err(io::Error::other)?;
         let frame =
             i32::try_from((at.as_micros() * 60 + 500_000) / 1_000_000).map_err(io::Error::other)?;

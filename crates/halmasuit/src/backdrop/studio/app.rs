@@ -50,7 +50,6 @@ pub fn open(path: Option<&Path>) -> io::Result<()> {
             source: Value::Null,
             rendered_assets: Value::Null,
             rendered_layout: Value::Null,
-            video_wait: false,
             reload_error: None,
             viewport: None,
             sampled: Value::Null,
@@ -60,12 +59,19 @@ pub fn open(path: Option<&Path>) -> io::Result<()> {
             diagnostic: None,
             job: Value::Null,
             message: String::new(),
-            redraw: true,
+            draw_state: Draw::Pending,
             last: Instant::now(),
             check: Instant::now(),
             close: Close::Open,
         }))
     })
+}
+
+#[derive(PartialEq, Eq)]
+enum Draw {
+    Idle,
+    Pending,
+    WaitingForVideo,
 }
 
 enum Close {
@@ -113,7 +119,6 @@ struct App {
     source: Value,
     rendered_assets: Value,
     rendered_layout: Value,
-    video_wait: bool,
     reload_error: Option<String>,
     viewport: Option<Viewport>,
     sampled: Value,
@@ -124,7 +129,7 @@ struct App {
     job: Value,
     details: Value,
     message: String,
-    redraw: bool,
+    draw_state: Draw,
     last: Instant,
     check: Instant,
     close: Close,
@@ -191,7 +196,7 @@ impl App {
     }
     fn changed(&mut self) {
         self.revision += 1;
-        self.redraw = true;
+        self.draw_state = Draw::Pending;
         self.refresh();
     }
     fn dimensions(&mut self, cmd: &Value) -> io::Result<()> {
@@ -216,6 +221,35 @@ impl App {
         let command = checked_command(cmd, self.revision, matches!(self.close, Close::Closing(_)))?;
         self.apply(&command)
     }
+    fn viewport(&mut self, cmd: &Value) -> io::Result<Value> {
+        if self.frame == 0 {
+            return Err(io::Error::other("no rendered frame"));
+        }
+        if self.viewport.is_some() {
+            return Err(io::Error::other("viewport write in progress"));
+        }
+        let path = std::path::PathBuf::from(field(cmd, "path")?);
+        let pixels = {
+            let _lease =
+                isolation::live()?.ok_or_else(|| io::Error::other("profiling in progress"))?;
+            self.scene.readback()?
+        };
+        let writer = std::thread::Builder::new()
+            .name("studio-viewport".into())
+            .spawn(move || {
+                pixels
+                    .save_with_format(path, image::ImageFormat::Png)
+                    .map_err(io::Error::other)
+            })?;
+        self.viewport = Some(Viewport {
+            writer,
+            reply: None,
+        });
+        Ok(json!({"frame":self.frame,"rendered_revision":self.rendered,
+                    "rendered_ms":self.rendered_ms,"rendered_layout":self.rendered_layout,
+                    "rendered_source":self.source,"rendered_assets":self.rendered_assets}))
+    }
+
     fn apply(&mut self, cmd: &Value) -> io::Result<Value> {
         let op = field(cmd, "op")?;
         let mut result = Value::Null;
@@ -225,34 +259,7 @@ impl App {
             }
             "resolve" => return Ok(self.details["values"].clone()),
             "describe" => return Ok(self.details["manifest"].clone()),
-            "viewport" => {
-                if self.frame == 0 {
-                    return Err(io::Error::other("no rendered frame"));
-                }
-                if self.viewport.is_some() {
-                    return Err(io::Error::other("viewport write in progress"));
-                }
-                let path = std::path::PathBuf::from(field(cmd, "path")?);
-                let pixels = {
-                    let _lease = isolation::live()?
-                        .ok_or_else(|| io::Error::other("profiling in progress"))?;
-                    self.scene.readback()?
-                };
-                let writer = std::thread::Builder::new()
-                    .name("studio-viewport".into())
-                    .spawn(move || {
-                        pixels
-                            .save_with_format(path, image::ImageFormat::Png)
-                            .map_err(io::Error::other)
-                    })?;
-                self.viewport = Some(Viewport {
-                    writer,
-                    reply: None,
-                });
-                return Ok(json!({"frame":self.frame,"rendered_revision":self.rendered,
-                    "rendered_ms":self.rendered_ms,"rendered_layout":self.rendered_layout,
-                    "rendered_source":self.source,"rendered_assets":self.rendered_assets}));
-            }
+            "viewport" => return self.viewport(cmd),
             "export" | "capture" | "profile" | "sweep" | "compare" => {
                 if op == "export" && cmd.get("backend").is_some_and(|v| v != "halmasuit") {
                     return Err(io::Error::other("supported backend: halmasuit"));
@@ -326,7 +333,7 @@ impl App {
     fn transport_changed(&mut self, previous: usize) {
         if previous == self.clock.index() {
             self.revision += 1;
-            self.redraw = true;
+            self.draw_state = Draw::Pending;
         } else {
             self.changed();
         }
@@ -335,7 +342,7 @@ impl App {
         self.jobs.busy() && self.job["op"] == "export"
     }
     fn draw(&mut self) {
-        if (self.jobs.busy() && !self.exporting()) || !self.redraw {
+        if (self.jobs.busy() && !self.exporting()) || self.draw_state == Draw::Idle {
             return;
         }
         let _lease = match isolation::live() {
@@ -369,8 +376,7 @@ impl App {
                 .end(self.scene.renderer(), self.revision, result.is_ok());
         }
         let result = self.scene.finish().and(result);
-        self.redraw = false;
-        self.video_wait = false;
+        self.draw_state = Draw::Idle;
         match result {
             Ok(()) => {
                 self.frame = self.attempt;
@@ -384,8 +390,7 @@ impl App {
                 self.diagnostic = None;
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                self.redraw = true;
-                self.video_wait = true;
+                self.draw_state = Draw::WaitingForVideo;
             }
             Err(e) => {
                 self.diagnostic = Some(e.to_string());
@@ -397,7 +402,7 @@ impl App {
         let now = Instant::now();
         let elapsed = now.duration_since(self.last);
         self.last = now;
-        let paused = self.profiling || self.video_wait;
+        let paused = self.profiling || self.draw_state == Draw::WaitingForVideo;
         self.profiling = match isolation::live() {
             Ok(lease) => lease.is_none(),
             Err(e) => {
@@ -416,7 +421,7 @@ impl App {
             if self.clock.index() != i {
                 self.changed();
             }
-            self.redraw = true;
+            self.draw_state = Draw::Pending;
         }
         if let Some(report) = self.jobs.poll() {
             self.job = report;
@@ -534,7 +539,9 @@ impl window::App for App {
         true
     }
     fn needs_redraw(&self) -> bool {
-        self.clock.playing || self.redraw || matches!(self.close, Close::Closing(_))
+        self.clock.playing
+            || self.draw_state != Draw::Idle
+            || matches!(self.close, Close::Closing(_))
     }
     fn prepare(&mut self) -> bool {
         let old = (
