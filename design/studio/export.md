@@ -72,6 +72,9 @@ A newer target replaces the pending one.
 * Video assets use `loop` (default true) and can name one common PNG asset
   ID in `fallback`. A clip change sends a switch at the cue, starting from
   the beginning. Consecutive uses of the same asset continue playing.
+  An explicit Greeter cue restores its clip after logout. Studio exports
+  that cue with `continue_if_current = true` so the first Greeter keeps
+  the Boot or LUKS clip running if its source and loop setting match.
   A non-looping clip holds its last frame. The fallback is for decoder
   failure. There is no guarantee that a new frame is ready at the cue.
 

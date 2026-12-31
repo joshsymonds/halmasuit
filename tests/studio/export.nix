@@ -36,7 +36,7 @@ let
     assert digest other.source == digest alternate;
     assert digest other.source != digest opening.source;
     initrd.cues == {
-      "halmasuit.visual.greeter" = other;
+      "halmasuit.visual.greeter" = other // { continue_if_current = true; };
       "halmasuit.visual.desktop" = opening;
       "halmasuit.visual.locked" = other;
     };

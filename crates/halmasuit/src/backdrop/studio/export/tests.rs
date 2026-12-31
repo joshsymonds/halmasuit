@@ -259,7 +259,7 @@ fn held_video_keeps_playing_without_restarting_at_shared_events() -> io::Result<
     let config: Value = serde_json::from_slice(&fs::read(dir.join("wallpaper.json"))?)?;
     assert_eq!(
         config["cues"],
-        json!({"halmasuit.visual.greeter":{"source":"clip-1.mp4","loop":true,"delay_ms":0}})
+        json!({"halmasuit.visual.greeter":{"source":"clip-1.mp4","loop":true,"delay_ms":0,"continue_if_current":true}})
     );
 
     // A switch at Desktop would replay that switch at Unlock, violating hold.
@@ -360,7 +360,7 @@ fn greeter_video_returns_after_desktop_even_when_it_matches_boot() -> io::Result
     let config = plan(&draft, &mut Vec::new())?.config;
     assert_eq!(
         config["cues"]["halmasuit.visual.greeter"],
-        json!({"source":"clip-0.mp4","loop":true,"delay_ms":0})
+        json!({"source":"clip-0.mp4","loop":true,"delay_ms":0,"continue_if_current":true})
     );
     // LUKS is optional. A Greeter matching LUKS must also work from Boot.
     draft["phases"][0]["source"] = json!("session");

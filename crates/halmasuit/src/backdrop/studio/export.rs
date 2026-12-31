@@ -552,7 +552,12 @@ fn media(draft: &Value, rows: &[&Value], kind: &str, id: &str) -> io::Result<Pla
             let target = if previous.as_ref() == Some(&clip) && !restore_greeter {
                 Value::Null
             } else {
-                json!({"source":name,"loop":repeat,"delay_ms":0})
+                let mut target = json!({"source":name,"loop":repeat,"delay_ms":0});
+                if event == Phase::Greeter.name() {
+                    // The decoder knows which predecessor actually ran.
+                    target["continue_if_current"] = json!(true);
+                }
+                target
             };
             insert_target(&mut cues, event, target, "clip switch")?;
         }

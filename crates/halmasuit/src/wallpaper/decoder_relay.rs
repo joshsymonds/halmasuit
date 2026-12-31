@@ -42,6 +42,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
+use super::config::VideoCue;
 use halmasuit_decoder_ipc::{
     CompositorToDecoder, DecoderToCompositor, MAX_CONTROL_MSG_BYTES, MAX_FRAME_BYTES, WIRE_VERSION,
     encode_control, try_decode_control, validate_frame_header,
@@ -373,17 +374,21 @@ impl DecoderRelay {
 
     /// Retarget the same sandbox. Only advance the restart configuration
     /// after a successful non-blocking send. The old frame remains drawable.
-    pub fn switch(
-        &mut self,
-        source: &Path,
-        file: &File,
-        loop_playback: bool,
-    ) -> Result<(), IpcError> {
+    /// Returns false when the requested clip can continue without a reload.
+    pub fn switch(&mut self, cue: &VideoCue, file: &File) -> Result<bool, IpcError> {
         let session = self.session.get_mut().as_ref().ok_or(IpcError::Closed)?;
-        session.chan.send_load_file(loop_playback, file.as_fd())?;
-        source.clone_into(&mut self.source);
-        self.loop_playback = loop_playback;
-        Ok(())
+        if cue.continue_if_current
+            && self.source == cue.source
+            && self.loop_playback == cue.loop_playback
+        {
+            return Ok(false);
+        }
+        session
+            .chan
+            .send_load_file(cue.loop_playback, file.as_fd())?;
+        self.source.clone_from(&cue.source);
+        self.loop_playback = cue.loop_playback;
+        Ok(true)
     }
 
     /// Start a fresh handshake, retaining the last good frame.
@@ -719,6 +724,45 @@ mod tests {
         };
         // Opening an empty path fails before any attempt to fork.
         (DecoderRelay::new(Path::new(""), session, true), child)
+    }
+
+    #[test]
+    fn greeter_continues_the_intro_but_restores_it_after_logout() {
+        use nix::sys::socket::recv;
+
+        let (mut relay, child) = relay_pair();
+        relay.source = "intro.mp4".into();
+        let file = tempfile::tempfile().unwrap();
+        let mut cue: VideoCue =
+            serde_json::from_str(r#"{"source":"intro.mp4","continue_if_current":true}"#).unwrap();
+        let mut buffer = [0; 128];
+        let mut load = |cue: &VideoCue, expected: bool| {
+            let sent = relay.switch(cue, &file).unwrap();
+            let result = recv(child.as_raw_fd(), &mut buffer, MsgFlags::MSG_DONTWAIT);
+            if expected {
+                let bytes = encode_control(&CompositorToDecoder::LoadFile {
+                    loop_playback: cue.loop_playback,
+                })
+                .unwrap();
+                assert_eq!(&buffer[..result.unwrap()], bytes.as_slice());
+            } else {
+                assert_eq!(result, Err(nix::errno::Errno::EAGAIN));
+            }
+            assert_eq!(sent, expected);
+        };
+        load(&cue, false);
+        let desktop = serde_json::from_str(r#"{"source":"desktop.mp4"}"#).unwrap();
+        load(&desktop, true);
+        load(&cue, true);
+        load(&cue, false);
+        cue.loop_playback = false;
+        load(&cue, true);
+        load(&cue, false);
+        // Existing hand-written cues still restart even on the same file.
+        load(
+            &serde_json::from_str(r#"{"source":"intro.mp4","loop":false}"#).unwrap(),
+            true,
+        );
     }
 
     #[test]
