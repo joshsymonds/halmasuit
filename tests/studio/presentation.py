@@ -44,7 +44,7 @@ def wait(description, process, probe):
     raise TimeoutError(description)
 
 
-def capture(env, region=None):
+def capture(env, *regions):
     data = subprocess.check_output(
         ["grim", "-o", "HEADLESS-1", "-t", "ppm", "-"], env=env, timeout=5
     )
@@ -62,8 +62,8 @@ def capture(env, region=None):
                 pixels.append(data[i:i + 3])
         return pixels
 
-    if region:
-        return sample(*region)
+    if regions:
+        return tuple(sample(*region) for region in regions)
 
     # In a tall tile the inspector sits below the full-width preview.
     # Stay inside the image, clear of controls, telemetry and the timeline.
@@ -120,6 +120,24 @@ def paused(phase, ms, attach, process, env, boot=None):
     return pixels
 
 
+def sign_in_frame(env, selected):
+    # Inside the Sign in arrow, clear of Sign out and the Desktop card.
+    # graph.rs changes both fill and ink on selection. Hover only adds a
+    # teal outline. Read the cue and the inspector from the same frame.
+    arrow, canvas = capture(env, (508, 612, 544, 652), (700, 156, 912, 262))
+    fill, ink = ((49, 43, 37), (244, 198, 134)) if selected else (
+        (16, 23, 33), (116, 217, 204)
+    )
+
+    def matches(color, tolerance):
+        return sum(all(abs(a - b) <= tolerance for a, b in zip(pixel, color))
+                   for pixel in arrow)
+
+    if matches(fill, 4) > len(arrow) // 2 and matches(ink, 16) >= 2:
+        return canvas
+    return None
+
+
 def audition(attach, process, env, root, display):
     """Selecting Sign in loops the edge, leaving the actual Greeter frame alone."""
     before = root / "before.png"
@@ -128,14 +146,37 @@ def audition(attach, process, env, root, display):
     attach(json.dumps({"op": "viewport", "path": str(before)}))
     with pointer(root, display, 1252, 1432) as click:
         click(646, 29)  # Lifecycle
-        time.sleep(0.4)
+        wait("unselected Sign in arrow", process, lambda: sign_in_frame(env, False))
         click(525, 631)  # Sign in
-        # Sample only inside the live inspector canvas. A still or a hidden
-        # preview cannot satisfy this comparison.
-        region = (700, 156, 912, 262)
-        first = capture(env, region)
-        wait("moving transition", process,
-             lambda: difference(first, capture(env, region)) > 0.2)
+        first = wait("selected Sign in arrow", process, lambda: sign_in_frame(env, True))
+
+        def sample():
+            frame = sign_in_frame(env, True)
+            if frame is None:
+                raise RuntimeError("Sign in lost selection during audition")
+            return frame
+
+        # Selection can precede the new texture. After visible movement,
+        # anchor the comparison on a held endpoint of the clip.
+        wait("moving transition", process, lambda: difference(first, sample()) > 0.2)
+        previous = None
+
+        def held():
+            nonlocal previous
+            frame = sample()
+            stable = previous is not None and difference(previous, frame) < 0.01
+            previous = frame
+            return frame if stable else None
+
+        endpoint = wait("held Sign in frame", process, held)
+
+        def changed():
+            return difference(endpoint, sample())
+
+        # A single cut or a one-shot transition cannot establish looping.
+        wait("Sign in departure", process, lambda: changed() > 0.2)
+        wait("Sign in return", process, lambda: changed() < 0.05)
+        wait("Sign in second departure", process, lambda: changed() > 0.2)
         now = attach(json.dumps({"op": "viewport", "path": str(during)}))
         for field in ("scenario", "ms", "revision", "draft", "rendered_ms", "sampled"):
             assert state[field] == now[field], field
