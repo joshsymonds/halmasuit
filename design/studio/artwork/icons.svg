@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="48" viewBox="0 0 600 24" stroke="white" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" fill="none">
+  <path id="term" transform="translate(0)" fill="none" d="M4 5l7 7-7 7 M13 19h8"/>
+  <path id="code" transform="translate(24)" fill="none" d="M7 6l-6 6 6 6 M17 6l6 6-6 6 M14 3l-4 18"/>
+  <path id="folder" transform="translate(48)" fill="none" d="M2 18V5q0-1 1-1h6l2 3h9q1 0 1 1v2H6l-4 9h17l3-9h-2"/>
+  <path id="settings" transform="translate(72)" fill="none" d="M3 7h4m4 0h10M3 17h10m4 0h4M7 7a2 2 0 1 0 4 0 2 2 0 0 0 -4 0M13 17a2 2 0 1 0 4 0 2 2 0 0 0 -4 0"/>
+  <path id="undo" transform="translate(96)" fill="none" d="M9 5L3 11l6 6M3 11h11q6 0 6 7"/>
+  <path id="redo" transform="translate(120)" fill="none" d="M15 5l6 6-6 6M21 11H10q-6 0-6 7"/>
+  <path id="inspector" transform="translate(144)" fill="none" d="M3 4h18v16H3z M15 4v16"/>
+  <path id="full" transform="translate(168)" fill="none" d="M3 9V3h6 M15 3h6v6 M21 15v6h-6 M9 21H3v-6"/>
+  <path id="prev" transform="translate(192)" fill="none" d="M5 5v14 M18 5L8 12l10 7z"/>
+  <path id="rev" transform="translate(216)" fill="none" d="M18 5L6 12l12 7z"/>
+  <path id="play" transform="translate(240)" fill="white" d="M7 4l13 8-13 8z"/>
+  <path id="pause" transform="translate(264)" fill="white" d="M7 5h3v14H7z M14 5h3v14h-3z"/>
+  <path id="next" transform="translate(288)" fill="none" d="M19 5v14 M6 5l10 7-10 7z"/>
+  <path id="back" transform="translate(312)" fill="none" d="M6 5v14 M18 6l-7 6 7 6"/>
+  <path id="forward" transform="translate(336)" fill="none" d="M18 5v14 M6 6l7 6-7 6"/>
+  <path id="loop" transform="translate(360)" fill="none" d="M3 11V9q0-3 3-3h14l-3-3M20 6l-3 3 M21 13v2q0 3-3 3H4l3 3 M4 18l3-3"/>
+  <path id="enter" transform="translate(384)" fill="none" d="M20 5v10H4l5-5 M4 15l5 5"/>
+  <path id="cube" transform="translate(408)" fill="none" d="M12 2l9 5v10l-9 5-9-5V7z M3 7l9 5 9-5 M12 12v10 M7.5 4.5l9 5"/>
+  <path id="Boot" transform="translate(432)" fill="none" d="M12 2v10 M6 5a9 9 0 1 0 12 0"/>
+  <path id="LUKS" transform="translate(456)" fill="none" d="M12 2l9 4v6c0 5-7 9-9 10-2-1-9-5-9-10V6z M12 10v4"/>
+  <path id="Greeter" transform="translate(480)" fill="none" d="M16 7a4 4 0 1 0-8 0 4 4 0 0 0 8 0 M4 21a8 6 0 0 1 16 0"/>
+  <path id="Desktop" transform="translate(504)" fill="none" d="M2 4h20v13H2z M12 17v4 M8 21h8"/>
+  <path id="Lock" transform="translate(528)" fill="none" d="M4 10h16v11H4z M7 10V7a5 5 0 0 1 10 0v3 M12 14v3"/>
+  <path id="Unlock" transform="translate(552)" fill="none" d="M4 10h16v11H4z M7 10V7a5 5 0 0 1 10 0 M12 14v3"/>
+  <path id="Shutdown" transform="translate(576)" fill="none" d="M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20 M9 9h6v6H9z"/>
+</svg>

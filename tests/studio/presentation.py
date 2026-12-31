@@ -1,0 +1,158 @@
+"""Check the native Studio window on a disposable headless GLES Sway output."""
+
+import argparse
+import json
+import os
+import subprocess
+import tempfile
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+
+@contextmanager
+def child(*args, env):
+    process = subprocess.Popen(args, env=env, cwd=env["HOME"])
+    try:
+        yield process
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=3)
+
+
+def wait(description, process, probe):
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            raise RuntimeError(f"{process.args[0]} exited with {process.returncode}")
+        result = probe()
+        if result:
+            return result
+        time.sleep(0.1)
+    raise TimeoutError(description)
+
+
+def capture(env):
+    data = subprocess.check_output(
+        ["grim", "-o", "HEADLESS-1", "-t", "ppm", "-"], env=env, timeout=5
+    )
+    header = b"P6\n1252 1432\n255\n"
+    if not data.startswith(header) or len(data) != len(header) + 1252 * 1432 * 3:
+        raise ValueError(f"unexpected grim output {data[:24]!r}")
+
+    def sample(left, top, right, bottom):
+        # Sample every fourth pixel on both axes in grim's packed RGB output.
+        pixels = []
+        for y in range(top, bottom, 4):
+            row = len(header) + 3 * 1252 * y
+            for x in range(left, right, 4):
+                i = row + 3 * x
+                pixels.append(data[i:i + 3])
+        return pixels
+
+    # In a tall tile the inspector sits below the full-width preview.
+    # Stay inside the image, clear of controls, telemetry and the timeline.
+    return sample(80, 260, 1160, 615), sample(50, 964, 1190, 1280)
+
+
+def colors(pixels):
+    # Ignore low-bit noise on otherwise blank surfaces.
+    return len({(r >> 4, g >> 4, b >> 4) for r, g, b in pixels})
+
+
+def difference(boot, desktop):
+    changed = sum(any(abs(a - b) >= 16 for a, b in zip(p, q))
+                  for p, q in zip(boot, desktop, strict=True))
+    return changed / len(boot)
+
+
+def paused(phase, ms, attach, process, env, boot=None):
+    attach(json.dumps({"op": "seek", "ms": ms}))
+    last = None
+    detail = "waiting for paused render"
+
+    def probe():
+        nonlocal last, detail
+        state = attach("status")
+        if state["diagnostic"]:
+            raise RuntimeError(state["diagnostic"])
+        if (state["playing"] or state["phase"] != phase or state["ms"] != ms
+                or state["rendered_ms"] != ms or state["rendered_revision"] != state["revision"]):
+            last = None
+            return None
+
+        # A completed render can precede presentation. Retry stale output
+        # and require the same viewport twice while the inspector stays live.
+        view, chrome = capture(env)
+        view_colors, chrome_colors = colors(view), colors(chrome)
+        detail = f"{view_colors} preview colors, {chrome_colors} inspector colors"
+        stable = view == last
+        last = view
+        if min(view_colors, chrome_colors) < 32:
+            return None
+        if boot is not None:
+            changed = difference(boot, view)
+            detail += f", {changed:.1%} preview pixels changed from Boot"
+            if changed < 0.25:
+                return None
+        return view if stable else None
+
+    try:
+        pixels = wait(f"stable {phase} window at {ms} ms", process, probe)
+    except TimeoutError as error:
+        raise TimeoutError(f"{error} ({detail})") from None
+    print(f"{phase} at {ms} ms, {detail}", flush=True)
+    return pixels
+
+
+def check_window(binary, process, env):
+    def cli(*args):
+        return json.loads(subprocess.check_output([binary, *args], env=env, timeout=5))
+
+    target, = wait("Studio registration", process, lambda: cli("list"))
+
+    def attach(command):
+        state = cli("attach", target, command)
+        if state.get("error"):
+            raise RuntimeError(state["error"])
+        return state
+
+    attach("pause")
+    boot = paused("boot", 1500, attach, process, env)
+    paused("desktop", 8500, attach, process, env, boot)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("studio", type=Path)
+    parser.add_argument("sway", type=Path, help="unwrapped Sway executable")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="hs-", dir="/tmp") as tmp:
+        root = Path(tmp)
+        config = root / "config"
+        config.write_text(
+            "xwayland disable\ndefault_border none\nswaybg_command -\n"
+            "output HEADLESS-1 mode 1252x1432\n"
+        )
+        # No inherited display, socket descriptor, runtime directory or Sway IPC.
+        env = dict(PATH=os.environ["PATH"], HOME=tmp, XDG_RUNTIME_DIR=tmp, TMPDIR=tmp,
+                   WLR_BACKENDS="headless", WLR_HEADLESS_OUTPUTS="1", WLR_RENDERER="gles2",
+                   WLR_RENDER_DRM_DEVICE="/dev/dri/renderD128")
+        with child(args.sway.absolute(), "--unsupported-gpu", "-c", config, env=env) as sway:
+            def sockets():
+                return [p for p in root.glob("wayland-*") if not p.is_symlink() and p.is_socket()]
+
+            display, = wait("private Sway socket", sway, sockets)
+            client = dict(env, WAYLAND_DISPLAY=str(display))
+            binary = args.studio.absolute()
+            with child(binary, "open", env=client) as studio:
+                check_window(binary, studio, client)
+
+
+if __name__ == "__main__":
+    main()

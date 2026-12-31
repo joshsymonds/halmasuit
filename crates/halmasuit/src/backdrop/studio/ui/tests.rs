@@ -55,6 +55,15 @@ fn scaled_scrubbing_and_shortcuts() {
 
 #[test]
 fn two_heads_use_distinct_textures() {
+    assert_two_heads(1600, 900, 16. / 9.);
+}
+
+#[test]
+fn pending_widescreen_request_keeps_both_retained_portrait_heads_upright() {
+    assert_two_heads(720, 960, 3. / 4.);
+}
+
+fn assert_two_heads(width: u16, height: u16, expected_aspect: f32) {
     let ctx = Context::default();
     ctx.set_fonts(super::super::fonts::load().unwrap());
     let textures = [TextureId::User(10), TextureId::User(11)];
@@ -64,7 +73,8 @@ fn two_heads_use_distinct_textures() {
     };
     let status = json!({
         "active":"hanami","file":"main","files":["main"],
-        "source_text":"void main() {}","width":1600,"height":900
+        "source_text":"void main() {}","width":1600,"height":900,
+        "rendered_layout":{"width":width,"height":height,"heads":2}
     });
     let output = ctx.run_ui(RawInput::default(), |ctx| {
         assert_eq!(ui.show(ctx, &textures, &status), Vec::<Value>::new());
@@ -82,7 +92,9 @@ fn two_heads_use_distinct_textures() {
     assert_eq!(heads.len(), 2);
     assert_eq!([heads[0].0, heads[1].0], textures);
     assert!(heads[0].1.right() <= heads[1].1.left());
-    assert!((heads[0].1.aspect_ratio() - 16. / 9.).abs() < 0.001);
+    for (_, bounds) in heads {
+        assert!((bounds.aspect_ratio() - expected_aspect).abs() < 0.001);
+    }
 }
 
 #[test]
@@ -187,15 +199,32 @@ fn pointer_keyboard_transport_parity() {
             });
             (output, commands)
         };
-        for (label, key, expected) in [
-            ("Play", Key::Space, op("play")),
-            ("Reverse", Key::J, op("reverse")),
-            ("−1f", Key::ArrowLeft, json!({"op":"step","frames":-1})),
-            ("+1f", Key::ArrowRight, json!({"op":"step","frames":1})),
+        for (icon, key, expected) in [
+            (Icon::Play, Key::Space, op("play")),
+            (Icon::Reverse, Key::J, op("reverse")),
+            (Icon::Back, Key::ArrowLeft, json!({"op":"step","frames":-1})),
+            (
+                Icon::Forward,
+                Key::ArrowRight,
+                json!({"op":"step","frames":1}),
+            ),
         ] {
             draw(vec![]);
             let (output, _) = draw(vec![]);
-            let (_, pointer) = draw(click_at(text_center(&output, label)));
+            // Click the rendered icon, including the circular play control.
+            let target = output
+                .shapes
+                .iter()
+                .find_map(|shape| {
+                    let e::Shape::Rect(rect) = &shape.shape else {
+                        return None;
+                    };
+                    let center = rect.rect.center();
+                    (rect.brush.as_ref()?.uv == icon.uv() && shape.clip_rect.contains(center))
+                        .then_some(center)
+                })
+                .unwrap_or_else(|| panic!("Missing visible icon for {key:?} at {scale}×"));
+            let (_, pointer) = draw(click_at(target));
             let (_, keyboard) = draw(vec![Event::Key {
                 key,
                 pressed: true,
@@ -203,7 +232,7 @@ fn pointer_keyboard_transport_parity() {
                 physical_key: None,
                 modifiers: Modifiers::NONE,
             }]);
-            assert_eq!(pointer, [expected], "{label} at {scale}×");
+            assert_eq!(pointer, [expected], "{key:?} at {scale}×");
             assert_eq!(pointer, keyboard);
         }
     }

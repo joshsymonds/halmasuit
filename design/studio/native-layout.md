@@ -6,7 +6,7 @@ GPU textures, one per head in output order, centered with equal scale and
 the configured aspect ratio. Preserve the whole image, including the edges.
 
 ```text
- ◈ Halmasuit  Studio *   Console /   Source   Open shader   Config   undo  redo  Inspector
+ Halmasuit  Studio *     Undo  Redo  Inspector   Console /   Source   Open shader   Config
  ─────────────────────────────────────────────────────────────────────────────────────────
  ┌──────────────────────────────────────────────────────────────┐  Performance     ☑ Live
  │ [hexrain ▾]                                   [Fullscreen F] │  Renderer
@@ -37,8 +37,10 @@ Use near-black #090c13 around dark slate #121720 cards, ivory #fcf5e9
 body text, gold #f4c686 for primary actions and the playhead and teal
 #74d9cc for secondary telemetry. Use proportional labels and monospaced
 time, commands and code. Keep the console across the entire bottom edge.
-Let the right column scroll independently. Below 850 points, Inspector
-opens a floating window. The ruler bands are proportional to cue lengths.
+The inspector scrolls independently. In tall windows, the full-width preview
+and timeline sit above two side-by-side cards. Below 850 points, Inspector
+opens a floating window. The artwork directory contains the original vectors
+and the commands for regenerating their runtime textures. The ruler bands are proportional to cue lengths.
 The row beneath them jumps to cue starts, including Unlock at 16 s
 and Shutdown at 19.5 s.
 

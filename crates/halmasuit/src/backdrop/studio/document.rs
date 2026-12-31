@@ -292,7 +292,7 @@ impl Document {
         self.end_reload_run();
         Ok(())
     }
-    fn end_reload_run(&mut self) {
+    const fn end_reload_run(&mut self) {
         if let Some(watch) = &mut self.watch {
             watch.grouped = false;
         }
@@ -793,10 +793,10 @@ mod tests {
                 });
             let expected = fs::read_to_string(root.join(id).join("main.glsl"))?;
             doc.edit(0, &json!({"op":"assign","source":id}))?;
-            assert!(doc.inspect(0)["source_text"] == expected);
+            assert_eq!(doc.inspect(0)["source_text"], expected);
             doc.edit(0, &json!({"op":"source","text":"edited"}))?;
             doc.edit(0, &json!({"op":"reload"}))?;
-            assert!(doc.inspect(0)["source_text"] == expected);
+            assert_eq!(doc.inspect(0)["source_text"], expected);
         }
         Ok(())
     }

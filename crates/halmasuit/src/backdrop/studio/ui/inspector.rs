@@ -1,59 +1,126 @@
 use super::{
-    CUES, GOLD, PHASES, SURFACE, TEAL, Ui, Value, combo, display, e, gold, index, json, op, string,
+    CUES, Color, GOLD, INK, PHASES, RichText, SURFACE, TEAL, Ui, Value, combo, display, e, index,
+    json, op, string,
 };
+
+pub(super) const MUTED: Color = Color::from_rgb(160, 172, 191);
+pub(super) const LINE: Color = Color::from_rgb(42, 50, 64);
+const LABEL: Color = Color::from_rgb(181, 191, 206);
+
+fn card(ui: &mut e::Ui, contents: impl FnOnce(&mut e::Ui)) {
+    e::Frame::new()
+        .fill(SURFACE)
+        .stroke((1., LINE))
+        .inner_margin(e::Margin::symmetric(19, 17))
+        .corner_radius(14)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            contents(ui);
+        });
+}
+
+pub(super) fn heading(ui: &mut e::Ui, title: &str, control: impl FnOnce(&mut e::Ui)) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(title).strong().size(16.).color(INK));
+        ui.with_layout(e::Layout::right_to_left(e::Align::Center), |ui| {
+            ui.spacing_mut().interact_size.y = 30.;
+            control(ui);
+        });
+    });
+}
+
+fn field(ui: &mut e::Ui, label: &str) {
+    ui.label(RichText::new(label).size(12.5).color(LABEL));
+    size_field(ui);
+}
+
+fn size_field(ui: &mut e::Ui) {
+    ui.spacing_mut().combo_width = ui.available_width();
+    ui.spacing_mut().interact_size.y = 34.;
+    ui.style_mut().wrap_mode = Some(e::TextWrapMode::Truncate);
+}
 
 impl Ui {
     pub(super) fn inspector(&mut self, ui: &mut e::Ui, s: &Value, out: &mut Vec<Value>) {
         e::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                e::Frame::new()
-                    .fill(SURFACE)
-                    .inner_margin(12)
-                    .corner_radius(9)
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        self.bench.live(ui, s, out);
-                        if ui.link("Profiles, sweeps & comparisons →").clicked() {
-                            self.drawer = Some("Measure");
-                        }
-                    });
-                e::Frame::new()
-                    .fill(SURFACE)
-                    .inner_margin(12)
-                    .corner_radius(9)
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        self.backdrop(ui, s, out);
-                        if s["manifest"]["controls"].is_object() {
-                            ui.separator();
-                            self.parameters(ui, s, out);
-                        }
-                    });
+                self.performance(ui, s, out);
+                ui.add_space(10.);
+                card(ui, |ui| self.backdrop(ui, s, out));
             });
+    }
+
+    fn performance(&mut self, ui: &mut e::Ui, s: &Value, out: &mut Vec<Value>) {
+        card(ui, |ui| {
+            self.bench.live(ui, s, out);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().interact_size.y = 18.;
+                if s["monitor"] == true {
+                    let m = &s["metrics"];
+                    ui.label(
+                        RichText::new(format!(
+                            "Draw {}  ·  Swap {} ms",
+                            super::panels::ms(&m["cadence_ns"]),
+                            super::panels::ms(&m["swap_ns"])
+                        ))
+                        .small()
+                        .color(MUTED),
+                    )
+                    .on_hover_text("Draw interval and buffer swap time");
+                }
+                ui.with_layout(e::Layout::right_to_left(e::Align::Center), |ui| {
+                    if ui
+                        .link(RichText::new("Profiles ↗").small().color(GOLD))
+                        .on_hover_text("Profiles, sweeps & comparisons")
+                        .clicked()
+                    {
+                        self.drawer = Some("Measure");
+                    }
+                });
+            });
+        });
+    }
+
+    pub(super) fn lower_inspector(&mut self, ui: &mut e::Ui, s: &Value, out: &mut Vec<Value>) {
+        ui.spacing_mut().item_spacing.x = 14.;
+        ui.columns_const(|[perf, backdrop]| {
+            perf.spacing_mut().item_spacing.x = 7.;
+            backdrop.spacing_mut().item_spacing.x = 7.;
+            e::ScrollArea::vertical()
+                .id_salt("performance")
+                .show(perf, |ui| self.performance(ui, s, out));
+            e::ScrollArea::vertical()
+                .id_salt("backdrop")
+                .show(backdrop, |ui| card(ui, |ui| self.backdrop(ui, s, out)));
+        });
     }
 
     fn backdrop(&mut self, ui: &mut e::Ui, s: &Value, out: &mut Vec<Value>) {
         let n = index(s);
         let p = &s["draft"]["phases"][n];
         let assign = |key: &str, value: Value| json!({"op":"assign","phase":PHASES[n],(key):value});
-        ui.horizontal(|ui| {
-            ui.heading("Backdrop");
+        heading(ui, "Backdrop", |ui| {
+            ui.spacing_mut().combo_width = 100.;
+            let cue = &mut ui.visuals_mut().widgets.inactive;
+            cue.fg_stroke.color = GOLD;
+            cue.weak_bg_fill = Color::from_rgb(29, 32, 37);
+            cue.bg_stroke = e::Stroke::new(1_f32, Color::from_rgb(77, 69, 58));
             if let Some(cue) = combo(ui, "phase", CUES[n], &CUES) {
                 out.push(json!({"op":"cue","phase":cue.to_lowercase()}));
             }
         });
-        let kind = string(&p["type"]);
-        ui.horizontal_wrapped(|ui| {
+        ui.add_space(9.);
+        ui.columns_const(|[ty, source]| {
+            field(ty, "Type");
             if let Some(next) = combo(
-                ui,
+                ty,
                 "type",
-                kind,
+                string(&p["type"]),
                 &["shader", "image", "video", "solid", "gradient", "hold"],
             ) {
                 if matches!(next.as_str(), "image" | "video" | "shader") {
-                    let sources = sources(s, &next);
-                    if let Some(id) = sources.first() {
+                    if let Some(id) = sources(s, &next).first() {
                         out.push(json!({"op":"assign","phase":PHASES[n],"type":next,"source":id}));
                     } else {
                         self.files.kind = next;
@@ -63,75 +130,142 @@ impl Ui {
                     out.push(assign("type", json!(next)));
                 }
             }
-            if matches!(kind, "solid" | "gradient") {
-                for key in ["a", "b"] {
-                    if key == "b" && kind == "solid" {
-                        break;
-                    }
-                    if let Some(c) = color(ui, &p[key]) {
-                        out.push(assign(key, c));
-                    }
-                }
-            } else if kind != "hold" {
-                if let Some(id) = combo(ui, "source", string(&p["source"]), &sources(s, kind)) {
-                    out.push(assign("source", json!(id)));
-                }
-                if ui.button("+").on_hover_text("Import or relink").clicked() {
-                    self.files.kind = kind.into();
-                    self.drawer = Some("Open asset");
-                }
-            }
+            self.source_field(source, s, p, out);
         });
-        ui.horizontal_wrapped(|ui| {
+        ui.add_space(9.);
+        ui.columns_const(|[transition, duration]| {
+            field(transition, "Transition");
             if let Some(fx) = combo(
-                ui,
+                transition,
                 "effect",
                 string(&p["effect"]),
                 &["auto", "cut", "crossfade", "wipe", "dip"],
             ) {
                 out.push(assign("effect", json!(fx)));
             }
+            field(duration, "Duration");
             let mut ms = p["ms"].as_u64().unwrap_or(800);
-            if ui
+            if duration
                 .add(e::DragValue::new(&mut ms).range(0..=60000).suffix(" ms"))
                 .changed()
             {
                 out.push(assign("ms", json!(ms)));
             }
         });
-        if kind == "video" {
+        if p["type"] == "video" {
             ui.push_id(string(&s["active"]), |ui| video(ui, s, out));
         }
+        let parameters = s["manifest"]["controls"]
+            .as_object()
+            .is_some_and(|controls| {
+                ui.add_space(9.);
+                self.parameter_toggle(ui, controls.len())
+            });
+        ui.add_space(19.);
+        ui.label(
+            RichText::new("Desktop and Unlock share a runtime event.")
+                .small()
+                .color(MUTED),
+        );
+        ui.add_space(19.);
+        actions(ui, p, out);
         if s["active"] == "hexrain" {
+            ui.add_space(6.);
+            ui.separator();
             let mut turns = s["draft"]["nativeTurns"].as_bool().unwrap_or(true);
-            if ui.checkbox(&mut turns, "Native turns").changed() {
-                out.push(json!({"op":"nativeTurns","value":turns}));
-            }
-        }
-        ui.horizontal(|ui| {
-            if gold(ui, "Preview") {
-                out.push(op("audition"));
-            }
-            if ui.button("Apply to all").clicked() {
-                let mut cmd = json!({"op":"assign","phase":"all"});
-                for key in ["type", "source", "effect", "ms", "a", "b"] {
-                    if !p[key].is_null() {
-                        cmd[key] = p[key].clone();
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Preview controls").small().color(MUTED));
+                ui.with_layout(e::Layout::right_to_left(e::Align::Center), |ui| {
+                    if ui.checkbox(&mut turns, "Native turns").changed() {
+                        out.push(json!({"op":"nativeTurns","value":turns}));
                     }
-                }
-                out.push(cmd);
-            }
-        });
-        ui.small("Desktop and Unlock share a runtime event.");
+                });
+            });
+        }
         if let Some(errors) = s["export_errors"].as_array() {
             for err in errors {
                 ui.colored_label(GOLD, display(err));
             }
         }
+        if parameters {
+            self.parameters(ui, s, out);
+        }
+    }
+
+    fn source_field(&mut self, ui: &mut e::Ui, s: &Value, p: &Value, out: &mut Vec<Value>) {
+        let kind = string(&p["type"]);
+        let phase = PHASES[index(s)];
+        match kind {
+            "solid" | "gradient" => {
+                field(
+                    ui,
+                    if kind == "solid" {
+                        "Color"
+                    } else {
+                        "Start / end"
+                    },
+                );
+                ui.horizontal(|ui| {
+                    for key in ["a", "b"] {
+                        if key == "b" && kind == "solid" {
+                            break;
+                        }
+                        if let Some(c) = color(ui, &p[key]) {
+                            out.push(json!({"op":"assign","phase":phase,(key):c}));
+                        }
+                    }
+                });
+            }
+            "hold" => {
+                field(ui, "Source");
+                ui.label(RichText::new("Previous cue").color(MUTED));
+            }
+            _ => {
+                ui.spacing_mut().interact_size.y = 15.;
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Source").size(12.5).color(LABEL));
+                    ui.with_layout(e::Layout::right_to_left(e::Align::Center), |ui| {
+                        if ui
+                            .link(RichText::new("+ Import").small().color(GOLD))
+                            .on_hover_text("Import or relink")
+                            .clicked()
+                        {
+                            self.files.kind = kind.into();
+                            self.drawer = Some("Open asset");
+                        }
+                    });
+                });
+                size_field(ui);
+                if let Some(id) = combo(ui, "source", string(&p["source"]), &sources(s, kind)) {
+                    out.push(json!({"op":"assign","phase":phase,"source":id}));
+                }
+            }
+        }
+    }
+
+    fn parameter_toggle(&self, ui: &mut e::Ui, count: usize) -> bool {
+        let id = ui.make_persistent_id("shader-parameters");
+        let mut open = ui
+            .data(|d| d.get_temp::<bool>(id))
+            .unwrap_or_else(|| self.scope.is_some() || !self.query.is_empty());
+        let button =
+            e::Button::new(RichText::new(format!("Shader parameters · {count}")).color(GOLD))
+                .fill(if open {
+                    Color::from_rgb(45, 39, 34)
+                } else {
+                    Color::from_rgb(29, 32, 37)
+                })
+                .stroke((1., Color::from_rgb(77, 69, 58)))
+                .corner_radius(7);
+        if ui.add_sized([ui.available_width(), 35.], button).clicked() {
+            open = !open;
+            ui.data_mut(|d| d.insert_temp(id, open));
+        }
+        open
     }
 
     fn parameters(&mut self, ui: &mut e::Ui, s: &Value, out: &mut Vec<Value>) {
-        ui.heading("Shader parameters");
+        ui.separator();
         ui.add(e::TextEdit::singleline(&mut self.query).hint_text("Search names, groups or keys"));
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut self.scope, None, "Base");
@@ -165,6 +299,31 @@ impl Ui {
             });
         }
     }
+}
+
+fn actions(ui: &mut e::Ui, p: &Value, out: &mut Vec<Value>) {
+    ui.horizontal(|ui| {
+        if ui
+            .add_sized([97., 31.], e::Button::new("▶   Preview").corner_radius(7))
+            .clicked()
+        {
+            out.push(op("audition"));
+        }
+        ui.with_layout(e::Layout::right_to_left(e::Align::Center), |ui| {
+            if ui
+                .link(RichText::new("Apply to all").small().color(GOLD))
+                .clicked()
+            {
+                let mut cmd = json!({"op":"assign","phase":"all"});
+                for key in ["type", "source", "effect", "ms", "a", "b"] {
+                    if !p[key].is_null() {
+                        cmd[key] = p[key].clone();
+                    }
+                }
+                out.push(cmd);
+            }
+        });
+    });
 }
 
 fn video(ui: &mut e::Ui, s: &Value, out: &mut Vec<Value>) {
@@ -403,6 +562,59 @@ fn edit_value(ui: &mut e::Ui, spec: &Value, value: &Value) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn narrow_inspector_keeps_parameters_reachable_without_editing() -> std::io::Result<()> {
+        let ctx = e::Context::default();
+        ctx.set_fonts(super::super::super::fonts::load().unwrap());
+        let doc = super::super::super::document::Document::open(None)?;
+        let mut status = doc.inspect(3);
+        status["phase"] = json!("desktop");
+        status["monitor"] = json!(true);
+        let mut inspector = Ui::default();
+        let mut draw = |events| {
+            ctx.run_ui(
+                e::RawInput {
+                    events,
+                    screen_rect: Some(e::Rect::from_min_size(e::Pos2::ZERO, e::vec2(324., 1300.))),
+                    ..Default::default()
+                },
+                |ui| {
+                    let mut commands = vec![];
+                    inspector.inspector(ui, &status, &mut commands);
+                    assert_eq!(commands, Vec::<Value>::new());
+                },
+            )
+        };
+        let text = |output: &e::FullOutput, label: &str| {
+            output.shapes.iter().find_map(|shape| match &shape.shape {
+                e::Shape::Text(t)
+                    if t.galley.text().starts_with(label)
+                        && shape.clip_rect.contains_rect(t.visual_bounding_rect()) =>
+                {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+        };
+        draw(vec![]);
+        let output = draw(vec![]);
+        for label in ["Type", "Source", "Transition", "Duration", "Apply to all"] {
+            assert!(text(&output, label).is_some(), "{label}");
+        }
+        assert!(text(&output, "Base").is_none());
+        let pos = text(&output, "Shader parameters").unwrap();
+        let mut events = press_at(pos);
+        events.push(e::Event::PointerButton {
+            pos,
+            button: e::PointerButton::Primary,
+            pressed: false,
+            modifiers: e::Modifiers::NONE,
+        });
+        draw(events);
+        assert!(text(&draw(vec![]), "Base").is_some());
+        Ok(())
+    }
 
     fn press_at(pos: e::Pos2) -> Vec<e::Event> {
         let press = e::Event::PointerButton {

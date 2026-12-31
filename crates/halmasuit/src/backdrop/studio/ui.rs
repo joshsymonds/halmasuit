@@ -3,7 +3,10 @@ use super::PHASES;
 use egui::{self as e, Color32 as Color, Context, Id, Key, Pos2, Rect, RichText, TextureId, vec2};
 use serde_json::{Value, json};
 
+mod chrome;
+mod deck;
 mod inspector;
+use chrome::{Art, EDGE, FIELD, Icon, Kind, LABEL, MUTED};
 mod panels;
 #[cfg(test)]
 mod tests;
@@ -20,6 +23,7 @@ const START: [u16; 8] = [0, 3000, 5000, 8000, 13000, 16000, 19500, 24000];
 
 #[derive(Default)]
 pub struct Ui {
+    art: Option<Art>,
     line: String,
     focus_console: bool,
     drawer: Option<&'static str>,
@@ -65,12 +69,28 @@ fn gold(ui: &mut e::Ui, label: &str) -> bool {
 }
 fn combo(ui: &mut e::Ui, id: &str, current: &str, items: &[&str]) -> Option<String> {
     let mut result = None;
+    let title = |value: &str| match (id, value) {
+        ("scene" | "source", "hexrain" | "horizon" | "hanami") | ("type" | "effect", _) => {
+            let mut name = value.to_owned();
+            if let Some(first) = name.get_mut(..1) {
+                first.make_ascii_uppercase();
+            }
+            name
+        }
+        _ => value.to_owned(),
+    };
+    let width = match id {
+        "speed" => 72.,
+        "scene" => 90.,
+        "type" | "source" | "phase" | "effect" => ui.spacing().combo_width,
+        _ => 104.,
+    };
     e::ComboBox::from_id_salt(id)
-        .width(104.)
-        .selected_text(current)
+        .width(width)
+        .selected_text(title(current))
         .show_ui(ui, |ui| {
             for &item in items {
-                if ui.selectable_label(current == item, item).clicked() {
+                if ui.selectable_label(current == item, title(item)).clicked() {
                     result = Some(item.to_owned());
                 }
             }
@@ -85,75 +105,59 @@ impl Ui {
     pub fn show(&mut self, root: &mut e::Ui, textures: &[TextureId], s: &Value) -> Vec<Value> {
         let mut out = Vec::new();
         let ctx = &root.ctx().clone();
-        ctx.global_style_mut(|style| {
-            style
-                .text_styles
-                .insert(e::TextStyle::Small, e::FontId::proportional(11.5));
-            style
-                .text_styles
-                .insert(e::TextStyle::Body, e::FontId::proportional(14.));
-            style.spacing.button_padding = vec2(8., 4.);
-            let v = &mut style.visuals;
-            v.panel_fill = BG;
-            v.window_fill = SURFACE;
-            v.override_text_color = None;
-            v.widgets.noninteractive.fg_stroke.color = INK;
-            v.widgets.inactive.weak_bg_fill = Color::from_rgb(35, 42, 55);
-            v.selection.bg_fill = Color::from_rgb(47, 87, 86);
-            v.selection.stroke.color = TEAL;
-            v.hyperlink_color = GOLD;
-            style.spacing.interact_size.y = 26.;
-            style.spacing.item_spacing = vec2(7., 6.);
-        });
+        ctx.global_style_mut(chrome::style);
+        let art = self.art.take().unwrap_or_else(|| Art::load(ctx));
+        let pad = if ctx.content_rect().width() >= 1100. {
+            20
+        } else {
+            10
+        };
         let full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+        // Put the inspector below the preview when a full-width 16:9 frame
+        // and both cards fit vertically, as in a half-monitor Niri tile.
+        let screen = ctx.content_rect();
+        let side = !self.inspector_hidden
+            && screen.width() >= 850.
+            && screen.height() - screen.width() * 9. / 16. < 660.;
         self.keys(ctx, full, s, &mut out);
         if !full {
             e::Panel::top("brand")
-                .default_size(56.)
-                .show_inside(root, |ui| self.header(ui, s, &mut out));
+                .frame(
+                    e::Frame::NONE
+                        .fill(FIELD)
+                        .inner_margin(e::Margin::symmetric(pad, 10)),
+                )
+                .exact_size(60.)
+                .show_inside(root, |ui| self.header(ui, &art, s, &mut out));
             e::Panel::bottom("terminal")
-                .exact_size(70.)
-                .show_inside(root, |ui| self.console(ui, s, &mut out));
-            if !self.inspector_hidden && ctx.content_rect().width() >= 850. {
-                e::Panel::right("settings")
-                    .default_size(336.)
-                    .size_range(310.0..=460.)
-                    .show_inside(root, |ui| self.inspector(ui, s, &mut out));
-            }
-            e::Panel::bottom("deck")
-                .exact_size(if root.available_width() < 720. {
-                    186.
-                } else {
-                    126.
-                })
-                .show_inside(root, |ui| transport(ui, s, &mut out));
+                .frame(
+                    e::Frame::NONE
+                        .fill(BG)
+                        .inner_margin(e::Margin::symmetric(pad, 9)),
+                )
+                .exact_size(88.)
+                .show_inside(root, |ui| self.console(ui, &art, s, &mut out));
+            self.workspace_panels(root, &art, s, &mut out, pad, side);
         }
         e::CentralPanel::default()
-            .frame(
-                e::Frame::NONE
-                    .fill(BG)
-                    .inner_margin(if full { 0 } else { 10 }),
-            )
+            .frame(e::Frame::NONE.fill(BG))
             .show_inside(root, |ui| {
-                canvas(ui, textures, &s["rendered_layout"]);
+                let mut rect = ui.max_rect();
                 if !full {
-                    let mut overlay =
-                        ui.new_child(e::UiBuilder::new().max_rect(ui.max_rect().shrink(10.)));
-                    overlay.horizontal(|ui| {
-                        let scenes = ["hexrain", "hanami", "horizon"];
-                        if let Some(id) = combo(ui, "scene", string(&s["active"]), &scenes) {
-                            out.push(json!({
-                                "op":"assign", "phase":s["phase"], "type":"shader", "source":id
-                            }));
-                        }
-                        ui.with_layout(e::Layout::right_to_left(e::Align::Center), |ui| {
-                            if ui.button("Fullscreen  F").clicked() {
-                                fullscreen(ctx, true);
-                            }
-                        });
-                    });
+                    rect.min += vec2(f32::from(pad), 14.);
+                    if !side {
+                        rect.max.x -= f32::from(pad);
+                    }
+                    ui.painter()
+                        .rect_filled(rect, 12., e::Color32::from_rgb(5, 8, 13));
+                }
+                let stage = ui.new_child(e::UiBuilder::new().max_rect(rect));
+                canvas(&stage, textures, &s["rendered_layout"]);
+                if !full {
+                    overlay(ui, rect, &art, s, &mut out);
                 }
             });
+        self.art = Some(art);
         if !full && let Some(name) = self.drawer {
             let mut open = true;
             e::Window::new(name)
@@ -176,6 +180,58 @@ impl Ui {
             }
         }
         out
+    }
+
+    fn workspace_panels(
+        &mut self,
+        root: &mut e::Ui,
+        art: &Art,
+        s: &Value,
+        out: &mut Vec<Value>,
+        pad: i8,
+        side: bool,
+    ) {
+        let screen = root.ctx().content_rect();
+        if !side && !self.inspector_hidden && screen.width() >= 850. {
+            let height =
+                (screen.height() - 324. - (screen.width() - f32::from(pad + pad)) * 9. / 16.)
+                    .clamp(350., 510.);
+            e::Panel::bottom("lower-inspector")
+                .frame(e::Frame::NONE.fill(BG).inner_margin(e::Margin {
+                    left: pad,
+                    right: pad,
+                    top: 14,
+                    bottom: 0,
+                }))
+                .exact_size(height)
+                .show_inside(root, |ui| self.lower_inspector(ui, s, out));
+        }
+        if side {
+            e::Panel::right("settings")
+                .frame(e::Frame::NONE.fill(BG).inner_margin(e::Margin {
+                    left: 14,
+                    right: pad,
+                    top: 14,
+                    bottom: 0,
+                }))
+                .default_size(364.)
+                .size_range(340.0..=468.)
+                .show_inside(root, |ui| self.inspector(ui, s, out));
+        }
+        let margin = e::Margin {
+            left: pad,
+            right: if side { 0 } else { pad },
+            top: 0,
+            bottom: 0,
+        };
+        e::Panel::bottom("deck")
+            .frame(e::Frame::NONE.fill(BG).inner_margin(margin))
+            .exact_size(if root.available_width() < 555. {
+                200.
+            } else {
+                162.
+            })
+            .show_inside(root, |ui| deck::show(ui, art, s, out));
     }
 
     fn keys(&mut self, ctx: &Context, full: bool, s: &Value, out: &mut Vec<Value>) {
@@ -223,89 +279,201 @@ impl Ui {
         }
     }
 
-    fn header(&mut self, ui: &mut e::Ui, s: &Value, out: &mut Vec<Value>) {
-        ui.add_space(10.);
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("◈ Halmasuit").color(GOLD).strong().size(22.));
+    fn header(&mut self, ui: &mut e::Ui, art: &Art, s: &Value, out: &mut Vec<Value>) {
+        let wide = ui.available_width() > 855.;
+        let compact = ui.available_width() < 625.;
+        ui.horizontal_centered(|ui| {
+            ui.set_height(36.);
+            ui.spacing_mut().item_spacing.x = if compact { 2. } else { 8. };
+            if !compact {
+                art.logo(ui, 139.);
+                ui.add_space(4.);
+                ui.separator();
+            }
             ui.label(
                 RichText::new(if s["dirty"] == true {
                     "Studio *"
                 } else {
                     "Studio"
                 })
-                .size(16.),
+                .size(15.)
+                .color(LABEL),
             );
-            ui.separator();
-            if ui.button("Console  /").clicked() {
-                self.focus_console = true;
-            }
-            if ui.button("Source").clicked() {
-                self.drawer = Some("Source");
-            }
-            if ui.button("Open shader").clicked() {
-                self.files.kind = "shader".into();
-                self.drawer = Some("Open asset");
-            }
-            if gold(ui, "Config") {
-                self.drawer = Some("Config");
-            }
-            for name in ["undo", "redo"] {
-                if ui.button(name).clicked() {
-                    out.push(op(name));
+            ui.with_layout(e::Layout::right_to_left(e::Align::Center), |ui| {
+                let label = |v: &'static str| if wide { v } else { "" };
+                if art.button(
+                    ui,
+                    Icon::Config,
+                    label("Config"),
+                    "Project configuration and export",
+                    Kind::Primary,
+                ) {
+                    self.drawer = Some("Config");
                 }
-            }
-            if ui.button("Inspector").clicked() {
-                if ui.ctx().content_rect().width() < 850. {
-                    self.drawer = Some("Inspector");
-                } else {
-                    self.inspector_hidden = !self.inspector_hidden;
+                if art.button(
+                    ui,
+                    Icon::Folder,
+                    label("Open shader"),
+                    "Open shader",
+                    Kind::Plain,
+                ) {
+                    self.files.kind = "shader".into();
+                    self.drawer = Some("Open asset");
                 }
-            }
-            if s["busy"] == true && ui.button("Cancel job").clicked() {
-                out.push(op("cancel"));
-            }
+                if art.button(
+                    ui,
+                    Icon::Code,
+                    label("Source"),
+                    "Edit shader source",
+                    Kind::Outline,
+                ) {
+                    self.drawer = Some("Source");
+                }
+                if art.button(
+                    ui,
+                    Icon::Terminal,
+                    label("Console"),
+                    "Focus console (/)",
+                    Kind::Plain,
+                ) {
+                    self.focus_console = true;
+                }
+                if art.button(ui, Icon::Inspector, "", "Toggle inspector", Kind::Plain) {
+                    if ui.ctx().content_rect().width() < 850. {
+                        self.drawer = Some("Inspector");
+                    } else {
+                        self.inspector_hidden = !self.inspector_hidden;
+                    }
+                }
+                if !compact {
+                    ui.separator();
+                    for (name, icon, hint) in [
+                        ("redo", Icon::Redo, "Redo (Ctrl Shift Z)"),
+                        ("undo", Icon::Undo, "Undo (Ctrl Z)"),
+                    ] {
+                        if art.button(ui, icon, "", hint, Kind::Plain) {
+                            out.push(op(name));
+                        }
+                    }
+                }
+                if s["busy"] == true && ui.button("Cancel job").clicked() {
+                    out.push(op("cancel"));
+                }
+            });
         });
-        ui.add_space(10.);
     }
-
-    fn console(&mut self, ui: &mut e::Ui, s: &Value, out: &mut Vec<Value>) {
+    fn console(&mut self, ui: &mut e::Ui, art: &Art, s: &Value, out: &mut Vec<Value>) {
+        e::Frame::NONE
+            .fill(FIELD)
+            .stroke((1., EDGE))
+            .corner_radius(9)
+            .inner_margin(e::Margin::symmetric(12, 4))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    art.emblem(ui, Icon::Terminal);
+                    ui.colored_label(GOLD, "studio");
+                    let r = ui.add(
+                        e::TextEdit::singleline(&mut self.line)
+                            .frame(e::Frame::NONE)
+                            .desired_width((ui.available_width() - 54.).max(40.))
+                            .font(e::TextStyle::Monospace)
+                            .hint_text("Try   seek lock   or   status"),
+                    );
+                    if std::mem::take(&mut self.focus_console) {
+                        r.request_focus();
+                    }
+                    if (art.button(ui, Icon::Enter, "", "Run command (Enter)", Kind::Plain)
+                        || r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
+                        && !self.line.trim().is_empty()
+                    {
+                        out.push(json!({"op":"console","line":std::mem::take(&mut self.line)}));
+                        r.request_focus();
+                    }
+                });
+            });
         ui.horizontal(|ui| {
-            ui.colored_label(TEAL, ">_");
-            let r = ui.add(
-                e::TextEdit::singleline(&mut self.line)
-                    .desired_width((ui.available_width() - 60.).max(40.))
-                    .font(e::TextStyle::Monospace)
-                    .hint_text("Command   /   seek 8.5"),
-            );
-            if std::mem::take(&mut self.focus_console) {
-                r.request_focus();
-            }
-            if (ui.button("Run").clicked()
-                || r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
-                && !self.line.trim().is_empty()
-            {
-                out.push(json!({"op":"console","line":std::mem::take(&mut self.line)}));
-                r.request_focus();
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.small(format!(
-                "{}   r{}   •   frame {}   r{}   {}",
-                display(&s["target"]),
-                display(&s["revision"]),
+            ui.spacing_mut().interact_size.y = 15.;
+            let d = &s["diagnostic"];
+            let failed = d.as_str().is_some_and(|v| !v.is_empty());
+            let (rect, _) = ui.allocate_exact_size(vec2(8., 12.), e::Sense::hover());
+            ui.painter()
+                .circle_filled(rect.center(), 3., if failed { GOLD } else { TEAL });
+            let info = format!(
+                "{}  ·  {}  ·  frame {}  ·  r{} / r{}",
+                CUES[index(s)],
+                display(&s["rendered_source"]),
                 display(&s["frame"]),
                 display(&s["rendered_revision"]),
-                display(&s["rendered_source"])
-            ));
-            let msg = if s["diagnostic"].as_str().is_some_and(|v| !v.is_empty()) {
-                &s["diagnostic"]
+                display(&s["revision"])
+            );
+            ui.label(RichText::new(info).small().color(MUTED))
+                .on_hover_text(format!("Target  {}", display(&s["target"])));
+            let msg = if failed { d } else { &s["message"] };
+            if msg.as_str().is_some_and(|v| !v.is_empty()) {
+                ui.add(e::Label::new(RichText::new(display(msg)).small().color(GOLD)).truncate())
+                    .on_hover_text(display(msg));
             } else {
-                &s["message"]
-            };
-            ui.add(e::Label::new(RichText::new(display(msg)).color(GOLD)).truncate())
-                .on_hover_text(display(msg));
+                ui.with_layout(e::Layout::right_to_left(e::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} × {}    /    {}",
+                            display(&s["width"]),
+                            display(&s["height"]),
+                            display(&s["target"])
+                        ))
+                        .small()
+                        .color(MUTED),
+                    );
+                });
+            }
         });
     }
+}
+
+fn overlay(ui: &mut e::Ui, rect: Rect, art: &Art, s: &Value, out: &mut Vec<Value>) {
+    let mut layer = ui.new_child(e::UiBuilder::new().max_rect(rect.shrink(14.)));
+    let glass = e::Frame::NONE
+        .fill(FIELD.gamma_multiply(0.94))
+        .stroke((1., EDGE))
+        .corner_radius(8)
+        .inner_margin(e::Margin::symmetric(8, 3));
+    layer.horizontal(|ui| {
+        glass.show(ui, |ui| {
+            ui.horizontal(|ui| {
+                art.emblem(ui, Icon::Cube);
+                ui.visuals_mut().widgets.inactive.weak_bg_fill = Color::TRANSPARENT;
+                ui.visuals_mut().widgets.inactive.bg_stroke = e::Stroke::NONE;
+                let scenes = ["hexrain", "hanami", "horizon"];
+                if let Some(id) = combo(ui, "scene", string(&s["active"]), &scenes) {
+                    out.push(
+                        json!({"op":"assign", "phase":s["phase"],"type":"shader","source":id}),
+                    );
+                }
+            });
+        });
+    });
+    layer.with_layout(e::Layout::bottom_up(e::Align::Min), |ui| {
+        ui.horizontal(|ui| {
+            let status = if s["playing"] == true {
+                "Playing"
+            } else {
+                "Paused"
+            };
+            glass.show(ui, |ui| {
+                ui.label(
+                    RichText::new(format!("{}   /   {status}", CUES[index(s)]))
+                        .size(12.)
+                        .color(INK),
+                );
+            });
+            ui.with_layout(e::Layout::right_to_left(e::Align::Center), |ui| {
+                if art.button(ui, Icon::Expand, "", "Fullscreen (F)", Kind::Outline) {
+                    fullscreen(ui.ctx(), true);
+                }
+            });
+        });
+    });
 }
 
 fn fullscreen(ctx: &Context, enabled: bool) {
@@ -337,118 +505,4 @@ fn canvas(ui: &e::Ui, textures: &[TextureId], layout: &Value) {
             GOLD,
         );
     }
-}
-
-fn transport(ui: &mut e::Ui, s: &Value, out: &mut Vec<Value>) {
-    ui.horizontal_wrapped(|ui| {
-        let phase = index(s);
-        if ui.button("|<").on_hover_text("Previous cue").clicked() {
-            out.push(json!({"op":"cue","phase":PHASES[phase.saturating_sub(1)]}));
-        }
-        if ui
-            .selectable_label(s["reverse"] == true, "Reverse")
-            .clicked()
-        {
-            out.push(op("reverse"));
-        }
-        if gold(
-            ui,
-            if s["playing"] == true {
-                "Pause"
-            } else {
-                "Play"
-            },
-        ) {
-            out.push(play(s));
-        }
-        if ui.button(">|").on_hover_text("Next cue").clicked() {
-            out.push(json!({"op":"cue","phase":PHASES[(phase+1).min(6)]}));
-        }
-        for (frames, label) in [(-1, "−1f"), (1, "+1f")] {
-            if ui.button(label).clicked() {
-                out.push(json!({"op":"step","frames":frames}));
-            }
-        }
-        let t = s["ms"].as_f64().unwrap_or_default() / 1000.;
-        ui.monospace(format!("00:{t:06.3} / 00:24.000"));
-        if ui.selectable_label(s["loop"] == true, "Loop").clicked() {
-            out.push(json!({"op":"loop","value":s["loop"]!=true}));
-        }
-        if let Some(rate) = combo(
-            ui,
-            "speed",
-            &format!("{}×", display(&s["speed"])),
-            &["0.25×", "0.5×", "1×", "1.5×", "2×"],
-        ) {
-            out.push(json!({"op":"speed","value":rate.trim_end_matches('×').parse::<f64>().ok()}));
-        }
-    });
-    timeline(ui, s, out);
-}
-
-fn timeline(ui: &mut e::Ui, s: &Value, out: &mut Vec<Value>) {
-    let (_, r) = ui.allocate_space(vec2(ui.available_width(), 49.));
-    let response = ui.interact(r, Id::new("storyboard"), e::Sense::click_and_drag());
-    let x = |t: f32| r.left() + r.width() * t / 24000.;
-    for second in 0..24_u16 {
-        let pos = Pos2::new(x(f32::from(second) * 1000.), r.top());
-        if second % 3 == 0 {
-            ui.painter().text(
-                pos,
-                e::Align2::LEFT_TOP,
-                format!("{second}s"),
-                e::FontId::monospace(11.),
-                Color::GRAY,
-            );
-        }
-        ui.painter()
-            .vline(pos.x, r.top() + 14.0..=r.top() + 18., (1., Color::GRAY));
-    }
-    let colors = [
-        [46, 78, 118],
-        [55, 70, 105],
-        [90, 78, 118],
-        [42, 103, 108],
-        [43, 79, 86],
-        [99, 76, 96],
-        [120, 74, 51],
-    ];
-    for (n, span) in START.windows(2).enumerate() {
-        let band = Rect::from_min_max(
-            Pos2::new(x(span[0].into()), r.top() + 19.),
-            Pos2::new(x(span[1].into()) - 2., r.bottom()),
-        );
-        let active = index(s) == n;
-        let [red, green, blue] = colors[n];
-        ui.painter()
-            .rect_filled(band, 4., Color::from_rgb(red, green, blue));
-        if active {
-            ui.painter()
-                .rect_stroke(band, 4., (1.5, GOLD), e::StrokeKind::Inside);
-        }
-        ui.painter().with_clip_rect(band).text(
-            band.center(),
-            e::Align2::CENTER_CENTER,
-            CUES[n],
-            e::FontId::proportional(12.),
-            if active { GOLD } else { INK },
-        );
-    }
-    ui.painter()
-        .vline(x(number(&s["ms"], 0.)), r.y_range(), (2., GOLD));
-    if (response.clicked() || response.dragged())
-        && let Some(pos) = response.interact_pointer_pos()
-    {
-        let ms = ((pos.x - r.left()) / r.width()).clamp(0., 1.) * 24000.;
-        out.push(
-            json!({"op":"seek","ms":<u16 as e::emath::Numeric>::from_f64(f64::from(ms.round()))}),
-        );
-    }
-    ui.horizontal_wrapped(|ui| {
-        for (n, name) in CUES.iter().enumerate() {
-            if ui.selectable_label(n == index(s), *name).clicked() {
-                out.push(json!({"op":"cue","phase":PHASES[n]}));
-            }
-        }
-    });
 }
