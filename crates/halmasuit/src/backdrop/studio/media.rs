@@ -1,6 +1,7 @@
 //! Studio-local, timestamped video playback.
 
 use std::{
+    collections::{HashMap, hash_map::Entry},
     io::{self, BufRead, BufReader, Read},
     path::{Path, PathBuf},
     process::{ChildStdout, Command, Stdio},
@@ -11,7 +12,7 @@ use std::{
 
 use image::RgbaImage;
 
-const STORYBOARD_MS: f64 = 24_000.;
+const INITIAL_PROBE_MS: f64 = 24_000.;
 const BATCH_BYTES: usize = 32 * 1024 * 1024;
 
 type Frame = Arc<RgbaImage>;
@@ -22,13 +23,18 @@ pub struct Media {
     poll_exact: bool,
     // A paused redraw retries from layer one. Each uninterrupted run
     // needs its own pending seek and batches, even for the same file.
-    clips: [Option<Clip>; super::PHASES.len()],
+    clips: HashMap<usize, Clip>,
 }
 
 impl Media {
     /// Override either caller mode with cancellable, nonblocking exact seeks.
     pub const fn set_poll_exact(&mut self, enabled: bool) {
         self.poll_exact = enabled;
+    }
+
+    /// Retire decoder threads and batches once their layers disappear.
+    pub fn retain_runs(&mut self, active: impl Fn(usize) -> bool) {
+        self.clips.retain(|origin, _| active(*origin));
     }
 
     /// Sample clip time in milliseconds, keyed by the first cue of the run.
@@ -44,10 +50,9 @@ impl Media {
         if !(ms * 1000.).is_finite() || ms < 0. {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let slot = &mut self.clips[origin];
-        let clip = match slot {
-            Some(clip) => clip,
-            None => slot.insert(Clip::new(path)?),
+        let clip = match self.clips.entry(origin) {
+            Entry::Occupied(slot) => slot.into_mut(),
+            Entry::Vacant(slot) => slot.insert(Clip::new(path)?),
         };
         if clip.path != path {
             clip.reset(path);
@@ -152,7 +157,7 @@ impl Clip {
         if self.pending.is_none() {
             let (reply, rx) = mpsc::channel();
             let job = Job {
-                full_probe: ms > STORYBOARD_MS,
+                full_probe: ms > INITIAL_PROBE_MS,
                 path: self.path.clone(),
                 lifetime: Arc::downgrade(&self.lifetime),
                 decode: self.index.clone().map(|index| (index, start)),
@@ -205,9 +210,9 @@ impl Clip {
         let mut lead = 0.;
         loop {
             if let Some(index) = &self.index {
-                // An out-of-storyboard exact caller still gets the original
-                // full timeline semantics, including real loop duration.
-                if index.truncated && ms > STORYBOARD_MS {
+                // Beyond the initial probe, all modes need the full index
+                // to resolve timestamps and the real loop duration.
+                if index.truncated && ms > INITIAL_PROBE_MS {
                     self.index = None;
                     self.batches.clear();
                     self.pending = None;
@@ -239,7 +244,12 @@ impl Clip {
                 // When a whole batch slips past during a decode, aiming at
                 // "now" can miss forever. Predict one decode ahead on a live
                 // miss only. A stationary retry immediately loses the lead.
-                let target = index.position((ms + lead).clamp(0., ms.max(STORYBOARD_MS)), repeat);
+                let horizon = if index.truncated {
+                    INITIAL_PROBE_MS
+                } else {
+                    f64::MAX
+                };
+                let target = index.position((ms + lead).clamp(0., horizon), repeat);
                 let predicted = target / index.batch * index.batch;
                 let seek = if self.batches.iter().any(|b| b.start == predicted) {
                     start
@@ -347,7 +357,7 @@ impl Index {
                     {
                         return Err(invalid());
                     }
-                    if !full && ((pts - times[0]) * 1e6).round() > STORYBOARD_MS * 1000. {
+                    if !full && ((pts - times[0]) * 1e6).round() > INITIAL_PROBE_MS * 1000. {
                         // One lookahead proves no wrap is possible, even for
                         // sparse clips with unknown stream/frame duration.
                         duration = Some(pts - times[0]);
@@ -583,6 +593,13 @@ mod tests {
         );
         assert_eq!(
             media.frame(0, &path, 61_000., true, true).unwrap().as_raw(),
+            &reference[4]
+        );
+        assert_eq!(
+            media
+                .frame(17, &path, 121_000., true, true)
+                .unwrap()
+                .as_raw(),
             &reference[4]
         );
     }

@@ -14,7 +14,7 @@ use smithay::backend::renderer::{
 };
 
 use super::super::{Edits, MANIFEST, Manifest, media::Media, story};
-use super::Inputs;
+use super::{History, Inputs, Layer};
 use crate::wallpaper::{
     ShaderBackend,
     config::{StaticValue, UniformBinding},
@@ -279,6 +279,7 @@ fn upload(renderer: &mut GlesRenderer, image: &RgbaImage) -> io::Result<GlesText
 
 pub(super) struct Sample<'a> {
     pub values: Value,
+    pub history: &'a History,
     pub draft: &'a Value,
     pub ms: f64,
     pub exact: bool,
@@ -286,30 +287,25 @@ pub(super) struct Sample<'a> {
     pub inputs: &'a mut Inputs,
 }
 
-// The same asset can play at different local times in overlapping runs.
-// Repeated cues within one run still share one decoder and one texture.
-pub(super) fn video_origin(phases: &Value, index: usize) -> Option<usize> {
-    (phases[index]["type"] == "video").then(|| super::plan::clip_origin(phases, index))
-}
-
 pub(super) fn video(
     media: &mut Media,
     inputs: &mut Inputs,
     draft: &Value,
-    index: usize,
+    layer: Layer,
     ms: f64,
     exact: bool,
 ) -> io::Result<Arc<RgbaImage>> {
-    let origin = video_origin(&draft["phases"], index)
+    let run = layer
+        .run
         .ok_or_else(|| io::Error::other("expected video phase"))?;
-    let id = draft["phases"][index]["source"]
+    let id = draft["phases"][layer.index]["source"]
         .as_str()
         .ok_or_else(|| io::Error::other("missing video"))?;
     let asset = &draft["assets"][id];
     media.frame(
-        origin,
+        run.origin,
         &inputs.pin(path(asset)?)?,
-        ms - story::Schedule::read(&draft["phases"]).start(origin),
+        ms - run.start,
         super::super::project::clip_loop(asset)?,
         exact,
     )
@@ -320,9 +316,9 @@ impl Sample<'_> {
         &mut self,
         renderer: &mut GlesRenderer,
         slot: &'a mut Option<Cached>,
-        index: usize,
+        layer: Layer,
     ) -> io::Result<&'a mut Source> {
-        let phase = &self.draft["phases"][index];
+        let phase = &self.draft["phases"][layer.index];
         let id = phase["source"]
             .as_str()
             .ok_or_else(|| io::Error::other("missing phase source"))?;
@@ -340,7 +336,7 @@ impl Sample<'_> {
                 self.media,
                 self.inputs,
                 self.draft,
-                index,
+                layer,
                 self.ms,
                 self.exact,
             )?;
@@ -383,7 +379,6 @@ impl Sample<'_> {
     }
 
     fn animate(&mut self, c: &mut Cached, id: &str) -> io::Result<()> {
-        let schedule = story::Schedule::read(&self.draft["phases"]);
         if let Some(m) = &c.manifest {
             let raw = &self.draft["controls"][id];
             let edits = if raw.is_null() {
@@ -391,7 +386,7 @@ impl Sample<'_> {
             } else {
                 serde_json::from_value(raw.clone())?
             };
-            let values = story::sample_at(m, &edits, self.ms, schedule)?;
+            let values = self.history.sample(m, &edits, self.ms)?;
             match &mut c.source {
                 Source::Rain(r, previous) => {
                     previous["stage"] = values["stage"].clone();
@@ -410,14 +405,23 @@ impl Sample<'_> {
             self.values[id] = values;
         }
         if let Source::Shader(s) = &mut c.source {
-            let mut cues = super::super::super::CUES;
-            for ((at, _), start) in cues.iter_mut().zip(schedule.0) {
-                *at = start;
-            }
-            s.replay(&cues[..=schedule.phase(self.ms)]);
+            s.replay_studio(&shader_cues(self.history, self.ms)?);
         }
         Ok(())
     }
+}
+
+fn shader_cues(history: &History, ms: f64) -> io::Result<Vec<(std::time::Duration, &'static str)>> {
+    history
+        .through(ms)?
+        .iter()
+        .filter(|event| event.action != story::history::Action::Retry)
+        .map(|event| {
+            let at = std::time::Duration::try_from_secs_f64(event.ms / 1000.)
+                .map_err(io::Error::other)?;
+            Ok((at, super::super::super::CUES[event.row()].1))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -445,6 +449,30 @@ mod tests {
         ] {
             assert!(uniforms(&manifest, &json!({"count":value})).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn shader_events_preserve_submillisecond_ties_after_long_dwell() -> io::Result<()> {
+        use std::time::Duration;
+        use story::history::Action;
+        let mut history = History::new();
+        history.record(100., Action::ShowLuks)?;
+        history.record(150., Action::Retry)?;
+        history.record(99_000.5, Action::UnlockDisk)?;
+        history.record(99_000.5, Action::Login)?;
+        let cues = crate::backdrop::CUES;
+        let at = Duration::from_micros(99_000_500);
+        assert_eq!(
+            shader_cues(&history, 99_000.5)?,
+            [
+                (Duration::ZERO, cues[0].1),
+                (Duration::from_millis(100), cues[1].1),
+                (at, cues[2].1),
+                (at, cues[3].1)
+            ]
+        );
+        assert_eq!(shader_cues(&history, 99_000.)?.len(), 2);
         Ok(())
     }
 }
