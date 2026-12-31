@@ -37,6 +37,7 @@ impl Schedule {
     pub fn start(self, i: usize) -> f64 {
         f64::from(self.0[i])
     }
+    #[cfg(test)]
     pub fn phase(self, ms: f64) -> usize {
         self.0[..PHASES.len()]
             .partition_point(|&start| f64::from(start) <= ms)
@@ -60,6 +61,14 @@ pub(super) fn turn_ms(from: f64, to: f64, shutdown: bool) -> io::Result<f64> {
     let distance = (renderer_value(to)? - renderer_value(from)?).abs();
     let seconds = distance * 3.;
     Ok(Duration::from_secs_f32(seconds).as_secs_f64() * 1000.)
+}
+
+pub(super) fn incoming_ms(draft:&Value,h:&History)->io::Result<f64>{
+    let manifest:Manifest=serde_json::from_str(super::MANIFEST)?;
+    let edits:Edits=serde_json::from_value(draft["controls"]["hexrain"].clone())?;
+    let at=h.events().last().expect("Boot").ms;
+    let track=Track::replay("stage",manifest.control("stage")?,&edits,h.replay(at)?,number)?;
+    Ok(track.ramps.last().map_or(0.,|r|(r.start+r.duration-at).max(0.)))
 }
 
 struct Ramp {
