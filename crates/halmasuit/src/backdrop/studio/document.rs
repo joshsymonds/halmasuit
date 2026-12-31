@@ -1056,3 +1056,20 @@ fn retimed_turns_preserve_real_elapsed_time() -> io::Result<()> {
     assert_eq!(status["transitions"][3], json!([[8000., 12500.]]));
     Ok(())
 }
+
+#[test]
+fn journey_branch_is_a_reversible_document_edit() -> io::Result<()> {
+    let mut doc = Document::open(None)?;
+    let original = doc.draft().clone();
+    doc.edit(3, &json!({"op":"record","action":"lock","ms":10001.25}))?;
+    let fork = doc.draft().clone();
+    assert_eq!(fork["journeys"]["paths"][0]["events"][5]["ms"], 16000.);
+    assert_eq!(fork["journeys"]["paths"][1]["events"][4]["ms"], 10001.25);
+    assert!(doc.edit(4, &json!({"op":"record","action":"login","ms":12000})).is_err());
+    assert_eq!(doc.draft(), &fork);
+    doc.edit(4, &json!({"op":"undo"}))?;
+    assert_eq!(doc.draft(), &original);
+    doc.edit(3, &json!({"op":"redo"}))?;
+    assert_eq!(doc.draft(), &fork);
+    Ok(())
+}
