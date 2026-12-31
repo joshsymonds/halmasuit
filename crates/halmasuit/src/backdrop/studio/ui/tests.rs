@@ -613,10 +613,6 @@ fn simulator_clicks_and_chrome() {
             assert!(visible(&output, label), "{size:?} missing {label}");
         }
         assert!(!ctx.egui_wants_keyboard_input());
-        let mut typing = click_at(text_center(&output, "Session locked"));
-        typing.push(Event::Text("x".into()));
-        assert_eq!(draw(&s, typing).1, Vec::<Value>::new());
-        assert!(!ctx.egui_wants_keyboard_input());
         assert_eq!(
             draw(&s, click_at(text_center(&output, "Hide chrome"))).1,
             [json!({"op":"toggle_chrome","value":false})]
@@ -670,27 +666,29 @@ fn simulator_replays_same_desktop_and_clears_shutdown_at_the_turn_end() {
             },
         )
     };
-    let mut s = simulated_status();
-    for (phase, state, prompt) in [
-        ("desktop", "desktop", Value::Null),
-        ("lock", "locked", json!("unlock")),
-        ("unlock", "desktop", Value::Null),
-    ] {
-        s["phase"] = json!(phase);
-        s["state"] = json!(state);
-        s["prompt"] = prompt;
-        let output = draw(&s);
-        assert!(visible(
-            &output,
-            "Studio preview   ·   Desktop 2   ·   12:48"
-        ));
-        assert_eq!(visible(&output, "Session locked"), phase == "lock");
+    let mut doc = super::super::document::Document::simulator(None).unwrap();
+    for (ms, action) in [(20000, "logout"), (21000, "login")] {
+        doc.edit(0, &json!({"op":"record","ms":ms,"action":action}))
+            .unwrap();
     }
-    s["session"] = json!(3);
-    assert!(visible(
-        &draw(&s),
-        "Studio preview   ·   Desktop 3   ·   12:48"
-    ));
+    let mut clock = super::super::transport::Clock::default();
+    clock.sync(doc.draft());
+    for (ms, session, locked) in [
+        (9000., 1, false),
+        (14000., 1, true),
+        (18500., 1, false),
+        (21000., 2, false),
+    ] {
+        clock.seek(ms);
+        let mut status = clock.status();
+        super::super::journey::describe(doc.draft(), &mut status);
+        let output = draw(&status);
+        let label = format!("Desktop {session}");
+        assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, e::Shape::Text(t)
+            if t.galley.text().contains(&label) && shape.clip_rect.contains_rect(t.visual_bounding_rect()))));
+        assert_eq!(visible(&output, "Session locked"), locked);
+    }
+    let mut s = simulated_status();
     s["phase"] = json!("shutdown");
     s["state"] = json!("shutdown");
     s["actions"] = json!([]);
@@ -720,31 +718,40 @@ fn simulator_respects_imported_chrome_per_visit() {
             ui.show(root, &[TextureId::User(1)], s);
         })
     };
-    let mut s = simulated_status();
-    s["legacy_cue"] = json!(true);
-    s["failures"] = json!(0);
-    s["event_index"] = json!(0);
-    s["events"] = json!([{"action":"lock","phase":"lock","ms":14000},
-        {"action":"unlock","phase":"unlock","ms":18000}]);
-    s["draft"] = json!({"journeys":{},"phases":[{},{},{},{},{}]});
-    s["ms"] = json!(16000);
-    assert!(!visible(&draw(&s), "Session locked"));
-    s["draft"]["phases"][4]["chrome"] = json!("failure");
-    for (ms, failed) in [(15999, false), (16000, true), (15999, false)] {
-        s["ms"] = json!(ms);
-        let output = draw(&s);
+    use super::super::{document::Document, transport::Clock};
+    let mut doc = Document::open(None).unwrap();
+    let snapshot = |doc: &Document, ms| {
+        let mut clock = Clock::default();
+        clock.sync(doc.draft());
+        clock.seek(ms);
+        let mut s = doc.inspect(clock.index());
+        s.as_object_mut()
+            .unwrap()
+            .extend(clock.status().as_object().unwrap().clone());
+        s
+    };
+    let chrome = |mode| json!({"op":"chrome","phase":"lock","mode":mode});
+    doc.edit(4, &chrome("off")).unwrap();
+    assert!(!visible(&draw(&snapshot(&doc, 14500.)), "Session locked"));
+    doc.edit(4, &chrome("failure")).unwrap();
+    let failed = "Unlock failed. Try again.";
+    assert!(visible(&draw(&snapshot(&doc, 14500.)), failed));
+    doc.edit(3, &json!({"op":"record","ms":12000,"action":"lock"}))
+        .unwrap();
+    let native = draw(&snapshot(&doc, 14500.));
+    assert!(visible(&native, "Session locked"));
+    assert!(!visible(&native, failed));
+    doc.edit(4, &json!({"op":"scenario","name":"Main"}))
+        .unwrap();
+    assert!(visible(&draw(&snapshot(&doc, 14500.)), failed));
+    doc.edit(4, &json!({"op":"retime_event","index":5,"ms":18000}))
+        .unwrap();
+    for (ms, expected) in [(15499., false), (15500., true), (15499., false)] {
+        let output = draw(&snapshot(&doc, ms));
         assert!(visible(&output, "Session locked"));
-        assert_eq!(visible(&output, "Unlock failed. Try again."), failed);
+        assert_eq!(visible(&output, failed), expected);
     }
-    s["legacy_cue"] = json!(false);
-    s["ms"] = json!(16000);
-    assert!(!visible(&draw(&s), "Unlock failed. Try again."));
-    s["draft"]["phases"][4]["chrome"] = Value::Null;
-    assert!(visible(&draw(&s), "Session locked"));
-    s["legacy_cue"] = json!(true);
-    s["phase"] = json!("desktop");
-    s["draft"]["phases"][3]["chrome"] = json!("on");
-    assert!(visible(&draw(&s), "Studio preview     ·     12:48"));
+    let mut s = snapshot(&doc, 15500.);
     s["chrome_visible"] = json!(false);
     assert!(!visible(&draw(&s), "Files"));
 }
@@ -813,7 +820,10 @@ fn simulator_prompt_fields_and_arrows_never_accept_input() {
                     ..Default::default()
                 },
                 |root| {
-                    assert!(ui.show(root, &[TextureId::User(1)], &s).is_empty());
+                    assert_eq!(
+                        ui.show(root, &[TextureId::User(1)], &s),
+                        Vec::<Value>::new()
+                    );
                 },
             )
         };
