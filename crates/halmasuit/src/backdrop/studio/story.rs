@@ -1,6 +1,7 @@
 //! Random-access replay of the Studio storyboard. Isolated benchmarks use timeline.
 use std::fmt::Write;
 use std::io;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
@@ -20,7 +21,13 @@ struct Ramp {
     duration: f64,
     from: f64,
     to: f64,
-    smooth: bool,
+    interpolation: Interpolation,
+}
+
+enum Interpolation {
+    Linear,
+    Smooth,
+    Uniform { from: f32, to: f32 },
 }
 
 impl Ramp {
@@ -28,11 +35,18 @@ impl Ramp {
         if ms >= self.start + self.duration {
             return self.to;
         }
-        let t = (ms - self.start) / self.duration;
-        let weight = if self.smooth {
-            t * t * 2.0_f64.mul_add(-t, 3.)
-        } else {
-            t
+        let elapsed = ms - self.start;
+        let t = elapsed / self.duration;
+        let weight = match self.interpolation {
+            Interpolation::Smooth => t * t * 2.0_f64.mul_add(-t, 3.),
+            Interpolation::Linear => t,
+            Interpolation::Uniform { from, to } => {
+                // Match wallpaper::track::Ramp before passing the in-flight
+                // value to the next cue. Rounding only at upload can flip step().
+                let seconds = |ms| Duration::from_secs_f64(ms / 1000.).as_secs_f32();
+                let fraction = seconds(elapsed) / seconds(self.duration);
+                return f64::from((to - from).mul_add(fraction, from));
+            }
         };
         (self.to - self.from).mul_add(weight, self.from)
     }
@@ -75,7 +89,7 @@ impl Track {
                     duration: TURN_MS * (1. - base).abs(),
                     from: base,
                     to: 1.,
-                    smooth: false,
+                    interpolation: Interpolation::Linear,
                 });
             }
             // A newer cue replaces a still pending retarget. Until the delay
@@ -104,12 +118,22 @@ impl Track {
             if track.ramps.is_empty() && (to - base).abs() == 0. {
                 continue;
             }
+            let interpolation = if smooth {
+                Interpolation::Smooth
+            } else if control.kind == "float" && control.binding.starts_with("uniform.") {
+                Interpolation::Uniform {
+                    from: serde_json::from_value(json!(from))?,
+                    to: serde_json::from_value(json!(to))?,
+                }
+            } else {
+                Interpolation::Linear
+            };
             track.ramps.push(Ramp {
                 start,
                 duration,
                 from,
                 to,
-                smooth,
+                interpolation,
             });
         }
         Ok(track)
@@ -328,6 +352,57 @@ mod tests {
         for (ms, stage) in [(1500., 0.5), (2000., 0.25), (2500., 0.)] {
             close(&sample(&manifest, &edits, ms)?["stage"], stage);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_float_matches_production_uniform() -> io::Result<()> {
+        let mut manifest: Manifest = serde_json::from_str(MANIFEST)?;
+        manifest.controls.clear();
+        manifest.controls.insert(
+            "glow".into(),
+            serde_json::from_value(json!({
+                "type":"float","binding":"uniform.uGlow","default":0.,
+                "min":0,"max":1,"step":0.1,"animatable":true
+            }))?,
+        );
+        let edits = serde_json::from_value(json!({"base":{},"phases":{
+            "boot":{"glow":linear(1.,7000,0)},
+            "luks":{"glow":linear(0.,1000,0)}
+        }}))?;
+        let turn = 3_f32 / 7.;
+        for (ms, expected) in [
+            (3999., (-turn).mul_add(0.999, turn)),
+            (3000., turn),
+            (4000., 0.),
+        ] {
+            let frame = sample(&manifest, &edits, ms)?;
+            let actual: f32 = serde_json::from_value(frame["glow"].clone())?;
+            assert_eq!(actual.to_bits(), expected.to_bits(), "at {ms} ms");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unlock_keeps_the_production_side_of_the_zero_threshold() -> io::Result<()> {
+        let mut manifest: Manifest = serde_json::from_str(MANIFEST)?;
+        manifest.controls = serde_json::from_value(json!({
+            "u":{"type":"float","binding":"uniform.u","default":1.,
+                 "min":-2,"max":1,"step":0.1,"animatable":true}
+        }))?;
+        let edits = serde_json::from_value(json!({"base":{},"phases":{
+            "desktop":{"u":linear(1.,1000,0)},
+            "lock":{"u":linear(-2.,9000,0)},
+            "unlock":{"u":linear(1.,1000,0)}
+        }}))?;
+        let turn = (-3_f32).mul_add(3. / 9., 1.);
+        let frame = sample(&manifest, &edits, 16000.)?;
+        let actual: f32 = serde_json::from_value(frame["u"].clone())?;
+        assert!(
+            actual < 0.,
+            "step(0.0, u) should be black at unlock: {actual}"
+        );
+        assert_eq!(actual.to_bits(), turn.to_bits());
         Ok(())
     }
 
