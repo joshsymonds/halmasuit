@@ -126,3 +126,25 @@ reported 93,466 ns of CPU submission and a delayed 683,480 ns GPU
 interval for attempt 370. Device load came from gpu_busy_percent.
 On llvmpipe both GPU elapsed and device load were unavailable.
 Repeat with tests/studio/run on the device of interest.
+
+## Attached capture and profile replay
+
+Capture, profile and sweep take a snapshot when Studio accepts the job.
+The report identifies the selected `scenario`, its playback boundary
+`end_ms`, the starting `ms`, revision and layout. Selecting another
+scenario or editing an event afterward leaves that recording unchanged.
+
+For zero-based sample `i`, the scene clock is
+`ms + 1000 * i / layout.hz`. Each sweep point starts at the same time.
+Warmup repeats the requested sample sequence and consumes no sample indices.
+A native recording can dwell past its last event and past `end_ms`.
+For example, at 100 Hz, three samples starting at 25,495 ms land at
+25,495, 25,505 and 25,515 ms even when playback ends at 25,500 ms.
+A capture can also start during that dwell. Legacy seven-row drafts
+still stop at 24,000 ms.
+
+Use `replay --point 0 --index 2` on the attached Studio to restore the
+third sample of the first point from the last successful profile or sweep.
+Replay restores the recorded draft, selected scenario, layout, clock and
+point value. Studio checks the media used by that sample and can reject
+replay if it changed. A capture does not replace the saved profile.

@@ -17,6 +17,32 @@ fn sweep_value(raw: &str) -> Value {
     number(raw).unwrap_or_else(|_| json!(raw))
 }
 
+fn journey_command(words: &[&str]) -> io::Result<Value> {
+    Ok(match words {
+        ["record", action] => json!({"op":"record","action":action}),
+        ["scenario", name] => json!({"op":"scenario","name":name}),
+        ["new-scenario"] => json!({"op":"new_scenario"}),
+        ["new-scenario", name] => json!({"op":"new_scenario","name":name}),
+        ["retime-event", index, ms] => {
+            let index = number(index)?.as_u64().ok_or_else(invalid)?;
+            json!({"op":"retime_event","index":index,"ms":number(ms)?})
+        }
+        ["restart"] => json!({"op":"restart"}),
+        ["toggle-chrome", value] => {
+            json!({"op":"toggle_chrome","value":value.parse::<bool>().map_err(|_| invalid())?})
+        }
+        ["turn", phase, raw] => {
+            let ms = if *raw == "native" {
+                json!("native")
+            } else {
+                number(raw)?
+            };
+            json!({"op":"turn","phase":phase,"ms":ms})
+        }
+        _ => return Err(invalid()),
+    })
+}
+
 pub fn parse(args: &[String]) -> io::Result<Value> {
     if let [raw] = args
         && raw.trim_start().starts_with('{')
@@ -28,6 +54,20 @@ pub fn parse(args: &[String]) -> io::Result<Value> {
     let op = args.words.first().ok_or_else(invalid)?;
     let mut cmd = json!({"op":op});
     match args.words.as_slice() {
+        [
+            "record" | "scenario" | "new-scenario" | "retime-event" | "restart" | "toggle-chrome"
+            | "turn",
+            ..,
+        ] => {
+            if args
+                .flags
+                .keys()
+                .any(|&flag| flag != "--revision" && !(*op == "record" && flag == "--ms"))
+            {
+                return Err(invalid());
+            }
+            cmd = journey_command(&args.words)?;
+        }
         ["seek", at] => {
             if let Ok(t) = at.parse::<f64>() {
                 cmd["ms"] = json!(t * 1000.);
@@ -117,6 +157,72 @@ pub fn describe(path: &Path) -> io::Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn attached_journey_commands_preserve_revision_and_units() -> io::Result<()> {
+        for (input, mut expected) in [
+            ("record retry", json!({"op":"record","action":"retry"})),
+            (
+                "record login --ms 9550",
+                json!({"op":"record","action":"login","ms":9550}),
+            ),
+            ("scenario Main", json!({"op":"scenario","name":"Main"})),
+            ("new-scenario", json!({"op":"new_scenario"})),
+            (
+                "new-scenario Quick",
+                json!({"op":"new_scenario","name":"Quick"}),
+            ),
+            (
+                "retime-event 3 28500",
+                json!({"op":"retime_event","index":3,"ms":28500}),
+            ),
+            ("restart", json!({"op":"restart"})),
+            (
+                "toggle-chrome false",
+                json!({"op":"toggle_chrome","value":false}),
+            ),
+            (
+                "turn lock 375",
+                json!({"op":"turn","phase":"lock","ms":375}),
+            ),
+            (
+                "turn lock native",
+                json!({"op":"turn","phase":"lock","ms":"native"}),
+            ),
+        ] {
+            expected["revision"] = json!(17);
+            let args = input
+                .split_whitespace()
+                .chain(["--revision", "17"])
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            assert_eq!(parse(&args)?, expected, "{input}");
+        }
+        assert_eq!(
+            parse(&["scenario".into(), "Fork 1".into()])?["name"],
+            "Fork 1"
+        );
+        for invalid in [
+            "record",
+            "scenario",
+            "toggle-chrome 1",
+            "turn lock fast",
+            "retime-event -1 20",
+            "restart --ms 5",
+        ] {
+            assert!(
+                parse(
+                    &invalid
+                        .split_whitespace()
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>()
+                )
+                .is_err(),
+                "{invalid}"
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn commands_never_fall_through_to_offline_writes() -> io::Result<()> {
         let command = |s: &str| parse(&s.split_whitespace().map(str::to_owned).collect::<Vec<_>>());
