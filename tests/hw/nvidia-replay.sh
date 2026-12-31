@@ -33,7 +33,7 @@ cd "$tmp/driver"
 replay() {
     make -s -j2 -C src/nvidia-modeset -f Makefile -f - replay \
         TEST="$root/tests/hw" OUTPUT="$tmp/$1" LAB="$2" <<'MAKE'
-replay: $(OUTPUT)-replay $(OUTPUT)-import $(OUTPUT)-transport $(OUTPUT)-validation
+replay: $(OUTPUT)-replay $(OUTPUT)-import $(OUTPUT)-transport $(OUTPUT)-validation $(OUTPUT)-edid
 $(OUTPUT)-core.c: $(TEST)/nvidia-core.c
 $(OUTPUT)-transport.cpp: $(TEST)/nvidia-transport.cpp
 $(OUTPUT)-validation.cpp: $(TEST)/nvidia-validation.cpp
@@ -58,6 +58,15 @@ $(OUTPUT)-transport: $(OUTPUT)-core.o $(color_obj) $(TEST)/nvidia-ownership.h $(
 $(OUTPUT)-transport $(OUTPUT)-validation: $(OUTPUT)-%: $(OUTPUT)-%.cpp
 	$(CXX) $(filter-out -m% -f%,$(CFLAGS)) $(CXX_ONLY_CFLAGS) -I. -I$(TEST) -Werror \
 	    -ffunction-sections -fdata-sections -Wl,--gc-sections $(LAB) "$@.cpp" $(filter %.o,$^) -o "$@"
+# Compile the vendor timing library as supplied. Keep the test harness separate.
+timing_src := $(filter ../common/modeset/timing/%.c,$(SRCS))
+timing_obj := $(patsubst %.c,$(OUTPUT)-%.o,$(notdir $(timing_src)))
+vpath %.c $(sort $(dir $(timing_src)))
+$(timing_obj): $(OUTPUT)-%.o: %.c
+	$(CC) $(filter-out -m% -f%,$(CFLAGS)) -fno-strict-aliasing -ffunction-sections -fdata-sections -c "$<" -o "$@"
+$(OUTPUT)-edid: $(TEST)/nvidia-edid.c $(timing_obj)
+	$(CC) $(filter-out -m% -f%,$(CFLAGS)) -I../common/modeset/timing -Werror -ffunction-sections -fdata-sections \
+	    -Wl,--gc-sections $^ -o "$@"
 $(OUTPUT)-%: $(TEST)/nvidia-%.c
 	$(CC) $(filter-out -m% -f%,$(CFLAGS)) -I. -Werror \
 	    -ffunction-sections -fdata-sections -Wl,--gc-sections $(LAB) \
@@ -68,6 +77,7 @@ MAKE
         "$tmp/$1-import"
         "$tmp/$1-transport"
         "$tmp/$1-validation"
+        "$tmp/$1-edid"
     } > "$tmp/$1.txt"
 }
 

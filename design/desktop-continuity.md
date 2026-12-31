@@ -308,3 +308,42 @@ user noticed degraded motion in Electron on that output. Returning to
 generation 948 restored 2560×1440 at 120 Hz on both connectors. Check
 both physical modes after testing. A retained 60 Hz desktop does not
 meet the 120 Hz requirement.
+
+### Offline EDID replay on Gnomon
+
+The two U2724D displays report identical DisplayPort timings. Each EDID
+has a 241.500 MHz 2560×1440 timing first in the base block (59.951 Hz).
+The EDID 1.4 native/preferred flag at byte 24 is clear. The CTA extension
+lists 488.400 MHz 2560×1440 first (120 Hz) and reports one native detailed
+timing. A direct swap would leave 60 Hz in that native CTA slot.
+
+Run `just lab-nvidia-replay` with the [pinned NVIDIA source](nvidia-boot-handoff.md).
+The [fixture](../tests/hw/nvidia-edid.c) replaces both serial fields.
+It checks the following cases against NVIDIA 615.78.08 in userspace.
+
+| EDID copy | First detailed timing | NV preferred query | Explicit 60 Hz query |
+| --- | ---: | ---: | ---: |
+| As read | 59.951 | 59.951 | 59.951 |
+| Set the base preference flag alone | 59.951 | 59.951 | 59.951 |
+| Move 120 Hz to the base, flag it, clear CTA native DTD count | 120 | 120 | 59.951 |
+
+The last copy swaps two existing 18-byte descriptors and recomputes
+both block checksums. It retains all 32 parsed timings. Explicit 120 Hz
+lookup succeeds in every case. Both panels’ original and reordered copies
+also passed di-edid-decode (libdisplay-info 0.4.0). The replay requests
+a nonmatching rate for the NVIDIA preferred query to avoid an exact match.
+
+This demonstrates a preference change in the public timing library.
+It does not establish which algorithm the GPU's UEFI driver uses. A Linux
+EDID override arrives after the firmware has programmed the link.
+
+The next discriminating test requires changing the EDID visible at power-on
+without writing the GPU or monitor firmware. With an external DisplayPort
+emulator, first verify the original profile reproduces the boot timing.
+Then compare the reordered profile with the same cabling. Measure the
+**inherited** raster, lane count and link rate before any Linux modeset.
+The target is 488.400 MHz with totals 2750×1480 and four lanes at 5.4
+Gbit/s or better. A later Linux selection of 120 Hz proves nothing about
+firmware selection. Even a matching boot timing needs a visible continuity
+test and a takeover path supporting that timing. The existing retained
+path is specific to 59.951 Hz.
