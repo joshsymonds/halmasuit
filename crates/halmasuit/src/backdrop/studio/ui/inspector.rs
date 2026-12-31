@@ -100,7 +100,7 @@ impl Ui {
             }
         });
         if kind == "video" {
-            video(ui, s, out);
+            ui.push_id(string(&s["active"]), |ui| video(ui, s, out));
         }
         if s["active"] == "hexrain" {
             let mut turns = s["draft"]["nativeTurns"].as_bool().unwrap_or(true);
@@ -160,7 +160,9 @@ impl Ui {
                 ui.colored_label(TEAL, heading);
                 group = heading;
             }
-            ui.push_id((key, phase), |ui| parameter(ui, s, key, spec, phase, out));
+            ui.push_id((string(&s["active"]), key, phase), |ui| {
+                parameter(ui, s, key, spec, phase, out);
+            });
         }
     }
 }
@@ -170,7 +172,7 @@ fn video(ui: &mut e::Ui, s: &Value, out: &mut Vec<Value>) {
     let mut repeat = super::super::project::clip_loop(asset).unwrap_or(true);
     ui.horizontal_wrapped(|ui| {
         if ui.checkbox(&mut repeat, "Loop clip").changed() {
-            out.push(json!({"op":"video","loop":repeat}));
+            out.push(json!({"op":"video","revision":s["revision"],"loop":repeat}));
         }
         ui.label("Export fallback");
         let mut ids = sources(s, "image");
@@ -181,7 +183,7 @@ fn video(ui: &mut e::Ui, s: &Value, out: &mut Vec<Value>) {
             asset["fallback"].as_str().unwrap_or("None"),
             &ids,
         ) {
-            out.push(json!({"op":"video","fallback":(id!="None").then_some(id)}));
+            out.push(json!({"op":"video","revision":s["revision"],"fallback":(id!="None").then_some(id)}));
         }
     });
 }
@@ -230,7 +232,7 @@ fn parameter(
         .into_iter()
         .find(|v| !v.is_null())
         .unwrap_or(&Value::Null);
-    let mut event = json!({"op":"set","key":key,"value":value});
+    let mut event = json!({"op":"set","revision":s["revision"],"key":key,"value":value});
     if let Some(p) = phase {
         event["phase"] = json!(p);
     }
@@ -257,7 +259,7 @@ fn parameter(
         }
         if overridden {
             if ui.button("Reset").clicked() {
-                let mut reset = json!({"op":"reset","key":key});
+                let mut reset = json!({"op":"reset","revision":s["revision"],"key":key});
                 if let Some(p) = phase {
                     reset["phase"] = json!(p);
                 }
@@ -424,7 +426,7 @@ mod tests {
         let radians = 0.123_456_789_012_345;
         let spec = json!({"type":"float","unit":"rad","animatable":true,
             "min":0,"max":1,"step":0.01,"default":radians});
-        let status = json!({"active":"local","manifest":{"transition":{
+        let status = json!({"active":"local","revision":8,"manifest":{"transition":{
             "default":{"duration_ms":400,"delay_ms":0,"easing":"linear"},
             "max_ms":5000,"easings":["linear"]
         }}});
@@ -462,7 +464,7 @@ mod tests {
         let (_, commands) = draw(vec![e::Event::Text("5001".into())]);
         assert_eq!(
             commands,
-            [json!({"op":"set","key":"tilt","phase":"lock",
+            [json!({"op":"set","revision":8,"key":"tilt","phase":"lock",
             "value":radians,(field):5000})]
         );
     }

@@ -96,7 +96,7 @@ fn painting_manifest_never_quantizes_presets() {
         "value":1.23456,"duration_ms":987,"delay_ms":65,"easing":"linear"
     });
     let status = json!({
-        "active":"hexrain","manifest":manifest,"phase":"lock",
+        "active":"hexrain","revision":12,"manifest":manifest,"phase":"lock",
         "draft":{"controls":{"hexrain":{"phases":{"lock":{"stage":stage}}}}}
     });
     for scope in [None, Some(4)] {
@@ -142,7 +142,7 @@ fn painting_manifest_never_quantizes_presets() {
     assert_eq!(
         commands,
         [json!({
-            "op":"set","key":"stage","phase":"lock","value":1.23456,"easing":"smoothstep"
+            "op":"set","revision":12,"key":"stage","phase":"lock","value":1.23456,"easing":"smoothstep"
         })]
     );
 }
@@ -245,4 +245,100 @@ fn source_is_local_until_applied() {
     assert_eq!(apply[0]["op"], "source");
     assert_eq!(apply[0]["file"], "main");
     assert!(string(&apply[0]["text"]).contains('X'));
+}
+
+fn step_with_edit(status: &Value, edit: impl FnOnce(&e::FullOutput) -> Vec<Event>) -> Value {
+    let ctx = Context::default();
+    ctx.set_fonts(super::super::fonts::load().unwrap());
+    let mut ui = Ui::default();
+    let mut draw = |status: &Value, events| {
+        let mut commands = vec![];
+        let input = RawInput {
+            events,
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 1100.))),
+            ..Default::default()
+        };
+        let output = ctx.run_ui(input, |root| {
+            commands = ui.show(root, &[], status);
+        });
+        (output, commands)
+    };
+    draw(status, vec![]);
+    let (output, idle) = draw(status, vec![]);
+    assert_eq!(idle, Vec::<Value>::new());
+    let mut events = edit(&output);
+    events.push(Event::Key {
+        key: Key::ArrowRight,
+        pressed: true,
+        repeat: false,
+        physical_key: None,
+        modifiers: Modifiers::NONE,
+    });
+    let (_, mut commands) = draw(status, events);
+    assert_eq!(commands.len(), 2, "{commands:?}");
+    assert_eq!(commands[0], json!({"op":"step","frames":1}));
+    let mut clock = super::super::transport::Clock::default();
+    clock.seek(status["ms"].as_f64().unwrap());
+    assert_eq!(PHASES[clock.index()], "desktop");
+    clock.apply(&commands[0], 120).unwrap();
+    assert_eq!(PHASES[clock.index()], "lock");
+
+    // A held slider must not continue dragging the same key on the new asset.
+    let mut next = status.clone();
+    next["phase"] = json!("lock");
+    next["active"] = json!("b");
+    next["ms"] = json!(clock.ms);
+    next["revision"] = json!(18);
+    assert_eq!(draw(&next, vec![]).1, Vec::<Value>::new());
+    commands.remove(1)
+}
+
+#[test]
+fn inspector_edits_keep_the_pre_step_revision() {
+    // At 120 Hz a single step crosses from Desktop to Lock before dispatching the edit.
+    let mut status = json!({
+        "revision":17,"phase":"desktop","ms":12999,"hz":120,"playing":false,"active":"a",
+        "manifest":{"controls":{"count":{"type":"integer","label":"Count",
+            "min":0,"max":10,"step":1,"default":2}}},
+        "draft":{"phases":[null,null,null,
+            {"type":"shader","source":"a"},{"type":"shader","source":"b"}],
+            "assets":{"a":{"type":"shader"},"b":{"type":"shader"}}}
+    });
+    let set = step_with_edit(&status, |output| {
+        let label = text_center(output, "Count");
+        let width = e::Style::default().spacing.slider_width;
+        let rail = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                e::Shape::Rect(r)
+                    if r.rect.top() > label.y
+                        && r.rect.x_range().contains(label.x)
+                        && (r.rect.width() - width).abs() < 1. =>
+                {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .expect("count slider");
+        let mut press = click_at(rail.right_center() - vec2(2., 0.));
+        press.pop();
+        press
+    });
+    assert_eq!(
+        set,
+        json!({"op":"set","key":"count","value":10,"revision":17})
+    );
+
+    status["draft"]["controls"]["a"]["base"]["count"] = json!(5);
+    let reset = step_with_edit(&status, |output| click_at(text_center(output, "Reset")));
+    assert_eq!(reset, json!({"op":"reset","key":"count","revision":17}));
+
+    status["manifest"] = Value::Null;
+    for (i, id) in [(3, "a"), (4, "b")] {
+        status["draft"]["phases"][i]["type"] = json!("video");
+        status["draft"]["assets"][id]["type"] = json!("video");
+    }
+    let clip = step_with_edit(&status, |output| click_at(text_center(output, "Loop clip")));
+    assert_eq!(clip, json!({"op":"video","loop":false,"revision":17}));
 }
