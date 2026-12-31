@@ -23,7 +23,7 @@ git -C "$1" archive "$2" | ssh -o BatchMode=yes -o ConnectTimeout=10 gnomon "mod
     cd "$tmp/host"
     git apply "$tmp/source/tests/lib/gnomon-handoff.patch"
     extra=()
-    if [[ $mode == continuity || $mode == continuity-desktop || $mode == staged-desktop ]]; then
+    if [[ $mode == desktop || $mode == continuity || $mode == continuity-desktop || $mode == staged-desktop ]]; then
         git -C "$tmp/source" apply "$tmp/source/tests/lib/gnomon-initrd.patch"
     fi
     if [[ $mode == matched || $mode == continuity ]]; then
