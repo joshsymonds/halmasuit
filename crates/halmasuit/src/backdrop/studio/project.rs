@@ -12,6 +12,17 @@ use serde_json::{Value, json};
 use super::PHASES;
 pub use parameters::{declarations, describe, edit};
 
+#[cfg(test)]
+pub(super) fn custom_example(lang: &str) -> &'static str {
+    let doc = include_str!("../../../../../design/studio/custom.md");
+    doc.split_once(&format!("```{lang}\n"))
+        .unwrap()
+        .1
+        .split_once("```")
+        .unwrap()
+        .0
+}
+
 const CUES: [&str; 7] = [
     "Boot", "LUKS", "Greeter", "Desktop", "Lock", "Unlock", "Shutdown",
 ];

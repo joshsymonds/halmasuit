@@ -144,19 +144,10 @@ fn save_as_rebases_missing_media_and_refuses_existing_files() -> io::Result<()> 
 
 #[test]
 fn documented_controls_validate_and_preserve_precision() -> io::Result<()> {
-    let doc = include_str!("../../../../../../design/studio/custom.md");
-    let block = |lang: &str| {
-        doc.split_once(&format!("```{lang}\n"))
-            .unwrap()
-            .1
-            .split_once("```")
-            .unwrap()
-            .0
-    };
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("main.glsl");
-    fs::write(&path, block("glsl"))?;
-    fs::write(dir.path().join("controls.json"), block("json"))?;
+    fs::write(&path, custom_example("glsl"))?;
+    fs::write(dir.path().join("controls.json"), custom_example("json"))?;
     let mut draft = Project::open(Some(&path))?.draft;
     let id = "file-1";
     let get = json!({"op":"get","key":"speed"});
