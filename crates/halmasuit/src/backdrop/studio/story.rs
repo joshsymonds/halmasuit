@@ -129,7 +129,7 @@ impl Track {
         let mut cues = replay
             .events
             .iter()
-            .filter_map(|event| Some((event.ms, event.cue(replay.legacy, edits, key)?)))
+            .filter_map(|event| Some((event.ms, event.cue(edits, key)?)))
             .peekable();
         while let Some((at, cue)) = cues.next() {
             let target = edits.phases.get(cue).and_then(|map| map.get(key));

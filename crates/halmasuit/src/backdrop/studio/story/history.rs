@@ -31,6 +31,8 @@ pub struct Event {
     pub ms: f64,
     pub action: Action,
     pub phase: Phase,
+    // Only imported events retain seven-row defaults across a branch.
+    legacy: bool,
 }
 
 impl Event {
@@ -75,9 +77,9 @@ impl Event {
     // A seven-row draft always has distinct LUKS and Unlock rows. In a
     // native journey an unbound prompt leaves Boot running, and returning
     // to Desktop inherits its controls unless Unlock overrides them.
-    pub(super) fn cue(&self, legacy: bool, edits: &Edits, key: &str) -> Option<&'static str> {
+    pub(super) fn cue(&self, edits: &Edits, key: &str) -> Option<&'static str> {
         let explicit = |cue| {
-            legacy
+            self.legacy
                 || edits
                     .phases
                     .get(cue)
@@ -101,7 +103,6 @@ impl Event {
 #[derive(Clone)]
 pub struct History {
     events: Vec<Event>,
-    legacy: bool,
 }
 
 impl History {
@@ -111,14 +112,13 @@ impl History {
                 ms: 0.,
                 action: Action::Boot,
                 phase: Phase::Boot,
+                legacy: false,
             }],
-            legacy: false,
         }
     }
 
     pub fn legacy(schedule: Schedule) -> io::Result<Self> {
         let mut history = Self::new();
-        history.legacy = true;
         for (i, action) in [
             Action::ShowLuks,
             Action::UnlockDisk,
@@ -131,6 +131,9 @@ impl History {
         .enumerate()
         {
             history.record(schedule.start(i + 1), action)?;
+        }
+        for event in &mut history.events {
+            event.legacy = true;
         }
         Ok(history)
     }
@@ -171,7 +174,12 @@ impl History {
             Action::Shutdown => Phase::Shutdown,
         };
         self.events.truncate(prefix.len());
-        self.events.push(Event { ms, action, phase });
+        self.events.push(Event {
+            ms,
+            action,
+            phase,
+            legacy: false,
+        });
         Ok(())
     }
 
@@ -182,7 +190,6 @@ impl History {
     pub(super) fn replay(&self, ms: f64) -> io::Result<Replay<'_>> {
         Ok(Replay {
             events: self.through(ms)?,
-            legacy: self.legacy,
             ms,
         })
     }
@@ -191,6 +198,5 @@ impl History {
 #[derive(Clone, Copy)]
 pub(super) struct Replay<'a> {
     pub events: &'a [Event],
-    pub legacy: bool,
     pub ms: f64,
 }
