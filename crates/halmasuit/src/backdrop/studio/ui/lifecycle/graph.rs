@@ -123,7 +123,10 @@ impl Editor {
         let pair = (card.y / 2. - 2.).min(50.);
         let bypass = vec2(114., 30.);
         let single = vec2(gap - 2., 54.);
-        for (from, row, label, dir, pos, extent) in [
+        // Share the space between rows with the vertical sign-in/out pair.
+        let middle = vec2(card.x.mul_add(0.72, -2.), vertical);
+        let down_left = e::vec2(-1., 1.).normalized();
+        let routes = [
             (0, 2, "Skip disk", e::Vec2::X, center(2.16, 0.065), bypass),
             (0, 1, "Prompt", e::Vec2::X, center(1.33, 0.275), single),
             (1, 2, "Decrypt", e::Vec2::X, center(2.99, 0.275), single),
@@ -161,7 +164,12 @@ impl Editor {
                 vec2(gap - 2., pair),
             ),
             (3, 6, "Shut down", -e::Vec2::X, center(2.16, 0.935), bypass),
-        ] {
+            (0, 6, "Shut down", e::Vec2::Y, center(0.5, 0.5), middle),
+            (1, 6, "Shut down", down_left, center(1.52, 0.5), middle),
+            (4, 2, "Sign out", -down_left, center(2.24, 0.5), middle),
+            (2, 6, "Shut down", down_left, center(2.96, 0.5), middle),
+        ];
+        for (from, row, label, dir, pos, extent) in routes {
             let rect = Rect::from_center_size(pos, extent);
             let response = ui.interact(rect, ui.id().with(("arrow", from, row)), e::Sense::click());
             if response.clicked() {
@@ -175,7 +183,7 @@ impl Editor {
                 Color::from_rgb(16, 23, 33)
             };
             ui.painter().rect_filled(rect, 8, fill);
-            let inline = extent == bypass || (dir.y != 0. && half > 85.);
+            let inline = extent == bypass || (dir.y != 0. && extent.x > 105.);
             let font = if extent.x < 48. {
                 9.
             } else if extent.x < 72. {

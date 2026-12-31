@@ -133,11 +133,11 @@ fn shutdown_backdrop_picker_assigns_only_the_selected_card() {
 }
 
 #[test]
-fn both_shutdown_routes_reset_the_same_authored_turn() {
+fn all_shutdown_routes_reset_the_same_authored_turn() {
     let ctx = e::Context::default();
     ctx.set_fonts(super::super::super::fonts::load().unwrap());
     let s = json!({"draft":{"phases":vec![json!({"type":"shader","source":"hexrain"});7],"controls":{"hexrain":{"phases":{"shutdown":{"stage":{"duration_ms":700}}}}}}});
-    for from in [3, 4] {
+    for from in 0..=4 {
         let mut editor = Editor::default();
         editor.select(Some(from), 6, false);
         let mut commands = vec![];
@@ -157,5 +157,47 @@ fn both_shutdown_routes_reset_the_same_authored_turn() {
             commands,
             [json!({"op":"turn","phase":"shutdown","ms":null})]
         );
+    }
+}
+
+#[test]
+fn early_shutdown_and_locked_logout_audition_the_actual_source() {
+    for size in [vec2(390., 280.), vec2(1250., 650.)] {
+        let ctx = e::Context::default();
+        ctx.set_fonts(super::super::super::fonts::load().unwrap());
+        let mut editor = Editor::default();
+        for (from, row, label) in [
+            (0, 6, "Shut down"),
+            (1, 6, "Shut down"),
+            (2, 6, "Shut down"),
+            (4, 2, "Sign out"),
+        ] {
+            editor.open = false;
+            let (map, _) = frame(&ctx, &mut editor, size, vec![]);
+            // Choose the action nearest its source card in the middle band.
+            let source = text_center(&map, name(from));
+            let pos = map
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    e::Shape::Text(t) if t.galley.text() == label => {
+                        Some(t.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+                .min_by(|a, b| a.distance_sq(source).total_cmp(&b.distance_sq(source)))
+                .unwrap();
+            assert!(Rect::from_min_size(e::Pos2::ZERO, size).contains(pos));
+            let (_, out) = frame(&ctx, &mut editor, size, click_at(pos));
+            assert_eq!(out, [] as [Value; 0]);
+            let selection = editor.selection().unwrap();
+            assert_eq!(
+                (selection.from, selection.row),
+                (Some(from), row),
+                "{label} at {size:?}"
+            );
+            let (panel, _) = frame(&ctx, &mut editor, size, vec![]);
+            text_center(&panel, &format!("{} → {}", name(from), name(row)));
+        }
     }
 }
