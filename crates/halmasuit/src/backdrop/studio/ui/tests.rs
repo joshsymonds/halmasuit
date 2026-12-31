@@ -686,6 +686,11 @@ fn simulator_replays_same_desktop_and_clears_shutdown_at_the_turn_end() {
         ));
         assert_eq!(visible(&output, "Session locked"), phase == "lock");
     }
+    s["session"] = json!(3);
+    assert!(visible(
+        &draw(&s),
+        "Studio preview   ·   Desktop 3   ·   12:48"
+    ));
     s["phase"] = json!("shutdown");
     s["state"] = json!("shutdown");
     s["actions"] = json!([]);
@@ -701,6 +706,147 @@ fn simulator_replays_same_desktop_and_clears_shutdown_at_the_turn_end() {
             let output = draw(&s);
             assert_eq!(visible(&output, "Simulation · Shutting down"), ms < end);
             assert!(!visible(&output, "Files"));
+        }
+    }
+}
+
+#[test]
+fn simulator_respects_imported_chrome_per_visit() {
+    let ctx = Context::default();
+    ctx.set_fonts(super::super::fonts::load().unwrap());
+    let mut ui = Ui::default();
+    let mut draw = |s: &Value| {
+        ctx.run_ui(RawInput::default(), |root| {
+            ui.show(root, &[TextureId::User(1)], s);
+        })
+    };
+    let mut s = simulated_status();
+    s["legacy_cue"] = json!(true);
+    s["failures"] = json!(0);
+    s["event_index"] = json!(0);
+    s["events"] = json!([{"action":"lock","phase":"lock","ms":14000},
+        {"action":"unlock","phase":"unlock","ms":18000}]);
+    s["draft"] = json!({"journeys":{},"phases":[{},{},{},{},{}]});
+    s["ms"] = json!(16000);
+    assert!(!visible(&draw(&s), "Session locked"));
+    s["draft"]["phases"][4]["chrome"] = json!("failure");
+    for (ms, failed) in [(15999, false), (16000, true), (15999, false)] {
+        s["ms"] = json!(ms);
+        let output = draw(&s);
+        assert!(visible(&output, "Session locked"));
+        assert_eq!(visible(&output, "Unlock failed. Try again."), failed);
+    }
+    s["legacy_cue"] = json!(false);
+    s["ms"] = json!(16000);
+    assert!(!visible(&draw(&s), "Unlock failed. Try again."));
+    s["draft"]["phases"][4]["chrome"] = Value::Null;
+    assert!(visible(&draw(&s), "Session locked"));
+    s["legacy_cue"] = json!(true);
+    s["phase"] = json!("desktop");
+    s["draft"]["phases"][3]["chrome"] = json!("on");
+    assert!(visible(&draw(&s), "Studio preview     ·     12:48"));
+    s["chrome_visible"] = json!(false);
+    assert!(!visible(&draw(&s), "Files"));
+}
+
+#[test]
+fn simulator_exposes_phase_controls_only_for_imported_cues() {
+    let ctx = Context::default();
+    ctx.set_fonts(super::super::fonts::load().unwrap());
+    ctx.global_style_mut(chrome::style);
+    let draw = |s: &Value, events| {
+        let mut out = vec![];
+        let output = ctx.run_ui(
+            RawInput {
+                events,
+                ..Default::default()
+            },
+            |root| {
+                mock::controls(root, s, &mut out);
+            },
+        );
+        (output, out)
+    };
+    let mut s = simulated_status();
+    s["legacy_cue"] = json!(true);
+    draw(&s, vec![]);
+    let output = draw(&s, vec![]).0;
+    assert_eq!(
+        draw(&s, click_at(text_center(&output, "+ Add chrome"))).1,
+        [json!({"op":"chrome","phase":"lock","mode":"on"})]
+    );
+    assert_eq!(
+        draw(&s, click_at(text_center(&output, "Simulate failure"))).1,
+        [
+            json!({"op":"chrome","phase":"lock","mode":"failure"}),
+            json!({"op":"audition","retry":true})
+        ]
+    );
+    s["legacy_cue"] = json!(false);
+    assert!(!visible(&draw(&s, vec![]).0, "+ Add chrome"));
+}
+
+#[test]
+fn simulator_prompt_fields_and_arrows_never_accept_input() {
+    let ctx = Context::default();
+    ctx.set_fonts(super::super::fonts::load().unwrap());
+    let mut ui = Ui::default();
+    let mut draft = json!({});
+    super::super::journey::start(&mut draft);
+    let mut clock = super::super::transport::Clock::default();
+    clock.sync(&draft);
+    for (ms, subtitle) in [
+        (3100., "Encrypted volume"),
+        (3900., "Encrypted volume"),
+        (8500., "Studio guest"),
+        (15000., "Session locked"),
+        (17500., "Session locked"),
+    ] {
+        clock.seek(ms);
+        let mut s = clock.status();
+        super::super::journey::describe(&draft, &mut s);
+        let mut draw = |events| {
+            ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 800.))),
+                    events,
+                    ..Default::default()
+                },
+                |root| {
+                    assert!(ui.show(root, &[TextureId::User(1)], &s).is_empty());
+                },
+            )
+        };
+        let output = draw(vec![]);
+        assert!(visible(&output, subtitle));
+        let dots: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                e::Shape::Circle(c) if c.fill == INK => Some(c.center),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(dots.len(), 8);
+        let arrow = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                e::Shape::Circle(c)
+                    if matches!(c.fill, GOLD | mock::ERROR)
+                        && (c.center.y - dots[0].y).abs() < 0.1 =>
+                {
+                    Some(c.center)
+                }
+                _ => None,
+            })
+            .expect("simulated submit button");
+        for pos in [dots[3], arrow] {
+            draw(click_at(pos));
+            assert!(!ctx.egui_wants_keyboard_input());
+            let typed = draw(vec![Event::Text("test input".into())]);
+            assert!(!visible(&typed, "test input"));
+            assert!(!ctx.egui_wants_keyboard_input());
         }
     }
 }

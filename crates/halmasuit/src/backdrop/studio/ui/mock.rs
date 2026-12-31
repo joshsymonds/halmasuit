@@ -7,8 +7,14 @@ use super::{
 };
 pub(super) const ERROR: Color = Color::from_rgb(255, 139, 121);
 
+fn legacy_cue(s: &Value) -> bool {
+    s["legacy_cue"]
+        .as_bool()
+        .unwrap_or_else(|| !s["events"].is_array())
+}
+
 pub(super) fn controls(ui: &mut e::Ui, s: &Value, out: &mut Vec<Value>) {
-    if s["events"].is_array() {
+    if !legacy_cue(s) {
         return;
     }
     let i = index(s);
@@ -139,7 +145,7 @@ impl Canvas {
             }
         }
     }
-    fn desktop(&self, session: u64) {
+    fn desktop(&self, session: Option<u64>) {
         for (x, y, title) in [(-107., -18., "Files"), (106., 30., "Notes")] {
             self.panel(
                 x,
@@ -177,27 +183,40 @@ impl Canvas {
                 );
             }
         }
-        self.panel(0., -165., 289., 31., 16., FIELD);
-        self.text(
-            -165.,
-            12.,
-            INK,
-            &format!("Studio preview   ·   Desktop {session}   ·   12:48"),
-        );
+        if let Some(session) = session {
+            self.panel(0., -165., 289., 31., 16., FIELD);
+            self.text(
+                -165.,
+                12.,
+                INK,
+                &format!("Studio preview   ·   Desktop {session}   ·   12:48"),
+            );
+        } else {
+            self.panel(0., -165., 251., 31., 16., FIELD);
+            self.text(-165., 12., INK, "Studio preview     ·     12:48");
+        }
     }
 }
 
-fn legacy_retry(s: &Value, ms: f64) -> Option<f64> {
+fn legacy_retry(s: &Value, ms: f64, at: usize) -> Option<f64> {
     let phases = &s["draft"]["phases"];
     let i = index(s);
     let schedule = Schedule::read(phases);
-    let since = ms - f64::midpoint(schedule.start(i), schedule.start(i + 1));
+    // Match retry audition even when imported events have been retimed.
+    let start = s["events"][at]["ms"]
+        .as_f64()
+        .unwrap_or_else(|| schedule.start(i));
+    let end = s["events"][at + 1]["ms"]
+        .as_f64()
+        .or_else(|| s["end_ms"].as_f64())
+        .unwrap_or_else(|| schedule.start(i + 1));
+    let since = ms - start.midpoint(end);
     (phases[i]["chrome"] == "failure" && since >= 0.).then_some(since)
 }
 
 pub(super) fn paint(ui: &e::Ui, art: &Art, rect: Rect, s: &Value) {
     let i = index(s);
-    let legacy = !s["events"].is_array();
+    let legacy = legacy_cue(s);
     if s["chrome_visible"] == false
         || !rect.is_positive()
         || (legacy && !s["draft"]["phases"][i]["chrome"].is_string())
@@ -217,7 +236,7 @@ pub(super) fn paint(ui: &e::Ui, art: &Art, rect: Rect, s: &Value) {
     let session = s["session"].as_u64().unwrap_or(1);
     let phase = PHASES[i];
     if matches!(phase, "desktop" | "unlock" | "lock") {
-        canvas.desktop(session);
+        canvas.desktop((!legacy).then_some(session));
         if phase == "lock" {
             canvas.p.rect_filled(rect, 0., Color::from_black_alpha(120));
         }
@@ -227,8 +246,8 @@ pub(super) fn paint(ui: &e::Ui, art: &Art, rect: Rect, s: &Value) {
             let failures = s["failures"].as_u64().unwrap_or_default();
             let since = if failures > 0 {
                 Some(ms - s["events"][at]["ms"].as_f64().unwrap_or(ms))
-            } else if legacy || s["draft"]["journeys"].is_null() {
-                legacy_retry(s, ms)
+            } else if legacy {
+                legacy_retry(s, ms, at)
             } else {
                 None
             };
