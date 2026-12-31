@@ -558,3 +558,145 @@ fn simulated_retry_is_reversible_and_never_requests_text_input() {
         assert!(!ctx.egui_wants_keyboard_input());
     }
 }
+
+fn simulated_status() -> Value {
+    json!({"state":"locked","phase":"lock","prompt":"unlock","session":2,
+        "failures":2,"actions":["retry","unlock","logout","shutdown"],
+        "chrome_visible":true,"ms":17500,"end_ms":25500,"event_index":1,
+        "events":[{"action":"lock","phase":"lock","ms":14000},{"action":"retry","phase":"lock","ms":17250}],
+        "transitions":[[14000,15000],[17250,17250]],"scenario":"Main","scenarios":["Main"]})
+}
+
+fn visible(output: &e::FullOutput, label: &str) -> bool {
+    output.shapes.iter().any(|shape| {
+        matches!(&shape.shape, e::Shape::Text(t)
+        if t.galley.text()==label && shape.clip_rect.contains_rect(t.visual_bounding_rect()))
+    })
+}
+
+#[test]
+fn simulator_clicks_and_chrome() {
+    for size in [
+        vec2(1280., 800.),
+        vec2(960., 1420.),
+        vec2(640., 480.),
+        vec2(420., 480.),
+    ] {
+        let ctx = Context::default();
+        ctx.set_fonts(super::super::fonts::load().unwrap());
+        let mut ui = Ui::default();
+        let mut draw = |s: &Value, events| {
+            let mut commands = vec![];
+            let output = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                    events,
+                    ..Default::default()
+                },
+                |root| {
+                    commands = ui.show(root, &[TextureId::User(1)], s);
+                },
+            );
+            (output, commands)
+        };
+        let mut s = simulated_status();
+        draw(&s, vec![]);
+        let (mut output, _) = draw(&s, vec![]);
+        for label in [
+            "Hide chrome",
+            "Session locked",
+            "Attempt 2 failed · Try again",
+            "Files",
+            "Notes",
+            "Lifecycle",
+        ] {
+            assert!(visible(&output, label), "{size:?} missing {label}");
+        }
+        assert!(!ctx.egui_wants_keyboard_input());
+        let mut typing = click_at(text_center(&output, "Session locked"));
+        typing.push(Event::Text("x".into()));
+        assert_eq!(draw(&s, typing).1, Vec::<Value>::new());
+        assert!(!ctx.egui_wants_keyboard_input());
+        assert_eq!(
+            draw(&s, click_at(text_center(&output, "Hide chrome"))).1,
+            [json!({"op":"toggle_chrome","value":false})]
+        );
+        s["chrome_visible"] = json!(false);
+        output = draw(&s, vec![]).0;
+        assert!(visible(&output, "Show chrome"));
+        for label in ["Session locked", "Files", "Notes"] {
+            assert!(!visible(&output, label));
+        }
+        assert_eq!(
+            draw(&s, click_at(text_center(&output, "Show chrome"))).1,
+            [json!({"op":"toggle_chrome","value":true})]
+        );
+        if size.x < 850. {
+            draw(&s, click_at(text_center(&output, "Actions")));
+            draw(&s, vec![]);
+            output = draw(&s, vec![]).0;
+        }
+        assert!(!visible(&output, "Sign in"));
+        for label in ["Unlock", "Simulate failure", "Sign out", "Shut down"] {
+            assert!(visible(&output, label), "{size:?} missing {label}");
+        }
+        for (button, action) in [
+            ("Simulate failure", "retry"),
+            ("Unlock", "unlock"),
+            ("Sign out", "logout"),
+            ("Shut down", "shutdown"),
+        ] {
+            assert_eq!(
+                draw(&s, click_at(text_center(&output, button))).1,
+                [json!({"op":"record","action":action})]
+            );
+        }
+    }
+}
+
+#[test]
+fn simulator_replays_same_desktop_and_clears_shutdown_at_the_turn_end() {
+    let ctx = Context::default();
+    ctx.set_fonts(super::super::fonts::load().unwrap());
+    let mut ui = Ui::default();
+    let mut draw = |s: &Value| {
+        ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 800.))),
+                ..Default::default()
+            },
+            |root| {
+                assert_eq!(ui.show(root, &[TextureId::User(1)], s), Vec::<Value>::new());
+            },
+        )
+    };
+    let mut s = simulated_status();
+    for (phase, state, prompt) in [
+        ("desktop", "desktop", Value::Null),
+        ("lock", "locked", json!("unlock")),
+        ("unlock", "desktop", Value::Null),
+    ] {
+        s["phase"] = json!(phase);
+        s["state"] = json!(state);
+        s["prompt"] = prompt;
+        let output = draw(&s);
+        assert!(visible(
+            &output,
+            "Studio preview   ·   Desktop 2   ·   12:48"
+        ));
+        assert_eq!(visible(&output, "Session locked"), phase == "lock");
+    }
+    s["phase"] = json!("shutdown");
+    s["state"] = json!("shutdown");
+    s["actions"] = json!([]);
+    s["events"][1] = json!({"ms":23000,"action":"shutdown","phase":"shutdown"});
+    for end in [24800, 24000] {
+        s["transitions"][1] = json!([23000, end]);
+        for ms in [end - 1, end, 25500, end - 1] {
+            s["ms"] = json!(ms);
+            let output = draw(&s);
+            assert_eq!(visible(&output, "Simulation · Shutting down"), ms < end);
+            assert!(!visible(&output, "Files"));
+        }
+    }
+}
