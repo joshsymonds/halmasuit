@@ -34,7 +34,12 @@ use winit::{
 
 pub trait App {
     /// Draw and publish all heads before constructing UI shapes.
-    fn prepare(&mut self);
+    /// Return true for visible changes, including during a hidden IPC tick.
+    fn prepare(&mut self) -> bool;
+    /// Continuous demand, independent of input and one-shot changes.
+    fn needs_redraw(&self) -> bool {
+        true
+    }
     /// Includes contention with a profiler in another Studio process.
     fn profiling(&self) -> bool;
     fn update(&mut self, root: &mut egui::Ui, textures: &[TextureId]);
@@ -101,6 +106,7 @@ impl ApplicationHandler for Host {
                     event,
                     WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }
                 ) {
+                    studio.redraw.input = true;
                     window.resize_surface(&studio.gpu.surface, &studio.gpu.context);
                 }
                 if studio.input.on_window_event(window, &event).repaint {
@@ -122,7 +128,10 @@ impl ApplicationHandler for Host {
             self.update(events, false);
         }
         if let Some(studio) = &self.studio {
-            if studio.redraw.requested(studio.app.profiling()) {
+            if studio
+                .redraw
+                .requested(studio.app.profiling(), studio.app.needs_redraw())
+            {
                 studio.gpu.window.request_redraw();
             }
             events.set_control_flow(ControlFlow::WaitUntil(studio.deadline));
@@ -155,17 +164,41 @@ impl Host {
 #[derive(Default)]
 struct Redraw {
     input: bool,
+    deferred: bool,
+    repaint_at: Option<Instant>,
 }
 
 impl Redraw {
-    const fn requested(&self, profiling: bool) -> bool {
-        self.input || !profiling
+    const fn requested(&self, profiling: bool, continuous: bool) -> bool {
+        !self.deferred && (self.input || (continuous && !profiling))
     }
 
-    const fn take(&mut self, profiling: bool) -> bool {
-        let requested = self.requested(profiling);
-        self.input = false;
+    const fn take(&mut self, profiling: bool, continuous: bool) -> bool {
+        let requested = self.requested(profiling, continuous);
+        if requested {
+            self.input = false;
+        }
         requested
+    }
+
+    // A failed try-lock must not drive a tight RedrawRequested loop.
+    const fn defer(&mut self) {
+        self.input = true;
+        self.deferred = true;
+    }
+
+    const fn service(&mut self) {
+        self.deferred = false;
+    }
+
+    fn repaint(&mut self, now: Instant, delay: Duration) {
+        // CPU passes must not keep pushing a delayed wake into the future.
+        if delay.is_zero() || self.repaint_at.is_some_and(|at| at <= now) {
+            self.input = true;
+            self.repaint_at = None;
+        } else if let Some(at) = now.checked_add(delay) {
+            self.repaint_at = Some(self.repaint_at.map_or(at, |old| old.min(at)));
+        }
     }
 }
 
@@ -206,7 +239,10 @@ impl Studio {
             painter,
             textures: Textures::default(),
             pending: egui::TexturesDelta::default(),
-            redraw: Redraw::default(),
+            redraw: Redraw {
+                input: true,
+                ..Redraw::default()
+            },
             gpu,
             deadline: Instant::now() + Duration::from_millis(100),
         })
@@ -221,7 +257,10 @@ impl Studio {
         // Front and back buffers swap every frame. Register this frame's
         // actual names before emitting the UI meshes which reference them.
         let profiling = self.app.profiling();
-        self.app.prepare();
+        if !present {
+            self.redraw.service();
+        }
+        self.redraw.input |= self.app.prepare();
         self.redraw.input |= profiling != self.app.profiling();
         self.textures
             .sync(&self.app.textures(), &mut self.painter)?;
@@ -248,15 +287,19 @@ impl Studio {
         // CPU-only passes can grow the font atlas. Replay those patches in
         // order on the next paint, including when a peer held the GPU.
         self.pending.append(output.textures_delta);
-        if !present
-            || !self.redraw.take(self.app.profiling())
-            || size.width == 0
-            || size.height == 0
-        {
+        let paint = present
+            && self
+                .redraw
+                .take(self.app.profiling(), self.app.needs_redraw());
+        // egui requests another pass *after* the one just built.
+        if let Some(root) = output.viewport_output.get(&ViewportId::ROOT) {
+            self.redraw.repaint(Instant::now(), root.repaint_delay);
+        }
+        if !paint || size.width == 0 || size.height == 0 {
             return Ok(false);
         }
-        let Some(_guard) = super::isolation::interactive() else {
-            self.redraw.input = true;
+        let Some(guard) = super::isolation::interactive()? else {
+            self.redraw.defer();
             return Ok(false);
         };
         self.gpu.current()?;
@@ -269,12 +312,6 @@ impl Studio {
         self.painter.clear(size.into(), [0.04, 0.05, 0.07, 1.0]);
         self.painter
             .paint_primitives(size.into(), output.pixels_per_point, &meshes);
-        window.pre_present_notify();
-        self.gpu
-            .surface
-            .swap_buffers(&self.gpu.context)
-            .map_err(io::Error::other)?;
-        self.app.swapped();
         for id in self.pending.free.drain(..) {
             if let TextureId::Managed(_) = id
                 && let Some(texture) = self.painter.texture(id)
@@ -284,6 +321,16 @@ impl Studio {
             }
         }
         self.pending.set.clear();
+        // Even an asynchronous swap must not leave UI draws pending when
+        // a peer starts sampling. Wayland may block the swap indefinitely.
+        self.gpu.finish();
+        drop(guard);
+        window.pre_present_notify();
+        self.gpu
+            .surface
+            .swap_buffers(&self.gpu.context)
+            .map_err(io::Error::other)?;
+        self.app.swapped();
         Ok(false)
     }
 }
@@ -481,6 +528,15 @@ impl Gpu {
 
     #[expect(
         unsafe_code,
+        reason = "complete UI work before releasing the sample lease"
+    )]
+    fn finish(&self) {
+        // SAFETY: The window context is current on this thread.
+        unsafe { self.gl.finish() }
+    }
+
+    #[expect(
+        unsafe_code,
         reason = "release an egui-owned texture on its current context"
     )]
     fn delete_managed(&self, texture: glow::NativeTexture) {
@@ -498,14 +554,51 @@ mod tests {
     #[test]
     fn profiling_stops_the_redraw_chain_but_allows_input_and_resume() {
         let mut redraw = Redraw::default();
-        assert!(redraw.requested(false));
-        assert!(!redraw.requested(true));
+        assert!(redraw.requested(false, true));
+        assert!(!redraw.requested(true, true));
         redraw.input = true;
-        assert!(redraw.requested(true));
-        assert!(redraw.take(true));
-        assert!(!redraw.take(true));
-        assert!(!redraw.requested(true));
-        assert!(redraw.requested(false));
+        assert!(redraw.requested(true, true));
+        assert!(redraw.take(true, true));
+        assert!(!redraw.take(true, true));
+        assert!(!redraw.requested(true, true));
+        assert!(redraw.requested(false, true));
+    }
+
+    #[test]
+    fn paused_windows_present_changes_once_then_sleep() {
+        let mut redraw = Redraw::default();
+        assert!(!redraw.requested(false, false));
+        redraw.input = true;
+        assert!(redraw.requested(false, false));
+        assert!(redraw.take(false, false));
+        assert!(!redraw.take(false, false));
+        assert!(redraw.requested(false, true));
+    }
+
+    #[test]
+    fn busy_sample_defers_even_continuous_redraw_until_service_tick() {
+        let mut redraw = Redraw::default();
+        redraw.defer();
+        assert!(!redraw.requested(false, true));
+        assert!(!redraw.take(true, false));
+        redraw.service();
+        assert!(redraw.take(true, false));
+        assert!(!redraw.requested(true, false));
+    }
+
+    #[test]
+    fn idle_ticks_do_not_postpone_egui_repaint() {
+        let mut redraw = Redraw::default();
+        let now = Instant::now();
+        let delay = Duration::from_millis(200);
+        redraw.repaint(now, delay);
+        redraw.repaint(now + delay / 2, delay);
+        assert!(!redraw.requested(false, false));
+        redraw.repaint(now + delay, Duration::MAX);
+        assert!(redraw.take(false, false));
+        assert!(!redraw.requested(false, false));
+        redraw.repaint(now + delay, Duration::ZERO);
+        assert!(redraw.take(false, false));
     }
 
     #[test]
