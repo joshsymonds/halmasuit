@@ -560,19 +560,23 @@ mod tests {
         doc.edit(1, &json!({"op":"source","text":"manual"}))?;
         update(&mut doc, "fourth")?;
         let controls = dir.path().join("controls.json");
-        fs::write(&controls, "broken")?;
-        assert!(update(&mut doc, "last").is_err());
-        assert_eq!(doc.back.len(), 4);
         let example = include_str!("../../../../../design/studio/custom.md");
-        let manifest = example
-            .split_once("```json\n")
-            .unwrap()
-            .1
-            .split_once("```")
-            .unwrap()
-            .0;
-        fs::write(&controls, manifest)?;
+        let block = |lang: &str| {
+            example
+                .split_once(&format!("```{lang}\n"))
+                .unwrap()
+                .1
+                .split_once("```")
+                .unwrap()
+                .0
+        };
+        let shader = block("glsl");
+        fs::write(&controls, "broken")?;
+        assert!(update(&mut doc, shader).is_err());
+        assert_eq!(doc.back.len(), 4);
+        fs::write(&controls, block("json"))?;
         assert!(doc.changed_on_disk(1)?);
+        assert_eq!(doc.inspect(1)["source_text"], shader);
         let final_draft = doc.draft().clone();
         assert_eq!(final_draft["assets"]["file-1"]["manifest"]["id"], "stripes");
         for text in ["manual", "third", "saved"] {

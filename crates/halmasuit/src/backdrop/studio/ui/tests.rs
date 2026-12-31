@@ -295,6 +295,12 @@ fn step_with_edit(status: &Value, edit: impl FnOnce(&e::FullOutput) -> Vec<Event
     draw(status, vec![]);
     let (output, idle) = draw(status, vec![]);
     assert_eq!(idle, Vec::<Value>::new());
+    if status["manifest"]["controls"].is_object() {
+        let toggle = text_center(&output, "Shader parameters · 1");
+        assert_eq!(draw(status, click_at(toggle)).1, Vec::<Value>::new());
+    }
+    let (output, idle) = draw(status, vec![]);
+    assert_eq!(idle, Vec::<Value>::new());
     let mut events = edit(&output);
     events.push(Event::Key {
         key: Key::ArrowRight,
@@ -335,7 +341,9 @@ fn inspector_edits_keep_the_pre_step_revision() {
     });
     let set = step_with_edit(&status, |output| {
         let label = text_center(output, "Count");
-        let width = e::Style::default().spacing.slider_width;
+        let mut style = e::Style::default();
+        chrome::style(&mut style);
+        let width = style.spacing.slider_width;
         let rail = output
             .shapes
             .iter()
