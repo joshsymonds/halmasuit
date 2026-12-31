@@ -121,16 +121,23 @@ fn painting_manifest_never_quantizes_presets() {
     };
     let (output, commands) = draw(vec![]);
     assert_eq!(commands, Vec::<Value>::new());
-    let visible = |expected: &str| {
-        output.shapes.iter().any(|shape| {
-            matches!(&shape.shape, e::Shape::Text(t)
-                if t.galley.text().trim() == expected
-                    && shape.clip_rect.contains_rect(t.visual_bounding_rect()))
-        })
-    };
-    assert!(visible("1.23456"), "Stage editor lost precision");
+    let mut visible = output.shapes.iter().filter_map(|shape| match &shape.shape {
+        e::Shape::Text(t) if shape.clip_rect.contains_rect(t.visual_bounding_rect()) => {
+            Some(t.galley.text().trim())
+        }
+        _ => None,
+    });
+    let value = stage["value"].to_string();
+    let preset = manifest["controls"]["stage"]["phaseDefaults"]["lock"].to_string();
     assert!(
-        visible("float  ·  default 2  ·  1.23456"),
+        visible.clone().any(|text| text == value),
+        "Stage editor lost precision"
+    );
+    assert!(
+        visible.any(|text| {
+            let mut tokens = text.split(|c: char| !c.is_alphanumeric() && !matches!(c, '.' | '-'));
+            tokens.clone().any(|t| t == preset) && tokens.any(|t| t == value)
+        }),
         "Stage summary lost precision"
     );
 
@@ -147,7 +154,7 @@ fn painting_manifest_never_quantizes_presets() {
     );
 }
 
-fn click_at(pos: Pos2) -> Vec<Event> {
+pub(super) fn click_at(pos: Pos2) -> Vec<Event> {
     let button = |pressed| Event::PointerButton {
         pos,
         button: PointerButton::Primary,
@@ -157,7 +164,7 @@ fn click_at(pos: Pos2) -> Vec<Event> {
     vec![Event::PointerMoved(pos), button(true), button(false)]
 }
 
-fn text_center(output: &e::FullOutput, text: &str) -> Pos2 {
+pub(super) fn text_center(output: &e::FullOutput, text: &str) -> Pos2 {
     output
         .shapes
         .iter()

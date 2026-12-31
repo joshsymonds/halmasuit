@@ -175,30 +175,41 @@ fn video(ui: &mut e::Ui, s: &Value, out: &mut Vec<Value>) {
             out.push(json!({"op":"video","revision":s["revision"],"loop":repeat}));
         }
         ui.label("Export fallback");
-        let mut ids = sources(s, "image");
-        ids.insert(0, "None");
-        if let Some(id) = combo(
-            ui,
-            "fallback",
-            asset["fallback"].as_str().unwrap_or("None"),
-            &ids,
-        ) {
-            out.push(json!({"op":"video","revision":s["revision"],"fallback":(id!="None").then_some(id)}));
-        }
+        let current = asset["fallback"].as_str();
+        let label = |id: Option<&str>| {
+            id.map_or_else(|| "No fallback".to_owned(), |id| format!("Image {id}"))
+        };
+        e::ComboBox::from_id_salt("fallback")
+            .width(104.)
+            .selected_text(label(current))
+            .show_ui(ui, |ui| {
+                let images = sources(s, "image").into_iter().map(Some);
+                for choice in std::iter::once(None).chain(images) {
+                    if ui
+                        .selectable_label(current == choice, label(choice))
+                        .clicked()
+                    {
+                        out.push(json!({"op":"video","revision":s["revision"],"fallback":choice}));
+                    }
+                }
+            });
     });
 }
 
 fn sources<'a>(s: &'a Value, kind: &str) -> Vec<&'a str> {
-    let mut ids = vec![];
-    if kind == "shader" {
-        ids.extend(["hexrain", "hanami", "horizon"]);
-    }
+    let builtins: &[&str] = if kind == "shader" {
+        &["hexrain", "hanami", "horizon"]
+    } else {
+        &[]
+    };
+    let mut ids = builtins.to_vec();
     if let Some(assets) = s["draft"]["assets"].as_object() {
         ids.extend(
             assets
                 .iter()
                 .filter(|(_, a)| a["type"] == kind)
-                .map(|(k, _)| k.as_str()),
+                .map(|(k, _)| k.as_str())
+                .filter(|id| !builtins.contains(id)),
         );
     }
     ids
@@ -402,6 +413,7 @@ fn edit_value(ui: &mut e::Ui, spec: &Value, value: &Value) -> Option<Value> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::{click_at, text_center};
     use super::*;
 
     fn press_at(pos: e::Pos2) -> Vec<e::Event> {
@@ -512,5 +524,56 @@ mod tests {
         let (pos, idle) = frame(vec![]);
         assert_eq!(idle, None);
         assert_eq!(frame(press_at(pos)).1, Some(json!(10)));
+    }
+
+    #[test]
+    fn shader_sources_list_builtin_overrides_once() {
+        let status = json!({"draft":{"assets":{
+            "hexrain":{"type":"shader"},"hanami":{"type":"shader"},
+            "horizon":{"type":"shader"},"custom":{"type":"shader"},
+            "still":{"type":"image"}
+        }}});
+        assert_eq!(
+            sources(&status, "shader"),
+            ["hexrain", "hanami", "horizon", "custom"]
+        );
+    }
+
+    #[test]
+    fn fallback_distinguishes_image_ids_from_clearing() {
+        let ctx = e::Context::default();
+        ctx.set_fonts(super::super::super::fonts::load().unwrap());
+        let draw = |fallback: Option<&str>, events| {
+            let status = json!({"active":"clip","revision":7,"draft":{"assets":{
+                "clip":{"type":"video","fallback":fallback},
+                "None":{"type":"image"},"still":{"type":"image"}
+            }}});
+            let mut commands = vec![];
+            let output = ctx.run_ui(
+                e::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    video(ui, &status, &mut commands);
+                },
+            );
+            (output, commands)
+        };
+        for (current, selected, expected) in [
+            ("still", "Image None", Some("None")),
+            ("None", "No fallback", None),
+        ] {
+            let idle = |events| {
+                let (frame, commands) = draw(Some(current), events);
+                assert!(commands.is_empty());
+                frame
+            };
+            let frame = idle(vec![]);
+            idle(click_at(text_center(&frame, &format!("Image {current}"))));
+            let menu = idle(vec![]);
+            let (_, commands) = draw(Some(current), click_at(text_center(&menu, selected)));
+            assert_eq!(commands, [json!({"op":"video","revision":7,"fallback":expected})]);
+        }
     }
 }
