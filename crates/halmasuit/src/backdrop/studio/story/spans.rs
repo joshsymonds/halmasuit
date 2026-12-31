@@ -152,8 +152,9 @@ fn merge(mut spans: Vec<Span>, start: f64, end: f64) -> Vec<Span> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Value, journey, transitions};
+    use super::{Value, journey, project, transitions};
     use serde_json::json;
+    use std::io;
 
     fn color_draft() -> Value {
         let mut draft = json!({
@@ -173,11 +174,21 @@ mod tests {
         draft
     }
 
+    fn tint(draft: &Value, ms: f64) -> io::Result<Value> {
+        let manifest = serde_json::from_value(project::describe(draft, "sky")?)?;
+        let edits = serde_json::from_value(draft["controls"]["sky"].clone())?;
+        Ok(journey::history(draft)?.sample(&manifest, &edits, ms)?["tint"].clone())
+    }
+
     #[test]
-    fn unedited_lock_ends_desktop_color_ramp() {
-        let spans = transitions(&color_draft());
+    fn unedited_lock_ends_desktop_color_ramp() -> io::Result<()> {
+        let draft = color_draft();
+        let spans = transitions(&draft);
+        assert_eq!(tint(&draft, 15000.)?, "#000000");
         assert_eq!(spans[4], [[9000., 14000.]]);
         assert!(spans[5].is_empty());
+        assert!(spans[6].is_empty());
+        Ok(())
     }
 
     #[test]
@@ -187,5 +198,20 @@ mod tests {
             "value":"#000000","duration_ms":500,"delay_ms":1000,"easing":"linear"
         }});
         assert_eq!(transitions(&draft)[5], [[14000., 15500.]]);
+    }
+
+    #[test]
+    fn retry_does_not_interrupt_the_ramp_or_restart_the_lock_delay() -> io::Result<()> {
+        let mut draft = color_draft();
+        draft["controls"]["sky"]["phases"]["lock"] = json!({"tint":{
+            "value":"#000000","duration_ms":0,"delay_ms":4000,"easing":"linear"
+        }});
+        let spans = transitions(&draft);
+        assert_eq!(tint(&draft, 17000.)?, "#cccccc");
+        assert_eq!(tint(&draft, 17500.)?, "#d9d9d9");
+        assert_eq!(tint(&draft, 18000.)?, "#000000");
+        assert_eq!(spans[5], [[14000., 17250.]]);
+        assert_eq!(spans[6], [[17250., 18000.]]);
+        Ok(())
     }
 }
