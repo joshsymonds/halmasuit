@@ -110,7 +110,20 @@ fn assert_two_heads(width: u16, height: u16, expected_aspect: f32) {
         .iter()
         .filter_map(|s| match &s.shape {
             e::Shape::Mesh(mesh) if textures.contains(&mesh.texture_id) => {
-                Some((mesh.texture_id, mesh.calc_bounds()))
+                let bounds = mesh.calc_bounds();
+                for uv in [
+                    Pos2::ZERO,
+                    e::pos2(1., 0.),
+                    e::pos2(0., 1.),
+                    e::pos2(1., 1.),
+                ] {
+                    let pos = bounds.lerp_inside(uv.to_vec2());
+                    assert!(
+                        mesh.vertices.iter().any(|v| v.pos == pos && v.uv == uv),
+                        "missing head corner {pos:?} with UV {uv:?}"
+                    );
+                }
+                Some((mesh.texture_id, bounds))
             }
             _ => None,
         })
@@ -137,11 +150,25 @@ fn painting_manifest_never_quantizes_presets() {
         "active":"hexrain","revision":12,"manifest":manifest,"phase":"lock",
         "draft":{"controls":{"hexrain":{"phases":{"lock":{"stage":stage}}}}}
     });
+    let paint = |ui: &mut Ui, events| {
+        let input = RawInput {
+            events,
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 1200.))),
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ctx| {
+            assert_eq!(ui.show(ctx, &[], &status), Vec::<Value>::new());
+        })
+    };
+    paint(&mut ui, vec![]);
+    let collapsed = paint(&mut ui, vec![]);
+    let count = manifest["controls"].as_object().unwrap().len();
+    let toggle = text_center(&collapsed, &format!("Shader parameters · {count}"));
+    paint(&mut ui, click_at(toggle));
     for scope in [None, Some(4)] {
         ui.scope = scope;
-        let _ = ctx.run_ui(RawInput::default(), |ctx| {
-            assert_eq!(ui.show(ctx, &[], &status), Vec::<Value>::new());
-        });
+        let painted = paint(&mut ui, vec![]);
+        text_center(&painted, "Preset +");
     }
 
     ui.query = "stage".into();
@@ -383,7 +410,7 @@ fn inspector_edits_keep_the_pre_step_revision() {
     // At 120 Hz a single step crosses from Desktop to Lock before dispatching the edit.
     let mut status = boundary_status();
     status["manifest"] = json!({"controls":{"count":{"type":"integer","label":"Count",
-            "min":0,"max":10,"step":1,"default":2}}});
+            "min":0,"max":10,"step":1,"default":2,"animatable":false,"phaseDefaults":{}}}});
     let set = step_with_edit(&status, |output| {
         let label = text_center(output, "Count");
         let mut style = e::Style::default();

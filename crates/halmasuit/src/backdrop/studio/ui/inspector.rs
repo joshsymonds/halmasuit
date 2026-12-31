@@ -415,7 +415,11 @@ fn parameter(
         ui.small("Base only");
         return;
     }
-    if phase.is_none() && spec["phaseDefaults"].is_object() {
+    if phase.is_none()
+        && spec["phaseDefaults"]
+            .as_object()
+            .is_some_and(|map| !map.is_empty())
+    {
         ui.small("Choose a phase");
         return;
     }
@@ -461,39 +465,70 @@ fn parameter(
         display(value),
         spec["unit"].as_str().unwrap_or_default()
     ));
-    if phase.is_some() {
+    if let Some(cue) = phase {
         let transition = &s["manifest"]["transition"];
-        let (max_ms, easings) = timing_options(transition);
         let timing = if overridden {
             target
+        } else if spec["binding"] == "track.stage" {
+            let Some(duration) = native_turn_ms(s, edits, cue, value) else {
+                ui.small("Native timing unavailable");
+                return;
+            };
+            // A new target would otherwise inherit the manifest's override defaults.
+            event["duration_ms"] = json!(duration);
+            event["delay_ms"] = json!(0);
+            event["easing"] = json!("linear");
+            &event.clone()
         } else {
+            ui.small("Instant now · Timing for new override");
             &transition["default"]
         };
-        ui.horizontal_wrapped(|ui| {
-            for (name, label) in [("duration_ms", "Ramp "), ("delay_ms", "Delay ")] {
-                let mut t = timing[name].as_u64().unwrap_or_default();
-                if ui
-                    .add(
-                        e::DragValue::new(&mut t)
-                            .prefix(label)
-                            .suffix(" ms")
-                            .range(0..=max_ms),
-                    )
-                    .changed()
-                {
-                    event[name] = json!(t.min(max_ms));
-                    changed = true;
-                }
-            }
-            if let Some(ease) = combo(ui, "ease", string(&timing["easing"]), &easings) {
-                event["easing"] = json!(ease);
-                changed = true;
-            }
-        });
+        changed |= edit_timing(ui, transition, timing, &mut event);
     }
     if changed {
         out.push(event);
     }
+}
+
+// Match story::Track::replay. Sample at the cue boundary so an interrupted
+// earlier ramp contributes its in-flight value, not its eventual destination.
+fn native_turn_ms(s: &Value, edits: &Value, cue: &str, value: &Value) -> Option<u64> {
+    use super::super::story;
+    let start = story::START[PHASES.iter().position(|&p| p == cue)?];
+    let manifest = serde_json::from_value(s["manifest"].clone()).ok()?;
+    let edits = serde_json::from_value(edits.clone()).ok()?;
+    let from = story::sample(&manifest, &edits, start).ok()?["stage"].as_f64()?;
+    let per_stage = if cue == "shutdown" { 1500. } else { 3000. };
+    let duration = (value.as_f64()? - from).abs() * per_stage;
+    Some(<u64 as e::emath::Numeric>::from_f64(duration.round()))
+}
+
+fn edit_timing(ui: &mut e::Ui, transition: &Value, timing: &Value, event: &mut Value) -> bool {
+    let (max_ms, easings) = timing_options(transition);
+    let mut changed = false;
+    ui.horizontal_wrapped(|ui| {
+        for (name, label) in [("duration_ms", "Ramp "), ("delay_ms", "Delay ")] {
+            let mut t = timing[name].as_u64().unwrap_or_default();
+            if ui
+                .add(
+                    e::DragValue::new(&mut t)
+                        .prefix(label)
+                        .suffix(" ms")
+                        .range(0..=max_ms),
+                )
+                .changed()
+            {
+                event[name] = json!(t.min(max_ms));
+                changed = true;
+            }
+        }
+        if let Some(ease) = combo(ui, "ease", string(&timing["easing"]), &easings) {
+            event["easing"] = json!(ease);
+            changed = true;
+        }
+    });
+
+    changed
 }
 
 fn timing_options(transition: &Value) -> (u64, Vec<&str>) {
@@ -639,6 +674,69 @@ mod tests {
             modifiers: e::Modifiers::NONE,
         };
         vec![e::Event::PointerMoved(pos), press]
+    }
+
+    #[test]
+    fn native_duration_uses_remaining_distance_and_shutdown_rate() -> std::io::Result<()> {
+        let status = super::super::super::document::Document::open(None)?.inspect(4);
+        let mut edits = status["draft"]["controls"]["hexrain"].clone();
+        assert_eq!(
+            native_turn_ms(&status, &edits, "shutdown", &json!(0)),
+            Some(4500)
+        );
+        // Desktop starts at stage 2 and is halfway to 3 when Lock interrupts.
+        edits["phases"]["desktop"]["stage"] = json!({
+            "value":3,"duration_ms":10000,"delay_ms":0,"easing":"linear"
+        });
+        assert_eq!(
+            native_turn_ms(&status, &edits, "lock", &json!(2)),
+            Some(1500)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn lock_preset_preserves_the_native_turn() -> std::io::Result<()> {
+        use super::super::super::{document::Document, project, story};
+        let mut status = Document::open(None)?.inspect(4);
+        let ctx = e::Context::default();
+        ctx.set_fonts(super::super::super::fonts::load().unwrap());
+        let draw = |events| {
+            let mut commands = vec![];
+            let output = ctx.run_ui(
+                e::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    parameter(
+                        ui,
+                        &status,
+                        "stage",
+                        &status["manifest"]["controls"]["stage"],
+                        Some("lock"),
+                        &mut commands,
+                    );
+                },
+            );
+            (output, commands)
+        };
+        let (frame, idle) = draw(vec![]);
+        assert!(idle.is_empty());
+        text_center(&frame, "Ramp ");
+        text_center(&frame, "3000");
+        text_center(&frame, "linear");
+        let (_, commands) = draw(click_at(text_center(&frame, "Preset +")));
+        assert_eq!(commands.len(), 1);
+        let manifest = serde_json::from_value(status["manifest"].clone())?;
+        let sample = |status: &Value| {
+            let edits = serde_json::from_value(status["draft"]["controls"]["hexrain"].clone())?;
+            story::sample(&manifest, &edits, 13_800.)
+        };
+        let before = sample(&status)?;
+        project::edit(&mut status["draft"], "hexrain", &commands[0])?;
+        assert_eq!(sample(&status)?["stage"], before["stage"]);
+        Ok(())
     }
 
     #[test]
