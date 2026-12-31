@@ -470,6 +470,62 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unchanged_file_recovery_preserves_applied_edit() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("local.glsl");
+        let away = dir.path().join("away");
+        fs::write(&path, "void main() {}")?;
+        let mut doc = Document::open(Some(&path))?;
+        doc.watch_active(0);
+        let edit = "void main() { /* edited */ }";
+        doc.edit(0, &json!({"op":"source","text":edit}))?;
+        fs::rename(&path, &away)?;
+        assert!(doc.changed_on_disk(0).is_err());
+        fs::rename(away, path)?;
+        assert!(doc.changed_on_disk(0)?);
+        assert_eq!(doc.inspect(0)["source_text"], edit);
+        assert!(doc.dirty());
+        assert!(!doc.changed_on_disk(0)?);
+        doc.edit(0, &json!({"op":"undo"}))?;
+        assert!(!doc.dirty());
+        Ok(())
+    }
+
+    #[test]
+    fn colors_never_target_like_named_assets() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("local.glsl");
+        fs::write(&path, "void main() {}")?;
+        for id in ["solid", "gradient"] {
+            let mut doc = Document::open(None)?;
+            let mut draft = doc.draft().clone();
+            draft["assets"][id] =
+                json!({"type":"shader","name":"Sky","path":path,"text":"void main() {}"});
+            draft["phases"][0]["type"] = json!(id);
+            draft["phases"][1]["type"] = json!("hold");
+            draft["phases"][3]["source"] = json!(id);
+            doc.replace(draft.clone())?;
+            let edit = json!({"op":"source","text":"void main() { /* edited */ }"});
+            for i in [0, 1] {
+                let view = doc.inspect(i);
+                assert_eq!(view["active"], id);
+                assert_eq!(view["source_text"], "");
+                assert_eq!(view["files"], json!([]));
+                assert!(view["asset_id"].is_null());
+                doc.watch_active(i);
+                assert!(doc.watch.is_none());
+                assert!(doc.edit(i, &edit).is_err());
+                assert!(doc.edit(i, &json!({"op":"reload"})).is_err());
+                assert_eq!(doc.draft(), &draft);
+            }
+            doc.edit(3, &edit)?;
+            assert_eq!(doc.inspect(3)["asset_id"], id);
+            assert_eq!(doc.inspect(3)["source_text"], edit["text"]);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn history_tracks_save_point_and_retains_builtin_pass_edits() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("project.json");
@@ -494,18 +550,18 @@ mod tests {
         Ok(())
     }
 
+    fn bytes(delta: &[Change]) -> usize {
+        delta
+            .iter()
+            .map(|change| match change {
+                Change::Field(_, nested) => bytes(nested),
+                Change::Text { previous, .. } => previous.len(),
+                _ => panic!("expected a text edit"),
+            })
+            .sum()
+    }
     #[test]
     fn distant_reloads_retain_one_span_across_undo_and_redo() -> io::Result<()> {
-        fn bytes(delta: &[Change]) -> usize {
-            delta
-                .iter()
-                .map(|change| match change {
-                    Change::Field(_, nested) => bytes(nested),
-                    Change::Text { previous, .. } => previous.len(),
-                    _ => panic!("expected a text edit"),
-                })
-                .sum()
-        }
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("local.glsl");
         let swap = dir.path().join("swap");
@@ -529,6 +585,37 @@ mod tests {
         doc.edit(1, &json!({"op":"redo"}))?;
         assert!(!doc.dirty());
         assert!(bytes(&doc.back[0]) <= shader(0).len());
+        Ok(())
+    }
+
+    #[test]
+    fn saved_reloads_skip_unchanged_middle_in_both_directions() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("local.glsl");
+        let swap = dir.path().join("swap");
+        let padding = " ".repeat(2 * 1024 * 1024);
+        let shader = |n: usize| format!("//{n}{padding}\nvoid main() {{}}\n//{n}");
+        fs::write(&path, shader(0))?;
+        let mut doc = Document::open(Some(&path))?;
+        doc.watch_active(1);
+        for n in 1..=10 {
+            fs::write(&swap, shader(n))?;
+            fs::rename(&swap, &path)?;
+            assert!(doc.changed_on_disk(1)?);
+            doc.save(dir.path().join("draft.json").to_str())?;
+            assert_eq!(doc.back.len(), n);
+            assert!(bytes(doc.back.last().unwrap()) < 128);
+        }
+        for n in (0..10).rev() {
+            doc.edit(1, &json!({"op":"undo"}))?;
+            assert_eq!(doc.draft()["assets"]["file-1"]["text"], shader(n));
+            assert!(bytes(doc.forward.last().unwrap()) < 128);
+        }
+        for n in 1..=10 {
+            doc.edit(1, &json!({"op":"redo"}))?;
+            assert_eq!(doc.draft()["assets"]["file-1"]["text"], shader(n));
+        }
+        assert!(!doc.dirty());
         Ok(())
     }
 
