@@ -71,6 +71,7 @@ struct Window {
     art: Art,
     width: f32,
     expanded: bool,
+    status: Value,
 }
 
 impl Window {
@@ -84,15 +85,15 @@ impl Window {
             art,
             width,
             expanded: true,
+            status: json!({"scenario":"Main","scenarios":["Main","Other"],"ms":8500,"end_ms":25500,
+                "events":[{"action":"boot","ms":0},{"action":"show_luks","ms":3000},
+                {"action":"retry","ms":3750},{"action":"retry","ms":3750}],
+                "event_index":3,"transitions":[[],[[3000,3800]],[],[]],"speed":1.0}),
         };
         window.run(vec![], &[]);
         window
     }
     fn run(&mut self, events: Vec<e::Event>, expected: &[Value]) -> e::FullOutput {
-        let s = json!({"scenario":"Main","scenarios":["Main","Other"],"ms":8500,"end_ms":25500,
-            "events":[{"action":"boot","ms":0},{"action":"show_luks","ms":3000},
-            {"action":"retry","ms":3750},{"action":"retry","ms":3750}],
-            "event_index":3,"transitions":[[],[[3000,3800]],[],[]],"speed":1.0});
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(self.width, 340.));
         let mut commands = vec![];
         let result = self.ctx.run_ui(
@@ -106,7 +107,13 @@ impl Window {
                 ui.add_space(
                     340. - height(self.width, self.expanded) - ui.spacing().item_spacing.y,
                 );
-                show(ui, &self.art, &s, &mut commands, &mut self.expanded);
+                show(
+                    ui,
+                    &self.art,
+                    &self.status,
+                    &mut commands,
+                    &mut self.expanded,
+                );
             },
         );
         assert_eq!(commands, expected);
@@ -218,4 +225,52 @@ fn transport_uses_journey_end_and_individual_frames() {
             .unwrap();
         window.run(click_at(pos), &[cmd]);
     }
+}
+
+#[test]
+fn fractional_event_commits_preserve_ties_and_seek_boundaries() -> std::io::Result<()> {
+    use crate::backdrop::studio::{document::Document, transport::Clock};
+    let mut doc = Document::simulator(None)?;
+    doc.edit(0, &json!({"op":"new_scenario","name":"Fractional"}))?;
+    for (action, ms) in [
+        ("show_greeter", 1000.25),
+        ("retry", 14000.75),
+        ("retry", 14000.75),
+    ] {
+        doc.edit(0, &json!({"op":"record","action":action,"ms":ms}))?;
+    }
+    let mut window = Window::new(320.);
+    window.status["events"] = doc.inspect(0)["events"].clone();
+    window.click("Events", &[]);
+    window.click("Retime", &[]);
+    for field in ["14000.75", "1000.25"] {
+        window.click(field, &[]);
+        window.run(vec![key(e::Key::Enter)], &[]);
+    }
+    let mut clock = Clock::default();
+    clock.sync(doc.draft());
+    clock.seek(1000.1);
+    assert_eq!(clock.status()["state"], "boot");
+    clock.seek(1000.5);
+    assert_eq!(clock.status()["state"], "greeter");
+
+    window.click("1000.25", &[]);
+    window.run(
+        vec![
+            key(e::Key::End),
+            key(e::Key::Backspace),
+            key(e::Key::Backspace),
+            e::Event::Text("75".into()),
+        ],
+        &[],
+    );
+    let command = json!({"op":"retime_event","index":1,"ms":1000.75});
+    window.click("Retime", std::slice::from_ref(&command));
+    doc.edit(0, &command)?;
+    clock.sync(doc.draft());
+    clock.seek(1000.5);
+    assert_eq!(clock.status()["state"], "boot");
+    clock.seek(14000.75);
+    assert_eq!(clock.status()["failures"], 2);
+    Ok(())
 }

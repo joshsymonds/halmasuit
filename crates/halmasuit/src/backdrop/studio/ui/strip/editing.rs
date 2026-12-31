@@ -121,17 +121,21 @@ fn row(ui: &mut e::Ui, event: &Value, index: usize, active: bool, out: &mut Vec<
         return;
     }
     // Index, not action or timestamp, identifies a visit even at coincident cuts.
+    let original = at.to_string();
     let id = ui.make_persistent_id((index, action, at.to_bits()));
     let mut text = ui
         .data_mut(|d| d.remove_temp::<String>(id))
-        .unwrap_or_else(|| format!("{at:.0}"));
+        .unwrap_or_else(|| original.clone());
     let edit = ui.add(
         e::TextEdit::singleline(&mut text)
             .id(id)
             .desired_width(62.)
             .font(e::TextStyle::Monospace),
     );
-    let ms = text.parse::<u64>().ok();
+    let ms = text
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0. && v.ne(&at));
     let apply = ui
         .add_enabled(
             ms.is_some(),
@@ -144,8 +148,10 @@ fn row(ui: &mut e::Ui, event: &Value, index: usize, active: bool, out: &mut Vec<
     if (apply || edit.lost_focus() && ui.input(|i| i.key_pressed(e::Key::Enter)))
         && let Some(ms) = ms
     {
+        // Preserve the integer wire format for whole-millisecond input.
+        let ms = text.parse::<u64>().map_or_else(|_| json!(ms), Value::from);
         out.push(json!({"op":"retime_event","index":index,"ms":ms}));
-    } else if text != format!("{at:.0}") {
+    } else if text != original {
         ui.data_mut(|d| d.insert_temp(id, text));
     }
 }
