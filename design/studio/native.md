@@ -29,30 +29,47 @@ Home Manager module receiving inputs and pkgs.
 }
 ```
 
-Click a phase bar to jump to its start. Scrub the ruler or drag across
-the bars to seek. The default boundaries are Boot at 0 s, LUKS at 3 s,
-Greeter at 5 s, Desktop at 8 s, Lock at 13 s, Unlock at 16 s and
-Shutdown at 19.5 s. Colored strips show scheduled transitions, including
-Hexrain turns. Dark gaps are holds. The shader can still animate during
-a hold. Drag a divider to move it in 100 ms steps, keeping at least
-one second per phase. Double-click it to restore its default time
-within those limits. The draft stores these simulated timings. Actual
-boot and login advance on system events.
+## Try a journey
 
-Choose **Add chrome** in Backdrop to preview the current phase with
-a mock prompt, desktop windows or a progress indicator. **Simulate
-failure** on LUKS, Greeter or Lock plays a retry at the red midpoint
-marker. Click again to clear it. These overlays accept no input and
-never receive real authentication results. They are saved with the draft
-and excluded from backdrop captures, profiling and runtime exports.
+**Simulator** opens on Main at 8.500 s. Choose **Simulate failure** and
+then **Sign in**. The retry stays on the same prompt. The first action
+creates Fork 1 and keeps Main's original future. **Lock** covers your
+simulated desktop and **Unlock** reveals it again. Sign out to reach
+Greeter. These are local pictures and actions. Prompts cannot accept
+text. **Hide chrome** removes all simulated overlays. They never enter
+backdrop captures, timing or export.
 
-Use arrow keys to step frames. Space toggles
-playback, J/K/L reverse, pause and play. F toggles fullscreen and Escape
-returns. Slash focuses the console. Seek accepts seconds or a cue name.
-The 24 s storyboard is independent of the 12.5 s backdrop preview and
-the offline CLI's isolated turn benchmarks. A hold keeps the previous
-source. **Preview** auditions the current cue. Choose layout, profiles
-and comparisons via the Performance link.
+**Timeline** expands or collapses in either view. Drag the ruler, select
+a retry marker, or enter seconds or mm:ss.mmm in the clock. Hatching
+marks transitions. **Events** lets you select a visit or change its
+time in milliseconds. Events can coincide and keep their recorded order.
+Undo and redo include recordings and timing edits. Save in **Config** to
+keep all paths and their shared visual settings. Reopen a draft to resume
+at its stored editing position. A legacy draft keeps its original seven
+cues, start times, shader defaults and overrides. Its first journey edit
+stores the imported prefix separately from newly recorded visits.
+
+**Lifecycle** edits the visuals. Select a card for its backdrop or
+an arrow for its incoming transition. The inspector renders the selected
+state live or loops the edge with the current duration and easing. Choose
+**+ Import image or video** on a card and enter the local asset path to
+assign it directly. The map thumbnails are illustrative. The live preview
+uses the actual sources. Auditioning a selection leaves the scenario clock,
+undo history and CLI readbacks alone. Scrub to see the journey again.
+
+Use **Scenario** on the right, or its button in a small window, to build
+a path from Boot, skip the disk prompt or simulate retries, and edit
+event times. **Play in Simulator** watches the path from the playhead,
+starting over at the end. Switching tabs keeps the current time. The
+simulation indicator shows the active visit independently of the selected
+card. Use **New** for another recording. A simulator action records at
+the playhead and advances by the incoming turn and a one-second hold.
+
+Use arrow keys to step frames. Space toggles playback. J/K/L reverse,
+pause and play. F toggles fullscreen and Escape returns. Slash focuses
+the console. A hold keeps the previous source. Open the preview inspector
+for controls, performance, profiles and comparisons. The offline CLI's
+isolated turn benchmarks and 12.5 s backdrop preview remain independent.
 
 In Config import a local PNG, video or GLSL file. Use the inspector for
 typed base settings and phase targets. Apply Source text to the shared
@@ -87,15 +104,44 @@ halmasuit-studio list
 halmasuit-studio attach "$T" status
 halmasuit-studio attach "$T" pause
 halmasuit-studio attach "$T" layout --heads 2 --width 640 --height 360 --hz 120
-halmasuit-studio attach "$T" retime greeter 6000
-halmasuit-studio attach "$T" chrome greeter failure
-halmasuit-studio attach "$T" chrome desktop on
+halmasuit-studio attach "$T" scenario Main
+halmasuit-studio attach "$T" seek 8.5
+halmasuit-studio attach "$T" record retry
+halmasuit-studio attach "$T" record login
+halmasuit-studio attach "$T" toggle-chrome false
 halmasuit-studio attach "$T" seek 13.5
 halmasuit-studio attach "$T" set frontSunCount 6 --phase lock --duration-ms 800
 halmasuit-studio attach "$T" viewport "$PWD/before.png"
 halmasuit-studio attach "$T" capture "$PWD/exact.png"
 halmasuit-studio attach "$T" watch
 ```
+
+Status includes `scenario`, `scenarios`, `events`, `event_index`,
+`state`, `prompt`, `actions`, `session`, `failures` and `end_ms`.
+Use only an advertised action. To script exact recordings supply
+`--ms` in milliseconds, including fractional values. This leaves the
+playhead at the event. Recording before a later event forks the path.
+The last event at a given time determines the available actions.
+For example, try the following with a fresh scenario name.
+
+```sh
+halmasuit-studio attach "$T" new-scenario Short
+halmasuit-studio attach "$T" record show_greeter --ms 3000
+halmasuit-studio attach "$T" record retry --ms 6000
+halmasuit-studio attach "$T" record login --ms 7000
+halmasuit-studio attach "$T" record lock --ms 81000
+halmasuit-studio attach "$T" record unlock --ms 81600
+halmasuit-studio attach "$T" retime-event 5 81750
+halmasuit-studio attach "$T" turn lock 900
+halmasuit-studio attach "$T" restart
+```
+
+Use `turn lock native` to clear the stage override. The event index
+is zero-based with Boot fixed at zero. `seek` takes seconds or a cue
+name and jumps to the first visit for a named cue. JSON uses milliseconds
+and operation names `new_scenario`, `retime_event` and `toggle_chrome`.
+The previous `retime PHASE MS` and per-phase `chrome` commands remain
+available for seven-cue drafts.
 
 Watch runs until interrupted or disconnected. A slow consumer can receive
 a gap with the dropped count. Use status for a fresh snapshot. Commands

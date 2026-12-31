@@ -44,7 +44,8 @@ cost grows with clip length. Probe output is capped at 8 MiB. Each child
 gets 15 seconds. Changing a slot's path or dropping the player signals cancellation
 and the worker kills and reaps any outstanding child.
 
-The first cue of each uninterrupted video run selects one of seven slots.
+The first event of each uninterrupted video run identifies its decoder slot.
+A slot retires when its last visible layer disappears.
 Repeated cues and holds share a slot. Separate imports of the same file
 and returns after a switch can seek independently during overlapping fades.
 Each occupied slot has one worker, a one-job queue and two cached batches of up to 16 frames or

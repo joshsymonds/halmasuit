@@ -50,6 +50,14 @@ as a directory.
 | Lock | `halmasuit.visual.locked` |
 | Shutdown | `halmasuit.visual.shutdown` |
 
+Scenarios, retry markers, local audition clocks and chrome stay in Studio.
+The Greeter binding is shared across boot, disk unlock and sign out.
+Desktop entry and resume use separate visual rows in the editor. Native
+resume inherits each unedited Desktop control. An explicit Unlock override
+must agree with Desktop to export. Both incoming Shutdown arrows edit the
+same destination. The native Hexrain close takes 1800 ms. Setting a stage
+ramp replaces the close. Check the inspector diagnostics before export.
+
 These are [live events](../wallpaper-events.md). The storyboard clock does
 not schedule login, disk unlock, locking or shutdown. Desktop and Unlock must
 agree on targets **and timing**, including whether to start a new clip or
@@ -73,7 +81,9 @@ A newer target replaces the pending one.
 * Hexrain includes the five compiled passes and the edited base scene.
   Only `stage` supports event targets. Other controls must be base edits.
   Omitted stage targets keep the native distance-dependent turns.
-  Without a LUKS target, an edited Boot turn must reach stage 1 by the
+  In a new journey the optional disk prompt leaves Boot running unless
+  explicitly targeted. In legacy drafts without a LUKS target, an edited
+  Boot turn must reach stage 1 by the
   storyboard’s LUKS cue. A delayed turn to 1 can extend past that cue if
   the native turn has already reached 1 when the delay expires.
   `nativeTurns` defaults to true and selects the full-resolution bundle.
