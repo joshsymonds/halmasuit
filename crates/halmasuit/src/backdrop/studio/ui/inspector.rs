@@ -459,17 +459,11 @@ fn parameter(
                 }
                 out.push(reset);
             }
-        } else if ui
-            .button(
-                if inherit_desktop || (!base.is_null() && preset.is_null()) {
-                    "Inherited +"
-                } else {
-                    "Preset +"
-                },
-            )
-            .clicked()
-        {
-            changed = true;
+        } else {
+            let inherited = inherit_desktop || (!base.is_null() && preset.is_null());
+            changed |= ui
+                .button(if inherited { "Inherited +" } else { "Preset +" })
+                .clicked();
         }
     });
     let default = if preset.is_null() {
@@ -766,7 +760,7 @@ mod tests {
         assert_eq!(status["values"]["stage"], 2.5);
         let draw = stage_editor(&status, "unlock");
         let (frame, idle) = draw(vec![]);
-        assert!(idle.is_empty());
+        assert_eq!(idle, Vec::<Value>::new());
         text_center(&frame, "float  ·  default 3  ·  2.5 ");
         let (_, commands) = draw(click_at(text_center(&frame, "Inherited +")));
         assert_eq!(commands.len(), 1);
@@ -788,7 +782,8 @@ mod tests {
         status["revision"] = json!(8);
         let draw = stage_editor(&status, "unlock");
         let (frame, _) = draw(vec![]);
-        assert!(draw(click_at(text_center(&frame, "Ramp "))).1.is_empty());
+        let (_, focused) = draw(click_at(text_center(&frame, "Ramp ")));
+        assert_eq!(focused, Vec::<Value>::new());
         let (_, commands) = draw(vec![e::Event::Text("900".into())]);
         assert_eq!(
             commands,
