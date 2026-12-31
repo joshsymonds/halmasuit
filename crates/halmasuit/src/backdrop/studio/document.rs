@@ -64,23 +64,41 @@ impl Change {
                 }
             }
             _ if old == new => {}
-            (Value::String(a), Value::String(b)) => {
-                // Keep only the edited span, even for multi-megabyte GLSL.
-                let start = common_bytes(a.chars(), b.chars());
-                let tail = common_bytes(a[start..].chars().rev(), b[start..].chars().rev());
-                changes.push(Self::Text {
-                    start,
-                    len: b.len() - start - tail,
-                    previous: a[start..a.len() - tail].to_owned(),
-                });
-            }
+            (Value::String(a), Value::String(b)) => Self::text(a, b, 0, &mut changes),
             _ => changes.push(Self::Replace(old.clone())),
         }
         changes
     }
 
+    fn text(old: &str, new: &str, offset: usize, changes: &mut Vec<Self>) {
+        let head = common_bytes(old.chars(), new.chars());
+        let tail = common_bytes(old[head..].chars().rev(), new[head..].chars().rev());
+        let a = &old[head..old.len() - tail];
+        let b = &new[head..new.len() - tail];
+        let start = offset + head;
+        // Split around a shared interior block. Each split shrinks the old
+        // side geometrically, even when the shader repeats the same line.
+        if let Some((left, right, size)) = shared_block(a, b) {
+            // Offsets refer to the new text. Undo from right to left so
+            // earlier offsets survive insertions and deletions.
+            Self::text(
+                &a[left + size..],
+                &b[right + size..],
+                start + right + size,
+                changes,
+            );
+            Self::text(&a[..left], &b[..right], start, changes);
+        } else if !a.is_empty() || !b.is_empty() {
+            changes.push(Self::Text {
+                start,
+                len: b.len(),
+                previous: a.to_owned(),
+            });
+        }
+    }
+
     fn exchange(changes: &mut [Self], current: &mut Value) {
-        for change in changes {
+        for change in changes.iter_mut() {
             match change {
                 Self::Field(key, nested) => Self::exchange(nested, &mut current[key.as_str()]),
                 Self::Item(i, nested) => Self::exchange(nested, &mut current[*i]),
@@ -110,7 +128,38 @@ impl Change {
                 Self::Replace(value) => std::mem::swap(value, current),
             }
         }
+        // Redo must restore each offset in the inverse order of undo.
+        changes.reverse();
     }
+}
+
+fn shared_block(a: &str, b: &str) -> Option<(usize, usize, usize)> {
+    const BLOCK: usize = 128;
+    if a.len().min(b.len()) < BLOCK * 4 {
+        return None;
+    }
+    for center in [a.len() / 2, a.len() / 4, a.len() - a.len() / 4] {
+        let left = a.floor_char_boundary(center - BLOCK / 2);
+        let block = &a[left..a.ceil_char_boundary(left + BLOCK)];
+        // Prefer aligned matches in repeated whitespace. Search for the
+        // block as well when a preceding edit shifted the remaining text.
+        let right = [Some(left), b.len().checked_sub(a.len() - left)]
+            .into_iter()
+            .flatten()
+            .find(|&i| b.get(i..).is_some_and(|s| s.starts_with(block)))
+            .or_else(|| {
+                let at = b.floor_char_boundary(left.min(b.len()));
+                let end = b.floor_char_boundary((at + block.len()).min(b.len()));
+                [b[..end].rfind(block), b[at..].find(block).map(|i| at + i)]
+                    .into_iter()
+                    .flatten()
+                    .min_by_key(|i| i.abs_diff(left))
+            });
+        if let Some(right) = right {
+            return Some((left, right, block.len()));
+        }
+    }
+    None
 }
 
 fn common_bytes(a: impl Iterator<Item = char>, b: impl Iterator<Item = char>) -> usize {
@@ -132,6 +181,7 @@ struct ShaderWatch {
     id: String,
     path: String,
     baseline: Option<Stamp>,
+    failed: bool,
     // The top undo entry spans the current run of automatic reloads.
     grouped: bool,
 }
@@ -152,17 +202,26 @@ pub fn field<'a>(cmd: &'a Value, key: &str) -> io::Result<&'a str> {
         .ok_or_else(|| io::Error::other(format!("expected {key}")))
 }
 
-pub fn active(draft: &Value, index: usize) -> &str {
-    let p = (0..=index)
+fn effective_phase(draft: &Value, index: usize) -> &Value {
+    (0..=index)
         .rev()
         .map(|i| &draft["phases"][i])
-        .find(|p| p["type"] != "hold");
-    let Some(p) = p else { return "" };
-    match p["type"].as_str() {
-        Some("solid") => "solid",
-        Some("gradient") => "gradient",
-        _ => p["source"].as_str().unwrap_or_default(),
+        .find(|p| p["type"] != "hold")
+        .unwrap_or(&Value::Null)
+}
+
+fn asset_id(phase: &Value) -> Option<&str> {
+    match phase["type"].as_str()? {
+        "shader" | "video" | "image" => phase["source"].as_str(),
+        _ => None,
     }
+}
+
+pub fn active(draft: &Value, index: usize) -> &str {
+    let phase = effective_phase(draft, index);
+    asset_id(phase)
+        .or_else(|| phase["type"].as_str())
+        .unwrap_or_default()
 }
 
 fn assign(draft: &mut Value, i: usize, cmd: &Value) -> io::Result<()> {
@@ -310,7 +369,11 @@ impl Document {
     }
     pub fn edit(&mut self, index: usize, cmd: &Value) -> io::Result<Value> {
         let op = field(cmd, "op")?;
-        let id = active(self.draft(), index).to_owned();
+        // Empty IDs are forbidden by project validation. A color label
+        // can be a valid asset ID, so never use it as a lookup key.
+        let id = asset_id(effective_phase(self.draft(), index))
+            .unwrap_or_default()
+            .to_owned();
         if matches!(op, "undo" | "redo") {
             let (from, to) = if op == "undo" {
                 (&mut self.back, &mut self.forward)
@@ -393,7 +456,10 @@ impl Document {
     }
     // Establish the baseline before returning an import or cue reply.
     pub fn watch_active(&mut self, i: usize) {
-        let id = active(self.draft(), i);
+        let Some(id) = asset_id(effective_phase(self.draft(), i)) else {
+            self.watch = None;
+            return;
+        };
         let asset = &self.draft()["assets"][id];
         let Some(path) = asset["path"].as_str().filter(|_| asset["type"] == "shader") else {
             self.watch = None;
@@ -408,6 +474,7 @@ impl Document {
                 id: id.to_owned(),
                 path: path.to_owned(),
                 baseline: stamp(path).ok(),
+                failed: false,
                 grouped: false,
             });
         }
@@ -417,17 +484,19 @@ impl Document {
         let Some(watch) = &mut self.watch else {
             return Ok(false);
         };
-        let previous = watch.baseline.take();
+        // Keep the last successful stamp across both stat and reload
+        // errors. Signal recovery once so the app clears its diagnostic,
+        // even when the same file returned and the draft must stay intact.
+        let recovering = std::mem::replace(&mut watch.failed, true);
         let current = stamp(&watch.path)?;
-        if Some(current) == previous {
-            watch.baseline = previous;
-            return Ok(false);
+        if Some(current) == watch.baseline {
+            watch.failed = false;
+            return Ok(recovering);
         }
-        // A failed read can recover without a new timestamp (permissions,
-        // controls.json). Keep retrying until the whole reload succeeds.
         let mut next = self.project.draft.clone();
         project::reload(&mut next, &watch.id)?;
         watch.baseline = Some(current);
+        watch.failed = false;
         if next == self.project.draft {
             return Ok(true);
         }
@@ -443,7 +512,8 @@ impl Document {
     }
     pub fn inspect(&self, i: usize) -> Value {
         let draft = self.draft();
-        let id = active(draft, i);
+        let asset = asset_id(effective_phase(draft, i));
+        let id = asset.unwrap_or_default();
         let manifest = project::describe(draft, id).unwrap_or_default();
         let values = serde_json::from_value::<Manifest>(manifest.clone())
             .ok()
@@ -459,15 +529,73 @@ impl Document {
         } else {
             ([].as_slice(), "")
         };
-        json!({"draft":draft,"active":id,"path":self.path,"dirty":self.dirty(),"manifest":manifest,"values":values,
-            "source_text":source(draft,id,file),"files":files,"file":file,
-            "export_errors":super::export::diagnostics(draft)})
+        let mut details = json!({"draft":draft,"active":active(draft, i),"asset_id":asset,"path":self.path,"dirty":self.dirty(),"manifest":manifest,"values":values,
+            "files":files,"file":file,
+            "export_errors":super::export::diagnostics(draft)});
+        details["source_text"] = Value::String(source(draft, id, file));
+        details
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unchanged_file_recovery_preserves_applied_edit() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("local.glsl");
+        let away = dir.path().join("away");
+        fs::write(&path, "void main() {}")?;
+        let mut doc = Document::open(Some(&path))?;
+        doc.watch_active(0);
+        let edit = "void main() { /* edited */ }";
+        doc.edit(0, &json!({"op":"source","text":edit}))?;
+        fs::rename(&path, &away)?;
+        assert!(doc.changed_on_disk(0).is_err());
+        fs::rename(away, path)?;
+        assert!(doc.changed_on_disk(0)?);
+        assert_eq!(doc.inspect(0)["source_text"], edit);
+        assert!(doc.dirty());
+        assert!(!doc.changed_on_disk(0)?);
+        doc.edit(0, &json!({"op":"undo"}))?;
+        assert!(!doc.dirty());
+        Ok(())
+    }
+
+    #[test]
+    fn colors_never_target_like_named_assets() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("local.glsl");
+        fs::write(&path, "void main() {}")?;
+        for id in ["solid", "gradient"] {
+            let mut doc = Document::open(None)?;
+            let mut draft = doc.draft().clone();
+            draft["assets"][id] =
+                json!({"type":"shader","name":"Sky","path":path,"text":"void main() {}"});
+            draft["phases"][0]["type"] = json!(id);
+            draft["phases"][1]["type"] = json!("hold");
+            draft["phases"][3]["source"] = json!(id);
+            doc.replace(draft.clone())?;
+            let edit = json!({"op":"source","text":"void main() { /* edited */ }"});
+            for i in [0, 1] {
+                let view = doc.inspect(i);
+                assert_eq!(view["active"], id);
+                assert_eq!(view["source_text"], "");
+                assert_eq!(view["files"], json!([]));
+                assert!(view["asset_id"].is_null());
+                doc.watch_active(i);
+                assert!(doc.watch.is_none());
+                assert!(doc.edit(i, &edit).is_err());
+                assert!(doc.edit(i, &json!({"op":"reload"})).is_err());
+                assert_eq!(doc.draft(), &draft);
+            }
+            doc.edit(3, &edit)?;
+            assert_eq!(doc.inspect(3)["asset_id"], id);
+            assert_eq!(doc.inspect(3)["source_text"], edit["text"]);
+        }
+        Ok(())
+    }
 
     #[test]
     fn history_tracks_save_point_and_retains_builtin_pass_edits() -> io::Result<()> {
@@ -494,18 +622,36 @@ mod tests {
         Ok(())
     }
 
+    fn bytes(delta: &[Change]) -> usize {
+        delta
+            .iter()
+            .map(|change| match change {
+                Change::Field(_, nested) => bytes(nested),
+                Change::Text { previous, .. } => previous.len(),
+                _ => panic!("expected a text edit"),
+            })
+            .sum()
+    }
+
+    #[test]
+    fn shifted_unicode_spans_exchange_in_reverse_order() {
+        let middle = "λ🌕".repeat(500);
+        let old = json!(format!("before{middle}abc{middle}end"));
+        let new = json!(format!("🚀{middle}longer{middle}"));
+        let mut changes = Change::between(&old, &new);
+        let mut current = new.clone();
+        for _ in 0..3 {
+            assert!(bytes(&changes) < 128);
+            Change::exchange(&mut changes, &mut current);
+            assert_eq!(current, old);
+            assert!(bytes(&changes) < 128);
+            Change::exchange(&mut changes, &mut current);
+            assert_eq!(current, new);
+        }
+    }
+
     #[test]
     fn distant_reloads_retain_one_span_across_undo_and_redo() -> io::Result<()> {
-        fn bytes(delta: &[Change]) -> usize {
-            delta
-                .iter()
-                .map(|change| match change {
-                    Change::Field(_, nested) => bytes(nested),
-                    Change::Text { previous, .. } => previous.len(),
-                    _ => panic!("expected a text edit"),
-                })
-                .sum()
-        }
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("local.glsl");
         let swap = dir.path().join("swap");
@@ -529,6 +675,37 @@ mod tests {
         doc.edit(1, &json!({"op":"redo"}))?;
         assert!(!doc.dirty());
         assert!(bytes(&doc.back[0]) <= shader(0).len());
+        Ok(())
+    }
+
+    #[test]
+    fn saved_reloads_skip_unchanged_middle_in_both_directions() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("local.glsl");
+        let swap = dir.path().join("swap");
+        let padding = " ".repeat(2 * 1024 * 1024);
+        let shader = |n: usize| format!("//{n}{padding}\nvoid main() {{}}\n//{n}");
+        fs::write(&path, shader(0))?;
+        let mut doc = Document::open(Some(&path))?;
+        doc.watch_active(1);
+        for n in 1..=10 {
+            fs::write(&swap, shader(n))?;
+            fs::rename(&swap, &path)?;
+            assert!(doc.changed_on_disk(1)?);
+            doc.save(dir.path().join("draft.json").to_str())?;
+            assert_eq!(doc.back.len(), n);
+            assert!(bytes(doc.back.last().unwrap()) < 128);
+        }
+        for n in (0..10).rev() {
+            doc.edit(1, &json!({"op":"undo"}))?;
+            assert_eq!(doc.draft()["assets"]["file-1"]["text"], shader(n));
+            assert!(bytes(doc.forward.last().unwrap()) < 128);
+        }
+        for n in 1..=10 {
+            doc.edit(1, &json!({"op":"redo"}))?;
+            assert_eq!(doc.draft()["assets"]["file-1"]["text"], shader(n));
+        }
+        assert!(!doc.dirty());
         Ok(())
     }
 
