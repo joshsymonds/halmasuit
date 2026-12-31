@@ -14,14 +14,16 @@ jq -e --arg sha "$sha" '
 # Lexical preflight only. Ignore comments and quoted examples, then require
 # one complete selection. The on-host closure check verifies the store path.
 consumer_source() {
+    # Normalize selection dots without joining separate identifiers.
     jq -Rs '
       "#[^\\n]*|/\\*.*?\\*/" as $comment |
       "\"(?:\\\\.|[^\"\\\\])*\"|\u0027\u0027.*?\u0027\u0027" as $string |
-      gsub($comment + "|" + $string; " "; "m")
+      gsub($comment + "|" + $string; " "; "m") |
+      gsub("\\s*[.]\\s*"; ".")
     ' "$1"
 }
 consumer_source home-manager/hosts/gnomon.nix | jq -e '
-  "(x86_64-linux|\\$\\{pkgs[.]stdenv[.]hostPlatform[.]system\\})" as $system |
+  "(x86_64-linux|\\$\\{\\s*pkgs[.]stdenv[.]hostPlatform[.]system\\s*\\})" as $system |
   ("inputs[.]halmasuit[.]packages[.]" + $system + "[.]halmasuit-studio") as $studio |
   test("(^|[;{])\\s*home[.]packages\\s*=\\s*(with\\s+pkgs\\s*;\\s*)?\\[([^]]*\\s)?" +
        $studio + "(?=\\s|\\])")

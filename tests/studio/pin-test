@@ -43,7 +43,15 @@ def rehearse(root):
     check("shared pin", accept=True)
     check("host system", accept=True,
           studio=HOME.replace("x86_64-linux", "${pkgs.stdenv.hostPlatform.system}"))
+    check("spaced pin", accept=True,
+          studio=HOME.replace(STUDIO, STUDIO.replace(".", " . ")),
+          compositor=CONTINUITY.replace(MODULE, MODULE.replace(".", " . ")).replace(
+              "nativeTurns = true;", "nativeTurns=true;"))
+    check("wrapped system", accept=True, studio=HOME.replace(
+        "x86_64-linux", "\n  ${ pkgs . stdenv . hostPlatform . system } "))
     for selection in [
+        "other . " + STUDIO,
+        STUDIO + " . extra",
         STUDIO.removesuffix("-studio") + " pkgs.halmasuit-studio",
         "\n# " + STUDIO + "\n",
         "pkgs.halmasuit-studio /*\n" + STUDIO + "\n*/",
