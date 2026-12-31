@@ -21,6 +21,16 @@ pub(super) fn profile(cancel: &std::sync::atomic::AtomicBool) -> io::Result<File
 }
 
 fn exclusive(file: File, cancel: &std::sync::atomic::AtomicBool) -> io::Result<File> {
+    retry_exclusive(file, cancel, || {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    })
+}
+
+fn retry_exclusive(
+    file: File,
+    cancel: &std::sync::atomic::AtomicBool,
+    mut wait: impl FnMut(),
+) -> io::Result<File> {
     loop {
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(io::Error::new(
@@ -30,9 +40,7 @@ fn exclusive(file: File, cancel: &std::sync::atomic::AtomicBool) -> io::Result<F
         }
         match file.try_lock() {
             Ok(()) => return Ok(file),
-            Err(std::fs::TryLockError::WouldBlock) => {
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
+            Err(std::fs::TryLockError::WouldBlock) => wait(),
             Err(std::fs::TryLockError::Error(e)) => return Err(e),
         }
     }
@@ -82,25 +90,16 @@ mod tests {
     fn cancellation_interrupts_sample_while_peer_is_painting() -> io::Result<()> {
         use std::sync::atomic::{AtomicBool, Ordering};
         let dir = tempfile::tempdir()?;
-        let peer = shared(lease(dir.path(), "sample")?)?.unwrap();
+        let _peer = shared(lease(dir.path(), "sample")?)?.unwrap();
         let worker = lease(dir.path(), "sample")?;
         let cancelled = AtomicBool::new(false);
-        std::thread::scope(|threads| {
-            let task = threads.spawn(|| exclusive(worker, &cancelled));
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            cancelled.store(true, Ordering::Relaxed);
-            let start = std::time::Instant::now();
-            while !task.is_finished() && start.elapsed() < std::time::Duration::from_secs(2) {
-                std::thread::yield_now();
-            }
-            let interrupted = task.is_finished();
-            drop(peer);
-            assert!(interrupted);
-            assert_eq!(
-                task.join().unwrap().unwrap_err().kind(),
-                io::ErrorKind::Interrupted
-            );
+        // Cancel at the first real WouldBlock. A second wait means that
+        // the loop ignored cancellation while the peer was still painting.
+        let result = retry_exclusive(worker, &cancelled, || {
+            assert!(!cancelled.swap(true, Ordering::Relaxed));
         });
+        assert!(cancelled.load(Ordering::Relaxed));
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
         Ok(())
     }
 }

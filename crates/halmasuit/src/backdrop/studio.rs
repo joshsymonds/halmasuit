@@ -95,6 +95,7 @@ impl Control {
             "integer" | "float" => value.as_f64().is_some_and(|n| {
                 self.min.is_some_and(|min| n >= min)
                     && self.max.is_some_and(|max| n <= max)
+                    && (self.kind != "float" || n.abs() <= f64::from(f32::MAX))
                     && (self.kind != "integer" || n.fract() == 0.0)
             }),
             _ => false,

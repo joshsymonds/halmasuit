@@ -105,6 +105,14 @@ fn check_custom(raw: &Value, source: &str) -> io::Result<()> {
         {
             return Err(invalid());
         }
+        if kind == "float"
+            && [c.min, c.max]
+                .into_iter()
+                .flatten()
+                .any(|v| v.abs() > f64::from(f32::MAX))
+        {
+            return Err(invalid());
+        }
         if let Some(values) = &c.phase_defaults {
             for (phase, value) in values {
                 check_phase(phase)?;
@@ -237,6 +245,17 @@ fn speed_manifest() -> Value {
             "min": 0, "max": 10, "step": 0.1, "animatable": true
         }}
     })
+}
+
+#[test]
+fn custom_float_must_fit_the_uniform_but_its_span_can_be_wider() {
+    let mut manifest = speed_manifest();
+    let source = "uniform float iChannelGain;";
+    manifest["controls"]["speed"]["min"] = json!(-2e38);
+    manifest["controls"]["speed"]["max"] = json!(2e38);
+    assert!(check_custom(&manifest, source).is_ok());
+    manifest["controls"]["speed"]["max"] = json!(4e38);
+    assert!(check_custom(&manifest, source).is_err());
 }
 
 #[test]
