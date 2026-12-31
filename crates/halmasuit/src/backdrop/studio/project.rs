@@ -369,6 +369,7 @@ pub fn validate(draft: &Value) -> io::Result<()> {
     {
         return Err(io::Error::other("invalid Studio draft header or phases"));
     }
+    super::journey::validate(draft)?;
     let schedule = super::story::Schedule::read(&draft["phases"]);
     if schedule.0[0] != 0
         || schedule

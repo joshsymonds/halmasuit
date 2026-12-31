@@ -1,6 +1,6 @@
 //! Mutable document and undo history. Renderer and workers only see snapshots.
 use super::{
-    Edits, Manifest, PHASES,
+    Edits, Manifest, PHASES, journey,
     project::{self, Project},
 };
 use serde_json::{Value, json};
@@ -247,6 +247,31 @@ fn preview(draft: &mut Value, cmd: &Value) -> io::Result<()> {
     Ok(())
 }
 
+fn turn(draft: &mut Value, cmd: &Value) -> io::Result<Value> {
+    let phase = field(cmd, "phase")?;
+    if phase == "boot" || cmd.get("ms").is_none() {
+        return Err(io::Error::other("select an incoming turn and duration"));
+    }
+    let edit = if cmd["ms"].is_null() {
+        json!({"op":"reset","phase":phase,"key":"stage"})
+    } else {
+        let phases = &draft["controls"]["hexrain"]["phases"];
+        let target =
+            if phase == "unlock" && phases[phase]["stage"].is_null() && journey::inherits(draft) {
+                "desktop"
+            } else {
+                phase
+            };
+        let value = project::edit(
+            draft,
+            "hexrain",
+            &json!({"op":"get","phase":target,"key":"stage"}),
+        )?;
+        json!({"op":"set","key":"stage","phase":phase,"value":value["value"],"duration_ms":cmd["ms"],"easing":"linear","delay_ms":0})
+    };
+    project::edit(draft, "hexrain", &edit)
+}
+
 fn assign(draft: &mut Value, i: usize, cmd: &Value) -> io::Result<()> {
     let index = match cmd["phase"].as_str() {
         Some("all") | None => i,
@@ -255,11 +280,21 @@ fn assign(draft: &mut Value, i: usize, cmd: &Value) -> io::Result<()> {
             .position(|p| *p == name)
             .ok_or_else(|| io::Error::other("unknown phase"))?,
     };
+    // Native Desktop and Resume share a source, but have distinct incoming
+    // effects. Never overwrite a separately authored or imported Unlock.
+    let mirror = index == 3
+        && journey::inherits(draft)
+        && ["type", "source", "a", "b"]
+            .iter()
+            .all(|k| draft["phases"][3][*k] == draft["phases"][5][*k]);
     for j in 0..PHASES.len() {
         if j == index || cmd["phase"] == "all" {
             for key in ["type", "source", "effect", "ms", "a", "b"] {
                 if let Some(v) = cmd.get(key) {
                     draft["phases"][j][key] = v.clone();
+                    if mirror && !matches!(key, "effect" | "ms") {
+                        draft["phases"][5][key] = v.clone();
+                    }
                 }
             }
         }
@@ -351,6 +386,14 @@ impl Document {
             watch: None,
         })
     }
+    pub fn simulator(path: Option<&Path>) -> io::Result<Self> {
+        let mut doc = Self::open(path)?;
+        if path.is_none() {
+            journey::start(&mut doc.project.draft);
+            doc.saved = doc.project.draft.clone();
+        }
+        Ok(doc)
+    }
     pub const fn draft(&self) -> &Value {
         &self.project.draft
     }
@@ -426,6 +469,23 @@ impl Document {
             "set" | "get" | "reset" => result = project::edit(&mut next, &id, cmd)?,
             "nativeTurns" => next["nativeTurns"] = cmd["value"].clone(),
             "video" => video(&mut next, &id, cmd)?,
+            "record" | "scenario" | "new_scenario" | "retime_event" => {
+                journey::edit(&mut next, cmd)?
+            }
+            "turn" => result = turn(&mut next, cmd)?,
+            "retime" if next.get("journeys").is_some() => {
+                let phase = field(cmd, "phase")?;
+                let h = journey::history(&next)?;
+                let i = h
+                    .events()
+                    .iter()
+                    .position(|e| PHASES[e.row()] == phase)
+                    .ok_or_else(|| io::Error::other("cue not on this journey"))?;
+                journey::edit(
+                    &mut next,
+                    &json!({"op":"retime_event","index":i,"ms":cmd["ms"]}),
+                )?;
+            }
             "retime" | "chrome" => preview(&mut next, cmd)?,
             "assign" => assign(&mut next, index, cmd)?,
             "import" => {
@@ -557,6 +617,7 @@ impl Document {
             "files":files,"file":file,
             "transitions":super::story::transitions(draft),
             "export_errors":super::export::diagnostics(draft)});
+        journey::describe(draft, &mut details);
         details["source_text"] = Value::String(source(draft, id, file));
         details
     }
@@ -1065,7 +1126,10 @@ fn journey_branch_is_a_reversible_document_edit() -> io::Result<()> {
     let fork = doc.draft().clone();
     assert_eq!(fork["journeys"]["paths"][0]["events"][5]["ms"], 16000.);
     assert_eq!(fork["journeys"]["paths"][1]["events"][4]["ms"], 10001.25);
-    assert!(doc.edit(4, &json!({"op":"record","action":"login","ms":12000})).is_err());
+    assert!(
+        doc.edit(4, &json!({"op":"record","action":"login","ms":12000}))
+            .is_err()
+    );
     assert_eq!(doc.draft(), &fork);
     doc.edit(4, &json!({"op":"undo"}))?;
     assert_eq!(doc.draft(), &original);

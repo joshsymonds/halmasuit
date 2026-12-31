@@ -1,11 +1,13 @@
 //! A Studio-local recording. Only a visual phase change starts a visit.
 //! Prompt events carry no input and never reach the live wallpaper.
+use serde::{Deserialize, Serialize};
 use std::io;
 
 use super::{Edits, Manifest, Schedule, Value};
 use crate::wallpaper::Phase;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Action {
     Boot,
     ShowLuks,
@@ -36,6 +38,28 @@ pub struct Event {
 }
 
 impl Event {
+    pub const fn legacy(&self) -> bool {
+        self.legacy
+    }
+
+    /// The assigned visual row. Retry never changes the active row.
+    pub const fn row(&self) -> usize {
+        match self.action {
+            Action::Boot => 0,
+            Action::ShowLuks => 1,
+            Action::UnlockDisk | Action::ShowGreeter | Action::Logout => 2,
+            Action::Login => 3,
+            Action::Lock => 4,
+            Action::Unlock => 5,
+            Action::Shutdown => 6,
+            Action::Retry => match self.phase {
+                Phase::Boot => 1,
+                Phase::Greeter => 2,
+                _ => 4,
+            },
+        }
+    }
+
     pub const fn prompt(&self) -> Option<Prompt> {
         match self.phase {
             Phase::Boot if matches!(self.action, Action::ShowLuks | Action::Retry) => {
@@ -100,7 +124,7 @@ impl Event {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct History {
     events: Vec<Event>,
 }
@@ -132,10 +156,24 @@ impl History {
         {
             history.record(schedule.start(i + 1), action)?;
         }
-        for event in &mut history.events {
+        history.mark_imported(history.events.len())?;
+        Ok(history)
+    }
+
+    pub fn mark_imported(&mut self, count: usize) -> io::Result<()> {
+        let rows = self
+            .events
+            .get_mut(..count)
+            .ok_or_else(|| io::Error::other("invalid imported prefix"))?;
+        for (index, event) in rows.iter_mut().enumerate() {
+            if index != event.row() || event.action == Action::Retry {
+                return Err(io::Error::other(
+                    "expected imported cues in storyboard order",
+                ));
+            }
             event.legacy = true;
         }
-        Ok(history)
+        Ok(())
     }
 
     pub fn events(&self) -> &[Event] {

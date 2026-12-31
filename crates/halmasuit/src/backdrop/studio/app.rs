@@ -7,6 +7,7 @@ use super::{
     ipc::{Request, Server},
     isolation,
     jobs::Jobs,
+    journey,
     metrics::Metrics,
     scene::Scene,
     transport::Clock,
@@ -21,7 +22,7 @@ use std::{
 };
 
 pub fn open(path: Option<&Path>) -> io::Result<()> {
-    let doc = Document::open(path)?;
+    let doc = Document::simulator(path)?;
     window::run(move |renderer| Ok(Box::new(App::new(doc, renderer)?)))
 }
 
@@ -36,6 +37,7 @@ impl App {
         let server = Server::bind().map_err(io::Error::other)?;
         let mut clock = Clock::default();
         clock.sync(doc.draft());
+        clock.seek(journey::cursor(doc.draft()));
         doc.watch_active(clock.index());
         let details = doc.inspect(clock.index());
         Ok(Self {
@@ -320,6 +322,7 @@ impl App {
                 self.doc.replace(draft)?;
                 self.dimensions(&state)?;
                 self.scene.replay(inputs);
+                self.clock.sync(self.doc.draft());
                 self.clock.playing = false;
                 self.clock
                     .seek(serde_json::from_value(state["ms"].clone())?);
@@ -342,6 +345,7 @@ impl App {
                     return Ok(Value::Null);
                 }
                 self.doc = Document::open(Some(Path::new(field(cmd, "path")?)))?;
+                self.clock.seek(journey::cursor(self.doc.draft()));
                 self.ui.reset_document();
                 self.cancel_start_reply();
                 self.jobs.reset();
@@ -351,13 +355,26 @@ impl App {
             }
             "layout" => self.dimensions(cmd)?,
             "monitor" => self.monitor = serde_json::from_value(cmd["value"].clone())?,
-            "play" | "pause" | "reverse" | "seek" | "cue" | "loop" | "step" | "speed"
-            | "audition" => {
+            "restart" | "toggle_chrome" | "play" | "pause" | "reverse" | "seek" | "cue"
+            | "loop" | "step" | "speed" | "audition" => {
                 let index = self.clock.index();
                 self.clock.apply(cmd, self.hz)?;
                 self.delayed = Duration::ZERO;
                 self.transport_changed(index);
                 return Ok(Value::Null);
+            }
+            "record" | "new_scenario" | "scenario" | "retime_event" => {
+                let mut edit = cmd.clone();
+                if op == "record" {
+                    let advance = cmd.get("ms").is_none();
+                    if advance {
+                        edit["ms"] = json!(self.clock.ms);
+                    }
+                    edit["advance"] = json!(advance);
+                }
+                self.doc.edit(self.clock.index(), &edit)?;
+                self.clock.seek(journey::cursor(self.doc.draft()));
+                self.delayed = Duration::ZERO;
             }
             "get" => return self.doc.edit(self.clock.index(), cmd),
             _ => result = self.doc.edit(self.clock.index(), cmd)?,

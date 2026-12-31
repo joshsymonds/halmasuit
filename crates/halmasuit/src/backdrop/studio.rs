@@ -9,6 +9,7 @@ mod fonts;
 mod ipc;
 mod isolation;
 mod jobs;
+mod journey;
 mod media;
 mod metrics;
 mod project;

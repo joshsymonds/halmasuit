@@ -1,5 +1,11 @@
 //! Transport actions don't need a window or wall clock. Only tick receives real time.
-use super::{PHASES, story};
+use super::{
+    PHASES, journey,
+    story::{
+        self,
+        history::{Action, History, Prompt},
+    },
+};
 use serde_json::{Value, json};
 use std::{io, time::Duration};
 
@@ -14,7 +20,10 @@ struct Steps {
 }
 
 pub(super) struct Clock {
-    schedule: story::Schedule,
+    history: History,
+    end: f64,
+    native: bool,
+    chrome: bool,
     pub ms: f64,
     pub playing: bool,
     reverse: bool,
@@ -26,7 +35,10 @@ pub(super) struct Clock {
 impl Default for Clock {
     fn default() -> Self {
         Self {
-            schedule: story::DEFAULT,
+            history: History::legacy(story::DEFAULT).expect("default journey"),
+            end: END,
+            native: false,
+            chrome: true,
             ms: 10_000.,
             playing: false,
             reverse: false,
@@ -39,18 +51,39 @@ impl Default for Clock {
 }
 impl Clock {
     pub fn sync(&mut self, draft: &Value) {
-        let next = story::Schedule::read(&draft["phases"]);
-        if self.schedule != next {
-            self.schedule = next;
-            self.seek(self.ms);
+        let next = journey::history(draft).expect("validated journey");
+        self.native = draft.get("journeys").is_some();
+        self.end = journey::end(draft);
+        if self.history != next {
+            self.history = next;
+            self.seek(if self.native {
+                journey::cursor(draft)
+            } else {
+                self.ms.min(self.end)
+            });
         }
     }
+    fn prefix(&self) -> &[story::history::Event] {
+        self.history.through(self.ms).expect("valid transport time")
+    }
     pub fn index(&self) -> usize {
-        self.schedule.phase(self.ms)
+        self.prefix().last().expect("Boot").row()
     }
     pub fn status(&self) -> Value {
-        json!({"ms":self.ms,"playing":self.playing,"phase":PHASES[self.index()],
-               "speed":self.speed,"loop":self.looping,"reverse":self.reverse})
+        let prefix = self.prefix();
+        let current = prefix.last().expect("Boot");
+        let prompt = current.prompt().map(|p| match p {
+            Prompt::Login => "login",
+            Prompt::Luks => "luks",
+            Prompt::Unlock => "unlock",
+        });
+        let state = current.phase.name().trim_start_matches("halmasuit.visual.");
+        json!({"ms":self.ms,"playing":self.playing,"phase":PHASES[current.row()],
+               "speed":self.speed,"loop":self.looping,"reverse":self.reverse,
+               "chrome_visible":self.chrome,"end_ms":self.end.max(self.ms),"event_index":prefix.len()-1,
+               "state":state,"prompt":prompt,"actions":current.actions(),
+               "failures":prefix.iter().rev().take_while(|e|e.action==Action::Retry).count(),
+               "session":prefix.iter().filter(|e|e.action==Action::Login).count()})
     }
     pub const fn seek(&mut self, ms: f64) {
         self.ms = ms;
@@ -69,14 +102,22 @@ impl Clock {
             self.speed
         };
         let at = elapsed.as_secs_f64().mul_add(rate * 1000., self.ms);
-        if let Some(limit) = self.until
+        if !at.is_finite() || (at > 0. && !journey::valid_ms(at)) {
+            self.seek(self.ms);
+        } else if let Some(limit) = self.until
             && at >= limit
         {
             self.seek(limit);
+        } else if self.native && (self.end == 0. || self.ms > self.end) {
+            if at <= 0. {
+                self.seek(0.);
+            } else {
+                self.ms = at;
+            }
         } else if self.looping && self.until.is_none() {
-            self.ms = at.rem_euclid(END);
-        } else if at <= 0. || at >= END {
-            self.seek(at.clamp(0., END));
+            self.ms = at.rem_euclid(self.end);
+        } else if at <= 0. || at >= self.end {
+            self.seek(at.clamp(0., self.end));
         } else {
             self.ms = at;
         }
@@ -84,7 +125,11 @@ impl Clock {
     pub fn apply(&mut self, cmd: &Value, hz: u16) -> io::Result<()> {
         let invalid = || io::Error::other("invalid transport command, cue or time");
         match cmd["op"].as_str().ok_or_else(invalid)? {
-            "play" | "reverse" => {
+            "toggle_chrome" => self.chrome = cmd["value"].as_bool().ok_or_else(invalid)?,
+            "restart" | "play" | "reverse" => {
+                if cmd["op"] == "restart" {
+                    self.seek(0.);
+                }
                 self.reverse = cmd["op"] == "reverse";
                 self.playing = true;
                 self.until = None;
@@ -96,16 +141,22 @@ impl Clock {
                     .iter()
                     .position(|name| name.eq_ignore_ascii_case(phase))
                     .ok_or_else(invalid)?;
-                self.seek(self.schedule.start(i));
+                let e = self
+                    .history
+                    .events()
+                    .iter()
+                    .find(|e| e.row() == i)
+                    .ok_or_else(invalid)?;
+                self.seek(e.ms);
             }
             "audition" => {
-                let i = self.index();
-                let start = self.schedule.start(i);
-                let end = self.schedule.start(i + 1);
+                let i = self.prefix().len();
+                let start = self.history.events()[i - 1].ms;
+                let end = self.history.events().get(i).map_or(self.end, |e| e.ms);
                 if cmd["retry"] == true {
                     let marker = start.midpoint(end);
-                    self.seek(marker - 450.);
-                    self.until = Some((marker + 800.).min(end - 1.));
+                    self.seek((marker - 450.).max(start));
+                    self.until = Some((marker + 800.).min((end - 1.).max(start)));
                 } else {
                     self.seek(start);
                     self.until = Some(end);
@@ -126,15 +177,20 @@ impl Clock {
                 // Even at u16::MAX Hz, an overflowing step is far past either end.
                 steps.frames = steps.frames.saturating_add(frames);
                 let ms = steps.origin_ms + f64::from(steps.frames) * 1000. / f64::from(hz);
-                self.seek(ms.clamp(0., END));
-                if ms > 0. && ms < END {
+                let at = if self.native {
+                    ms.max(0.)
+                } else {
+                    ms.clamp(0., self.end)
+                };
+                self.seek(at);
+                if ms > 0. && (self.native || ms < self.end) {
                     self.steps = Some(steps);
                 }
             }
             "seek" => self.seek(
                 cmd["ms"]
                     .as_f64()
-                    .filter(|x| (0.0..=END).contains(x))
+                    .filter(|x| journey::valid_ms(*x) && (self.native || *x <= self.end))
                     .ok_or_else(invalid)?,
             ),
             "loop" => self.looping = cmd["value"].as_bool().ok_or_else(invalid)?,
@@ -273,7 +329,9 @@ fn retimed_transport_and_renderer_agree_at_exact_cut() -> io::Result<()> {
     clock.apply(&json!({"op":"cue","phase":"greeter"}), 120)?;
     assert_eq!(clock.ms.to_bits(), 6500_f64.to_bits());
     let manifest = serde_json::from_str(super::MANIFEST)?;
-    let frame = story::sample_at(&manifest, &super::Edits::default(), 8000., clock.schedule)?;
+    let frame = clock
+        .history
+        .sample(&manifest, &super::Edits::default(), 8000.)?;
     assert_eq!(frame["stage"], 1.5);
     Ok(())
 }

@@ -1,0 +1,261 @@
+//! The draft stores inputs only. Reconstruct every path through History so
+//! loading, editing and sampling agree about ties, prompts and legal actions.
+use super::{
+    PHASES,
+    document::field,
+    story::{
+        Schedule,
+        history::{Action, History},
+    },
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{collections::HashSet, io, time::Duration};
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Input {
+    ms: f64,
+    action: Action,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Path {
+    name: String,
+    cursor_ms: f64,
+    end_ms: f64,
+    #[serde(default)]
+    legacy_count: usize,
+    events: Vec<Input>,
+}
+
+impl Path {
+    fn from_history(name: String, history: &History, cursor_ms: f64, end_ms: f64) -> Self {
+        let events = history.events();
+        Self {
+            name,
+            cursor_ms,
+            end_ms,
+            legacy_count: events.iter().take_while(|e| e.legacy()).count(),
+            events: events
+                .iter()
+                .map(|e| Input {
+                    ms: e.ms,
+                    action: e.action,
+                })
+                .collect(),
+        }
+    }
+    fn history(&self) -> io::Result<History> {
+        let mut history = History::new();
+        let Some((first, tail)) = self.events.split_first() else {
+            return Err(invalid());
+        };
+        if first.ms != 0.
+            || first.action != Action::Boot
+            || self.name.trim().is_empty()
+            || !valid_ms(self.end_ms)
+            || !valid_ms(self.cursor_ms)
+            || self.cursor_ms > self.end_ms
+        {
+            return Err(invalid());
+        }
+        let mut last = 0.;
+        for event in tail {
+            if event.ms < last || event.ms > self.end_ms {
+                return Err(invalid());
+            }
+            history.record(event.ms, event.action)?;
+            last = event.ms;
+        }
+        history.mark_imported(self.legacy_count)?;
+        Ok(history)
+    }
+}
+
+fn invalid() -> io::Error {
+    io::Error::other("invalid Studio journey, name or event time")
+}
+
+pub fn valid_ms(ms: f64) -> bool {
+    ms >= 0. && Duration::try_from_secs_f64(ms / 1000.).is_ok()
+}
+
+pub fn start(draft: &mut Value) {
+    let events = [
+        (0, Action::Boot),
+        (3000, Action::ShowLuks),
+        (3750, Action::Retry),
+        (5000, Action::UnlockDisk),
+        (9000, Action::Login),
+        (14000, Action::Lock),
+        (17250, Action::Retry),
+        (18500, Action::Unlock),
+        (23000, Action::Shutdown),
+    ]
+    .map(|(ms, action)| Input {
+        ms: f64::from(ms),
+        action,
+    });
+    draft["journeys"] = json!({"selected":"Main","paths":[{"name":"Main","cursor_ms":8500.,"end_ms":25500.,"events":events}]});
+}
+
+fn paths(draft: &Value) -> Option<&Vec<Value>> {
+    draft["journeys"]["paths"].as_array()
+}
+
+fn active(draft: &Value) -> Option<&Value> {
+    paths(draft)?
+        .iter()
+        .find(|p| p["name"] == draft["journeys"]["selected"])
+}
+
+pub fn validate(draft: &Value) -> io::Result<()> {
+    if draft.get("journeys").is_none() {
+        return Ok(());
+    }
+    active(draft).ok_or_else(invalid)?;
+    let mut seen = HashSet::new();
+    for path in paths(draft).ok_or_else(invalid)? {
+        let path = Path::deserialize(path)?;
+        path.history()?;
+        if !seen.insert(path.name) {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
+pub fn history(draft: &Value) -> io::Result<History> {
+    if draft.get("journeys").is_none() {
+        return History::legacy(Schedule::read(&draft["phases"]));
+    }
+    Path::deserialize(active(draft).ok_or_else(invalid)?)?.history()
+}
+
+pub fn end(draft: &Value) -> f64 {
+    active(draft)
+        .and_then(|p| p["end_ms"].as_f64())
+        .unwrap_or(24000.)
+}
+
+pub fn cursor(draft: &Value) -> f64 {
+    active(draft)
+        .and_then(|p| p["cursor_ms"].as_f64())
+        .unwrap_or(10000.)
+}
+
+pub fn describe(draft: &Value, details: &mut Value) {
+    let h = history(draft).expect("validated journey");
+    details["scenario"] = active(draft).map_or_else(|| json!("Main"), |p| p["name"].clone());
+    details["scenarios"] = paths(draft).map_or_else(
+        || json!(["Main"]),
+        |list| list.iter().map(|p| p["name"].clone()).collect(),
+    );
+    details["events"] = h
+        .events()
+        .iter()
+        .map(|e| json!({"action":e.action,"ms":e.ms,"phase":PHASES[e.row()]}))
+        .collect();
+}
+
+fn unique(paths: &[Value], prefix: &str) -> String {
+    (1..)
+        .map(|i| format!("{prefix} {i}"))
+        .find(|name| !paths.iter().any(|p| p["name"] == *name))
+        .expect("finite paths")
+}
+
+fn retime(path: &mut Path, cmd: &Value) -> io::Result<()> {
+    let i: usize = serde_json::from_value(cmd["index"].clone())?;
+    let ms = cmd["ms"].as_f64().ok_or_else(invalid)?;
+    if i == 0 || i >= path.events.len() {
+        return Err(invalid());
+    }
+    if i + 1 == path.events.len() {
+        path.end_ms = ms + (path.end_ms - path.events[i].ms);
+    }
+    path.events[i].ms = ms;
+    path.cursor_ms = ms;
+    path.history()?;
+    Ok(())
+}
+
+fn advance(draft: &Value, h: &History) -> f64 {
+    let e = h.events().last().expect("Boot");
+    let row = e.row();
+    let turn = &draft["controls"]["hexrain"]["phases"][PHASES[row]]["stage"];
+    let default = match e.action {
+        Action::Retry => return 1000.,
+        Action::ShowLuks => 0.,
+        Action::Shutdown => crate::wallpaper::hexrain::CLOSE_DURATION.as_secs_f64() * 1000.,
+        _ => 3000.,
+    };
+    turn["duration_ms"].as_f64().unwrap_or(default)
+        + turn["delay_ms"].as_f64().unwrap_or_default()
+        + 1000.
+}
+
+/// Called on the candidate draft. The caller commits the edit as one undo
+/// entry only after validating every path, including the abandoned future.
+pub fn edit(draft: &mut Value, cmd: &Value) -> io::Result<()> {
+    if draft.get("journeys").is_none() {
+        let old = Path::from_history("Main".into(), &history(draft)?, cursor(draft), end(draft));
+        draft["journeys"] = json!({"selected":"Main","paths":[old]});
+    }
+    let list = paths(draft).ok_or_else(invalid)?;
+    let mut path = Path::deserialize(active(draft).ok_or_else(invalid)?)?;
+    let mut replace = true;
+    match field(cmd, "op")? {
+        "scenario" => {
+            draft["journeys"]["selected"] = json!(field(cmd, "name")?);
+            return Ok(());
+        }
+        "new_scenario" => {
+            let name = if cmd.get("name").is_some() {
+                field(cmd, "name")?.to_owned()
+            } else {
+                unique(list, "Journey")
+            };
+            path = Path::from_history(name, &History::new(), 0., 0.);
+            replace = false;
+        }
+        "retime_event" => retime(&mut path, cmd)?,
+        "record" => {
+            let ms = cmd["ms"].as_f64().ok_or_else(invalid)?;
+            let mut h = path.history()?;
+            h.record(ms, Action::deserialize(&cmd["action"])?)?;
+            if ms < path.end_ms {
+                path.name = unique(list, "Fork");
+                replace = false;
+            }
+            let end = ms + advance(draft, &h);
+            let cursor = if cmd["advance"] == true { end } else { ms };
+            path = Path::from_history(path.name, &h, cursor, end);
+        }
+        _ => return Err(invalid()),
+    }
+    let index = if replace {
+        list.iter().position(|p| p["name"] == path.name)
+    } else {
+        None
+    };
+    draft["journeys"]["selected"] = json!(path.name);
+    let list = draft["journeys"]["paths"]
+        .as_array_mut()
+        .expect("validated paths");
+    if let Some(i) = index {
+        list[i] = json!(path)
+    } else {
+        list.push(json!(path))
+    }
+    Ok(())
+}
+
+pub fn inherits(draft: &Value) -> bool {
+    paths(draft).is_some_and(|list| {
+        list.iter()
+            .all(|p| p["legacy_count"].as_u64().unwrap_or(0) == 0)
+    })
+}
