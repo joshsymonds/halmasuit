@@ -121,12 +121,36 @@ fn response(mut value: Value) -> Result<Vec<u8>> {
         "revision":value["revision"],"rendered_revision":value["rendered_revision"],
         "rendered_ms":value["rendered_ms"],"ms":value["ms"],"busy":value["busy"],
         "compact":true,"result":value["result"],"error":value["error"]});
+    // Keep Clock::status usable even when the expanded event log alone
+    // exceeds a frame. The client needs these fields to choose its next action.
+    for key in [
+        "playing",
+        "phase",
+        "speed",
+        "loop",
+        "reverse",
+        "chrome_visible",
+        "end_ms",
+        "event_index",
+        "state",
+        "prompt",
+        "actions",
+        "failures",
+        "session",
+    ] {
+        if let Some(field) = value.get_mut(key) {
+            ack[key] = field.take();
+        }
+    }
     if encode(&ack).is_err() {
         ack["result"] = Value::Null;
         ack["error"] = json!("Studio result exceeds the message limit");
     }
+    if let Some(name) = value.get_mut("scenario") {
+        ack["scenario"] = name.take();
+    }
     ack["job"] = value["job"].take();
-    if let Ok(frame) = encode(&ack) {
+    if let Ok(frame) = encode_ack(&mut ack) {
         return Ok(frame);
     }
     if let Some(job) = ack["job"].as_object_mut() {
@@ -152,13 +176,26 @@ fn response(mut value: Value) -> Result<Vec<u8>> {
             error.truncate(error.floor_char_boundary(4096));
             error.push('…');
         }
-        if let Ok(frame) = encode(&ack) {
+        if let Ok(frame) = encode_ack(&mut ack) {
             return Ok(frame);
         }
     }
     ack["result"] = Value::Null;
     ack["error"] = json!("Studio result exceeds the message limit");
-    encode(&ack)
+    encode_ack(&mut ack)
+}
+
+// A user-supplied scenario name can itself exceed a frame. Keep the
+// command outcome and worker report intact when only the name won't fit.
+fn encode_ack(ack: &mut Value) -> Result<Vec<u8>> {
+    let frame = encode(ack);
+    if frame.is_ok() || !ack["scenario"].is_string() {
+        return frame;
+    }
+    let name = ack["scenario"].take();
+    let compact = encode(ack);
+    ack["scenario"] = name;
+    compact
 }
 
 fn connect(dir: &Path, target: &str, command: &Value) -> Result<BufReader<UnixStream>> {
@@ -537,6 +574,56 @@ mod tests {
         assert_eq!(reply["rendered_revision"], 11);
         assert_eq!(reply["result"], "imported");
         assert_eq!(reply["compact"], true);
+        Ok(())
+    }
+
+    #[test]
+    fn recording_status_keeps_scenario_and_transport() -> Result<()> {
+        use super::super::{journey, transport::Clock};
+
+        for end in [11, 25_001] {
+            let mut events = vec![
+                json!({"ms":0,"action":"boot"}),
+                json!({"ms":1,"action":"show_greeter"}),
+            ];
+            events.extend((2..=end).map(|ms| json!({"ms":ms,"action":"retry"})));
+            let draft = json!({"journeys":{"selected":"Retries","paths":[{
+                "name":"Retries","cursor_ms":end,"end_ms":end,"events":events
+            }]}});
+            let mut clock = Clock::default();
+            clock.sync(&draft);
+            let mut status = clock.status();
+            journey::describe(&draft, &mut status);
+            let oversized = serde_json::to_vec(&status)?.len() >= LIMIT;
+            assert_eq!(oversized, end == 25_001);
+            status["draft"] = draft;
+            let frame = response(status)?;
+            assert!(frame.len() <= LIMIT);
+            let reply = receive(&mut frame.as_slice())?;
+            assert_eq!(reply["scenario"], "Retries");
+            for (key, expected) in clock.status().as_object().unwrap() {
+                assert_eq!(reply.get(key), Some(expected), "{key}");
+            }
+            if oversized {
+                assert_eq!(reply["compact"], true);
+                assert!(reply.get("events").is_none());
+            } else {
+                assert_eq!(reply["events"].as_array().unwrap().len(), 12);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_scenario_keeps_state_and_job() -> Result<()> {
+        let job = json!({"op":"capture","capture":"still.png"});
+        let status = json!({"scenario":"x".repeat(LIMIT),"state":"greeter",
+            "job":job,"result":"saved"});
+        let reply = receive(&mut response(status)?.as_slice())?;
+        assert!(reply["scenario"].is_null());
+        assert_eq!(reply["state"], "greeter");
+        assert_eq!(reply["job"], job);
+        assert_eq!(reply["result"], "saved");
         Ok(())
     }
 
