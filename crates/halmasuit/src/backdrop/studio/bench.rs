@@ -386,7 +386,9 @@ fn open_render(
     let base = super::export::bundle(native);
     result["bundle"] = json!(base);
     let edited;
-    let root = if !files.is_null() {
+    let root = if files.is_null() {
+        &base
+    } else {
         edited = rain_overlay(&base, files, &mut inputs)?;
         result["editedPasses"] = json!(
             PASSES
@@ -395,8 +397,6 @@ fn open_render(
                 .collect::<Vec<_>>()
         );
         edited.path()
-    } else {
-        &base
     };
     let render = Render::new(root, layout)?;
     if native == render.scene.scaled_turns() {

@@ -566,7 +566,7 @@ mod tests {
         ] {
             let idle = |events| {
                 let (frame, commands) = draw(Some(current), events);
-                assert!(commands.is_empty());
+                assert_eq!(commands, Vec::<Value>::new());
                 frame
             };
             let frame = idle(vec![]);
