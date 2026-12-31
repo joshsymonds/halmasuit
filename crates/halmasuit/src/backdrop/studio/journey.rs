@@ -421,6 +421,22 @@ mod motion {
             &json!({"op":"record","ms":22000.,"action":"shutdown","advance":true}),
         )?;
         assert_eq!(cursor(doc.draft()).to_bits(), 24800_f64.to_bits());
+        let selection = Selection {
+            from: Some(3),
+            row: 6,
+            imported_resume: false,
+        };
+        let mut clip = Clip::new(doc.draft(), selection)?;
+        let start = clip.ms();
+        clip.tick(Duration::from_millis(2150));
+        let manifest = serde_json::from_str(super::super::MANIFEST)?;
+        assert_eq!(
+            clip.history
+                .sample(&manifest, &super::super::Edits::default(), clip.ms())?["shutdown_progress"],
+            1.
+        );
+        clip.tick(Duration::from_millis(650));
+        assert_eq!(clip.ms().to_bits(), start.to_bits());
         Ok(())
     }
 
@@ -437,6 +453,7 @@ mod motion {
                 Selection {
                     from: Some(2),
                     row: 3,
+                    imported_resume: false,
                 },
             )?;
             let start = clip.ms();
