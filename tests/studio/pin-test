@@ -1,46 +1,85 @@
-#!/usr/bin/env bash
-# Rehearse shared input and consumer checks without fetching.
-set -euo pipefail
-check=$(realpath "$(dirname "$0")/pin-check")
-dir=$(mktemp -d)
-trap 'rm -rf "$dir"' EXIT
-cd "$dir"
-mkdir -p home-manager/hosts hosts/gnomon
-home="home-manager/hosts/gnomon.nix"
-studio=inputs.halmasuit.packages.x86_64-linux.halmasuit-studio
-echo "home.packages = [ $studio ];" > "$home"
-continuity=hosts/gnomon/continuity.nix
-module=inputs.halmasuit.nixosModules.continuity
-printf '%s\n' "$module" 'nativeTurns = true;' > "$continuity"
-sha=4d6c459a254461a4c505791ca6306fce1f542df6
-jq -n --arg sha "$sha" '{root:"root",nodes:{
-    root:{inputs:{halmasuit:"halmasuit"}},
-    halmasuit:{locked:{type:"github",owner:"joshsymonds",repo:"halmasuit",rev:$sha}}
-}}' > flake.lock
-"$check" "$sha"
-reject_consumer() {
-    local file=$1
-    shift
-    printf '%s\n' "$@" > "$file"
-    if "$check" "$sha"; then
-        echo "Unexpectedly accepted $*" >&2
-        exit 1
-    fi
-}
-reject_consumer "$home" 'home.packages = [ inputs.halmasuit.packages.x86_64-linux.halmasuit pkgs.halmasuit-studio ];'
-reject_consumer "$home" "# home.packages = [ $studio ];"
-reject_consumer "$home" 'home.packages = [ pkgs.halmasuit-studio ];' "/*" "$studio" "*/"
-reject_consumer "$home" "home.packages = [ $studio-extra ];"
-reject_consumer "$home" "home.packages = [ other.$studio ];"
-reject_consumer "$home" "example = \"$studio\";"
-echo "home.packages = [ inputs.halmasuit.packages.\${pkgs.stdenv.hostPlatform.system}.halmasuit-studio ];" > "$home"
-"$check" "$sha"
-reject_consumer "$continuity" "# $module" 'nativeTurns = true;'
-reject_consumer "$continuity" "$module" '# nativeTurns = true;'
-printf '%s\n' "$module" 'nativeTurns = true;' > "$continuity"
-"$check" "$sha"
-if "$check" "0000000000000000000000000000000000000000"; then exit 1; fi
-jq '.nodes.root.inputs.studio="studio" | .nodes.studio=.nodes.halmasuit' flake.lock > split.lock
-mv split.lock flake.lock
-if "$check" "$sha"; then exit 1; fi
-echo 'Rejected stale revision and split pin'
+#!/usr/bin/env python3
+"""Rehearse the read-only pin check in a private, disposable checkout."""
+import json
+from pathlib import Path
+import subprocess
+from tempfile import TemporaryDirectory
+
+CHECK = Path(__file__).resolve().with_name("pin-check")
+SHA = "4d6c459a254461a4c505791ca6306fce1f542df6"
+STUDIO = "inputs.halmasuit.packages.x86_64-linux.halmasuit-studio"
+MODULE = "inputs.halmasuit.nixosModules.continuity"
+HOME = "{ inputs, pkgs, ... }: { home.packages = [ " + STUDIO + " ]; }"
+CONTINUITY = """{ inputs, pkgs, ... }: {
+  imports = [ inputs.halmasuit.nixosModules.continuity ];
+  services.halmasuit.wallpaper = {
+    type = "hexrain";
+    source = inputs.halmasuit.lib.mkHexrain {
+      inherit pkgs;
+      nativeTurns = true;
+    };
+  };
+}"""
+
+
+def rehearse(root):
+    home = root / "home-manager/hosts/gnomon.nix"
+    continuity = root / "hosts/gnomon/continuity.nix"
+    home.parent.mkdir(parents=True)
+    continuity.parent.mkdir(parents=True)
+    inputs = {"halmasuit": "halmasuit"}
+    locked = dict(type="github", owner="joshsymonds", repo="halmasuit", rev=SHA)
+    nodes = {"root": {"inputs": inputs}, "halmasuit": {"locked": locked}}
+    failures = []
+
+    def check(name, *, studio=HOME, compositor=CONTINUITY, sha=SHA, accept=False):
+        home.write_text(studio)
+        continuity.write_text(compositor)
+        (root / "flake.lock").write_text(json.dumps({"root": "root", "nodes": nodes}))
+        result = subprocess.run([CHECK, sha], cwd=root, capture_output=True, text=True)
+        if result.returncode != (0 if accept else 1):
+            failures.append(f"{name} returned {result.returncode} {result.stderr}")
+
+    check("shared pin", accept=True)
+    check("host system", accept=True,
+          studio=HOME.replace("x86_64-linux", "${pkgs.stdenv.hostPlatform.system}"))
+    for selection in [
+        STUDIO.removesuffix("-studio") + " pkgs.halmasuit-studio",
+        "\n# " + STUDIO + "\n",
+        "pkgs.halmasuit-studio /*\n" + STUDIO + "\n*/",
+        STUDIO + "-extra",
+        "other." + STUDIO,
+        f'"{STUDIO}"',
+    ]:
+        check(selection, studio=HOME.replace(STUDIO, selection))
+    check("commented home", studio="# " + HOME)
+    check("quoted example", studio=f'example = "{STUDIO}";')
+    check("unused studio", studio=HOME.replace("home.packages", "example"))
+    for selection in ["\n# " + MODULE + "\n", MODULE + "-extra", "other." + MODULE]:
+        check(selection, compositor=CONTINUITY.replace(MODULE, selection))
+    check("unused module", compositor=CONTINUITY.replace("imports", "example"))
+    check("commented native", compositor=CONTINUITY.replace("nativeTurns", "# nativeTurns"))
+    check("unrelated native", compositor=CONTINUITY.replace("nativeTurns", "nonnativeTurns"))
+    check("overridden package", compositor=CONTINUITY.replace(
+        "imports =", "services.halmasuit.package = pkgs.halmasuit; imports ="))
+    check("wrong native source", compositor=CONTINUITY.replace(
+        "inputs.halmasuit.lib", "inputs.other.lib"))
+    check("unrelated native option", compositor=CONTINUITY.replace(
+        "nativeTurns = true;", "nativeTurns = false; example = { nativeTurns = true; };"))
+    for override in [
+        "services.halmasuit.fromInitrd.enable = false;",
+        "services.halmasuit = { fromInitrd = { enable = false; }; };",
+        "services.halmasuit = { package = pkgs.halmasuit; };",
+    ]:
+        check(override, compositor=CONTINUITY.replace("imports =", override + " imports ="))
+    check("stale revision", sha="0" * 40)
+    inputs["studio"] = "studio"
+    nodes["studio"] = nodes["halmasuit"]
+    check("split pin")
+    if failures:
+        raise SystemExit("\n".join(failures))
+    print("Shared pin and consumer fixtures passed")
+
+
+with TemporaryDirectory(prefix="studio-pin-") as directory:
+    rehearse(Path(directory))
