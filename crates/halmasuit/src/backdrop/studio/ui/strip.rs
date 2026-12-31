@@ -23,8 +23,8 @@ pub(super) const fn height(width: f32, expanded: bool) -> f32 {
 }
 
 fn playback(ui: &mut e::Ui, art: &Art, s: &Value, out: &mut Vec<Value>) {
-    if art.button(ui, Icon::Previous, "", "Go to start", Kind::Plain) {
-        out.push(json!({"op":"seek","ms":0}));
+    if art.button(ui, Icon::Previous, "", "Play from start", Kind::Plain) {
+        out.push(op("restart"));
     }
     if art.button(ui, Icon::Back, "", "Back one frame (←)", Kind::Plain) {
         out.push(json!({"op":"step","frames":-1}));

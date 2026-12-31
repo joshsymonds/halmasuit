@@ -1,6 +1,7 @@
 //! One revision stream for attached clients, transport, console and widgets.
 use super::{
     super::Layout,
+    audition::Clip,
     commands,
     completion::Completion,
     document::{Document, field},
@@ -48,6 +49,7 @@ impl App {
             scene,
             details,
             ui: Ui::default(),
+            clip: None,
             jobs: Jobs::default(),
             layout: Layout::new((960, 540), 1)?,
             hz: 120,
@@ -133,6 +135,7 @@ struct App {
     monitor: bool,
     scene: Scene,
     ui: Ui,
+    clip: Option<Clip>,
     jobs: Jobs,
     revision: u64,
     rendered: u64,
@@ -359,6 +362,9 @@ impl App {
             | "loop" | "step" | "speed" | "audition" => {
                 let index = self.clock.index();
                 self.clock.apply(cmd, self.hz)?;
+                if !matches!(op, "toggle_chrome" | "speed" | "loop") {
+                    self.ui.follow();
+                }
                 self.delayed = Duration::ZERO;
                 self.transport_changed(index);
                 return Ok(Value::Null);
@@ -387,6 +393,13 @@ impl App {
         {
             self.scene.invalidate_media();
         }
+        if matches!(
+            op,
+            "scenario" | "new_scenario" | "record" | "retime_event" | "replay" | "open"
+        ) {
+            self.ui.follow();
+        }
+        self.clip = None;
         self.changed();
         Ok(result)
     }
@@ -459,6 +472,36 @@ impl App {
                 self.clock.playing = false;
             }
         }
+    }
+    fn audition(&mut self, completion: &Completion, elapsed: Duration) -> io::Result<()> {
+        if self.jobs.blocks_scene() {
+            return Ok(());
+        }
+        let Some(selection) = self.ui.selection() else {
+            self.clip = None;
+            self.scene.clear_audition();
+            return Ok(());
+        };
+        let Some(lease) = isolation::live()? else {
+            return Ok(());
+        };
+        let draft = self.doc.draft();
+        if self.clip.as_ref().is_none_or(|c| c.selection != selection) {
+            self.scene.clear_audition();
+            self.clip = Some(Clip::new(draft, selection)?);
+        }
+        let clip = self.clip.as_mut().expect("selected preview");
+        clip.tick(elapsed);
+        let dims = [self.layout.width, self.layout.height, self.layout.heads].map(u32::from);
+        let result = self.scene.audition(draft, &clip.history, clip.ms(), dims);
+        completion.scene(self.scene.renderer(), lease);
+        clip.waiting = result
+            .as_ref()
+            .is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock);
+        if clip.waiting {
+            return Ok(());
+        }
+        result
     }
     fn advance(&mut self, completion: &Completion) {
         let now = Instant::now();
@@ -537,6 +580,9 @@ impl App {
             }
         }
         self.draw(completion);
+        if let Err(e) = self.audition(completion, elapsed) {
+            self.message = format!("Lifecycle preview · {e}");
+        }
     }
     fn cancel_start_reply(&mut self) {
         if let Some((request, mut reply)) = self.start_reply.take() {
@@ -599,7 +645,11 @@ impl window::App for App {
         self.profiling
     }
     fn textures(&self) -> Vec<u32> {
-        self.scene.textures()
+        if self.ui.selection().is_some() {
+            self.scene.audition_textures()
+        } else {
+            self.scene.textures()
+        }
     }
     fn swapped(&mut self) {
         let now = Instant::now();
@@ -629,6 +679,7 @@ impl window::App for App {
     }
     fn needs_redraw(&self) -> bool {
         self.clock.playing
+            || self.ui.selection().is_some()
             || self.draw_state != Draw::Idle
             || matches!(self.close, Close::Closing(_))
     }

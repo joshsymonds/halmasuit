@@ -63,12 +63,21 @@ pub(super) fn turn_ms(from: f64, to: f64, shutdown: bool) -> io::Result<f64> {
     Ok(Duration::from_secs_f32(seconds).as_secs_f64() * 1000.)
 }
 
-pub(super) fn incoming_ms(draft:&Value,h:&History)->io::Result<f64>{
-    let manifest:Manifest=serde_json::from_str(super::MANIFEST)?;
-    let edits:Edits=serde_json::from_value(draft["controls"]["hexrain"].clone())?;
-    let at=h.events().last().expect("Boot").ms;
-    let track=Track::replay("stage",manifest.control("stage")?,&edits,h.replay(at)?,number)?;
-    Ok(track.ramps.last().map_or(0.,|r|(r.start+r.duration-at).max(0.)))
+pub(super) fn incoming_ms(draft: &Value, h: &History) -> io::Result<f64> {
+    let manifest: Manifest = serde_json::from_str(super::MANIFEST)?;
+    let edits: Edits = serde_json::from_value(draft["controls"]["hexrain"].clone())?;
+    let at = h.events().last().expect("Boot").ms;
+    let track = Track::replay(
+        "stage",
+        manifest.control("stage")?,
+        &edits,
+        h.replay(at)?,
+        number,
+    )?;
+    Ok(track
+        .ramps
+        .last()
+        .map_or(0., |r| (r.start + r.duration - at).max(0.)))
 }
 
 struct Ramp {

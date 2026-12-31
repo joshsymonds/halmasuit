@@ -195,7 +195,7 @@ fn narrow_scenario_and_speed_menus() {
 fn transport_uses_journey_end_and_individual_frames() {
     let mut window = Window::new(960.);
     for (icon, cmd) in [
-        (Icon::Previous, json!({"op":"seek","ms":0})),
+        (Icon::Previous, op("restart")),
         (Icon::Next, json!({"op":"seek","ms":25500})),
         (Icon::Back, json!({"op":"step","frames":-1})),
         (Icon::Forward, json!({"op":"step","frames":1})),

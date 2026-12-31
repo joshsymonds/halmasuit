@@ -184,25 +184,47 @@ fn retime(path: &mut Path, cmd: &Value) -> io::Result<()> {
 
 /// Use the real incoming travel distance for interrupted native turns.
 /// Explicit overrides retain their delay, duration and easing on replay.
-pub fn duration(draft:&Value,h:&History)->io::Result<f64>{
-    let events=h.events();
-    let e=events.last().expect("Boot");
-    if e.action==Action::Retry {return Ok(0.)}
-    let row=e.row();
-    let source=&draft["phases"][row];
-    let blend=if source["effect"]=="cut" || source["type"]=="hold" || row==0 {0.}else{source["ms"].as_f64().unwrap_or(800.)};
-    if source["type"]!="shader" || source["source"]!="hexrain"{return Ok(blend)}
-    let stages=&draft["controls"]["hexrain"]["phases"];
-    let key=if row==5 && !e.legacy() && stages["unlock"]["stage"].is_null(){"desktop"}else{PHASES[row]};
-    let turn=&stages[key]["stage"];
-    let travel=if let Some(ms)=turn["duration_ms"].as_f64(){
-        ms+turn["delay_ms"].as_f64().unwrap_or_default()
-    }else if row==1 && !e.legacy(){0.}else{
-        super::story::incoming_ms(draft,h)?
+pub fn duration(draft: &Value, h: &History) -> io::Result<f64> {
+    let events = h.events();
+    let e = events.last().expect("Boot");
+    if e.action == Action::Retry {
+        return Ok(0.);
+    }
+    let row = e.row();
+    let source = &draft["phases"][row];
+    let blend = if source["effect"] == "cut" || source["type"] == "hold" || row == 0 {
+        0.
+    } else {
+        source["ms"].as_f64().unwrap_or(800.)
     };
-    if matches!(source["effect"].as_str(),Some("wipe"|"dip")) || events.iter().rev().nth(1).is_some_and(|last|draft["phases"][last.row()]["source"]!=source["source"]){
+    if source["type"] != "shader" || source["source"] != "hexrain" {
+        return Ok(blend);
+    }
+    let stages = &draft["controls"]["hexrain"]["phases"];
+    let key = if row == 5 && !e.legacy() && stages["unlock"]["stage"].is_null() {
+        "desktop"
+    } else {
+        PHASES[row]
+    };
+    let turn = &stages[key]["stage"];
+    let travel = if let Some(ms) = turn["duration_ms"].as_f64() {
+        ms + turn["delay_ms"].as_f64().unwrap_or_default()
+    } else if row == 1 && !e.legacy() {
+        0.
+    } else {
+        super::story::incoming_ms(draft, h)?
+    };
+    if matches!(source["effect"].as_str(), Some("wipe" | "dip"))
+        || events
+            .iter()
+            .rev()
+            .nth(1)
+            .is_some_and(|last| draft["phases"][last.row()]["source"] != source["source"])
+    {
         Ok(travel.max(blend))
-    }else{Ok(travel)}
+    } else {
+        Ok(travel)
+    }
 }
 
 /// Called on the candidate draft. The caller commits the edit as one undo

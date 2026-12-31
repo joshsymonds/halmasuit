@@ -15,6 +15,8 @@ pub(super) struct Editor {
     from: Option<usize>,
     open: bool,
     icons: Option<Art>,
+    following: bool,
+    live: Vec<e::TextureId>,
 }
 
 impl Default for Editor {
@@ -24,6 +26,8 @@ impl Default for Editor {
             from: None,
             open: false,
             icons: None,
+            following: false,
+            live: Vec::new(),
         }
     }
 }
@@ -48,7 +52,25 @@ const fn binding(row: usize) -> &'static str {
 }
 
 impl Editor {
+    pub(super) const fn selection(&self) -> Option<super::super::audition::Selection> {
+        if self.following {
+            None
+        } else {
+            Some(super::super::audition::Selection {
+                from: self.from,
+                row: self.row,
+            })
+        }
+    }
+    pub(super) const fn follow(&mut self) {
+        self.following = true;
+    }
+    pub(super) fn live(&mut self, textures: &[e::TextureId]) {
+        self.live.clear();
+        self.live.extend_from_slice(textures);
+    }
     const fn select(&mut self, from: Option<usize>, row: usize, narrow: bool) {
+        self.following = false;
         self.row = row;
         self.from = from;
         self.open = narrow;
@@ -98,8 +120,34 @@ impl Editor {
         });
     }
 
+    fn video(&self, ui: &e::Ui, image: Rect, s: &Value) {
+        ui.painter().rect_filled(image, 8, super::BG);
+        if self.live.is_empty() {
+            ui.painter().text(
+                image.center(),
+                e::Align2::CENTER_CENTER,
+                "Waiting for preview",
+                e::FontId::proportional(13.),
+                MUTED,
+            );
+            return;
+        }
+        let ratio = super::number(&s["width"], 16.) / super::number(&s["height"], 9.).max(1.);
+        let count = f32::from(u16::try_from(self.live.len()).unwrap_or(u16::MAX));
+        let width = (image.width() / count).min(image.height() * ratio);
+        let mut corner = image.center() - vec2(width * count, width / ratio) * 0.5;
+        for &texture in &self.live {
+            ui.painter().image(
+                texture,
+                Rect::from_min_size(corner, vec2(width, width / ratio)),
+                Rect::from_min_max(e::Pos2::ZERO, e::pos2(1., 1.)),
+                Color::WHITE,
+            );
+            corner.x += width;
+        }
+    }
+
     fn properties(&self, ui: &mut e::Ui, s: &Value, out: &mut Vec<Value>) {
-        let phase = &s["draft"]["phases"][self.row];
         let to = name(self.row);
         let (kind, title) = self.from.map_or_else(
             || ("State backdrop", to.into()),
@@ -110,7 +158,17 @@ impl Editor {
         ui.add_space(5.);
         let width = ui.available_width().min(340.);
         let (image, _) = ui.allocate_exact_size(vec2(width, width * 9. / 16.), e::Sense::hover());
-        preview(ui, image, phase, self.row, self.from);
+        self.video(ui, image, s);
+        if s["events"].is_array() {
+            let label = if self.following {
+                "Journey preview · select a card or arrow to audition"
+            } else if self.from.is_some() {
+                "Looping transition · scrub for journey"
+            } else {
+                "Live state · scrub for journey"
+            };
+            ui.colored_label(TEAL, label);
+        }
         ui.add_space(7.);
         ui.spacing_mut().interact_size.y = 28.;
         ui.spacing_mut().combo_width = ui.available_width().min(300.);

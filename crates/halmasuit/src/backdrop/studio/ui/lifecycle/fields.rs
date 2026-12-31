@@ -115,7 +115,7 @@ pub(super) fn transition(ui: &mut e::Ui, s: &Value, row: usize, out: &mut Vec<Va
     let stages = &s["draft"]["controls"]["hexrain"]["phases"];
     let target = &stages[phase]["stage"];
     let authored = target["duration_ms"].as_u64();
-    let resume = row == 5 && !s["draft"]["journeys"].is_null();
+    let resume = row == 5 && super::super::super::journey::inherits(&s["draft"]);
     let inherited = resume && authored.is_none() && !stages["desktop"]["stage"].is_null();
     let default = if row == 6 { 1800 } else { 3000 };
     let turn = |ms: Option<u64>| json!({"op":"turn","phase":phase,"ms":ms});
@@ -130,7 +130,14 @@ pub(super) fn transition(ui: &mut e::Ui, s: &Value, row: usize, out: &mut Vec<Va
             out.push(turn(None));
         }
         if ui
-            .selectable_label(authored.is_some(), "Linear ramp")
+            .selectable_label(
+                authored.is_some(),
+                if authored.is_some() {
+                    "Stage ramp"
+                } else {
+                    "Linear ramp"
+                },
+            )
             .clicked()
             && authored.is_none()
         {
@@ -138,16 +145,18 @@ pub(super) fn transition(ui: &mut e::Ui, s: &Value, row: usize, out: &mut Vec<Va
         }
     });
     if let Some(ms) = authored {
-        if target["delay_ms"].as_u64().unwrap_or_default() != 0
-            || target["easing"].as_str().is_some_and(|v| v != "linear")
-        {
-            ui.label(
-                RichText::new("Custom timing. Editing duration requests a linear ramp.")
-                    .color(GOLD),
-            );
-        }
+        let easing = target["easing"].as_str().unwrap_or("linear");
+        let delay = target["delay_ms"].as_u64().unwrap_or_default();
+        let update = |ms, easing: &str| json!({"op":"turn","phase":phase,"ms":ms,"easing":easing,"delay_ms":delay});
         if let Some(next) = duration(ui, ms) {
-            out.push(turn(Some(next)));
+            out.push(update(next, easing));
+        }
+        ui.label("Easing");
+        if let Some(next) = combo(ui, "easing", easing, &["linear", "smoothstep"]) {
+            out.push(update(ms, &next));
+        }
+        if delay > 0 {
+            ui.small(format!("Starts after {delay} ms"));
         }
         if row == 6 {
             ui.label(RichText::new("A stage ramp replaces the native close to black.").color(GOLD));

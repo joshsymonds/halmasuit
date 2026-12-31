@@ -564,7 +564,7 @@ fn simulated_status() -> Value {
         "failures":2,"actions":["retry","unlock","logout","shutdown"],
         "chrome_visible":true,"ms":17500,"end_ms":25500,"event_index":1,
         "events":[{"action":"lock","phase":"lock","ms":14000},{"action":"retry","phase":"lock","ms":17250}],
-        "transitions":[[14000,15000],[17250,17250]],"scenario":"Main","scenarios":["Main"]})
+        "transitions":[[[14000,15000]],[]],"scenario":"Main","scenarios":["Main"]})
 }
 
 fn visible(output: &e::FullOutput, label: &str) -> bool {
@@ -691,7 +691,11 @@ fn simulator_replays_same_desktop_and_clears_shutdown_at_the_turn_end() {
     s["actions"] = json!([]);
     s["events"][1] = json!({"ms":23000,"action":"shutdown","phase":"shutdown"});
     for end in [24800, 24000] {
-        s["transitions"][1] = json!([23000, end]);
+        s["transitions"][1] = json!([[23000, end]]);
+        if end == 24000 {
+            s["draft"]["controls"]["hexrain"]["phases"]["shutdown"]["stage"] =
+                json!({"duration_ms":1000});
+        }
         for ms in [end - 1, end, 25500, end - 1] {
             s["ms"] = json!(ms);
             let output = draw(&s);

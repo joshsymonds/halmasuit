@@ -3,6 +3,14 @@ use super::{
 };
 use e::emath::Numeric;
 
+fn sought_time(ms: f64) -> Value {
+    if ms.fract() == 0. {
+        json!(u64::from_f64(ms))
+    } else {
+        json!(ms)
+    }
+}
+
 struct Rail {
     rect: Rect,
     end: f64,
@@ -68,7 +76,7 @@ impl Rail {
             .on_hover_text(format!("Retry at {}", time(ms)))
             .clicked()
         {
-            out.push(json!({"op":"seek","ms":u64::from_f64(ms)}));
+            out.push(json!({"op":"seek","ms":sought_time(ms)}));
         }
     }
 }

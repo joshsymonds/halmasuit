@@ -2,92 +2,116 @@
 //! or keeps the selected state alive, independently of scenario playback.
 use super::story::history::{Action, History};
 use serde_json::Value;
-use std::{io,time::Duration};
+use std::{io, time::Duration};
 
-#[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub struct Selection{
-    pub from:Option<usize>,
-    pub row:usize,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Selection {
+    pub from: Option<usize>,
+    pub row: usize,
 }
 
 pub struct Clip {
-    pub selection:Selection,
-    pub history:History,
-    origin:f64,
-    period:Option<f64>,
-    elapsed:f64,
-    pub waiting:bool,
-    pub error:Option<String>,
+    pub selection: Selection,
+    pub history: History,
+    origin: f64,
+    period: Option<f64>,
+    elapsed: f64,
+    pub waiting: bool,
 }
 
-fn path(row:usize)-> &'static [Action]{
-    use Action::{ShowLuks,ShowGreeter,Login,Lock,Unlock,Shutdown};
-    match row{
-        0=>&[],
-        1=>&[ShowLuks],
-        2=>&[ShowGreeter],
-        3=>&[ShowGreeter,Login],
-        4=>&[ShowGreeter,Login,Lock],
-        5=>&[ShowGreeter,Login,Lock,Unlock],
-        _=>&[ShowGreeter,Login,Shutdown],
+fn path(row: usize) -> &'static [Action] {
+    use Action::{Lock, Login, ShowGreeter, ShowLuks, Shutdown, Unlock};
+    match row {
+        0 => &[],
+        1 => &[ShowLuks],
+        2 => &[ShowGreeter],
+        3 => &[ShowGreeter, Login],
+        4 => &[ShowGreeter, Login, Lock],
+        5 => &[ShowGreeter, Login, Lock, Unlock],
+        _ => &[ShowGreeter, Login, Shutdown],
     }
 }
 
 impl Clip {
-    pub fn new(draft:&Value,selection:Selection)->io::Result<Self>{
-        let Selection{from,row}=selection;
-        let mut history=History::new();
-        let mut at=0.;
-        let mut duration=super::journey::duration(draft,&history)?;
-        let edge=match (from,row){
-            (None,_)=>None,
-            (Some(1),2)=>Some(Action::UnlockDisk),
-            (Some(3|4),2)=>Some(Action::Logout),
-            _=>path(row).last().copied(),
+    pub fn new(draft: &Value, selection: Selection) -> io::Result<Self> {
+        let Selection { from, row } = selection;
+        let mut history = History::new();
+        let mut at = 0.;
+        let mut duration = super::journey::duration(draft, &history)?;
+        let edge = match (from, row) {
+            (None, _) => None,
+            (Some(1), 2) => Some(Action::UnlockDisk),
+            (Some(3 | 4), 2) => Some(Action::Logout),
+            _ => path(row).last().copied(),
         };
-        for action in path(from.unwrap_or(row)).iter().copied().chain(edge){
-            at+=duration+1000.;
-            history.record(at,action)?;
-            duration=super::journey::duration(draft,&history)?;
+        for action in path(from.unwrap_or(row)).iter().copied().chain(edge) {
+            at += duration + 1000.;
+            history.record(at, action)?;
+            duration = super::journey::duration(draft, &history)?;
         }
         // Let the author see both sides of a cut, including an immediate
         // transition. The native shutdown reaches black and holds it.
-        let (origin,period)=if from.is_some() || row==6 {
-            (at-350.,Some(duration+1000.))
-        }else{(at+duration,None)};
-        Ok(Self{selection,history,origin,period,elapsed:0.,waiting:false,error:None})
+        let (origin, period) = if from.is_some() || row == 6 {
+            (at - 350., Some(duration + 1000.))
+        } else {
+            (at + duration, None)
+        };
+        Ok(Self {
+            selection,
+            history,
+            origin,
+            period,
+            elapsed: 0.,
+            waiting: false,
+        })
     }
-    pub fn tick(&mut self,delta:Duration){
+    pub fn tick(&mut self, delta: Duration) {
         if !self.waiting {
-            self.elapsed+=delta.as_secs_f64()*1000.;
-            if let Some(period)=self.period{self.elapsed%=period;}
+            self.elapsed += delta.as_secs_f64() * 1000.;
+            if let Some(period) = self.period {
+                self.elapsed %= period;
+            }
         }
     }
-    pub fn ms(&self)->f64{self.origin+self.elapsed}
+    pub fn ms(&self) -> f64 {
+        self.origin + self.elapsed
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backdrop::studio::{document::Document,journey};
+    use crate::backdrop::studio::{document::Document, journey};
     use serde_json::json;
 
     #[test]
-    fn looping_an_edited_resume_leaves_the_recording_alone()->io::Result<()>{
-        let mut doc=Document::simulator(None)?;
-        doc.edit(2,&json!({"op":"turn","phase":"unlock","ms":750}))?;
-        let before=doc.draft().clone();
-        let mut clip=Clip::new(doc.draft(),Selection{from:Some(4),row:5})?;
-        assert_eq!(clip.history.events().last().unwrap().action,Action::Unlock);
-        assert_eq!(clip.history.through(clip.ms())?.last().unwrap().action,Action::Lock);
-        let start=clip.ms();
+    fn looping_an_edited_resume_leaves_the_recording_alone() -> io::Result<()> {
+        let mut doc = Document::simulator(None)?;
+        doc.edit(2, &json!({"op":"turn","phase":"unlock","ms":750}))?;
+        let before = doc.draft().clone();
+        let mut clip = Clip::new(
+            doc.draft(),
+            Selection {
+                from: Some(4),
+                row: 5,
+            },
+        )?;
+        assert_eq!(clip.history.events().last().unwrap().action, Action::Unlock);
+        assert_eq!(
+            clip.history.through(clip.ms())?.last().unwrap().action,
+            Action::Lock
+        );
+        let start = clip.ms();
         clip.tick(Duration::from_millis(800));
-        assert_eq!(clip.history.through(clip.ms())?.last().unwrap().action,Action::Unlock);
+        assert_eq!(
+            clip.history.through(clip.ms())?.last().unwrap().action,
+            Action::Unlock
+        );
         clip.tick(Duration::from_millis(950));
-        assert_eq!(clip.ms().to_bits(),start.to_bits());
-        assert_eq!(journey::cursor(doc.draft()).to_bits(),8500_f64.to_bits());
-        assert_eq!(doc.draft(),&before);
-        doc.edit(2,&json!({"op":"undo"}))?;
+        assert_eq!(clip.ms().to_bits(), start.to_bits());
+        assert_eq!(journey::cursor(doc.draft()).to_bits(), 8500_f64.to_bits());
+        assert_eq!(doc.draft(), &before);
+        doc.edit(2, &json!({"op":"undo"}))?;
         assert!(!doc.dirty());
         Ok(())
     }

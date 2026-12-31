@@ -8,6 +8,7 @@ mod deck;
 mod inspector;
 mod lifecycle;
 mod mock;
+mod scenario;
 mod strip;
 use chrome::{Art, EDGE, FIELD, Icon, Kind, LABEL, MUTED};
 mod panels;
@@ -32,6 +33,7 @@ pub struct Ui {
     inspector_hidden: bool,
     lifecycle: lifecycle::Editor,
     editing: bool,
+    scenario_open: bool,
     expanded: Option<bool>,
     query: String,
     scope: Option<usize>,
@@ -179,7 +181,7 @@ impl Ui {
                 if full {
                     canvas(ui, &art, textures, s);
                 } else if self.editing {
-                    self.lifecycle.show(ui, s, &mut out);
+                    self.editor(ui, textures, s, &mut out);
                 } else {
                     self.simulator(ui, &art, textures, s, &mut out);
                 }
@@ -211,6 +213,55 @@ impl Ui {
         }
         self.art = Some(art);
         out
+    }
+
+    pub fn selection(&self) -> Option<super::audition::Selection> {
+        self.editing.then(|| self.lifecycle.selection()).flatten()
+    }
+
+    pub const fn follow(&mut self) {
+        self.lifecycle.follow();
+    }
+
+    fn editor(&mut self, ui: &mut e::Ui, textures: &[TextureId], s: &Value, out: &mut Vec<Value>) {
+        let wide = ui.available_width() >= 1130.;
+        let mut play_here = false;
+        let mut body = ui.available_rect_before_wrap();
+        if wide {
+            self.scenario_open = false;
+            let mut panel = body;
+            panel.min.x = panel.right() - 270.;
+            body.max.x = panel.left() - 12.;
+            let mut column = ui.new_child(e::UiBuilder::new().max_rect(panel));
+            play_here = scenario::show(&mut column, s, out);
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .selectable_label(self.scenario_open, "Scenario")
+                    .clicked()
+                {
+                    self.scenario_open = !self.scenario_open;
+                }
+                ui.colored_label(TEAL, mock::title(s));
+                if !self.scenario_open && ui.button("Play in Simulator").clicked() {
+                    play_here = true;
+                }
+            });
+            body = ui.available_rect_before_wrap();
+        }
+        let mut editor = ui.new_child(e::UiBuilder::new().max_rect(body));
+        if self.scenario_open {
+            play_here = scenario::show(&mut editor, s, out);
+        } else {
+            self.lifecycle.live(textures);
+            self.lifecycle.show(&mut editor, s, out);
+        }
+        if play_here {
+            self.editing = false;
+            self.scenario_open = false;
+            self.follow();
+            out.push(op("play"));
+        }
     }
 
     fn timeline(&mut self, root: &mut e::Ui, art: &Art, s: &Value, out: &mut Vec<Value>, pad: i8) {

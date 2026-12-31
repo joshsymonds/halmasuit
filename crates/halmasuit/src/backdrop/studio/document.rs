@@ -267,7 +267,7 @@ fn turn(draft: &mut Value, cmd: &Value) -> io::Result<Value> {
             "hexrain",
             &json!({"op":"get","phase":target,"key":"stage"}),
         )?;
-        json!({"op":"set","key":"stage","phase":phase,"value":value["value"],"duration_ms":cmd["ms"],"easing":"linear","delay_ms":0})
+        json!({"op":"set","key":"stage","phase":phase,"value":value["value"],"duration_ms":cmd["ms"],"easing":cmd["easing"].as_str().unwrap_or("linear"),"delay_ms":cmd["delay_ms"].as_u64().unwrap_or(0)})
     };
     project::edit(draft, "hexrain", &edit)
 }
@@ -1078,7 +1078,8 @@ fn retimed_cues_validate_round_trip_and_undo() -> io::Result<()> {
 fn retimed_blend_begins_at_new_boundary() -> io::Result<()> {
     let phases =
         json!([{"type":"solid"},{"type":"solid","start_ms":4000,"effect":"crossfade","ms":800}]);
-    let visible = |ms| super::scene::contributing(&json!({"phases":phases}), ms, 800);
+    let draft = json!({"phases":phases});
+    let visible = |ms| super::scene::contributing(&draft, ms, 800);
     assert!(visible(3999.)?.eq([0]));
     assert!(visible(4400.)?.eq([0, 1]));
     assert!(visible(4800.)?.eq([1]));

@@ -243,11 +243,15 @@ pub(super) fn paint(ui: &e::Ui, art: &Art, rect: Rect, s: &Value) {
         }
         "boot" | "shutdown" => {
             if phase == "shutdown" {
-                let end = s["transitions"][at][1].as_f64().unwrap_or_else(|| {
-                    crate::wallpaper::hexrain::CLOSE_DURATION
-                        .as_secs_f64()
-                        .mul_add(1000., Schedule::read(&s["draft"]["phases"]).start(i))
-                });
+                let start = s["events"][at]["ms"]
+                    .as_f64()
+                    .unwrap_or_else(|| Schedule::read(&s["draft"]["phases"]).start(i));
+                let stage = &s["draft"]["controls"]["hexrain"]["phases"]["shutdown"]["stage"];
+                let end = start
+                    + stage["delay_ms"].as_f64().unwrap_or_default()
+                    + stage["duration_ms"].as_f64().unwrap_or_else(|| {
+                        crate::wallpaper::hexrain::CLOSE_DURATION.as_secs_f64() * 1000.
+                    });
                 if ms >= end {
                     return;
                 }

@@ -100,6 +100,13 @@ impl Editor {
                 if selected { GOLD } else { INK },
             );
             outline(ui, rect, selected, response.hovered(), true);
+            if s["phase"] == super::PHASES[row] || (row == 3 && s["phase"] == "unlock") {
+                ui.painter().circle_filled(
+                    rect.right_bottom() - vec2(11., caption * 0.5),
+                    4.,
+                    super::TEAL,
+                );
+            }
         }
 
         self.arrows(ui, map, narrow);
