@@ -1,21 +1,80 @@
 """Interactions between the installed command, document, scene and worker."""
 
 import fcntl
+import io
 import json
 import os
 import selectors
 import shutil
 import socket
+import struct
+import termios
+import time
 from pathlib import Path
+
+from PIL import Image
 
 from fixtures import MARKERS, SHADER, ffmpeg, marked_clip
 
 
-def slow_viewport(app):
-    """Keep a PNG in flight while the attached editor changes frames."""
+def watch_recovery(event, paused):
+    deadline = time.monotonic() + 15
+    dropped = 0
+    while True:
+        assert time.monotonic() < deadline, "watch did not reach paused frame"
+        item = event(deadline)
+        if item["op"] == "gap":
+            assert item["dropped"] > 0
+            dropped += item["dropped"]
+        elif item["op"] == "frame" and item["revision"] == paused["revision"]:
+            assert item["frame"] == paused["frame"]
+            assert item["rendered_ms"] == paused["rendered_ms"]
+            return dropped
+
+
+def slow_watch(app):
+    """Leave the server's peer unread until a full history has passed."""
+    runtime = Path(app.options["env"]["XDG_RUNTIME_DIR"])
+    app.call("seek", ms=0)
+    with socket.socket(socket.AF_UNIX) as conn:
+        conn.settimeout(10)
+        conn.connect(str(runtime / "halmasuit-studio" / app.target))
+        conn.sendall(b'{"op":"watch"}\n')
+        playing = app.call("play")
+        queued = 0
+        last_growth = playing["frame"]
+
+        def stalled(state):
+            nonlocal queued, last_growth
+            available, = struct.unpack("i", fcntl.ioctl(conn, termios.FIONREAD, bytes(4)))
+            if available != queued:
+                queued = available
+                last_growth = state["frame"]
+            # ipc.rs retains 32 events. Allow for a pending partial write
+            # and a draw that has not reached publish() yet.
+            return queued and state["playing"] and state["frame"] - last_growth >= 40
+
+        advanced = app.until("watch queue stalled across 40 draws", stalled, 35)
+        assert advanced["ms"] > playing["ms"]
+        paused = app.call("pause")
+        assert paused["frame"] >= advanced["frame"] and not paused["playing"]
+        with conn.makefile("rb") as stream:
+            def event(deadline):
+                conn.settimeout(max(0, deadline - time.monotonic()))
+                line = stream.readline()
+                assert line, "slow watch disconnected"
+                return json.loads(line)
+
+            dropped = watch_recovery(event, paused)
+        assert dropped > 0, f"slow watch never reported dropped events ({queued} bytes queued)"
+        print("watch recovered after dropping", dropped, flush=True)
+
+
+def slow_viewport(app, *, closing=None):
+    """Hold a viewport write across edits or an attached close request."""
     previous = app.rendered()
     runtime = Path(app.options["env"]["XDG_RUNTIME_DIR"])
-    fifo = app.root / "viewport.png"
+    fifo = app.root / ("closing.png" if closing else "viewport.png")
     os.mkfifo(fifo)
     with socket.socket(socket.AF_UNIX) as conn, selectors.DefaultSelector() as events:
         conn.settimeout(10)
@@ -27,19 +86,30 @@ def slow_viewport(app):
             assert events.select(10), "viewport write did not start"
             # A full pipe holds the writer. Playhead commands and the
             # profile lease must remain available until we drain it.
-            changed = app.call("step", frames=1)
-            assert changed["frame"] > previous["frame"]
-            app.job("profile", frames=1, warmup=0)
-            total = 0
+            if closing:
+                app.call("close", discard=True)
+                # Hold past the normal 100 ms close grace period.
+                time.sleep(0.3)
+                assert closing.poll() is None, "closed with a blocked viewport writer"
+            else:
+                changed = app.call("step", frames=1)
+                assert changed["frame"] > previous["frame"]
+                app.job("profile", frames=1, warmup=0)
+            png = bytearray()
             while True:
                 assert events.select(10), "viewport writer stalled"
                 chunk = pixels.read(65536)
                 if not chunk:
                     break
-                total += len(chunk)
-            assert total > capacity, "PNG did not fill the fixture pipe"
+                png.extend(chunk)
+            assert len(png) > capacity, "PNG did not fill the fixture pipe"
+            assert png.endswith(b"\x00\x00\x00\x00IEND\xaeB\x60\x82"), "incomplete viewport PNG"
+            with Image.open(io.BytesIO(png), formats=["PNG"]) as image:
+                assert image.size == (previous["width"] * previous["heads"], previous["height"])
+                image.verify()
         with conn.makefile("rb") as response:
             reply = json.loads(response.readline())
+        assert not reply.get("error"), reply.get("error")
         for key in ("frame", "rendered_ms", "rendered_layout", "rendered_revision"):
             assert reply["result"][key] == reply[key] == previous[key], key
 
@@ -120,7 +190,7 @@ def replace_media(app, image, video):
     for kind, path in (("image", image), ("video", video)):
         app.call("import", type=kind, path=path, phase="all")
         app.call("seek", ms=500)
-        before = app.parity()
+        before = app.parity(solid=image if kind == "image" else None)
         other = path.with_name("replacement" + path.suffix)
         args = ["-frames:v", "1"] if kind == "image" else ["-c:v", "libx264"]
         ffmpeg("-f", "lavfi", "-i", "color=orange:s=160x90:r=12:d=2", *args, other)
@@ -133,7 +203,7 @@ def replace_media(app, image, video):
         assert report["error"] and report["frame"] == start["frame"], report
         assert not stale.exists()
         app.call("reload")
-        orange = app.parity()
+        orange = app.parity(solid=path)
         assert before != orange, kind
 
     # A fresh asset ID at the same path must also see replacement pixels.
@@ -141,7 +211,7 @@ def replace_media(app, image, video):
     ffmpeg("-f", "lavfi", "-i", "color=blue:s=160x90:r=12:d=2", "-c:v", "libx264", other)
     other.replace(video)
     app.call("import", type="video", path=video, phase="all")
-    assert orange != app.parity(), "reimported video"
+    assert orange != app.parity(solid=video), "reimported video"
 
 
 def overlap(app, clip):

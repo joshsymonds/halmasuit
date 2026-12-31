@@ -17,7 +17,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "studio"))
 import regressions
-from fixtures import SHADER, child, desktop_command, display, ffmpeg, media, pixels, wait
+from fixtures import SHADER, check_content, child, desktop_command, display, ffmpeg, media, pixels, wait
 
 
 def evaluate(module, *, alternate=""):
@@ -158,7 +158,7 @@ class Studio:
             if requested:
                 assert live["render_node"] == str(Path(requested).resolve(strict=True))
 
-    def parity(self, state=None):
+    def parity(self, state=None, *, solid=None):
         if state is None:
             state = self.rendered()
         assert self.ready(state)
@@ -177,7 +177,7 @@ class Studio:
         width, height = state["width"] * state["heads"], state["height"]
         for path in (live, still):
             assert struct.unpack(">II", path.read_bytes()[16:24]) == (width, height)
-        assert len(a) == width * height * 3
+        check_content(a, state, solid)
         assert a == b, f"viewport/capture mismatch at {state['ms']} ms"
         print("pixel match", state["ms"], "ms", state["heads"], "heads", state["active"], flush=True)
         return a
@@ -221,39 +221,22 @@ def subscription(app):
         assert current["dirty"] and current["revision"] == revision
         app.call("console", line="undo")
         assert app.rendered()["values"][key] == 3
-        # Fill the CLI pipe, Unix send buffer and bounded event history.
-        # Count actual draws so slow software rendering cannot skip the test.
+        # Keep exercising the installed CLI through playback and pause.
+        # Its pipe cannot tell us whether the server's socket is full.
         app.call("seek", ms=0)
         playing = app.call("play")
-        # The server expires a stalled write after 10 s. On slower renderers
-        # free one pipeful every 4 s, retaining every byte for the gap check.
-        next_read = time.monotonic() + 4
 
         def advanced_enough(state):
-            nonlocal next_read
-            if time.monotonic() >= next_read and events.select(0):
+            if events.select(0):
                 drain()
-                next_read = time.monotonic() + 4
             return state["playing"] and state["frame"] >= playing["frame"] + 250
 
-        advanced = app.until("playback with slow watch", advanced_enough, 35)
+        advanced = app.until("playback with CLI watch", advanced_enough, 35)
         assert advanced["ms"] > playing["ms"]
         paused = app.call("pause")
         assert paused["frame"] >= advanced["frame"] and not paused["playing"]
-        deadline = time.monotonic() + 15
-        dropped = 0
-        while True:
-            assert time.monotonic() < deadline
-            item = event(deadline)
-            if item["op"] == "gap":
-                assert item["dropped"] > 0
-                dropped += item["dropped"]
-            elif item["op"] == "frame" and item["revision"] == paused["revision"]:
-                assert item["frame"] == paused["frame"]
-                assert item["rendered_ms"] == paused["rendered_ms"]
-                break
-        assert dropped > 0, "slow watch never reported dropped events"
-        print("watch recovered after dropping", dropped, flush=True)
+        regressions.watch_recovery(event, paused)
+    regressions.slow_watch(app)
     app.call("redo")
     assert app.rendered()["values"][key] == 7
 
@@ -288,7 +271,7 @@ def timeline(app):
     stride = 640 * 3
     left, right = (b"".join(first[i:i + stride // 2] for i in range(offset, len(first), stride))
                    for offset in (0, stride // 2))
-    assert left != right and min(left) != max(left) and min(right) != max(right)
+    assert left != right
     app.call("seek", ms=23500)
     app.call("seek", ms=13500)
     assert app.parity() == first
@@ -419,7 +402,7 @@ def project(app, shader, image, video):
     app.call("cue", phase="lock")
     fallback = app.call("import", path=image, type="image")["result"]
     app.call("assign", phase="lock", effect="crossfade", ms=450)
-    effects(app)
+    effects(app, image)
     app.call("cue", phase="unlock")
     app.call("import", path=video, type="video")
     app.call("video", loop=False, fallback=fallback)
@@ -493,12 +476,12 @@ def project(app, shader, image, video):
     app.call("save", path=app.root / "video.json")
 
 
-def effects(app):
+def effects(app, image):
     # Compare against the two opaque endpoints. SHADER is time independent.
     app.call("seek", ms=12999)
     outgoing = app.parity()
     app.call("seek", ms=13450)
-    incoming = app.parity()
+    incoming = app.parity(solid=image)
     assert incoming != outgoing
     app.call("seek", ms=13180)
     crossfade = app.parity()
@@ -507,7 +490,7 @@ def effects(app):
     app.call("assign", phase="lock", effect="dip")
     dip = app.parity()
     app.call("assign", phase="lock", effect="cut")
-    cut = app.parity()
+    cut = app.parity(solid=image)
     assert len({crossfade, wipe, dip, cut}) == 4
     assert cut == incoming
     # 180 / 450 = 40%. Allow rounding of normalized GLES color channels.
@@ -683,7 +666,10 @@ def exercise(app, shader, image, video):
         regressions.overlap(app, video)
         regressions.shared_clip(app)
         regressions.replace_media(app, image, video)
-        app.call("close", discard=True)
+        # Restore the same detailed frame that filled the first viewport pipe.
+        app.call("open", path=app.root / "first.json", discard=True)
+        app.call("seek", ms=8500)
+        regressions.slow_viewport(app, closing=window)
         assert window.wait(timeout=10) == 0
     assert not app.targets()
     assert not (app.root / "halmasuit-studio.json").exists()
