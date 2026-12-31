@@ -124,26 +124,24 @@ fn painting_manifest_never_quantizes_presets() {
         "active":"hexrain","revision":12,"manifest":manifest,"phase":"lock",
         "draft":{"controls":{"hexrain":{"phases":{"lock":{"stage":stage}}}}}
     });
-    let collapsed = ctx.run_ui(RawInput::default(), |ctx| {
-        assert_eq!(ui.show(ctx, &[], &status), Vec::<Value>::new());
-    });
+    let paint = |ui: &mut Ui, events| {
+        let input = RawInput {
+            events,
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 1200.))),
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ctx| {
+            assert_eq!(ui.show(ctx, &[], &status), Vec::<Value>::new());
+        })
+    };
+    paint(&mut ui, vec![]);
+    let collapsed = paint(&mut ui, vec![]);
     let count = manifest["controls"].as_object().unwrap().len();
     let toggle = text_center(&collapsed, &format!("Shader parameters · {count}"));
-    let _ = ctx.run_ui(
-        RawInput {
-            events: click_at(toggle),
-            ..Default::default()
-        },
-        |ctx| {
-            assert_eq!(ui.show(ctx, &[], &status), Vec::<Value>::new());
-        },
-    );
+    paint(&mut ui, click_at(toggle));
     for scope in [None, Some(4)] {
         ui.scope = scope;
-        let painted = ctx.run_ui(RawInput::default(), |ctx| {
-            assert_eq!(ui.show(ctx, &[], &status), Vec::<Value>::new());
-        });
-        text_center(&painted, "Front suns");
+        let painted = paint(&mut ui, vec![]);
         text_center(&painted, "Preset +");
     }
 
