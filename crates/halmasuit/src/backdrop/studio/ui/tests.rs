@@ -752,6 +752,8 @@ fn simulator_respects_imported_chrome_per_visit() {
 #[test]
 fn simulator_exposes_phase_controls_only_for_imported_cues() {
     let ctx = Context::default();
+    ctx.set_fonts(super::super::fonts::load().unwrap());
+    ctx.global_style_mut(chrome::style);
     let draw = |s: &Value, events| {
         let mut out = vec![];
         let output = ctx.run_ui(
@@ -767,10 +769,18 @@ fn simulator_exposes_phase_controls_only_for_imported_cues() {
     };
     let mut s = simulated_status();
     s["legacy_cue"] = json!(true);
+    draw(&s, vec![]);
     let output = draw(&s, vec![]).0;
     assert_eq!(
         draw(&s, click_at(text_center(&output, "+ Add chrome"))).1,
         [json!({"op":"chrome","phase":"lock","mode":"on"})]
+    );
+    assert_eq!(
+        draw(&s, click_at(text_center(&output, "Simulate failure"))).1,
+        [
+            json!({"op":"chrome","phase":"lock","mode":"failure"}),
+            json!({"op":"audition","retry":true})
+        ]
     );
     s["legacy_cue"] = json!(false);
     assert!(!visible(&draw(&s, vec![]).0, "+ Add chrome"));
