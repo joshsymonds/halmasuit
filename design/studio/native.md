@@ -131,3 +131,20 @@ The harness creates private Wayland windows and temporary media.
 Use --phase-b to reuse the VM suite’s H.264 clip and fallback PNG. Read
 the actual renderer and timer validity before interpreting timings.
 Headless VM screenshots do not establish GPU rendering or hardware time.
+
+### Native window presentation
+
+With `bin` set as above, use Python 3.10+ (standard library only), `grim`
+on PATH and the unwrapped Sway executable. The test needs GLES access to
+`/dev/dri/renderD128`.
+
+```sh
+python3 -B tests/studio/presentation.py "$bin" /path/to/sway-unwrapped/bin/sway
+```
+
+The test starts a private 1252 × 1432 headless Sway output and captures
+only that output in memory. It waits for paused Boot at 1.5 s and Desktop
+at 8.5 s. At each cue the inspector and preview must both show varied
+colors, and consecutive preview samples must match. At least 25% of the
+sampled preview pixels must change by 16 or more in an RGB channel between
+cues. Changes in the inspector or timeline cannot satisfy that check.
