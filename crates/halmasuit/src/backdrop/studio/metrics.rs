@@ -11,6 +11,19 @@ use smithay::backend::renderer::gles::{GlesRenderer, ffi};
 type Unavailable = &'static str;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Frame {
+    attempt: u64,
+    layout: [u16; 4],
+}
+
+impl Frame {
+    fn layout_json(self) -> Value {
+        let [width, height, heads, hz] = self.layout;
+        json!({"width": width, "height": height, "heads": heads, "hz": hz})
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Outcome {
     revision: u64,
     success: bool,
@@ -21,7 +34,7 @@ pub struct Metrics {
     software: Option<bool>,
     outcome: Option<Outcome>,
     renderer: String,
-    previous: Option<(u64, Instant)>,
+    previous: Option<(Frame, Instant)>,
     cadence_ns: Option<u128>,
     submit_ns: Option<u128>,
     gpu: Timer,
@@ -71,14 +84,21 @@ impl Metrics {
         })
     }
 
-    pub fn begin(&mut self, renderer: &mut GlesRenderer, frame: u64) {
+    /// Snapshot `[width, height, heads, hz]` before submission. A pending
+    /// query may outlive several changes to the requested layout.
+    pub fn begin(&mut self, renderer: &mut GlesRenderer, attempt: u64, layout: [u16; 4]) {
+        let frame = Frame { attempt, layout };
         let now = Instant::now();
         if let Ok(load) = &mut self.load {
             load.poll(now);
         }
         self.gpu.begin(renderer, frame);
         let started = Instant::now();
-        self.cadence_ns = cadence(self.previous, frame, started);
+        self.cadence_ns = cadence(
+            self.previous.map(|(last, at)| (last.attempt, at)),
+            attempt,
+            started,
+        );
         self.previous = Some((frame, started));
         self.submit_ns = None;
         self.outcome = None;
@@ -102,12 +122,14 @@ impl Metrics {
             "software": self.software,
             "revision": self.outcome.map(|o| o.revision),
             "success": self.outcome.map(|o| o.success),
-            "frame": self.previous.map(|(frame, _)| frame),
+            "frame": self.previous.map(|(frame, _)| frame.attempt),
+            "layout": self.previous.map(|(frame, _)| frame.layout_json()),
             "submit_ns": self.submit_ns,
             "cadence_ns": self.cadence_ns,
             "cadence_source": "monitored draw starts",
             "gpu_ns": self.gpu.sample.ok().map(|(_, _, ns)| ns),
-            "gpu_frame": self.gpu.sample.ok().map(|(frame, _, _)| frame),
+            "gpu_frame": self.gpu.sample.ok().map(|(frame, _, _)| frame.attempt),
+            "gpu_layout": self.gpu.sample.ok().map(|(frame, _, _)| frame.layout_json()),
             "gpu_revision": self.gpu.sample.ok().map(|(_, o, _)| o.revision),
             "gpu_success": self.gpu.sample.ok().map(|(_, o, _)| o.success),
             "gpu_reason": self.gpu.sample.err(),
@@ -122,11 +144,11 @@ impl Metrics {
 
 struct Query {
     id: u32,
-    frame: u64,
+    frame: Frame,
     started: Instant,
 }
 
-type Sample = Result<(u64, Outcome, u64), Unavailable>;
+type Sample = Result<(Frame, Outcome, u64), Unavailable>;
 
 impl Query {
     fn validate(
@@ -166,7 +188,7 @@ impl Timer {
         self.sample = Err(why);
     }
 
-    fn begin(&mut self, renderer: &mut GlesRenderer, frame: u64) {
+    fn begin(&mut self, renderer: &mut GlesRenderer, frame: Frame) {
         let Ok(bits) = self.bits else { return };
         if renderer
             .with_context(|gl| {
@@ -360,21 +382,37 @@ mod tests {
                 revision: 9,
                 success: false,
             }),
-            previous: Some((44, Instant::now())),
+            previous: Some((
+                Frame {
+                    attempt: 44,
+                    layout: [960, 540, 1, 120],
+                },
+                Instant::now(),
+            )),
             cadence_ns: Some(100),
             submit_ns: Some(20),
             gpu: Timer {
                 bits: Ok(64),
                 active: None,
                 pending: None,
-                sample: Ok((
-                    41,
+                sample: Query {
+                    id: 1,
+                    frame: Frame {
+                        attempt: 41,
+                        layout: [320, 180, 2, 60],
+                    },
+                    started: Instant::now(),
+                }
+                .validate(
                     Outcome {
                         revision: 7,
                         success: true,
                     },
+                    64,
+                    100,
+                    false,
                     50,
-                )),
+                ),
             },
             load: Err("no EGL render node"),
         };
@@ -389,6 +427,14 @@ mod tests {
         assert_eq!(status["submit_ns"], 20);
         assert_eq!(status["gpu_frame"], 41);
         assert_eq!(status["gpu_ns"], 50);
+        assert_eq!(
+            status["layout"],
+            json!({"width":960,"height":540,"heads":1,"hz":120})
+        );
+        assert_eq!(
+            status["gpu_layout"],
+            json!({"width":320,"height":180,"heads":2,"hz":60})
+        );
         assert!(status["load_pct"].is_null());
         assert_eq!(status["load_reason"], "no EGL render node");
         metrics.gpu.disable("timer read failed");
@@ -396,6 +442,10 @@ mod tests {
         assert!(metrics.status()["gpu_ns"].is_null());
         assert!(metrics.status()["gpu_revision"].is_null());
         assert!(metrics.status()["gpu_success"].is_null());
+        assert_eq!(metrics.status().get("gpu_layout"), Some(&Value::Null));
+        assert_eq!(metrics.status()["layout"], status["layout"]);
+        metrics.previous = None;
+        assert_eq!(metrics.status().get("layout"), Some(&Value::Null));
     }
 
     #[test]
@@ -444,12 +494,15 @@ mod tests {
         };
         let query = Query {
             id: 1,
-            frame: 41,
+            frame: Frame {
+                attempt: 41,
+                layout: [320, 180, 2, 60],
+            },
             started: Instant::now(),
         };
         assert_eq!(
             query.validate(outcome, 32, 100, false, 50),
-            Ok((41, outcome, 50))
+            Ok((query.frame, outcome, 50))
         );
         assert!(query.validate(outcome, 32, 100, true, 50).is_err());
         assert!(query.validate(outcome, 32, 1 << 32, false, 50).is_err());
