@@ -721,7 +721,7 @@ mod tests {
             (output, commands)
         };
         let (frame, idle) = draw(vec![]);
-        assert!(idle.is_empty());
+        assert_eq!(idle, Vec::<Value>::new());
         text_center(&frame, "Ramp ");
         text_center(&frame, "3000");
         text_center(&frame, "linear");

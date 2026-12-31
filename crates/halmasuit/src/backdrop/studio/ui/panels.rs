@@ -22,7 +22,7 @@ fn builtin(id: &str) -> bool {
 }
 
 fn source_id(s: &Value) -> Option<SourceId> {
-    let active = s.get("asset_id").unwrap_or(&s["active"]).as_str()?;
+    let active = s.get("asset_id").unwrap_or_else(|| &s["active"]).as_str()?;
     if !builtin(active) && s["draft"]["assets"][active]["type"] != "shader" {
         return None;
     }
@@ -97,7 +97,7 @@ impl Files {
                 }));
             }
         });
-        let active = string(s.get("asset_id").unwrap_or(&s["active"]));
+        let active = string(s.get("asset_id").unwrap_or_else(|| &s["active"]));
         if let Some(assets) = s["draft"]["assets"].as_object() {
             for (id, asset) in assets.iter().filter(|(id, _)| !builtin(id)) {
                 ui.push_id(id, |ui| {

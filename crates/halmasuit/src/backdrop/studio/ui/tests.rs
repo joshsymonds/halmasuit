@@ -35,7 +35,7 @@ fn reopening_a_project_preserves_window_artwork() {
         .map(|(id, _)| id)
         .filter(|id| *id != TextureId::default())
         .collect::<Vec<_>>();
-    assert!(!art.is_empty());
+    assert_eq!(art.len(), 2);
     for _ in 0..3 {
         ui.reset_document();
         let delta = draw(&mut ui);

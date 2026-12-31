@@ -136,6 +136,15 @@ impl Scene {
         self.media.set_poll_exact(true);
     }
 
+    fn retain_sources(&mut self, phases: &Value, layers: &[Layer]) {
+        self.sources.retain(|(id, origin), _| {
+            layers.iter().any(|layer| {
+                phases[layer.index]["source"] == *id
+                    && sources::video_origin(phases, layer.index) == *origin
+            })
+        });
+    }
+
     fn prime(&mut self, draft: &Value, ms: f64, layers: &[Layer], exact: bool) -> io::Result<()> {
         for layer in layers {
             if draft["phases"][layer.index]["type"] == "video" {
@@ -256,12 +265,7 @@ impl Scene {
             self.prime(draft, ms, &layers, false)?;
         }
         self.allocate(size.into(), heads.into())?;
-        self.sources.retain(|(id, origin), _| {
-            layers.iter().any(|layer| {
-                phases[layer.index]["source"] == *id
-                    && sources::video_origin(phases, layer.index) == *origin
-            })
-        });
+        self.retain_sources(phases, &layers);
         let mut rendered = Vec::with_capacity(layers.len());
         let mut asset_layers = Vec::with_capacity(layers.len());
         let mut sample = Sample {
