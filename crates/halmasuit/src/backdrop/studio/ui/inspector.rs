@@ -45,6 +45,16 @@ impl Ui {
         e::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                if s["events"].is_array() && s["draft"]["journeys"].is_null() {
+                    let mut classic = self.deck == super::Deck::SevenCues;
+                    if ui.checkbox(&mut classic, "Seven-cue layout").changed() {
+                        self.deck = if classic {
+                            super::Deck::SevenCues
+                        } else {
+                            super::Deck::Timeline
+                        };
+                    }
+                }
                 self.performance(ui, s, out);
                 ui.add_space(10.);
                 card(ui, |ui| self.backdrop(ui, s, out));

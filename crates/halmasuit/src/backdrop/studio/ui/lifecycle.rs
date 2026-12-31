@@ -1,4 +1,5 @@
 //! Selection belongs to this view. Editing never seeks or records a simulator action.
+use super::super::audition::Selection;
 use super::{
     Art, Color, EDGE, GOLD, INK, MUTED, PHASES, Rect, RichText, SURFACE, TEAL, Value, combo, e,
     json, string, vec2,
@@ -14,9 +15,9 @@ pub(super) struct Editor {
     row: usize,
     from: Option<usize>,
     open: bool,
+    pub(super) preview: Option<Selection>,
     icons: Option<Art>,
     following: bool,
-    imported_resume: bool,
     pub(super) scenario_open: bool,
     pub(super) import: Option<usize>,
     live: Vec<e::TextureId>,
@@ -28,9 +29,9 @@ impl Default for Editor {
             row: 3,
             from: None,
             open: false,
+            preview: None,
             icons: None,
             following: false,
-            imported_resume: false,
             scenario_open: false,
             import: None,
             live: Vec::new(),
@@ -58,25 +59,19 @@ const fn binding(row: usize) -> &'static str {
 }
 
 impl Editor {
-    pub(super) const fn selection(&self) -> Option<super::super::audition::Selection> {
-        if self.following {
-            None
-        } else {
-            Some(super::super::audition::Selection {
-                from: self.from,
-                imported_resume: self.imported_resume,
-                row: self.row,
-            })
-        }
-    }
     pub(super) const fn follow(&mut self) {
         self.following = true;
+        self.preview = None;
     }
-    pub(super) fn live(&mut self, textures: &[e::TextureId]) {
+    pub(super) fn live(&mut self, main: &[e::TextureId], preview: &[e::TextureId]) {
+        let textures = if self.following { main } else { preview };
         self.live.clear();
         self.live.extend_from_slice(textures);
     }
-    const fn select(&mut self, from: Option<usize>, row: usize, narrow: bool) {
+    fn select(&mut self, from: Option<usize>, row: usize, narrow: bool) {
+        if self.following || self.row != row || self.from != from {
+            self.live.clear();
+        }
         self.following = false;
         self.row = row;
         self.from = from;
@@ -84,7 +79,6 @@ impl Editor {
     }
 
     pub(super) fn show(&mut self, ui: &mut e::Ui, s: &Value, out: &mut Vec<Value>) {
-        self.imported_resume = s["imported_resume"] == true;
         let area = ui.available_rect_before_wrap();
         let narrow = area.width() < 850.;
         let mut graph = area;
@@ -166,6 +160,13 @@ impl Editor {
         ui.add_space(5.);
         let width = ui.available_width().min(340.);
         let (image, _) = ui.allocate_exact_size(vec2(width, width * 9. / 16.), e::Sense::hover());
+        if !self.following && ui.is_rect_visible(image) {
+            self.preview = Some(Selection {
+                row: self.row,
+                from: self.from,
+                imported_resume: s["imported_resume"] == true,
+            });
+        }
         self.video(ui, image, s);
         if s["events"].is_array() {
             let label = if self.following {

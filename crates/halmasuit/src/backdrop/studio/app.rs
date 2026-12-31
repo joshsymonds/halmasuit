@@ -1,7 +1,7 @@
 //! One revision stream for attached clients, transport, console and widgets.
 use super::{
     super::Layout,
-    audition::Clip,
+    audition::{Clip, Selection},
     commands,
     completion::Completion,
     document::{Document, field},
@@ -51,6 +51,7 @@ impl App {
             details,
             ui: Ui::default(),
             clip: None,
+            failed_preview: None,
             jobs: Jobs::default(),
             layout: Layout::new((960, 540), 1)?,
             hz: 120,
@@ -137,6 +138,7 @@ struct App {
     scene: Scene,
     ui: Ui,
     clip: Option<Clip>,
+    failed_preview: Option<Selection>,
     jobs: Jobs,
     revision: u64,
     rendered: u64,
@@ -406,7 +408,7 @@ impl App {
         ) {
             self.ui.follow();
         }
-        self.clip = None;
+        self.reset_preview();
         self.changed();
         Ok(result)
     }
@@ -480,15 +482,28 @@ impl App {
             }
         }
     }
+    fn reset_preview(&mut self) {
+        self.clip = None;
+        self.failed_preview = None;
+    }
+    fn preview_pending(&self) -> bool {
+        self.ui
+            .selection()
+            .is_some_and(|selection| self.failed_preview != Some(selection))
+    }
     fn audition(&mut self, completion: &Completion, elapsed: Duration) -> io::Result<()> {
         if self.jobs.blocks_scene() {
             return Ok(());
         }
         let Some(selection) = self.ui.selection() else {
-            self.clip = None;
+            self.reset_preview();
             self.scene.clear_audition();
             return Ok(());
         };
+        if self.failed_preview == Some(selection) {
+            return Ok(());
+        }
+        self.failed_preview = None;
         let Some(lease) = isolation::live()? else {
             return Ok(());
         };
@@ -560,6 +575,7 @@ impl App {
             match self.doc.changed_on_disk(self.clock.index()) {
                 Ok(true) => {
                     self.reload_error = None;
+                    self.reset_preview();
                     self.changed();
                 }
                 Err(e) => self.reload_error = Some(e.to_string()),
@@ -588,6 +604,9 @@ impl App {
         }
         self.draw(completion);
         if let Err(e) = self.audition(completion, elapsed) {
+            self.failed_preview = self.ui.selection();
+            self.clip = None;
+            self.scene.clear_audition();
             self.message = format!("Lifecycle preview · {e}");
         }
     }
@@ -652,11 +671,9 @@ impl window::App for App {
         self.profiling
     }
     fn textures(&self) -> Vec<u32> {
-        if self.ui.selection().is_some() {
-            self.scene.audition_textures()
-        } else {
-            self.scene.textures()
-        }
+        let mut textures = self.scene.textures();
+        textures.extend(self.scene.audition_textures());
+        textures
     }
     fn swapped(&mut self) {
         let now = Instant::now();
@@ -686,7 +703,7 @@ impl window::App for App {
     }
     fn needs_redraw(&self) -> bool {
         self.clock.playing
-            || self.ui.selection().is_some()
+            || self.preview_pending()
             || self.draw_state != Draw::Idle
             || matches!(self.close, Close::Closing(_))
     }
@@ -701,6 +718,7 @@ impl window::App for App {
             self.jobs.busy(),
             self.diagnostic.clone(),
             self.reload_error.clone(),
+            self.failed_preview,
         );
         self.advance(completion);
         let mut repaint = old
@@ -710,6 +728,7 @@ impl window::App for App {
                 self.jobs.busy(),
                 self.diagnostic.clone(),
                 self.reload_error.clone(),
+                self.failed_preview,
             );
         if let Some(req) = self.server.next() {
             let busy = self.jobs.busy();
@@ -846,6 +865,32 @@ mod tests {
                     .contains("fence failed")
             );
         }
+        failed_audition_stops_until_edit(&mut app, &completion, &path)
+    }
+
+    fn failed_audition_stops_until_edit(
+        app: &mut App,
+        completion: &Completion,
+        path: &Path,
+    ) -> io::Result<()> {
+        use window::App as _;
+        // A shader file is readable but cannot be decoded as a movie.
+        app.dispatch(&json!({"op":"import","phase":"desktop","type":"video","path":path}))?;
+        app.update_status();
+        app.ui.open_lifecycle(&app.details);
+        assert!(app.preview_pending());
+        let start = Instant::now();
+        while app.failed_preview.is_none() {
+            assert!(start.elapsed() < Duration::from_secs(10), "{}", app.message);
+            app.advance(completion);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(app.message.contains("Lifecycle preview"));
+        app.advance(completion);
+        assert!(!app.needs_redraw());
+        assert!(app.clip.is_none());
+        app.dispatch(&json!({"op":"undo"}))?;
+        assert!(app.preview_pending());
         Ok(())
     }
 

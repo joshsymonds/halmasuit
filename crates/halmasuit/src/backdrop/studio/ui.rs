@@ -13,9 +13,9 @@ mod strip;
 use chrome::{Art, EDGE, FIELD, Icon, Kind, LABEL, MUTED};
 mod panels;
 #[cfg(test)]
-mod tests;
-#[cfg(test)]
 mod preview_tests;
+#[cfg(test)]
+mod tests;
 
 const GOLD: Color = Color::from_rgb(244, 198, 134);
 const TEAL: Color = Color::from_rgb(116, 217, 204);
@@ -26,6 +26,13 @@ const CUES: [&str; 7] = [
     "Boot", "LUKS", "Greeter", "Desktop", "Lock", "Unlock", "Shutdown",
 ];
 
+#[derive(Default, PartialEq, Eq)]
+enum Deck {
+    #[default]
+    Timeline,
+    SevenCues,
+}
+
 #[derive(Default)]
 pub struct Ui {
     art: Option<Art>,
@@ -33,6 +40,7 @@ pub struct Ui {
     focus_console: bool,
     drawer: Option<&'static str>,
     inspector_hidden: bool,
+    deck: Deck,
     lifecycle: lifecycle::Editor,
     editing: bool,
     expanded: Option<bool>,
@@ -123,7 +131,32 @@ impl Ui {
     pub fn pending(&self) -> bool {
         self.files.pending()
     }
+    fn classic(&self, s: &Value) -> bool {
+        !s["events"].is_array()
+            || (self.deck == Deck::SevenCues && !self.editing && s["draft"]["journeys"].is_null())
+    }
+
+    fn fronts<'a>(&mut self, textures: &'a [TextureId], s: &Value) -> &'a [TextureId] {
+        self.lifecycle.preview = None;
+        // The host registers both fronts before egui handles tab and
+        // fullscreen input. Route them after input, by the published layout.
+        let main = s["rendered_layout"]["heads"]
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or_else(|| {
+                if s["rendered_revision"] == 0 {
+                    0
+                } else {
+                    textures.len()
+                }
+            });
+        let (textures, preview) = textures.split_at(main.min(textures.len()));
+        self.lifecycle.live(textures, preview);
+        textures
+    }
+
     pub fn show(&mut self, root: &mut e::Ui, textures: &[TextureId], s: &Value) -> Vec<Value> {
+        let textures = self.fronts(textures, s);
         let mut out = Vec::new();
         let ctx = &root.ctx().clone();
         ctx.global_style_mut(chrome::style);
@@ -158,7 +191,7 @@ impl Ui {
                 )
                 .exact_size(88.)
                 .show_inside(root, |ui| self.console(ui, &art, s, &mut out));
-            if !self.editing && !s["events"].is_array() {
+            if !self.editing && self.classic(s) {
                 self.legacy_inspector(root, s, &mut out, pad, side);
             }
             self.timeline(root, &art, s, &mut out, pad);
@@ -169,7 +202,7 @@ impl Ui {
             } else {
                 e::Margin {
                     left: pad,
-                    right: if side && !s["events"].is_array() && !self.editing {
+                    right: if side && self.classic(s) && !self.editing {
                         0
                     } else {
                         pad
@@ -182,7 +215,7 @@ impl Ui {
                 if full {
                     canvas(ui, &art, textures, s);
                 } else if self.editing {
-                    self.editor(ui, textures, s, &mut out);
+                    self.editor(ui, s, &mut out);
                 } else {
                     self.simulator(ui, &art, textures, s, &mut out);
                 }
@@ -216,18 +249,24 @@ impl Ui {
             }
         }
         self.art = Some(art);
+        // A shortcut earlier in this batch may have moved the playhead.
+        if let Some(revision) = s.get("revision") {
+            for command in out.iter_mut().filter(|c| c["op"] == "record") {
+                command["revision"] = revision.clone();
+            }
+        }
         out
     }
 
-    pub fn selection(&self) -> Option<super::audition::Selection> {
-        self.editing.then(|| self.lifecycle.selection()).flatten()
+    pub const fn selection(&self) -> Option<super::audition::Selection> {
+        self.lifecycle.preview
     }
 
     pub const fn follow(&mut self) {
         self.lifecycle.follow();
     }
 
-    fn editor(&mut self, ui: &mut e::Ui, textures: &[TextureId], s: &Value, out: &mut Vec<Value>) {
+    fn editor(&mut self, ui: &mut e::Ui, s: &Value, out: &mut Vec<Value>) {
         let wide = ui.available_width() >= 1130.;
         let mut play_here = false;
         let mut body = ui.available_rect_before_wrap();
@@ -257,7 +296,6 @@ impl Ui {
         if self.lifecycle.scenario_open {
             play_here = scenario::show(&mut editor, s, out);
         } else {
-            self.lifecycle.live(textures);
             self.lifecycle.show(&mut editor, s, out);
             if let Some(row) = self.lifecycle.import.take() {
                 self.files.kind = "image".into();
@@ -279,10 +317,10 @@ impl Ui {
 
     fn timeline(&mut self, root: &mut e::Ui, art: &Art, s: &Value, out: &mut Vec<Value>, pad: i8) {
         let width = root.available_width() - f32::from(pad + pad);
+        let native = !self.classic(s);
         let expanded = self
             .expanded
             .get_or_insert_with(|| root.available_height() >= strip::height(width, true) + 320.);
-        let native = s["events"].is_array();
         let height = if native {
             strip::height(width, *expanded)
         } else if width < 555. {
@@ -353,7 +391,10 @@ impl Ui {
     ) {
         let mut bounds = ui.max_rect();
         let native = s["events"].is_array();
-        let docked = native && !self.inspector_hidden && mock::dock(ui, art, s, out, &mut bounds);
+        let docked = native
+            && !self.classic(s)
+            && !self.inspector_hidden
+            && mock::dock(ui, art, s, out, &mut bounds);
         ui.painter()
             .rect(bounds, 12., SURFACE, (1., EDGE), e::StrokeKind::Inside);
         let mut preview = ui.new_child(e::UiBuilder::new().max_rect(bounds.shrink(1.)));
@@ -544,7 +585,7 @@ impl Ui {
             self.focus_console = true;
         }
         if !self.editing && art.button(ui, Icon::Inspector, "", "Toggle side panel", Kind::Plain) {
-            if ui.ctx().content_rect().width() < 850. && !s["events"].is_array() {
+            if ui.ctx().content_rect().width() < 850. && self.classic(s) {
                 self.drawer = Some("Inspector");
             } else {
                 self.inspector_hidden = !self.inspector_hidden;
