@@ -182,24 +182,75 @@ fn retime(path: &mut Path, cmd: &Value) -> io::Result<()> {
     Ok(())
 }
 
-/// Use the real incoming travel distance for interrupted native turns.
-/// Explicit overrides retain their delay, duration and easing on replay.
+/// Each preset uniform keeps its most recent matching cue. A later
+/// retarget replaces even a pending delay, while unrelated tracks continue.
+fn preset_ms(id: &str, h: &History) -> io::Result<f64> {
+    use crate::{
+        backdrop::{CUES, manifest},
+        wallpaper::config::UniformBinding,
+    };
+
+    let uniforms = manifest(&super::project::preset_dir(id))?;
+    let at = h.events().last().expect("Boot").ms;
+    Ok(uniforms
+        .values()
+        .filter_map(|binding| {
+            let UniformBinding::EventTrack { targets, .. } = binding else {
+                return None;
+            };
+            h.events()
+                .iter()
+                .rev()
+                .filter(|e| e.action != Action::Retry)
+                .find_map(|e| {
+                    let target = targets.get(CUES[e.row()].1)?;
+                    Some(f64::from(target.delay_ms) + f64::from(target.duration_ms) - (at - e.ms))
+                })
+        })
+        .fold(0., f64::max))
+}
+
+/// Holds keep the last assigned source, but the shader still receives the
+/// incoming cue. Resolve both from this prefix, including ties and forks.
 pub fn duration(draft: &Value, h: &History) -> io::Result<f64> {
     let events = h.events();
     let e = events.last().expect("Boot");
     if e.action == Action::Retry {
         return Ok(0.);
     }
-    let row = e.row();
-    let source = &draft["phases"][row];
-    let blend = if source["effect"] == "cut" || source["type"] == "hold" || row == 0 {
-        0.
-    } else {
-        source["ms"].as_f64().unwrap_or(800.)
+    let mut assignments = events
+        .iter()
+        .rev()
+        .filter(|event| event.action != Action::Retry)
+        .map(|event| (event, &draft["phases"][event.row()]))
+        .filter(|(_, phase)| phase["type"] != "hold");
+    let (assigned, source) = assignments.next().ok_or_else(invalid)?;
+    let shader = source["type"] == "shader";
+    let same_shader = shader
+        && assignments.next().is_some_and(|(_, previous)| {
+            previous["type"] == "shader" && previous["source"] == source["source"]
+        });
+    let blend = match source["effect"].as_str() {
+        Some("cut") => false,
+        Some("wipe" | "dip") => true,
+        _ => !same_shader,
     };
-    if source["type"] != "shader" || source["source"] != "hexrain" {
-        return Ok(blend);
-    }
+    let blend_ms = if assigned.row() != 0 && blend {
+        (source["ms"].as_f64().unwrap_or(800.) - (e.ms - assigned.ms)).max(0.)
+    } else {
+        0.
+    };
+    let travel = match source["source"].as_str().filter(|_| shader) {
+        Some("hexrain") => hexrain_ms(draft, h)?,
+        Some(id @ ("hanami" | "horizon")) => preset_ms(id, h)?,
+        _ => 0.,
+    };
+    Ok(travel.max(blend_ms))
+}
+
+fn hexrain_ms(draft: &Value, h: &History) -> io::Result<f64> {
+    let e = h.events().last().expect("Boot");
+    let row = e.row();
     let stages = &draft["controls"]["hexrain"]["phases"];
     let key = if row == 5 && !e.legacy() && stages["unlock"]["stage"].is_null() {
         "desktop"
@@ -207,23 +258,12 @@ pub fn duration(draft: &Value, h: &History) -> io::Result<f64> {
         PHASES[row]
     };
     let turn = &stages[key]["stage"];
-    let travel = if let Some(ms) = turn["duration_ms"].as_f64() {
-        ms + turn["delay_ms"].as_f64().unwrap_or_default()
+    if let Some(ms) = turn["duration_ms"].as_f64() {
+        Ok(ms + turn["delay_ms"].as_f64().unwrap_or_default())
     } else if row == 1 && !e.legacy() {
-        0.
+        Ok(0.)
     } else {
-        super::story::incoming_ms(draft, h)?
-    };
-    if matches!(source["effect"].as_str(), Some("wipe" | "dip"))
-        || events
-            .iter()
-            .rev()
-            .nth(1)
-            .is_some_and(|last| draft["phases"][last.row()]["source"] != source["source"])
-    {
-        Ok(travel.max(blend))
-    } else {
-        Ok(travel)
+        super::story::incoming_ms(draft, h)
     }
 }
 
@@ -348,6 +388,72 @@ mod tests {
         broken["journeys"]["paths"][0]["events"][4]["action"] = json!("unlock");
         assert!(doc.replace(broken).is_err());
         assert!(!doc.dirty());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod motion {
+    use super::*;
+    use crate::backdrop::studio::{
+        audition::{Clip, Selection},
+        document::Document,
+    };
+
+    #[test]
+    fn held_shutdown_closes_the_recorded_shader() -> io::Result<()> {
+        let mut doc = Document::simulator(None)?;
+        doc.edit(6, &json!({"op":"assign","type":"hold"}))?;
+        doc.edit(
+            6,
+            &json!({"op":"record","ms":22000.,"action":"shutdown","advance":true}),
+        )?;
+        assert_eq!(cursor(doc.draft()).to_bits(), 24800_f64.to_bits());
+        Ok(())
+    }
+
+    #[test]
+    fn preset_turn_completes_before_looping_even_on_cut() -> io::Result<()> {
+        for (id, travel) in [("horizon", 2910_u64), ("hanami", 2050)] {
+            let mut doc = Document::simulator(None)?;
+            doc.edit(
+                0,
+                &json!({"op":"assign","phase":"all","source":id,"effect":"cut"}),
+            )?;
+            let mut clip = Clip::new(
+                doc.draft(),
+                Selection {
+                    from: Some(2),
+                    row: 3,
+                },
+            )?;
+            let start = clip.ms();
+            clip.tick(Duration::from_millis(travel + 999));
+            assert!(clip.ms() > start + 1000., "{id}");
+            clip.tick(Duration::from_millis(1));
+            assert_eq!(clip.ms().to_bits(), start.to_bits(), "{id}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn held_login_uses_the_fork_prefix_and_keeps_the_longer_blend() -> io::Result<()> {
+        let mut doc = Document::simulator(None)?;
+        doc.edit(
+            2,
+            &json!({"op":"assign","source":"horizon","effect":"wipe","ms":4000}),
+        )?;
+        doc.edit(3, &json!({"op":"assign","type":"hold"}))?;
+        // Greeter started at 5000. Fork before Main's Login, while the wipe
+        // is still running. The held row's own source is irrelevant.
+        for (ms, expected) in [(5500., 10000_f64), (8500., 12410.)] {
+            doc.edit(
+                3,
+                &json!({"op":"record","ms":ms,"action":"login","advance":true}),
+            )?;
+            assert_eq!(end(doc.draft()).to_bits(), expected.to_bits());
+            doc.edit(3, &json!({"op":"scenario","name":"Main"}))?;
+        }
         Ok(())
     }
 }
