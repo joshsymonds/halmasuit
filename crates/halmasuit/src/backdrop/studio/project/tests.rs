@@ -216,3 +216,82 @@ fn shader_asset_hexrain_requires_pass_specific_text() -> io::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn standalone_shader_beside_custom_example() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let main = dir.path().join("main.glsl");
+    let plain = dir.path().join("plain.glsl");
+    let source = "void mainImage(out vec4 c, in vec2 p) { c = vec4(1.0); }";
+    fs::write(&main, custom_example("glsl"))?;
+    fs::write(dir.path().join("controls.json"), custom_example("json"))?;
+    fs::write(&plain, source)?;
+    let opened = Project::open(Some(&plain))?;
+    assert_eq!(opened.draft["assets"]["file-1"]["text"], source);
+    let mut draft = Project::open(Some(&main))?.draft;
+    let id = import(&mut draft, &plain, "shader")?;
+    reload(&mut draft, &id)?;
+    assert!(draft["assets"][&id]["manifest"].is_null());
+    assert_eq!(describe(&draft, "file-1")?["id"], "stripes");
+    fs::write(&main, source)?;
+    assert!(Project::open(Some(&main)).is_err());
+    assert!(reload(&mut draft, "file-1").is_err());
+    Ok(())
+}
+
+#[test]
+fn missing_link_defers_only_shader_declarations() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("draft.json");
+    let shader = dir.path().join("main.glsl");
+    let mut draft = defaults();
+    draft["assets"]["linked"] = json!({"type":"shader","name":"linked","path":"main.glsl",
+        "manifest":serde_json::from_str::<Value>(custom_example("json"))?});
+    draft["controls"]["linked"] = json!({"base":{"stripes":7},"phases":{}});
+    fs::write(&file, draft.to_string())?;
+    let mut project = Project::open(Some(&file))?;
+    project.save(&file)?;
+    let mut reopened = Project::open(Some(&file))?;
+    assert_eq!(
+        reopened.draft["controls"]["linked"],
+        draft["controls"]["linked"]
+    );
+    fs::write(&shader, "uniform float uStripes;")?;
+    assert!(reload(&mut reopened.draft, "linked").is_err());
+    fs::write(&shader, custom_example("glsl"))?;
+    reload(&mut reopened.draft, "linked")?;
+    assert_eq!(describe(&reopened.draft, "linked")?["id"], "stripes");
+    fs::remove_file(shader)?;
+    draft["assets"]["linked"]["manifest"]["version"] = json!(2);
+    fs::write(&file, draft.to_string())?;
+    assert!(Project::open(Some(&file)).is_err());
+    Ok(())
+}
+
+#[test]
+fn contended_save_returns_before_unlock_and_can_retry() -> io::Result<()> {
+    use std::time::Duration;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("draft.json");
+    let mut project = Project::open(None)?;
+    project.save(&path)?;
+    let original = fs::read(&path)?;
+    project.draft["nativeTurns"] = json!(false);
+    let directory = fs::File::open(dir.path())?;
+    directory.lock()?;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let result = std::thread::scope(|scope| {
+        scope.spawn(|| sender.send(project.save(&path)).unwrap());
+        let result = receiver.recv_timeout(Duration::from_secs(2));
+        drop(directory);
+        result
+    });
+    assert_eq!(
+        result.unwrap().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert_eq!(fs::read(&path)?, original);
+    project.save(&path)?;
+    assert_eq!(Project::open(Some(&path))?.draft, project.draft);
+    Ok(())
+}
