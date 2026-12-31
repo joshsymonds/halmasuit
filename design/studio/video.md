@@ -9,8 +9,9 @@ and reports missing media so you can relink it.
 
 Use one `Media::default()` per player and a separate instance for an offline
 snapshot. Resolve project-relative paths before calling `frame`. Keep the
-source files stable for that instance. On reload or replacement at the same
-path, discard the instance to invalidate cached pixels and timing.
+source files stable for that instance. Importing or relinking media, reloading,
+opening a project and replaying a snapshot clear cached pixels and timing,
+even if a replacement uses the same path.
 
 Use one nonnegative project time in milliseconds for both sides of a
 transition. Subtract the start of each clip’s uninterrupted run. Repeated
@@ -40,20 +41,22 @@ Put FFmpeg 8's `ffprobe` and `ffmpeg` on Studio's PATH. Use trusted local
 files with fixed dimensions and strictly increasing frame timestamps.
 The first request scans the first video stream with ffprobe, so startup
 cost grows with clip length. Probe output is capped at 8 MiB. Each child
-gets 15 seconds. Evicting a path or dropping the player signals cancellation
+gets 15 seconds. Changing a slot's path or dropping the player signals cancellation
 and the worker kills and reaps any outstanding child.
 
-Seven slots cover one clip per storyboard phase, even during overlapping fades. Each has one
-worker, a one-job queue and two cached batches of up to 16 frames or
+The first cue of each uninterrupted video run selects one of seven slots.
+Repeated cues and holds share a slot. Separate imports of the same file
+and returns after a switch can seek independently during overlapping fades.
+Each occupied slot has one worker, a one-job queue and two cached batches of up to 16 frames or
 32 MiB each. A single RGBA frame must fit that limit. Budget extra memory
 for in-flight output, conversion, FFmpeg and any images the caller retains.
 The live path prefetches an adjacent batch and coalesces intervening seeks
 by checking the latest request after completion. Fast scrubs, large frames
 and slow decoding can outrun this cache. Pause for an exact preview.
-A new path beyond the seven slots replaces the least recently used clip.
 
 The unit tests in `crates/halmasuit/src/backdrop/studio/media.rs` generate
 temporary FFV1 and H.264 clips with FFmpeg's test source. They cover loop
 and hold boundaries, missing media, variable intervals, a delayed video
-track, reverse seeks and continuous two-clip requests. Sequential raw RGBA
+track, reverse seeks, continuous two-clip requests and paused blends of
+five and seven runs at distinct or identical paths. Sequential raw RGBA
 output provides an independent reference for seek checks.

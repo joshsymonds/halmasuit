@@ -11,9 +11,6 @@ use std::{
 
 use image::RgbaImage;
 
-// Long fades can keep every phase visible. A retry starts at the first
-// layer, so all paths must fit or it can evict a later layer's pending reply.
-const SLOTS: usize = super::PHASES.len();
 const BATCH_BYTES: usize = 32 * 1024 * 1024;
 
 type Frame = Arc<RgbaImage>;
@@ -21,28 +18,34 @@ type Frame = Arc<RgbaImage>;
 /// One instance per immutable set of video sources.
 #[derive(Default)]
 pub struct Media {
-    // Most recently requested path first.
-    clips: Vec<Clip>,
+    // A paused redraw retries from layer one. Each uninterrupted run
+    // needs its own pending seek and batches, even for the same file.
+    clips: [Option<Clip>; super::PHASES.len()],
 }
 
 impl Media {
-    /// Sample project time in milliseconds. Live callers retry on
-    /// `WouldBlock`. Exact callers must be prepared to wait for decoding.
-    pub fn frame(&mut self, path: &Path, ms: f64, repeat: bool, exact: bool) -> io::Result<Frame> {
+    /// Sample clip time in milliseconds, keyed by the first cue of the run.
+    /// Live callers retry on `WouldBlock`. Exact callers wait for decoding.
+    pub fn frame(
+        &mut self,
+        origin: usize,
+        path: &Path,
+        ms: f64,
+        repeat: bool,
+        exact: bool,
+    ) -> io::Result<Frame> {
         if !(ms * 1000.).is_finite() || ms < 0. {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let clip = if let Some(pos) = self.clips.iter().position(|c| c.path == path) {
-            self.clips.remove(pos)
-        } else if self.clips.len() == SLOTS {
-            let mut old = self.clips.pop().unwrap();
-            old.reset(path);
-            old
-        } else {
-            Clip::new(path)?
+        let slot = &mut self.clips[origin];
+        let clip = match slot {
+            Some(clip) => clip,
+            None => slot.insert(Clip::new(path)?),
         };
-        self.clips.insert(0, clip);
-        self.clips[0].frame(ms, repeat, exact)
+        if clip.path != path {
+            clip.reset(path);
+        }
+        clip.frame(ms, repeat, exact)
     }
 }
 
@@ -442,7 +445,7 @@ mod tests {
             "testsrc=size=32x24:rate=4:duration=1",
         );
         let mut media = Media::default();
-        let mut at = |ms, repeat| media.frame(&path, ms, repeat, true).unwrap();
+        let mut at = |ms, repeat| media.frame(0, &path, ms, repeat, true).unwrap();
         let first = at(0., true);
         assert_eq!(first, at(249.99, true));
         assert_ne!(first, at(250., true));
@@ -460,7 +463,7 @@ mod tests {
         let path = dir.path().join("gaps.mkv");
         let mut media = Media::default();
         assert_eq!(
-            media.frame(&path, 0., true, true).unwrap_err().kind(),
+            media.frame(0, &path, 0., true, true).unwrap_err().kind(),
             io::ErrorKind::NotFound
         );
         assert!(
@@ -484,7 +487,7 @@ mod tests {
                 .unwrap()
                 .success()
         );
-        let mut at = |ms| media.frame(&path, ms, false, true).unwrap();
+        let mut at = |ms| media.frame(0, &path, ms, false, true).unwrap();
         assert_ne!(at(0.), at(100.));
         assert_eq!(at(100.), at(799.));
         assert_ne!(at(799.), at(800.));
@@ -539,7 +542,7 @@ mod tests {
         let mut media = Media::default();
         for (n, raw) in reference.iter().enumerate() {
             let ms = f64::from(u32::try_from(n).unwrap()) * 1001. / 30.;
-            assert_eq!(media.frame(&path, ms, true, true).unwrap().as_raw(), raw);
+            assert_eq!(media.frame(0, &path, ms, true, true).unwrap().as_raw(), raw);
         }
     }
 
@@ -574,30 +577,38 @@ mod tests {
         let clip = fixture(
             dir.path(),
             "reference.mkv",
-            "testsrc=size=32x24:rate=4:duration=3",
+            "testsrc=size=32x24:rate=10:duration=21",
         );
-        let expected = sequential(&clip, 32, 12);
+        let expected = sequential(&clip, 32, 210);
         let paths = super::super::PHASES.map(|name| {
             let path = dir.path().join(format!("{name}.mkv"));
             std::fs::copy(&clip, &path).unwrap();
             path
         });
         let mut live = Media::default();
-        for (ms, count) in [(14_000_u32, 5), (20_000, paths.len())] {
+        // Reuse the same player when switching to independent runs of one file.
+        for (ms, count, shared) in [
+            (14_000_u32, 5, false),
+            (20_000, paths.len(), false),
+            (14_000, 5, true),
+            (20_000, paths.len(), true),
+            (14_000, 5, true),
+        ] {
             let layers: Vec<_> = paths[..count]
                 .iter()
                 .zip([0, 3000, 5000, 8000, 13000, 16000, 19500])
                 .map(|(path, start)| {
                     let time = ms - start;
-                    let index = usize::try_from(time / 250 % 12).unwrap();
+                    let path = if shared { &clip } else { path };
+                    let index = usize::try_from(time / 100).unwrap();
                     (path, f64::from(time), &expected[index])
                 })
                 .collect();
             // Like Scene, abandon the entire pass on the first pending layer.
             let start = Instant::now();
             'retry: loop {
-                for (path, time, expected) in &layers {
-                    match live.frame(path, *time, true, false) {
+                for (i, (path, time, expected)) in layers.iter().enumerate() {
+                    match live.frame(i, path, *time, true, false) {
                         Ok(frame) => assert_eq!(frame.as_raw(), *expected),
                         Err(e) => {
                             assert_eq!(e.kind(), io::ErrorKind::WouldBlock);
@@ -625,13 +636,13 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(10));
             let ms = f64::from(tick * 10);
             for (i, path) in [&a, &b].into_iter().enumerate() {
-                match live.frame(path, ms, true, false) {
+                match live.frame(i, path, ms, true, false) {
                     Ok(frame) => {
                         let index = usize::try_from((tick % 300) / 5).unwrap();
                         assert_eq!(frame.as_raw(), &reference[i][index]);
                         assert!(Arc::ptr_eq(
                             &frame,
-                            &live.frame(path, ms, true, false).unwrap()
+                            &live.frame(i, path, ms, true, false).unwrap()
                         ));
                         seen[i] |= 1 << ((tick % 300) / 80);
                     }
@@ -645,7 +656,7 @@ mod tests {
         }
         for (ms, n) in [(2850., 57), (1300., 26), (10., 0)] {
             assert_eq!(
-                live.frame(&a, ms, true, true).unwrap().as_raw(),
+                live.frame(0, &a, ms, true, true).unwrap().as_raw(),
                 &reference[0][n]
             );
         }

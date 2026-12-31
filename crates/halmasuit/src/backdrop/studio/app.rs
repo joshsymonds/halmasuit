@@ -260,7 +260,9 @@ impl App {
             "get" => return self.doc.edit(self.clock.index(), cmd),
             _ => result = self.doc.edit(self.clock.index(), cmd)?,
         }
-        if matches!(op, "open" | "relink" | "reload" | "replay") {
+        if matches!(op, "open" | "relink" | "reload" | "replay")
+            || (op == "import" && matches!(cmd["type"].as_str(), Some("video" | "image")))
+        {
             self.scene.invalidate_media();
         }
         self.changed();

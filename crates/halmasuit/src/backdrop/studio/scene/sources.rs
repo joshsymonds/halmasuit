@@ -257,9 +257,11 @@ impl Sample<'_> {
                 || (id == "hexrain" && c.native != native)
         });
         if kind == "video" {
+            let origin = super::plan::clip_origin(&self.draft["phases"], index);
             let pixels = self.media.frame(
+                origin,
                 path(asset)?,
-                self.ms - super::plan::clip_start(&self.draft["phases"], index),
+                self.ms - story::START[origin],
                 super::super::project::clip_loop(asset)?,
                 self.exact,
             )?;

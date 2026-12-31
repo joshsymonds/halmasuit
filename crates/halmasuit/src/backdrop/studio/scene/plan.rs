@@ -28,7 +28,7 @@ impl Layer {
 
 // A video switch starts the new clip. Repeated cues and hold rows keep
 // the same origin. This is a pure function of the storyboard, even in reverse.
-pub(super) fn clip_start(phases: &Value, index: usize) -> f64 {
+pub(super) fn clip_origin(phases: &Value, index: usize) -> usize {
     let mut first = index;
     for i in (0..index).rev() {
         if phases[i]["type"] == "hold" {
@@ -39,7 +39,7 @@ pub(super) fn clip_start(phases: &Value, index: usize) -> f64 {
         }
         first = i;
     }
-    story::START[first]
+    first
 }
 
 pub(super) fn plan(phases: &Value, ms: f64, width: i32) -> io::Result<Vec<Layer>> {
@@ -155,9 +155,9 @@ mod tests {
     #[test]
     fn video_origin_survives_hold_and_resets_at_switch() -> io::Result<()> {
         let phases = json!([{"type":"video","source":"a"},{"type":"hold"},{"type":"video","source":"a"},{"type":"video","source":"b"}]);
-        assert_eq!(clip_start(&phases, 2).to_bits(), 0.0_f64.to_bits());
+        assert_eq!(clip_origin(&phases, 2), 0);
         assert_eq!(plan(&phases, 8000., 100)?, [Layer::full(3)]);
-        assert_eq!(clip_start(&phases, 3).to_bits(), 8000.0_f64.to_bits());
+        assert_eq!(clip_origin(&phases, 3), 3);
         Ok(())
     }
 
