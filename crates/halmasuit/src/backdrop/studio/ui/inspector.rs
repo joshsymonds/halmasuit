@@ -573,7 +573,10 @@ mod tests {
             idle(click_at(text_center(&frame, &format!("Image {current}"))));
             let menu = idle(vec![]);
             let (_, commands) = draw(Some(current), click_at(text_center(&menu, selected)));
-            assert_eq!(commands, [json!({"op":"video","revision":7,"fallback":expected})]);
+            assert_eq!(
+                commands,
+                [json!({"op":"video","revision":7,"fallback":expected})]
+            );
         }
     }
 }

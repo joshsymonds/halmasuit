@@ -106,9 +106,7 @@ fn invalidate_reopens_replaced_images_and_clips() -> io::Result<()> {
             scene.invalidate_media();
             scene.draw(&draft, 0., [32, 24, 1], true)?;
             scene.capture(&capture)?;
-            let pixels = image::open(&capture)
-                .map_err(io::Error::other)?
-                .into_rgb8();
+            let pixels = image::open(&capture).map_err(io::Error::other)?.into_rgb8();
             let actual = pixels.get_pixel(10, 10).0;
             for (got, expected) in actual.into_iter().zip(rgb) {
                 // Allow for the video codec's RGB/YUV round trip.
