@@ -10,18 +10,19 @@ use nix::fcntl::{AT_FDCWD, RenameFlags, renameat2};
 use serde_json::{Value, json};
 
 use super::{Edits, MANIFEST, Manifest, PHASES};
+use crate::wallpaper::Phase;
 
 #[cfg(test)]
 mod tests;
 
 const EVENTS: [&str; 7] = [
-    "halmasuit.visual.boot",
-    "halmasuit.luks.prompt",
-    "halmasuit.visual.greeter",
-    "halmasuit.visual.desktop",
-    "halmasuit.visual.locked",
-    "halmasuit.visual.desktop",
-    "halmasuit.visual.shutdown",
+    Phase::Boot.name(),
+    halmasuit_events::canonical_name(&halmasuit_introspect::Event::LuksPromptShown).unwrap(),
+    Phase::Greeter.name(),
+    Phase::Desktop.name(),
+    Phase::Locked.name(),
+    Phase::Desktop.name(),
+    Phase::Shutdown.name(),
 ];
 
 // Paths in the portable JSON are relative to the generated module. Coerce
@@ -211,9 +212,17 @@ fn edits(draft: &Value, id: &str, manifest: &Manifest) -> io::Result<Edits> {
 }
 
 fn insert_target(targets: &mut Value, event: &str, target: Value, key: &str) -> io::Result<()> {
-    if let Some(other) = targets.get(event)
-        && other != &target
-    {
+    if let Some(other) = targets.get(event) {
+        // Studio validates numeric controls as f64. JSON distinguishes 1
+        // from 1.0, but the track does not. Keep clip and native cues exact.
+        if other == &target
+            || (other["value"].is_number()
+                && other["value"].as_f64() == target["value"].as_f64()
+                && other["duration_ms"] == target["duration_ms"]
+                && other["delay_ms"] == target["delay_ms"])
+        {
+            return Ok(());
+        }
         return Err(io::Error::other(format!(
             "Desktop and Unlock share {event}; match {key} values, duration and delay"
         )));
@@ -452,6 +461,20 @@ fn hexrain(draft: &Value) -> io::Result<Plan> {
         }
     }
     let stage = track(&manifest, &edits, "stage", true)?;
+    // LuksPromptShown is an event, not a visual Phase. Without an explicit
+    // target Motion::cue leaves Boot running, while Studio turns back to 1.
+    if let Some(boot) = edits.phases.get("boot").and_then(|p| p.get("stage"))
+        && !edits
+            .phases
+            .get("luks")
+            .is_some_and(|p| p.contains_key("stage"))
+        && (boot.value.as_f64() != Some(1.)
+            || f64::from(boot.delay_ms + boot.duration_ms) > super::story::START[1])
+    {
+        return Err(io::Error::other(
+            "Edited Boot stage may continue through LUKS. Set an explicit LUKS stage target or restore native Boot.",
+        ));
+    }
     let scene = manifest.scene(&manifest.resolve(&edits, None))?;
     let mut plan = Plan {
         config: json!({"type":"hexrain","source":"hexrain","uniforms":{"stage":stage}}),
@@ -538,7 +561,12 @@ fn media(draft: &Value, rows: &[&Value], kind: &str, id: &str) -> io::Result<Pla
         if previous.is_none() {
             plan.config = clip.clone();
         } else {
-            let target = if previous.as_ref() == Some(&clip) {
+            // Greeter can also follow Boot directly (no LUKS), logout,
+            // or a lost locked session. A hold never requests a switch.
+            let restore_greeter = event == Phase::Greeter.name()
+                && draft["phases"][2]["type"] != "hold"
+                && [0, 3, 4].iter().any(|&i| rows[i]["source"] != key);
+            let target = if previous.as_ref() == Some(&clip) && !restore_greeter {
                 Value::Null
             } else {
                 json!({"source":name,"loop":repeat,"delay_ms":0})

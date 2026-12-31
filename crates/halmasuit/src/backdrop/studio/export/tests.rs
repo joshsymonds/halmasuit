@@ -303,3 +303,74 @@ fn desktop_and_unlock_can_hold_different_running_videos() -> io::Result<()> {
     assert!(diagnostics(&draft).join(" ").contains("Unlock"));
     Ok(())
 }
+
+#[test]
+fn shared_float_targets_compare_numbers_and_preserve_timing() -> io::Result<()> {
+    let mut draft = shader();
+    draft["controls"]["local"]["phases"]["unlock"]["glow"]["value"] = json!(1.0);
+    let config = plan(&draft, &mut Vec::new())?.config;
+    let desktop = &config["uniforms"]["uGlow"]["targets"]["halmasuit.visual.desktop"];
+    assert_eq!(desktop["value"].as_f64(), Some(1.));
+    assert_eq!(desktop["duration_ms"], 432);
+    assert_eq!(desktop["delay_ms"], 32);
+    draft["controls"]["local"]["phases"]["unlock"]["glow"]["value"] = json!(0.999999999);
+    assert!(diagnostics(&draft).join(" ").contains("Unlock"));
+    Ok(())
+}
+
+#[test]
+fn edited_boot_needs_an_explicit_luks_stage_turn() -> io::Result<()> {
+    let mut draft = project("shader", "hexrain");
+    for pass in PASSES {
+        draft["assets"]["hexrain"]["files"][pass] = json!("void main(){}");
+    }
+    draft["controls"]["hexrain"] = json!({"base":{},"phases":{
+        "boot":{"stage":{"value":2,"duration_ms":500,"delay_ms":0,"easing":"linear"}}
+    }});
+    assert!(diagnostics(&draft).join(" ").contains("LUKS"));
+    let boot = &mut draft["controls"]["hexrain"]["phases"]["boot"]["stage"];
+    boot["value"] = json!(1.0);
+    boot["duration_ms"] = json!(3000);
+    assert!(diagnostics(&draft).is_empty());
+    draft["controls"]["hexrain"]["phases"]["boot"]["stage"]["delay_ms"] = json!(1);
+    assert!(diagnostics(&draft).join(" ").contains("LUKS"));
+    draft["controls"]["hexrain"]["phases"]["luks"]["stage"] =
+        json!({"value":1,"duration_ms":3000,"delay_ms":0,"easing":"linear"});
+    let config = plan(&draft, &mut Vec::new())?.config;
+    assert_eq!(
+        config["uniforms"]["stage"]["targets"]["halmasuit.luks.prompt"]["duration_ms"],
+        3000
+    );
+    Ok(())
+}
+
+#[test]
+fn greeter_video_returns_after_desktop_even_when_it_matches_boot() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let mut draft = project("video", "opening");
+    for key in ["opening", "session"] {
+        let path = temp.path().join(key);
+        fs::write(&path, key)?;
+        draft["assets"][key] = json!({"type":"video","path":path,"loop":true});
+    }
+    assert_eq!(plan(&draft, &mut Vec::new())?.config["cues"], json!({}));
+    for index in [3, 5] {
+        draft["phases"][index]["source"] = json!("session");
+    }
+    let config = plan(&draft, &mut Vec::new())?.config;
+    assert_eq!(
+        config["cues"]["halmasuit.visual.greeter"],
+        json!({"source":"clip-0.mp4","loop":true,"delay_ms":0})
+    );
+    // LUKS is optional. A Greeter matching LUKS must also work from Boot.
+    draft["phases"][0]["source"] = json!("session");
+    for index in [3, 5] {
+        draft["phases"][index]["source"] = json!("opening");
+    }
+    let config = plan(&draft, &mut Vec::new())?.config;
+    assert_eq!(
+        config["cues"]["halmasuit.visual.greeter"]["source"],
+        "clip-1.mp4"
+    );
+    Ok(())
+}
