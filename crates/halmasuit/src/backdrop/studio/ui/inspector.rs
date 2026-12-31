@@ -498,8 +498,7 @@ fn native_turn_ms(s: &Value, edits: &Value, cue: &str, value: &Value) -> Option<
     let manifest = serde_json::from_value(s["manifest"].clone()).ok()?;
     let edits = serde_json::from_value(edits.clone()).ok()?;
     let from = story::sample(&manifest, &edits, start).ok()?["stage"].as_f64()?;
-    let per_stage = if cue == "shutdown" { 1500. } else { 3000. };
-    let duration = (value.as_f64()? - from).abs() * per_stage;
+    let duration = story::turn_ms(from, value.as_f64()?, cue == "shutdown").ok()?;
     Some(<u64 as e::emath::Numeric>::from_f64(duration.round()))
 }
 

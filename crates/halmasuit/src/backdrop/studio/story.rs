@@ -18,7 +18,7 @@ fn renderer_value(value: f64) -> io::Result<f32> {
 }
 
 // Match hexrain::Motion::turn_to, including rounding to a Duration.
-fn turn_ms(from: f64, to: f64, shutdown: bool) -> io::Result<f64> {
+pub(super) fn turn_ms(from: f64, to: f64, shutdown: bool) -> io::Result<f64> {
     let distance = (renderer_value(to)? - renderer_value(from)?).abs();
     let seconds = distance * if shutdown { 1.5 } else { 3. };
     Ok(Duration::from_secs_f32(seconds).as_secs_f64() * 1000.)
@@ -64,7 +64,9 @@ impl Ramp {
                     delta.mul_add(fraction, from)
                 } else {
                     // Opposite finite endpoints can overflow on subtraction.
-                    from.mul_add(1. - fraction, to * fraction)
+                    let from = f64::from(from);
+                    let wide = (f64::from(to) - from).mul_add(f64::from(fraction), from);
+                    renderer_value(wide).expect("interpolation between finite f32 endpoints")
                 });
             }
         };
@@ -347,10 +349,29 @@ mod tests {
             "boot":{"u":linear(2e38,1000,0)},
             "luks":{"u":linear(-2e38,1000,0)}
         }}))?;
-        for (ms, expected) in [(250., -1e38_f32), (500., 0.), (3500., 0.), (3250., 1e38)] {
+        for (ms, expected) in [
+            (0., -2e38_f32),
+            (250., -1e38),
+            (500., 0.),
+            (1000., 2e38),
+            (3500., 0.),
+            (3250., 1e38),
+            (4000., -2e38),
+        ] {
             let frame = sample(&manifest, &edits, ms)?;
             let actual: f32 = serde_json::from_value(frame["u"].clone())?;
             assert_eq!(actual.to_bits(), expected.to_bits(), "at {ms} ms");
+        }
+        let interrupted = serde_json::from_value(json!({"base":{},"phases":{
+            "boot":{"u":linear(2e38,4000,0)},
+            "luks":{"u":linear(-1e38,1000,0)}
+        }}))?;
+        for (ms, expected) in [(3000., 1e38_f32), (3500., 0.), (4000., -1e38)] {
+            let value = sample(&manifest, &interrupted, ms)?;
+            assert_eq!(
+                renderer_value(value["u"].as_f64().unwrap())?.to_bits(),
+                expected.to_bits()
+            );
         }
         Ok(())
     }
