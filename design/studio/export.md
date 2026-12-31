@@ -62,16 +62,27 @@ A newer target replaces the pending one.
   A plain custom shader needs no manifest. The exporter takes the current
   in-memory text. Preview trusted source before use. Export compiles the selected GLSL
   on the preview device and checks bindings and settings. A failed build
-  leaves the destination absent. Media is copied without decoding.
+  leaves the destination absent. Studio decodes the staged wallpaper image
+  or video fallback before publishing and preserves its original bytes.
+  Video clips are copied without decoding.
 * Hexrain includes the five compiled passes and the edited base scene.
   Only `stage` supports event targets. Other controls must be base edits.
   Omitted stage targets keep the native distance-dependent turns.
+  Without a LUKS target, an edited Boot turn must reach stage 1 by the
+  storyboard’s LUKS cue. A delayed turn to 1 can extend past that cue if
+  the native turn has already reached 1 when the delay expires.
   `nativeTurns` defaults to true and selects the full-resolution bundle.
   False selects the scaled bundle. Edits to compiled passes must match that
   choice. Verify the report and compare an intermediate turn in Studio.
 * Video assets use `loop` (default true) and can name one common PNG asset
   ID in `fallback`. A clip change sends a switch at the cue, starting from
   the beginning. Consecutive uses of the same asset continue playing.
+  Studio emits switches in storyboard order. For example, if Boot, LUKS
+  and Greeter use A, the first switch to B at Desktop leaves A uninterrupted
+  through Greeter. There is no conditional switch on a live event. If LUKS
+  is skipped or Greeter recurs after logout, a Greeter row that repeated
+  the preceding clip keeps whichever clip is playing. To force a Greeter
+  switch, select a different clip from the one at LUKS.
   A non-looping clip holds its last frame. The fallback is for decoder
   failure. There is no guarantee that a new frame is ready at the cue.
 
@@ -80,7 +91,8 @@ A newer target replaces the pending one.
 Declare `uniform float uGlow;` in a shader that reads it. A controls manifest
 can bind `glow` to `uniform.uGlow`. Use an individual GLSL declaration for
 each binding. Static integer and color controls bind to `int` and `vec3`
-respectively. Only float controls can have phase targets.
+respectively. Only float controls can have phase targets. An empty
+`phaseDefaults` map supplies no targets and leaves unedited controls static.
 
 ```json
 {
