@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use super::{Control, Edits, Manifest, PHASES};
 
 pub const START: [f64; 7] = [0., 3000., 5000., 8000., 13000., 16000., 19500.];
+const TURN_MS: f64 = 3000.;
 
 pub fn phase(ms: f64) -> usize {
     START
@@ -66,6 +67,17 @@ impl Track {
         for (i, cue) in PHASES.into_iter().enumerate().take(phase(ms) + 1) {
             let target = edits.phases.get(cue).and_then(|map| map.get(key));
             let start = START[i] + target.map_or(0., |t| f64::from(t.delay_ms));
+            // Hexrain starts turning toward stage 1 before it receives Boot.
+            // A delayed Boot edit leaves that native turn running.
+            if cue == "boot" && control.binding == "track.stage" && start > 0. {
+                track.ramps.push(Ramp {
+                    start: 0.,
+                    duration: TURN_MS * (1. - base).abs(),
+                    from: base,
+                    to: 1.,
+                    smooth: false,
+                });
+            }
             // A newer cue replaces a still pending retarget. Until the delay
             // expires the previous ramp remains active, even across the cue.
             if start > ms || START.get(i + 1).is_some_and(|next| start > *next) {
@@ -81,7 +93,7 @@ impl Track {
             } else {
                 let preset = control.phase_defaults.as_ref().and_then(|map| map.get(cue));
                 let to = preset.map_or(Ok(base), &read)?;
-                let turn = if cue == "shutdown" { 1500. } else { 3000. };
+                let turn = if cue == "shutdown" { 1500. } else { TURN_MS };
                 let duration = if control.binding == "track.stage" {
                     turn * (to - from).abs()
                 } else {
@@ -286,6 +298,35 @@ mod tests {
         }
         for (ms, frame) in times.into_iter().zip(frames).rev() {
             assert_eq!(sample(&manifest, &edits, ms)?, frame);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn delayed_boot_samples_the_native_turn_at_retarget() -> io::Result<()> {
+        let manifest = serde_json::from_str(MANIFEST)?;
+        let edits = serde_json::from_value(json!({"base":{},"phases":{
+            "boot":{"stage":linear(2.,1000,1000)}
+        }}))?;
+        for (ms, stage) in [
+            (500., 1. / 6.),
+            (1000., 1. / 3.),
+            (1500., 7. / 6.),
+            (2000., 2.),
+        ] {
+            close(&sample(&manifest, &edits, ms)?["stage"], stage);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn delayed_boot_can_reverse_back_to_the_initial_stage() -> io::Result<()> {
+        let manifest = serde_json::from_str(MANIFEST)?;
+        let edits = serde_json::from_value(json!({"base":{},"phases":{
+            "boot":{"stage":linear(0.,1000,1500)}
+        }}))?;
+        for (ms, stage) in [(1500., 0.5), (2000., 0.25), (2500., 0.)] {
+            close(&sample(&manifest, &edits, ms)?["stage"], stage);
         }
         Ok(())
     }
