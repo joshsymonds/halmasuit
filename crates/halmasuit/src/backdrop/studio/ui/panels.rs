@@ -358,6 +358,7 @@ struct Sample {
     revision: u64,
     success: bool,
     ns: f32,
+    layout: String,
 }
 
 impl Sample {
@@ -371,17 +372,25 @@ impl Sample {
         if !ns.is_finite() || ns < 0. {
             return None;
         }
+        let layout = &m[if gpu { "gpu_layout" } else { "layout" }];
         Some(Self {
             frame: m[frame].as_u64()?,
             revision: m[revision].as_u64()?,
             success: m[success].as_bool()?,
             ns,
+            layout: format!(
+                "{} × {}×{} · {} Hz",
+                layout["heads"], layout["width"], layout["height"], layout["hz"]
+            ),
         })
     }
 
     fn attribution(&self) -> String {
         let result = if self.success { "OK" } else { "failed" };
-        format!("#{} · r{} · {result}", self.frame, self.revision)
+        format!(
+            "#{} · r{} · {result}\n{}",
+            self.frame, self.revision, self.layout
+        )
     }
 
     fn duration(&self) -> String {
@@ -445,7 +454,7 @@ impl Bench {
         });
         ui.small(display(&m["renderer"]));
         ui.small(format!(
-            "{} {}  ·  {} × {}  ·  {} Hz",
+            "Requested {} {}  ·  {} × {}  ·  {} Hz",
             display(&s["heads"]),
             if s["heads"] == 1 { "head" } else { "heads" },
             display(&s["width"]),
@@ -810,14 +819,16 @@ mod tests {
     #[test]
     fn failed_cpu_attempt_is_distinct_from_delayed_gpu_result() {
         let m = json!({"frame":42,"revision":12,"submit_ns":500,"success":false,
+            "layout":{"width":320,"height":320,"heads":2,"hz":60},
+            "gpu_layout":{"width":320,"height":180,"heads":1,"hz":120},
             "gpu_frame":40,"gpu_revision":11,"gpu_success":true,"gpu_ns":900});
         assert_eq!(
             Sample::read(&m, false).unwrap().attribution(),
-            "#42 · r12 · failed"
+            "#42 · r12 · failed\n2 × 320×320 · 60 Hz"
         );
         assert_eq!(
             Sample::read(&m, true).unwrap().attribution(),
-            "#40 · r11 · OK"
+            "#40 · r11 · OK\n1 × 320×180 · 120 Hz"
         );
         assert!(Sample::read(&json!({"gpu_frame":40}), true).is_none());
     }

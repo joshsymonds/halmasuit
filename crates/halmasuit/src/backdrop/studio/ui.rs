@@ -135,7 +135,7 @@ impl Ui {
                     .inner_margin(if full { 0 } else { 10 }),
             )
             .show_inside(root, |ui| {
-                canvas(ui, textures, s);
+                canvas(ui, textures, &s["rendered_layout"]);
                 if !full {
                     let mut overlay =
                         ui.new_child(e::UiBuilder::new().max_rect(ui.max_rect().shrink(10.)));
@@ -312,9 +312,9 @@ fn fullscreen(ctx: &Context, enabled: bool) {
     ctx.send_viewport_cmd(e::ViewportCommand::Fullscreen(enabled));
 }
 
-fn canvas(ui: &e::Ui, textures: &[TextureId], s: &Value) {
+fn canvas(ui: &e::Ui, textures: &[TextureId], layout: &Value) {
     let bounds = ui.max_rect();
-    let ratio = number(&s["width"], 16.).max(1.) / number(&s["height"], 9.).max(1.);
+    let ratio = number(&layout["width"], 16.).max(1.) / number(&layout["height"], 9.).max(1.);
     let count = f32::from(u16::try_from(textures.len()).unwrap_or(u16::MAX).max(1));
     let w = (bounds.width() / count).min(bounds.height() * ratio);
     let size = vec2(w, w / ratio);
