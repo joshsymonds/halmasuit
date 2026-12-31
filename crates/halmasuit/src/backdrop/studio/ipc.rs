@@ -1,6 +1,8 @@
 //! One newline-delimited JSON command per private Unix connection.
+//!
 //! "watch" streams subsequent events, including {"op":"gap","dropped":N}
-//! when a reader falls behind. All socket I/O runs outside the UI thread.
+//! when a reader falls behind. On overflow, keep buffered job reports and
+//! the latest frame in order. All socket I/O runs outside the UI thread.
 use std::{
     collections::VecDeque,
     env, fs,
@@ -193,17 +195,51 @@ impl Events {
         self.end += 1;
     }
 
-    fn read(&self, cursor: &mut u64) -> Option<Arc<Value>> {
-        let oldest = self.end - self.history.len() as u64;
-        if *cursor < oldest {
-            // Skip superseded readings and report exactly how many were lost.
-            let latest = self.end - 1;
-            let dropped = latest - *cursor;
-            *cursor = latest;
-            return Some(Arc::new(json!({"op":"gap","dropped":dropped})));
+    const fn watch(&self) -> Watch {
+        Watch {
+            cursor: self.end,
+            pending: VecDeque::new(),
         }
-        let event = self.history.get(usize::try_from(*cursor - oldest).ok()?)?;
-        *cursor += 1;
+    }
+}
+
+struct Watch {
+    cursor: u64,
+    pending: VecDeque<Arc<Value>>,
+}
+
+impl Watch {
+    fn read(&mut self, events: &Events) -> Option<Arc<Value>> {
+        if let Some(event) = self.pending.pop_front() {
+            return Some(event);
+        }
+        let oldest = events.end - events.history.len() as u64;
+        if self.cursor < oldest {
+            // Pin one bounded batch while the gap is being written. A newer
+            // frame supersedes readings, never a completed job's report.
+            let latest_frame = events
+                .history
+                .iter()
+                .rposition(|event| event["op"] != "job");
+            for (index, event) in events.history.iter().enumerate() {
+                if event["op"] != "job" && Some(index) != latest_frame {
+                    continue;
+                }
+                let position = oldest + index as u64;
+                if self.cursor < position {
+                    let dropped = position - self.cursor;
+                    self.pending
+                        .push_back(Arc::new(json!({"op":"gap","dropped":dropped})));
+                }
+                self.pending.push_back(Arc::clone(event));
+                self.cursor = position + 1;
+            }
+            return self.pending.pop_front();
+        }
+        let event = events
+            .history
+            .get(usize::try_from(self.cursor - oldest).ok()?)?;
+        self.cursor += 1;
         Some(Arc::clone(event))
     }
 }
@@ -289,7 +325,7 @@ impl Drop for Server {
 enum State {
     Reading(Vec<u8>),
     Waiting(Receiver<Value>),
-    Watching(u64),
+    Watching(Watch),
     Finished,
 }
 
@@ -335,7 +371,7 @@ impl Peer {
         ensure!(command["op"].is_string(), "missing op");
         if command["op"] == "watch" {
             ensure!(watch, "too many subscriptions");
-            self.state = State::Watching(shared.events.lock().unwrap().end);
+            self.state = State::Watching(shared.events.lock().unwrap().watch());
         } else {
             let (answer, rx) = mpsc::sync_channel(1);
             tx.try_send(Request { command, answer })
@@ -361,8 +397,8 @@ impl Peer {
                     Err(TryRecvError::Empty) => return Ok(true),
                     Err(TryRecvError::Disconnected) => return Ok(false),
                 },
-                State::Watching(cursor) => {
-                    let event = shared.events.lock().unwrap().read(cursor);
+                State::Watching(watch) => {
+                    let event = watch.read(&shared.events.lock().unwrap());
                     let Some(event) = event else { return Ok(true) };
                     encode(&event).or_else(|_| encode(&json!({"op":"gap","dropped":1})))?
                 }
@@ -499,6 +535,56 @@ mod tests {
         drop(stream);
         assert!(!peer.step(&shared)?);
         Ok(())
+    }
+
+    #[test]
+    fn slow_watch_keeps_profile_result_before_next_busy_frame() {
+        let mut events = Events::default();
+        events.push(json!({"op":"frame","frame":0}));
+        let mut watch = events.watch();
+        for frame in 1..HISTORY {
+            events.push(json!({"op":"frame","frame":frame,"revision":7}));
+        }
+        let report = json!({"op":"job","revision":8,"job":{"revision":7,"points":[42]}});
+        let busy = json!({"op":"frame","frame":HISTORY,"revision":8,"busy":true});
+        events.push(report.clone());
+        events.push(busy.clone());
+
+        for expected in [json!({"op":"gap","dropped":HISTORY-1}), report, busy] {
+            assert_eq!(*watch.read(&events).unwrap(), expected);
+        }
+        assert!(watch.read(&events).is_none());
+    }
+
+    #[test]
+    fn overflow_keeps_reports_in_order_even_if_history_turns_over_during_gap() {
+        let mut events = Events::default();
+        let mut watch = events.watch();
+        events.push(json!({"op":"job","job":{"revision":1}}));
+        let first = json!({"op":"job","job":{"revision":2,"error":"cancelled"}});
+        events.push(first.clone());
+        for frame in 0..HISTORY - 2 {
+            events.push(json!({"op":"frame","frame":frame}));
+        }
+        let last = json!({"op":"job","job":{"revision":3}});
+        events.push(last.clone());
+        assert_eq!(
+            *watch.read(&events).unwrap(),
+            json!({"op":"gap","dropped":1})
+        );
+
+        for frame in 0..HISTORY {
+            events.push(json!({"op":"frame","frame":frame}));
+        }
+        for expected in [
+            first,
+            json!({"op":"gap","dropped":HISTORY-3}),
+            json!({"op":"frame","frame":HISTORY-3}),
+            last,
+            json!({"op":"frame","frame":0}),
+        ] {
+            assert_eq!(*watch.read(&events).unwrap(), expected);
+        }
     }
 
     #[test]
