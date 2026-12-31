@@ -258,12 +258,10 @@ fn hexrain_ms(draft: &Value, h: &History) -> io::Result<f64> {
         PHASES[row]
     };
     let turn = &stages[key]["stage"];
-    if let Some(ms) = turn["duration_ms"].as_f64() {
-        Ok(ms + turn["delay_ms"].as_f64().unwrap_or_default())
-    } else if row == 1 && !e.legacy() {
-        Ok(0.)
-    } else {
-        super::story::incoming_ms(draft, h)
+    match turn["duration_ms"].as_f64() {
+        Some(ms) => Ok(ms + turn["delay_ms"].as_f64().unwrap_or_default()),
+        None if row == 1 && !e.legacy() => Ok(0.),
+        None => super::story::incoming_ms(draft, h),
     }
 }
 

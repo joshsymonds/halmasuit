@@ -710,6 +710,7 @@ fn simulator_replays_same_desktop_and_clears_shutdown_at_the_turn_end() {
 
 #[test]
 fn simulator_respects_imported_chrome_per_visit() {
+    use super::super::{document::Document, transport::Clock};
     let ctx = Context::default();
     ctx.set_fonts(super::super::fonts::load().unwrap());
     let mut ui = Ui::default();
@@ -718,7 +719,6 @@ fn simulator_respects_imported_chrome_per_visit() {
             ui.show(root, &[TextureId::User(1)], s);
         })
     };
-    use super::super::{document::Document, transport::Clock};
     let mut doc = Document::open(None).unwrap();
     let snapshot = |doc: &Document, ms| {
         let mut clock = Clock::default();
