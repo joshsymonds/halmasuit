@@ -269,9 +269,9 @@ fn custom_float_must_fit_the_uniform_but_its_span_can_be_wider() {
     let source = "uniform float iChannelGain;";
     manifest["controls"]["speed"]["min"] = json!(-2e38);
     manifest["controls"]["speed"]["max"] = json!(2e38);
-    assert!(check_custom(&manifest, source).is_ok());
+    assert!(check_custom(&manifest, Some(source)).is_ok());
     manifest["controls"]["speed"]["max"] = json!(4e38);
-    assert!(check_custom(&manifest, source).is_err());
+    assert!(check_custom(&manifest, Some(source)).is_err());
 }
 
 #[test]
