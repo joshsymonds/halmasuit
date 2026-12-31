@@ -1157,3 +1157,55 @@ fn journey_branch_is_a_reversible_document_edit() -> io::Result<()> {
     assert_eq!(doc.draft(), &fork);
     Ok(())
 }
+
+#[test]
+fn undo_stores_only_the_changed_tail_for_recordings_and_branches() {
+    let mut live = json!([{"events":[0,1,2,3]}]);
+    for next in [json!([{"events":[0,1,2,3,4]}]), json!([{"events":[0,1,2,3,4]},{"events":[0]}])] {
+        fn copies_array(change: &Change) -> bool {
+            match change {
+                Change::Field(_, items) | Change::Item(_, items) => items.iter().any(copies_array),
+                Change::Replace(Value::Array(_)) => true,
+                _ => false,
+            }
+        }
+        let mut delta = Change::between(&live, &next);
+        assert!(!delta.iter().any(copies_array));
+        let mut current = next.clone();
+        Change::exchange(&mut delta, &mut current);
+        assert_eq!(current, live);
+        Change::exchange(&mut delta, &mut current);
+        assert_eq!(current, next);
+        live = next;
+    }
+}
+
+#[test]
+fn duration_only_preserves_the_existing_ramp() -> io::Result<()> {
+    let mut doc = Document::simulator(None)?;
+    doc.edit(3, &json!({"op":"turn","phase":"desktop","ms":500,"delay_ms":125,"easing":"smoothstep"}))?;
+    doc.edit(3, &json!({"op":"turn","phase":"desktop","ms":800}))?;
+    let target = &doc.draft()["controls"]["hexrain"]["phases"]["desktop"]["stage"];
+    assert_eq!(target["delay_ms"], 125);
+    assert_eq!(target["easing"], "smoothstep");
+    assert_eq!(target["duration_ms"], 800);
+    Ok(())
+}
+
+#[test]
+fn native_resume_in_a_mixed_draft_keeps_the_resolved_desktop() -> io::Result<()> {
+    let mut doc = Document::open(None)?;
+    doc.edit(3, &json!({"op":"set","phase":"desktop","key":"stage","value":2,"duration_ms":700,"delay_ms":30,"easing":"smoothstep"}))?;
+    doc.edit(4, &json!({"op":"record","action":"unlock","ms":15000}))?;
+    assert_eq!(doc.inspect(5)["values"]["stage"], 2);
+    doc.edit(5, &json!({"op":"turn","phase":"unlock","ms":900}))?;
+    let turn = &doc.draft()["controls"]["hexrain"]["phases"]["unlock"]["stage"];
+    assert_eq!(turn["value"], 2);
+    assert_eq!(turn["delay_ms"], 30);
+    assert_eq!(turn["easing"], "smoothstep");
+    doc.edit(5, &json!({"op":"turn","phase":"unlock","ms":null}))?;
+    assert_eq!(doc.inspect(5)["values"]["stage"], 2);
+    doc.edit(5, &json!({"op":"scenario","name":"Main"}))?;
+    assert_eq!(doc.inspect(5)["values"]["stage"], 3);
+    Ok(())
+}

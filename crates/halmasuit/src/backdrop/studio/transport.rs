@@ -393,3 +393,26 @@ fn held_source_follows_the_actual_path_on_logout() -> io::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn same_events_restore_scenario_cursor_without_moving_playback_end() -> io::Result<()> {
+    let mut doc = super::document::Document::simulator(None)?;
+    for (name, advance) in [("A", false), ("B", true)] {
+        doc.edit(0, &json!({"op":"new_scenario","name":name}))?;
+        doc.edit(0, &json!({"op":"record","ms":1.25,"action":"show_greeter","advance":advance}))?;
+    }
+    let mut clock = Clock::default();
+    clock.sync(doc.draft());
+    doc.edit(0, &json!({"op":"scenario","name":"A"}))?;
+    for op in ["undo", "redo"] {
+        clock.sync(doc.draft());
+        clock.seek(0.);
+        doc.edit(0, &json!({"op":op}))?;
+        clock.sync(doc.draft());
+        assert_eq!(clock.status()["ms"], journey::cursor(doc.draft()));
+        assert_eq!(clock.status()["state"], "greeter");
+    }
+    clock.seek(98000.);
+    assert_eq!(clock.status()["end_ms"], journey::end(doc.draft()));
+    Ok(())
+}

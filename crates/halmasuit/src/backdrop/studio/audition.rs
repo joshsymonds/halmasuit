@@ -116,3 +116,11 @@ mod tests {
         Ok(())
     }
 }
+
+#[test]
+fn legacy_resume_loops_the_independent_unlock_track() -> io::Result<()> {
+    let doc = super::document::Document::open(None)?;
+    let clip = Clip::new(doc.draft(), Selection { from: Some(4), row: 5 })?;
+    assert!(clip.history.events().last().unwrap().legacy());
+    Ok(())
+}
