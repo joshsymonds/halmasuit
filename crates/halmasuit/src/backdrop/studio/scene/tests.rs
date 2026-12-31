@@ -31,8 +31,12 @@ fn front_frame_keeps_its_sources_and_samples_until_replaced() -> io::Result<()> 
     scene.draw(&draft, 3500., layout, true)?;
     assert_eq!(scene.rendered_source(), json!(["sky", "solid"]));
     assert_eq!(scene.sampled(), json!({"sky":{"level":0.5}}));
+    draft["assets"]["ground"] = draft["assets"]["sky"].clone();
+    draft["controls"]["ground"] = draft["controls"]["sky"].clone();
+    draft["phases"][0]["source"] = json!("ground");
     draft["phases"][1]["a"] = json!("invalid");
-    assert!(scene.draw(&draft, 3750., layout, true).is_err());
+    let error = scene.draw(&draft, 3750., layout, true).unwrap_err();
+    assert_eq!(error.to_string(), "expected #RRGGBB");
     assert_eq!(scene.rendered_source(), json!(["sky", "solid"]));
     assert_eq!(scene.sampled(), json!({"sky":{"level":0.5}}));
     scene.draw(&shader_draft(), 4000., layout, true)?;
