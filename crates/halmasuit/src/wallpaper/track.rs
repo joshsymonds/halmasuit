@@ -22,6 +22,23 @@ struct Ramp {
     to: f32,
 }
 
+/// Preserve the shader's usual f32 rounding, including when a later cue
+/// interrupts this one. Opposite finite endpoints can overflow the delta.
+pub fn interpolate_uniform(from: f32, to: f32, fraction: f32) -> f32 {
+    let delta = to - from;
+    if delta.is_finite() {
+        return delta.mul_add(fraction, from);
+    }
+    let from = f64::from(from);
+    let value = (f64::from(to) - from).mul_add(f64::from(fraction), from);
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "round the bounded interpolation to the GLES uniform precision"
+    )]
+    let uniform = value as f32;
+    uniform
+}
+
 impl Ramp {
     fn sample(self, now: Duration) -> f32 {
         let elapsed = now.saturating_sub(self.start);
@@ -29,7 +46,7 @@ impl Ramp {
             self.to
         } else {
             let fraction = elapsed.as_secs_f32() / self.duration.as_secs_f32();
-            (self.to - self.from).mul_add(fraction, self.from)
+            interpolate_uniform(self.from, self.to, fraction)
         }
     }
 }
@@ -96,6 +113,33 @@ mod tests {
     use super::*;
     fn ms(n: u64) -> Duration {
         Duration::from_millis(n)
+    }
+
+    #[test]
+    fn extreme_uniform_ramps_stay_finite_in_both_directions() {
+        for end in [2e38_f32, -2e38, f32::MAX, f32::MIN] {
+            let mut t = Track::new(-end);
+            t.retarget(ms(0), end, ms(0), ms(1000));
+            for (at, expected) in [
+                (0, -end),
+                (250, -end / 2.),
+                (500, 0.),
+                (750, end / 2.),
+                (1000, end),
+            ] {
+                assert_eq!(t.sample(ms(at)).to_bits(), expected.to_bits());
+            }
+            t.retarget(ms(100), end, ms(150), ms(1000));
+            assert_eq!(t.sample(ms(250)).to_bits(), (-end / 2.).to_bits());
+            // The second delta fits in f32 for ±2e38, so the midpoint
+            // must keep the original shader rounding (one ulp from end/4).
+            let expected = if end.abs() < f32::MAX {
+                (end + end / 2.).mul_add(0.5, -end / 2.)
+            } else {
+                end / 4.
+            };
+            assert_eq!(t.sample(ms(750)).to_bits(), expected.to_bits());
+        }
     }
 
     #[test]
