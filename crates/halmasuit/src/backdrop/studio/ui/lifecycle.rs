@@ -204,6 +204,9 @@ impl Editor {
             _ => "Boot sets the initial backdrop across scenarios.",
         };
         ui.label(RichText::new(explanation).color(MUTED));
+        if self.row == 5 {
+            ui.small("Imported Unlock cues use their own defaults. New Resume events inherit Desktop. An explicit ramp applies to both.");
+        }
         if let Some(errors) = s["export_errors"].as_array().filter(|a| !a.is_empty()) {
             ui.separator();
             ui.label(RichText::new("Export unavailable").color(GOLD));

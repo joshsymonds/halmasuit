@@ -116,9 +116,6 @@ pub(in super::super) fn transition(ui: &mut e::Ui, s: &Value, row: usize, out: &
     let inherited = resume && authored.is_none() && !stages["desktop"]["stage"].is_null();
     let default = if row == 6 { 1800 } else { 3000 };
     let turn = |ms: Option<u64>| json!({"op":"turn","phase":phase,"ms":ms});
-    if row == 5 {
-        ui.small("Without an override, imported Unlock cues use their own defaults. New Resume events inherit Desktop. A ramp here applies to both.");
-    }
     ui.label("Timing");
     ui.horizontal_wrapped(|ui| {
         let reset = if row == 1 {

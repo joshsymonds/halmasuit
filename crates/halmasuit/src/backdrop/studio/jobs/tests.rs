@@ -464,24 +464,42 @@ fn cancelled_planning_stops_before_missing_media() -> io::Result<()> {
 
 #[test]
 fn replay_reuses_history_from_media_planning() -> io::Result<()> {
-    let mut draft = json!({});
-    journey::start(&mut draft);
+    let mut events = vec![
+        json!({"action":"boot","ms":0}),
+        json!({"action":"show_greeter","ms":3000}),
+    ];
+    events.extend((4000..5000).map(|ms| json!({"action":"retry","ms":ms})));
+    events.push(json!({"action":"login","ms":9000}));
+    let draft = json!({"phases":[{"type":"solid","a":"#112233"}],
+        "journeys":{"selected":"Main","paths":[{"name":"Main","events":events,
+            "cursor_ms":0,"end_ms":10000}]}});
     let mut snapshot = Snapshot::new(
         &draft,
-        &json!({"ms":0,"width":640,"height":360,"heads":1,"hz":100}),
-        &json!({"op":"profile","frames":3}),
+        &json!({"ms":0,"width":32,"height":24,"heads":1,"hz":60}),
+        &json!({"op":"profile","frames":120}),
     )?;
-    snapshot.track_media(&AtomicBool::new(false))?;
-    // Any second attempt to parse the journey would fail.
+    let flag = AtomicBool::new(false);
+    snapshot.track_media(&flag)?;
+    // Any second attempt to parse the journey would fail. Exercise the
+    // actual preflight and timed drawing paths as well as replay selection.
     snapshot.draft["journeys"] = json!({});
     snapshot.selected(2)?;
+    let mut offline = timer::Offline::new()?;
+    let history = snapshot.history()?;
+    for index in [0, 119] {
+        let ms = snapshot.ms(index);
+        offline
+            .scene
+            .wait_for_video(&snapshot.draft, ms, snapshot.layout, &flag, history)?;
+        offline.sample(&snapshot.draft, ms, snapshot.layout, history)?;
+    }
     Ok(())
 }
 
 #[test]
 fn planning_observes_cancellation_between_samples() -> io::Result<()> {
     let snapshot = Snapshot::new(
-        &json!({}),
+        &json!({"phases":[{"type":"image","source":"still"}],"assets":{"still":{"path":"still.png"}}}),
         &json!({"ms":0,"width":640,"height":360,"heads":1,"hz":100}),
         &json!({"op":"profile","frames":65535}),
     )?;

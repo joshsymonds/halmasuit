@@ -130,6 +130,7 @@ fn response(mut value: Value) -> Result<Vec<u8>> {
         "loop",
         "reverse",
         "chrome_visible",
+        "legacy_cue",
         "end_ms",
         "event_index",
         "state",

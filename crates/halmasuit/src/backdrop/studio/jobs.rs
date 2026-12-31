@@ -633,6 +633,9 @@ impl Snapshot {
     ) -> io::Result<std::collections::BTreeSet<String>> {
         check(cancel)?;
         let history = self.history()?;
+        if (0..super::PHASES.len()).all(|i| scene::input_paths(&self.draft, i).is_empty()) {
+            return Ok(std::collections::BTreeSet::new());
+        }
         let [width, _, heads] = self.layout;
         let canvas = width
             .checked_mul(heads)
