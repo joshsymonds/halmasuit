@@ -77,20 +77,17 @@ A newer target replaces the pending one.
 * Video assets use `loop` (default true) and can name one common PNG asset
   ID in `fallback`. A clip change sends a switch at the cue, starting from
   the beginning. Consecutive uses of the same asset continue playing.
-  Studio emits switches in storyboard order. For example, if Boot, LUKS
-  and Greeter use A, the first switch to B at Desktop leaves A uninterrupted
-  through Greeter. There is no conditional switch on a live event. If LUKS
-  is skipped or Greeter recurs after logout, a Greeter row that repeated
-  the preceding clip keeps whichever clip is playing. To force a Greeter
-  switch, select a different clip from the one at LUKS.
+  An explicit Greeter can also follow Boot directly or return from a
+  session. If these routes can select different clips, the Greeter cue
+  restores its clip. A hold leaves the current clip running.
   A non-looping clip holds its last frame. The fallback is for decoder
   failure. There is no guarantee that a new frame is ready at the cue.
 
 ## Example custom track
 
 Declare `uniform float uGlow;` in a shader that reads it. A controls manifest
-can bind `glow` to `uniform.uGlow`. Use an individual GLSL declaration for
-each binding. Static integer and color controls bind to `int` and `vec3`
+can bind `glow` to `uniform.uGlow`. GLSL uniforms of one type can share
+a comma-separated declaration. Static integer and color controls bind to `int` and `vec3`
 respectively. Only float controls can have phase targets. An empty
 `phaseDefaults` map supplies no targets and leaves unedited controls static.
 

@@ -575,9 +575,12 @@ fn media(draft: &Value, rows: &[&Value], kind: &str, id: &str) -> io::Result<Pla
         if previous.is_none() {
             plan.config = clip.clone();
         } else {
-            // A cue reloads even the current clip. Only switch when the
-            // resolved storyboard source changes, including at Greeter.
-            let target = if previous.as_ref() == Some(&clip) {
+            // Greeter can also follow Boot directly (no LUKS), logout,
+            // or a lost locked session. A hold never requests a switch.
+            let restore_greeter = event == Phase::Greeter.name()
+                && draft["phases"][2]["type"] != "hold"
+                && [0, 3, 4].iter().any(|&i| rows[i]["source"] != key);
+            let target = if previous.as_ref() == Some(&clip) && !restore_greeter {
                 Value::Null
             } else {
                 json!({"source":name,"loop":repeat,"delay_ms":0})

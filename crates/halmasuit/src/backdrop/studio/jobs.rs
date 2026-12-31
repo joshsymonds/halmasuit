@@ -418,7 +418,7 @@ impl Snapshot {
         let (key, phase, values) = if cmd["op"] == "sweep" {
             let key = string(cmd, "key")?;
             let manifest =
-                serde_json::from_value(project::describe(draft, string(status, "active")?)?)?;
+                serde_json::from_value(project::describe(draft, string(status, "asset_id")?)?)?;
             let values = range(&manifest, key, cmd)?;
             let phase = cmd.get("phase").map(|_| string(cmd, "phase")).transpose()?;
             if let Some(name) = phase {
