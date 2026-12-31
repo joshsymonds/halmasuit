@@ -61,7 +61,7 @@ state live or loops the edge with the current duration and easing. Choose
 assign it directly. The map thumbnails are illustrative. The live preview
 uses the actual sources. Auditioning a selection leaves the scenario clock,
 undo history and CLI readbacks alone. Scrub to see the journey again.
-Fullscreen shows the Simulator. Hiding the inspector pauses its audition.
+Fullscreen shows the Simulator. Hiding the inspector stops its audition.
 If a media file fails to load, correct the source or reload it to retry.
 
 Sign in and Resume share one runtime Desktop binding. In a new recording,
@@ -246,9 +246,10 @@ python3 -B tests/studio/presentation.py "$bin" /path/to/sway-unwrapped/bin/sway
 
 The test starts a private 1252 × 1432 headless Sway output and captures
 only that output in memory. A virtual pointer on this private display
-selects the Sign in arrow. Pixels in the Lifecycle inspector must move
-while Main stays paused at 8.5 s with identical viewport bytes, draft,
-revision and sample time. Play in Simulator must then start playback.
+selects the Sign in arrow. Each sampled inspector frame must also show
+the selected arrow. The preview must leave a held endpoint, return to it
+and leave again. Main stays paused at 8.5 s with identical viewport bytes,
+draft, revision and sample time. Play in Simulator must then start playback.
 
 The test opens a legacy draft and waits for paused Boot at 1.5 s and Desktop
 at 8.5 s. At each cue the inspector and preview must both show varied
