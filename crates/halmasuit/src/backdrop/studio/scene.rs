@@ -177,17 +177,6 @@ impl Scene {
         }
     }
 
-    #[expect(
-        unsafe_code,
-        reason = "finish outstanding live work before releasing the profile lease"
-    )]
-    pub(super) fn finish(&mut self) -> io::Result<()> {
-        // SAFETY: with_context makes this renderer current for the call.
-        self.renderer
-            .with_context(|gl| unsafe { gl.Finish() })
-            .map_err(io::Error::other)
-    }
-
     pub(super) fn rendered_source(&self) -> Value {
         match self.rendered.as_slice() {
             [] => Value::Null,

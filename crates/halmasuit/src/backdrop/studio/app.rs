@@ -2,6 +2,7 @@
 use super::{
     super::Layout,
     commands,
+    completion::Completion,
     document::{Document, field},
     ipc::{Request, Server},
     isolation,
@@ -20,8 +21,15 @@ use std::{
 };
 
 pub fn open(path: Option<&Path>) -> io::Result<()> {
-    let mut doc = Document::open(path)?;
-    window::run(move |mut renderer| {
+    let doc = Document::open(path)?;
+    window::run(move |renderer| Ok(Box::new(App::new(doc, renderer)?)))
+}
+
+impl App {
+    fn new(
+        mut doc: Document,
+        mut renderer: smithay::backend::renderer::gles::GlesRenderer,
+    ) -> io::Result<Self> {
         let metrics = Metrics::new(&mut renderer)?;
         let scene = Scene::new(renderer)?;
         crate::audit_renderer()?;
@@ -29,7 +37,7 @@ pub fn open(path: Option<&Path>) -> io::Result<()> {
         let clock = Clock::default();
         doc.watch_active(clock.index());
         let details = doc.inspect(clock.index());
-        Ok(Box::new(App {
+        Ok(Self {
             server,
             doc,
             clock,
@@ -63,8 +71,8 @@ pub fn open(path: Option<&Path>) -> io::Result<()> {
             last: Instant::now(),
             check: Instant::now(),
             close: Close::Open,
-        }))
-    })
+        })
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -230,8 +238,7 @@ impl App {
         }
         let path = std::path::PathBuf::from(field(cmd, "path")?);
         let pixels = {
-            let _lease =
-                isolation::live()?.ok_or_else(|| io::Error::other("profiling in progress"))?;
+            let _lease = isolation::capture()?;
             self.scene.readback()?
         };
         let writer = std::thread::Builder::new()
@@ -341,11 +348,11 @@ impl App {
     fn exporting(&self) -> bool {
         self.jobs.busy() && self.job["op"] == "export"
     }
-    fn draw(&mut self) {
+    fn draw(&mut self, completion: &Completion) {
         if (self.jobs.busy() && !self.exporting()) || self.draw_state == Draw::Idle {
             return;
         }
-        let _lease = match isolation::live() {
+        let lease = match isolation::live() {
             Ok(Some(lease)) => lease,
             Ok(None) => return,
             Err(error) => {
@@ -375,7 +382,9 @@ impl App {
             self.metrics
                 .end(self.scene.renderer(), self.revision, result.is_ok());
         }
-        let result = self.scene.finish().and(result);
+        // Scene::draw already published the new front textures on success.
+        // Completion diagnostics must never relabel them as the old frame.
+        completion.scene(self.scene.renderer(), lease);
         self.draw_state = Draw::Idle;
         match result {
             Ok(()) => {
@@ -398,7 +407,7 @@ impl App {
             }
         }
     }
-    fn advance(&mut self) {
+    fn advance(&mut self, completion: &Completion) {
         let now = Instant::now();
         let elapsed = now.duration_since(self.last);
         self.last = now;
@@ -462,7 +471,7 @@ impl App {
                 self.message = error.to_string();
             }
         }
-        self.draw();
+        self.draw(completion);
     }
     fn finish_export(&mut self) {
         let mut reply = self.status();
@@ -543,7 +552,11 @@ impl window::App for App {
             || self.draw_state != Draw::Idle
             || matches!(self.close, Close::Closing(_))
     }
-    fn prepare(&mut self) -> bool {
+    fn completion_error(&mut self, error: io::Error) {
+        self.diagnostic = Some(format!("GPU completion failed: {error}"));
+        self.clock.playing = false;
+    }
+    fn prepare(&mut self, completion: &Completion) -> bool {
         let old = (
             self.frame,
             self.revision,
@@ -551,7 +564,7 @@ impl window::App for App {
             self.diagnostic.clone(),
             self.reload_error.clone(),
         );
-        self.advance();
+        self.advance(completion);
         let mut repaint = old
             != (
                 self.frame,
@@ -572,7 +585,7 @@ impl window::App for App {
             // A read-only command must reply against the exact frame seen
             // by dispatch, even when a decoder becomes ready during readback.
             if self.revision != revision {
-                self.draw();
+                self.draw(completion);
             }
             repaint |= !matches!(
                 req.command["op"].as_str(),
@@ -629,6 +642,63 @@ mod tests {
         draft["assets"]["file-1"]["path"] = json!("/b.glsl");
         assert_eq!(identity["file-1"]["path"], "/a.glsl");
         assert!(identity["file-1"].get("text").is_none());
+    }
+
+    #[test]
+    fn completion_error_keeps_published_frame_and_monitored_attempt() -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        use window::App as _;
+
+        // The live server and leases both use the process runtime directory.
+        const CHILD: &str = "HALMASUIT_TEST_FRAME_IDENTITY";
+        if std::env::var_os(CHILD).is_none() {
+            let dir = tempfile::tempdir()?;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .arg("completion_error_keeps_published_frame_and_monitored_attempt")
+                .env(CHILD, "1")
+                .env("XDG_RUNTIME_DIR", dir.path())
+                .status()?;
+            assert!(status.success());
+            return Ok(());
+        }
+
+        let path = super::super::ipc::directory()
+            .map_err(io::Error::other)?
+            .join("sky.glsl");
+        std::fs::write(
+            &path,
+            "void mainImage(out vec4 c, in vec2 p) { c=vec4(1.0); }",
+        )?;
+        let mut renderer = crate::studio_gl::preview_renderer()?;
+        let completion = Completion::new(&mut renderer)?;
+        let mut app = App::new(Document::open(Some(&path))?, renderer)?;
+        app.dispatch(&json!({"op":"layout","width":64,"height":48,"heads":2}))?;
+        for monitor in [false, true] {
+            app.dispatch(&json!({"op":"monitor","value":monitor}))?;
+            let previous = app.frame;
+            app.draw(&completion);
+            app.completion_error(io::Error::other("fence failed"));
+            let state = app.status();
+            assert_eq!(state["frame"], previous + 1);
+            assert_eq!(state["rendered_revision"], state["revision"]);
+            assert_eq!(state["rendered_ms"], state["ms"]);
+            assert_eq!(state["rendered_layout"]["heads"], 2);
+            assert_eq!(state["rendered_source"], app.scene.rendered_source());
+            assert_eq!(app.textures().len(), 2);
+            if monitor {
+                assert_eq!(state["metrics"]["frame"], state["frame"]);
+                assert_eq!(state["metrics"]["success"], true);
+            }
+            assert!(!app.clock.playing);
+            assert!(
+                state["diagnostic"]
+                    .as_str()
+                    .unwrap()
+                    .contains("fence failed")
+            );
+        }
+        Ok(())
     }
 
     #[test]

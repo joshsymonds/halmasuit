@@ -461,10 +461,10 @@ pub(super) fn run(
     if words[0] == "seek" {
         return Ok(result);
     }
-    let _profile = if profiling {
+    let _lease = if profiling {
         offline_lease(isolation::profile)?
     } else {
-        None
+        offline_lease(|_| isolation::capture())?
     };
     let mut render = open_render(draft, bundle, opts.layout, &mut result)?;
     result["nativeTurns"] = json!(!render.scene.scaled_turns());
@@ -651,7 +651,8 @@ mod tests {
     }
 
     #[test]
-    fn offline_profiles_take_lease_before_renderer_setup() -> io::Result<()> {
+    fn offline_jobs_take_lease_before_renderer_setup() -> io::Result<()> {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
         const CHILD: &str = "HALMASUIT_TEST_OFFLINE_LEASE";
         if std::env::var_os(CHILD).is_some() {
             if std::env::var_os("XDG_RUNTIME_DIR").is_none() {
@@ -661,7 +662,23 @@ mod tests {
             }
             let spec = serde_json::from_str(MANIFEST)?;
             let flags = Flags::from([("--bundle", ".")]);
-            for words in [&["profile"][..], &["sweep", "frontSunCount", "0..2"]] {
+            if std::env::var_os("XDG_RUNTIME_DIR").is_some_and(|p| Path::new(&p).is_dir()) {
+                let err = run(
+                    &spec,
+                    &Edits::default(),
+                    &["capture", "unused.png"],
+                    flags,
+                    &Value::Null,
+                )
+                .unwrap_err();
+                assert_eq!(err.to_string(), "profiling in progress");
+                return Ok(());
+            }
+            for words in [
+                &["profile"][..],
+                &["sweep", "frontSunCount", "0..2"],
+                &["capture", "unused.png"],
+            ] {
                 let err =
                     run(&spec, &Edits::default(), words, flags.clone(), &Value::Null).unwrap_err();
                 assert!(
@@ -678,12 +695,18 @@ mod tests {
         let invalid = tempfile::NamedTempFile::new_in(dir.path())?;
         let mut child = std::process::Command::new(std::env::current_exe()?);
         child
-            .arg("offline_profiles_take_lease_before_renderer_setup")
+            .arg("offline_jobs_take_lease_before_renderer_setup")
             .env(CHILD, "1")
             .env("XDG_RUNTIME_DIR", invalid.path())
             .env("HALMASUIT_PREVIEW_RENDER_NODE", dir.path().join("absent"));
         assert!(child.status()?.success());
         assert!(child.env_remove("XDG_RUNTIME_DIR").status()?.success());
+        let runtime = dir.path().join("halmasuit-studio");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+        std::fs::DirBuilder::new().mode(0o700).create(&runtime)?;
+        let held = std::fs::File::create(runtime.join("profile"))?;
+        held.try_lock()?;
+        assert!(child.env("XDG_RUNTIME_DIR", dir.path()).status()?.success());
         Ok(())
     }
 }

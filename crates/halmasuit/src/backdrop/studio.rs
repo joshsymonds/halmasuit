@@ -2,6 +2,7 @@
 mod app;
 mod bench;
 mod commands;
+mod completion;
 mod document;
 mod export;
 mod fonts;

@@ -50,6 +50,22 @@ between measured samples. Other applications and independent runtime
 directories can still use the GPU. Check `render_node` and `software` on
 the live metrics and job device before comparing hardware results.
 
+Studio requires `GL_OES_EGL_sync` and working EGL fences so Smithay can
+finish its frames asynchronously. With monitoring on or off, the window
+flushes a fence after each scene attempt and UI paint. One worker per
+window holds the shared locks through GPU completion, independently of
+Wayland swaps and future redraws. It waits on one fence and keeps at
+most one newer fence covering both kinds of work in the same context.
+A fence error pauses playback and triggers a synchronous drain while
+holding the affected locks. The draw result still determines frame identity.
+
+Starting a profile closes admission to new live draws and captures while
+outstanding work drains. File and attached captures both report an error
+when a profile holds the lock. A deferred UI paint can request up to 32 ms
+between samples to retry. After that the worker closes admission to new
+paints and waits for any submitted paints to complete. Cancellation stays
+available during both waits.
+
 ## Repeated draws on AMD
 
 The Nix creator wrapper defaults `radeonsi_inline_uniforms=false` for both

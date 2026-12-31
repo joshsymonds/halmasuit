@@ -23,6 +23,17 @@ impl Offline {
         })
     }
 
+    // An error or cancellation can skip the synchronizing readback after
+    // issuing a partial draw. Drain it on the offline worker under its lease.
+    #[expect(unsafe_code, reason = "synchronize an abandoned offline capture")]
+    pub fn drain_failed_capture(&mut self) -> io::Result<()> {
+        // SAFETY: with_context makes this worker's renderer current.
+        self.scene
+            .renderer()
+            .with_context(|gl| unsafe { gl.Finish() })
+            .map_err(io::Error::other)
+    }
+
     #[expect(
         unsafe_code,
         reason = "offline GLES query with a completion barrier on the scene context"
