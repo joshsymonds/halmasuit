@@ -52,27 +52,29 @@ fn shader(draft: &Value, id: &str, history: &History) -> Vec<Span> {
         if control.phase_defaults.is_none() && !edits.phases.values().any(|m| m.contains_key(key)) {
             continue;
         }
-        if control.kind == "color" {
-            let mut cues = history
-                .events()
-                .iter()
-                .filter_map(|event| Some((event.ms, event.cue(&edits, key)?)))
-                .peekable();
-            while let Some((ms, cue)) = cues.next() {
-                if let Some(t) = edits.phases.get(cue).and_then(|m| m.get(key)) {
-                    let start = ms + f64::from(t.delay_ms);
-                    if cues.peek().is_none_or(|(next, _)| start <= *next) {
-                        spans.push([start, start + f64::from(t.duration_ms)]);
-                    }
-                }
-            }
-        } else if let Ok(track) = Track::replay(key, control, &edits, replay, number) {
+        let mut collect = |result: std::io::Result<Track>| {
+            let Ok(track) = result else { return };
             for (i, ramp) in track.ramps.iter().enumerate() {
                 if (ramp.from - ramp.to).abs() > 0. {
                     let end = track.ramps.get(i + 1).map_or(replay.ms, |r| r.start);
                     spans.push([ramp.start, (ramp.start + ramp.duration).min(end)]);
                 }
             }
+        };
+        if control.kind == "color" {
+            // A retarget can interrupt some channels while others stay constant.
+            for offset in [1, 3, 5] {
+                collect(Track::replay(key, control, &edits, replay, |value| {
+                    value
+                        .as_str()
+                        .and_then(|s| s.get(offset..offset + 2))
+                        .and_then(|s| u8::from_str_radix(s, 16).ok())
+                        .map(f64::from)
+                        .ok_or_else(|| std::io::Error::other("invalid storyboard color"))
+                }));
+            }
+        } else {
+            collect(Track::replay(key, control, &edits, replay, number));
         }
     }
     merge(spans, 0., replay.ms)
@@ -146,4 +148,44 @@ fn merge(mut spans: Vec<Span>, start: f64, end: f64) -> Vec<Span> {
         }
     }
     merged
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Value, journey, transitions};
+    use serde_json::json;
+
+    fn color_draft() -> Value {
+        let mut draft = json!({
+            "phases":vec![json!({"type":"shader","source":"sky"}); 7],
+            "assets":{"sky":{"type":"shader","text":"uniform vec3 tint;",
+                "manifest":{"version":1,
+                    "transition":{"default":{"duration_ms":0,"delay_ms":0,"easing":"linear"},
+                                  "max_ms":10000,"easings":["linear"]},
+                    "controls":{"tint":{"type":"color","binding":"uniform.tint",
+                                        "default":"#000000","animatable":true}}
+                }}},
+            "controls":{"sky":{"base":{},"phases":{"desktop":{"tint":{
+                "value":"#ffffff","duration_ms":10000,"delay_ms":0,"easing":"linear"
+            }}}}}
+        });
+        journey::start(&mut draft);
+        draft
+    }
+
+    #[test]
+    fn unedited_lock_ends_desktop_color_ramp() {
+        let spans = transitions(&color_draft());
+        assert_eq!(spans[4], [[9000., 14000.]]);
+        assert!(spans[5].is_empty());
+    }
+
+    #[test]
+    fn desktop_color_continues_until_delayed_lock_retarget() {
+        let mut draft = color_draft();
+        draft["controls"]["sky"]["phases"]["lock"] = json!({"tint":{
+            "value":"#000000","duration_ms":500,"delay_ms":1000,"easing":"linear"
+        }});
+        assert_eq!(transitions(&draft)[5], [[14000., 15500.]]);
+    }
 }
