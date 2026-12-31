@@ -10,6 +10,23 @@
 }:
 let
   pkgs = import nixpkgs { inherit system; };
+  # Source the installed helper in Bash so only the selected absolute
+  # command fails. Keep the live user bus and isolate the marker.
+  failImport = pkgs.writeShellScript "fail-niri-import" ''
+    export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+    runtime=$(${pkgs.coreutils}/bin/mktemp -d) || exit 1
+    trap '${pkgs.coreutils}/bin/rmdir "$runtime"' EXIT
+    export XDG_RUNTIME_DIR="$runtime"
+    case "$1" in
+      systemd) function ${pkgs.systemd}/bin/systemctl { return 42; } ;;
+      dbus) function ${pkgs.dbus}/bin/dbus-update-activation-environment { return 42; } ;;
+      *) exit 1 ;;
+    esac
+    ( source "$2" )
+    result=$?
+    test ! -e "$runtime/halmasuit-niri.ready" || exit 1
+    test "$result" = 42
+  '';
   # Model a previous generation with a different readiness helper.
   oldReady = pkgs.writeShellScript "halmasuit-niri-ready" ''
     set -eu
@@ -155,5 +172,10 @@ pkgs.testers.runNixOSTest {
     fresh = identity()
     assert fresh[0] != before[0] and fresh[1] != before[1] and fresh[2] == before[2]
     assert updated in machine.succeed(f"tr '\\0' '\\n' < /proc/{fresh[1]}/cmdline")
+    for importer in ("systemd", "dbus"):
+        machine.succeed(
+            f"{user} systemd-run --user --quiet --collect --pipe --wait "
+            f"${pkgs.coreutils}/bin/timeout 10 ${failImport} {importer} {updated}"
+        )
   '';
 }

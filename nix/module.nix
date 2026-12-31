@@ -77,6 +77,7 @@ let
   # sd_notify; it marks the import done with a file instead.
   niriSessionReadyMarker = "$XDG_RUNTIME_DIR/halmasuit-niri.ready";
   niriSessionReady = pkgs.writeShellScript "halmasuit-niri-ready" ''
+    set -eu
     ${pkgs.systemd}/bin/systemctl --user import-environment ${niriSessionVars}
     ${pkgs.dbus}/bin/dbus-update-activation-environment ${niriSessionVars}
     ${pkgs.coreutils}/bin/touch "${niriSessionReadyMarker}"
