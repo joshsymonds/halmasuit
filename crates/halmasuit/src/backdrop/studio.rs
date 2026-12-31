@@ -111,12 +111,13 @@ impl Control {
             .strip_suffix(if degrees { "deg" } else { unit })
             .unwrap_or(raw);
         let n = number.parse::<f64>().map_err(io::Error::other)?;
+        let n = if degrees { n.to_radians() } else { n };
         if self.kind == "integer" && n.fract() == 0.0 {
             return Ok(json!(
                 format!("{n:.0}").parse::<i64>().map_err(io::Error::other)?
             ));
         }
-        Ok(json!(if degrees { n.to_radians() } else { n }))
+        Ok(json!(n))
     }
 }
 
@@ -175,7 +176,7 @@ impl Manifest {
     fn validate(&self, edits: &Edits) -> io::Result<()> {
         for (key, value) in &edits.base {
             let c = self.control(key)?;
-            if c.phase_defaults.is_some() || !c.valid(value) {
+            if c.phase_defaults.as_ref().is_some_and(|p| !p.is_empty()) || !c.valid(value) {
                 return Err(io::Error::other(format!("invalid base value for {key}")));
             }
         }

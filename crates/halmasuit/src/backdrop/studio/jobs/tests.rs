@@ -272,8 +272,12 @@ fn attached_sweep_uses_active_shader_step_and_unit() -> io::Result<()> {
     assert_eq!(snapshot.values, [json!(2), json!(4), json!(6)]);
     assert_eq!(snapshot.point(1)?["controls"]["local"]["base"]["lights"], 4);
     let mut draft = snapshot.point(1)?;
-    project::edit(&mut draft, "local", &json!({"op":"set","phase":"desktop",
-        "key":"lights","value":9,"duration_ms":0}))?;
+    project::edit(
+        &mut draft,
+        "local",
+        &json!({"op":"set","phase":"desktop",
+        "key":"lights","value":9,"duration_ms":0}),
+    )?;
     let mut status = status;
     status["ms"] = json!(10000);
     let mut cmd = cmd;
@@ -299,7 +303,10 @@ fn custom_integer_checks_integrality_in_storage_units() -> io::Result<()> {
     let mut draft = json!({"assets":{"local":{"type":"shader","text":"uniform int angle;",
         "manifest":manifest}},"controls":{}});
     let set = |value: &str| json!({"op":"set","key":"angle","value":value});
-    assert_eq!(project::edit(&mut draft, "local", &set("3rad"))?["value"], 3);
+    assert_eq!(
+        project::edit(&mut draft, "local", &set("3rad"))?["value"],
+        3
+    );
     assert!(project::edit(&mut draft, "local", &set("3deg")).is_err());
     Ok(())
 }

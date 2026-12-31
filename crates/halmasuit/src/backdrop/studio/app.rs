@@ -154,10 +154,12 @@ fn checked_command(
     if cmd["op"] != "console" {
         return Ok(Cow::Borrowed(cmd));
     }
-    let args = field(cmd, "line")?
-        .split_whitespace()
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
+    let line = field(cmd, "line")?.trim();
+    let args = if line.starts_with('{') {
+        vec![line.to_owned()]
+    } else {
+        shlex::split(line).ok_or_else(|| io::Error::other("unfinished quote or escape"))?
+    };
     let parsed = commands::parse(&args)?;
     check(&parsed)?;
     Ok(Cow::Owned(parsed))
@@ -634,7 +636,10 @@ mod tests {
     #[test]
     fn console_preserves_paths_and_checks_json_revision() -> io::Result<()> {
         let cmd = json!({"op":"import","type":"image","path":"/tmp/Blue Sky.png","revision":3});
-        for line in [cmd.to_string(), r#"import image "/tmp/Blue Sky.png" --revision 3"#.into()] {
+        for line in [
+            cmd.to_string(),
+            r#"import image "/tmp/Blue Sky.png" --revision 3"#.into(),
+        ] {
             let console = json!({"op":"console","line":line});
             assert_eq!(checked_command(&console, 3, false)?.as_ref(), &cmd);
             assert!(checked_command(&console, 4, false).is_err());

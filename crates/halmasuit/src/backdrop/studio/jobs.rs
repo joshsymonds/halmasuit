@@ -321,6 +321,7 @@ struct Snapshot {
     frames: u16,
     warmup: u16,
     key: Option<String>,
+    phase: Option<String>,
     values: Vec<Value>,
 }
 
@@ -352,13 +353,23 @@ impl Snapshot {
             })
         };
         let frames = count("frames", 120, 1)?;
-        let (key, values) = if cmd["op"] == "sweep" {
+        let (key, phase, values) = if cmd["op"] == "sweep" {
             let key = string(cmd, "key")?;
             let manifest =
                 serde_json::from_value(project::describe(draft, string(status, "active")?)?)?;
-            (Some(key.to_owned()), range(&manifest, key, cmd)?)
+            let values = range(&manifest, key, cmd)?;
+            let phase = cmd.get("phase").map(|_| string(cmd, "phase")).transpose()?;
+            if let Some(name) = phase {
+                super::check_phase(name)?;
+                if !manifest.control(key)?.animatable {
+                    return Err(io::Error::other(
+                        "sweep requires an animatable phase control",
+                    ));
+                }
+            }
+            (Some(key.to_owned()), phase.map(str::to_owned), values)
         } else {
-            (None, vec![Value::Null])
+            (None, None, vec![Value::Null])
         };
         // Do not retain previous reports, duplicated source or editor history.
         let mut state = json!({});
@@ -380,6 +391,7 @@ impl Snapshot {
             media,
             state,
             key,
+            phase,
             values,
             layout: [
                 dimension("width")?,
@@ -450,7 +462,7 @@ impl Snapshot {
             project::edit(
                 &mut draft,
                 string(&self.state, "active")?,
-                &json!({"op":"set","key":key,"value":value}),
+                &json!({"op":"set","key":key,"value":value,"phase":self.phase}),
             )?;
         }
         Ok(draft)
@@ -511,7 +523,7 @@ impl Snapshot {
         check(flag)?;
         Ok(
             json!({"source":"synchronized offscreen exact scene draw","device":offline.device,
-            "frames":self.frames,"warmup":self.warmup,"points":points,"key":self.key,
+            "frames":self.frames,"warmup":self.warmup,"points":points,"key":self.key,"phase":self.phase,
             "active":self.state["active"],"nativeTurns":self.draft["nativeTurns"].as_bool().unwrap_or(true)}),
         )
     }
