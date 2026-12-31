@@ -71,11 +71,9 @@ pub(super) fn backdrop(ui: &mut e::Ui, s: &Value, row: usize, out: &mut Vec<Valu
         }
     }
     ui.label(
-        RichText::new(
-            "Changes apply across scenarios. Open assets in Studio to add image or video sources.",
-        )
-        .small()
-        .color(MUTED),
+        RichText::new("Backdrop changes apply across scenarios.")
+            .small()
+            .color(MUTED),
     );
 }
 

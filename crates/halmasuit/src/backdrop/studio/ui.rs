@@ -33,7 +33,6 @@ pub struct Ui {
     inspector_hidden: bool,
     lifecycle: lifecycle::Editor,
     editing: bool,
-    scenario_open: bool,
     expanded: Option<bool>,
     query: String,
     scope: Option<usize>,
@@ -187,6 +186,9 @@ impl Ui {
                 }
             });
 
+        if self.drawer != Some("Import backdrop") {
+            self.files.import_phase = None;
+        }
         if !full && let Some(name) = self.drawer {
             let mut open = true;
             e::Window::new(name)
@@ -228,7 +230,7 @@ impl Ui {
         let mut play_here = false;
         let mut body = ui.available_rect_before_wrap();
         if wide {
-            self.scenario_open = false;
+            self.lifecycle.scenario_open = false;
             let mut panel = body;
             panel.min.x = panel.right() - 270.;
             body.max.x = panel.left() - 12.;
@@ -237,30 +239,39 @@ impl Ui {
         } else {
             ui.horizontal_wrapped(|ui| {
                 if ui
-                    .selectable_label(self.scenario_open, "Scenario")
+                    .selectable_label(self.lifecycle.scenario_open, "Scenario")
                     .clicked()
                 {
-                    self.scenario_open = !self.scenario_open;
+                    self.lifecycle.scenario_open = !self.lifecycle.scenario_open;
                 }
                 ui.colored_label(TEAL, mock::title(s));
-                if !self.scenario_open && ui.button("Play in Simulator").clicked() {
+                if !self.lifecycle.scenario_open && ui.button("Play in Simulator").clicked() {
                     play_here = true;
                 }
             });
             body = ui.available_rect_before_wrap();
         }
         let mut editor = ui.new_child(e::UiBuilder::new().max_rect(body));
-        if self.scenario_open {
+        if self.lifecycle.scenario_open {
             play_here = scenario::show(&mut editor, s, out);
         } else {
             self.lifecycle.live(textures);
             self.lifecycle.show(&mut editor, s, out);
+            if let Some(row) = self.lifecycle.import.take() {
+                self.files.kind = "image".into();
+                self.files.import_phase = Some(PHASES[row]);
+                self.drawer = Some("Import backdrop");
+            }
         }
         if play_here {
             self.editing = false;
-            self.scenario_open = false;
+            self.lifecycle.scenario_open = false;
             self.follow();
-            out.push(op("play"));
+            out.push(op(if s["ms"] == s["end_ms"] {
+                "restart"
+            } else {
+                "play"
+            }));
         }
     }
 

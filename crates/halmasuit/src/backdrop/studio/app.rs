@@ -291,6 +291,21 @@ impl App {
                     "rendered_source":self.source,"rendered_assets":self.rendered_assets}))
     }
 
+    fn edit_journey(&mut self, cmd: &Value) -> io::Result<()> {
+        let mut edit = cmd.clone();
+        if cmd["op"] == "record" {
+            let advance = cmd.get("ms").is_none();
+            if advance {
+                edit["ms"] = json!(self.clock.ms);
+            }
+            edit["advance"] = json!(advance);
+        }
+        self.doc.edit(self.clock.index(), &edit)?;
+        self.clock.seek(journey::cursor(self.doc.draft()));
+        self.delayed = Duration::ZERO;
+        Ok(())
+    }
+
     fn apply(&mut self, cmd: &Value) -> io::Result<Value> {
         let op = field(cmd, "op")?;
         let mut result = Value::Null;
@@ -370,17 +385,7 @@ impl App {
                 return Ok(Value::Null);
             }
             "record" | "new_scenario" | "scenario" | "retime_event" => {
-                let mut edit = cmd.clone();
-                if op == "record" {
-                    let advance = cmd.get("ms").is_none();
-                    if advance {
-                        edit["ms"] = json!(self.clock.ms);
-                    }
-                    edit["advance"] = json!(advance);
-                }
-                self.doc.edit(self.clock.index(), &edit)?;
-                self.clock.seek(journey::cursor(self.doc.draft()));
-                self.delayed = Duration::ZERO;
+                self.edit_journey(cmd)?;
             }
             "get" => return self.doc.edit(self.clock.index(), cmd),
             _ => result = self.doc.edit(self.clock.index(), cmd)?,

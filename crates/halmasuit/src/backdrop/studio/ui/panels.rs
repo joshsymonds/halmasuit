@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, VecDeque};
 #[derive(Default)]
 pub(super) struct Files {
     pub kind: String,
+    pub import_phase: Option<&'static str>,
     asset: String,
     path: String,
     export: String,
@@ -82,6 +83,9 @@ impl Files {
     }
     fn import(&mut self, ui: &mut e::Ui, s: &Value, out: &mut Vec<Value>) {
         ui.heading("Import trusted media or GLSL");
+        if let Some(phase) = self.import_phase {
+            ui.label(format!("Assign to {phase}"));
+        }
         ui.horizontal_wrapped(|ui| {
             if self.kind.is_empty() {
                 self.kind = "shader".into();
@@ -93,7 +97,7 @@ impl Files {
             if gold(ui, "Import") {
                 out.push(json!({
                     "op":"import","path":self.asset,"type":self.kind,
-                    "phase":s["phase"],"revision":s["revision"]
+                    "phase":self.import_phase.unwrap_or_else(||string(&s["phase"])),"revision":s["revision"]
                 }));
             }
         });

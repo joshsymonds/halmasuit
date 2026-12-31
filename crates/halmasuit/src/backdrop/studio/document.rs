@@ -470,7 +470,7 @@ impl Document {
             "nativeTurns" => next["nativeTurns"] = cmd["value"].clone(),
             "video" => video(&mut next, &id, cmd)?,
             "record" | "scenario" | "new_scenario" | "retime_event" => {
-                journey::edit(&mut next, cmd)?
+                journey::edit(&mut next, cmd)?;
             }
             "turn" => result = turn(&mut next, cmd)?,
             "retime" if next.get("journeys").is_some() => {

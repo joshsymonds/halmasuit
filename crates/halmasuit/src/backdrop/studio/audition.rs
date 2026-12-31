@@ -19,7 +19,7 @@ pub struct Clip {
     pub waiting: bool,
 }
 
-fn path(row: usize) -> &'static [Action] {
+const fn path(row: usize) -> &'static [Action] {
     use Action::{Lock, Login, ShowGreeter, ShowLuks, Shutdown, Unlock};
     match row {
         0 => &[],
@@ -67,7 +67,7 @@ impl Clip {
     }
     pub fn tick(&mut self, delta: Duration) {
         if !self.waiting {
-            self.elapsed += delta.as_secs_f64() * 1000.;
+            self.elapsed = delta.as_secs_f64().mul_add(1000., self.elapsed);
             if let Some(period) = self.period {
                 self.elapsed %= period;
             }

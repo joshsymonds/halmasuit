@@ -19,11 +19,22 @@ struct Steps {
     frames: i32,
 }
 
+enum Range {
+    Storyboard,
+    Journey,
+}
+
+#[derive(PartialEq, Eq)]
+enum Chrome {
+    Visible,
+    Hidden,
+}
+
 pub(super) struct Clock {
     history: History,
     end: f64,
-    native: bool,
-    chrome: bool,
+    range: Range,
+    chrome: Chrome,
     pub ms: f64,
     pub playing: bool,
     reverse: bool,
@@ -37,8 +48,8 @@ impl Default for Clock {
         Self {
             history: History::legacy(story::DEFAULT).expect("default journey"),
             end: END,
-            native: false,
-            chrome: true,
+            range: Range::Storyboard,
+            chrome: Chrome::Visible,
             ms: 10_000.,
             playing: false,
             reverse: false,
@@ -52,11 +63,15 @@ impl Default for Clock {
 impl Clock {
     pub fn sync(&mut self, draft: &Value) {
         let next = journey::history(draft).expect("validated journey");
-        self.native = draft.get("journeys").is_some();
+        self.range = if draft.get("journeys").is_some() {
+            Range::Journey
+        } else {
+            Range::Storyboard
+        };
         self.end = journey::end(draft);
         if self.history != next {
             self.history = next;
-            self.seek(if self.native {
+            self.seek(if matches!(self.range, Range::Journey) {
                 journey::cursor(draft)
             } else {
                 self.ms.min(self.end)
@@ -80,7 +95,7 @@ impl Clock {
         let state = current.phase.name().trim_start_matches("halmasuit.visual.");
         json!({"ms":self.ms,"playing":self.playing,"phase":PHASES[current.row()],
                "speed":self.speed,"loop":self.looping,"reverse":self.reverse,
-               "chrome_visible":self.chrome,"end_ms":self.end.max(self.ms),"event_index":prefix.len()-1,
+               "chrome_visible":self.chrome==Chrome::Visible,"end_ms":self.end.max(self.ms),"event_index":prefix.len()-1,
                "state":state,"prompt":prompt,"actions":current.actions(),
                "failures":prefix.iter().rev().take_while(|e|e.action==Action::Retry).count(),
                "session":prefix.iter().filter(|e|e.action==Action::Login).count()})
@@ -108,7 +123,7 @@ impl Clock {
             && at >= limit
         {
             self.seek(limit);
-        } else if self.native && (self.end == 0. || self.ms > self.end) {
+        } else if matches!(self.range, Range::Journey) && (self.end == 0. || self.ms > self.end) {
             if at <= 0. {
                 self.seek(0.);
             } else {
@@ -125,7 +140,13 @@ impl Clock {
     pub fn apply(&mut self, cmd: &Value, hz: u16) -> io::Result<()> {
         let invalid = || io::Error::other("invalid transport command, cue or time");
         match cmd["op"].as_str().ok_or_else(invalid)? {
-            "toggle_chrome" => self.chrome = cmd["value"].as_bool().ok_or_else(invalid)?,
+            "toggle_chrome" => {
+                self.chrome = if cmd["value"].as_bool().ok_or_else(invalid)? {
+                    Chrome::Visible
+                } else {
+                    Chrome::Hidden
+                }
+            }
             "restart" | "play" | "reverse" => {
                 if cmd["op"] == "restart" {
                     self.seek(0.);
@@ -177,20 +198,23 @@ impl Clock {
                 // Even at u16::MAX Hz, an overflowing step is far past either end.
                 steps.frames = steps.frames.saturating_add(frames);
                 let ms = steps.origin_ms + f64::from(steps.frames) * 1000. / f64::from(hz);
-                let at = if self.native {
+                let at = if matches!(self.range, Range::Journey) {
                     ms.max(0.)
                 } else {
                     ms.clamp(0., self.end)
                 };
                 self.seek(at);
-                if ms > 0. && (self.native || ms < self.end) {
+                if ms > 0. && (matches!(self.range, Range::Journey) || ms < self.end) {
                     self.steps = Some(steps);
                 }
             }
             "seek" => self.seek(
                 cmd["ms"]
                     .as_f64()
-                    .filter(|x| journey::valid_ms(*x) && (self.native || *x <= self.end))
+                    .filter(|x| {
+                        journey::valid_ms(*x)
+                            && (matches!(self.range, Range::Journey) || *x <= self.end)
+                    })
                     .ok_or_else(invalid)?,
             ),
             "loop" => self.looping = cmd["value"].as_bool().ok_or_else(invalid)?,

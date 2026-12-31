@@ -16,6 +16,8 @@ pub(super) struct Editor {
     open: bool,
     icons: Option<Art>,
     following: bool,
+    pub(super) scenario_open: bool,
+    pub(super) import: Option<usize>,
     live: Vec<e::TextureId>,
 }
 
@@ -27,6 +29,8 @@ impl Default for Editor {
             open: false,
             icons: None,
             following: false,
+            scenario_open: false,
+            import: None,
             live: Vec::new(),
         }
     }
@@ -147,7 +151,7 @@ impl Editor {
         }
     }
 
-    fn properties(&self, ui: &mut e::Ui, s: &Value, out: &mut Vec<Value>) {
+    fn properties(&mut self, ui: &mut e::Ui, s: &Value, out: &mut Vec<Value>) {
         let to = name(self.row);
         let (kind, title) = self.from.map_or_else(
             || ("State backdrop", to.into()),
@@ -176,6 +180,9 @@ impl Editor {
             fields::transition(ui, s, self.row, out);
         } else {
             fields::backdrop(ui, s, self.row, out);
+            if ui.button("+ Import image or video").clicked() {
+                self.import = Some(self.row);
+            }
         }
         ui.add_space(8.);
         ui.separator();

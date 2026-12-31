@@ -161,7 +161,7 @@ pub fn describe(draft: &Value, details: &mut Value) {
 }
 
 fn unique(paths: &[Value], prefix: &str) -> String {
-    (1..)
+    (1..=paths.len() + 1)
         .map(|i| format!("{prefix} {i}"))
         .find(|name| !paths.iter().any(|p| p["name"] == *name))
         .expect("finite paths")
@@ -278,9 +278,9 @@ pub fn edit(draft: &mut Value, cmd: &Value) -> io::Result<()> {
         .as_array_mut()
         .expect("validated paths");
     if let Some(i) = index {
-        list[i] = json!(path)
+        list[i] = json!(path);
     } else {
-        list.push(json!(path))
+        list.push(json!(path));
     }
     Ok(())
 }
@@ -308,7 +308,14 @@ mod tests {
         doc.edit(2, &json!({"op":"turn","phase":"desktop","ms":700}))?;
         let details = doc.inspect(2);
         assert_eq!(details["transitions"][7], json!([[18500., 19200.]]));
-        assert!(export::diagnostics(doc.draft()).is_empty());
+        // Keep this unit check independent of the packaging symlinks.
+        for file in super::super::project::PASSES {
+            doc.edit(
+                2,
+                &json!({"op":"source","file":file,"text":"void main() {}"}),
+            )?;
+        }
+        assert_eq!(export::diagnostics(doc.draft()), [] as [String; 0]);
         doc.edit(2, &json!({"op":"turn","phase":"unlock","ms":400}))?;
         assert!(
             export::diagnostics(doc.draft())
