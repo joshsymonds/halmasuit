@@ -53,7 +53,15 @@ fn check(gl: &Gles2, id: u32, shader: bool) -> io::Result<()> {
 }
 
 pub(super) fn link(gl: &Gles2, program: u32, fragment: &str) -> io::Result<Vec<Uniform>> {
-    link_sources(gl, program, VERTEX, fragment)
+    let mut uniforms = link_sources(gl, program, VERTEX, fragment)?;
+    // Only Hexrain's qsb value table uses bare keys for ubuf members.
+    // Studio needs the exact names used by GetUniformLocation.
+    for uniform in &mut uniforms {
+        if let Some(member) = uniform.name.strip_prefix("ubuf.") {
+            uniform.name = member.to_owned();
+        }
+    }
+    Ok(uniforms)
 }
 
 // Smithay logs compiler diagnostics but does not return them to the caller.
@@ -141,7 +149,7 @@ fn uniforms(gl: &Gles2, program: u32) -> io::Result<Vec<Uniform>> {
             let location = gl.GetUniformLocation(program, key.as_ptr());
             let name = key.to_str().map_err(io::Error::other)?;
             uniforms.push(Uniform {
-                name: name.strip_prefix("ubuf.").unwrap_or(name).to_owned(),
+                name: name.to_owned(),
                 location,
                 kind,
             });

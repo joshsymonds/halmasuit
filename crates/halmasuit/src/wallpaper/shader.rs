@@ -558,6 +558,31 @@ impl WallpaperBackend for ShaderBackend {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "backdrop")]
+    #[test]
+    fn preview_requires_active_top_level_uniform() -> io::Result<()> {
+        let mut renderer = crate::studio_gl::preview_renderer()?;
+        let bindings = HashMap::from([(
+            "brightness".to_owned(),
+            UniformBinding::Static {
+                value: StaticValue::Float(0.5),
+            },
+        )]);
+        let source = "uniform float brightness;
+            struct Params { float brightness; };
+            uniform Params ubuf;
+            void mainImage(out vec4 c, in vec2 p) {
+                c = vec4(vec3(ubuf.brightness), 1.0);
+            }";
+        let result = ShaderBackend::preview_source(&mut renderer, "sky", source, bindings.clone());
+        assert!(matches!(result, Err(error)
+            if error.to_string() == "sky: inactive or incompatible uniform brightness"));
+
+        let both = source.replace("ubuf.brightness", "ubuf.brightness + brightness");
+        ShaderBackend::preview_source(&mut renderer, "sky", &both, bindings)?;
+        Ok(())
+    }
+
     /// Build a binding table the way `ShaderBackend::new` would (name →
     /// binding), for the pure `apply_event` tests.
     fn bindings(entries: &[(&str, UniformBinding)]) -> Vec<(String, UniformBinding)> {
