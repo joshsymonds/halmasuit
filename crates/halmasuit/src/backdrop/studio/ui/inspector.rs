@@ -45,37 +45,55 @@ impl Ui {
         e::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                card(ui, |ui| {
-                    self.bench.live(ui, s, out);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().interact_size.y = 18.;
-                        if s["monitor"] == true {
-                            let m = &s["metrics"];
-                            ui.label(
-                                RichText::new(format!(
-                                    "Draw {}  ·  Swap {} ms",
-                                    super::panels::ms(&m["cadence_ns"]),
-                                    super::panels::ms(&m["swap_ns"])
-                                ))
-                                .small()
-                                .color(MUTED),
-                            )
-                            .on_hover_text("Draw interval and buffer swap time");
-                        }
-                        ui.with_layout(e::Layout::right_to_left(e::Align::Center), |ui| {
-                            if ui
-                                .link(RichText::new("Profiles ↗").small().color(GOLD))
-                                .on_hover_text("Profiles, sweeps & comparisons")
-                                .clicked()
-                            {
-                                self.drawer = Some("Measure");
-                            }
-                        });
-                    });
-                });
+                self.performance(ui, s, out);
                 ui.add_space(10.);
                 card(ui, |ui| self.backdrop(ui, s, out));
             });
+    }
+
+    fn performance(&mut self, ui: &mut e::Ui, s: &Value, out: &mut Vec<Value>) {
+        card(ui, |ui| {
+            self.bench.live(ui, s, out);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().interact_size.y = 18.;
+                if s["monitor"] == true {
+                    let m = &s["metrics"];
+                    ui.label(
+                        RichText::new(format!(
+                            "Draw {}  ·  Swap {} ms",
+                            super::panels::ms(&m["cadence_ns"]),
+                            super::panels::ms(&m["swap_ns"])
+                        ))
+                        .small()
+                        .color(MUTED),
+                    )
+                    .on_hover_text("Draw interval and buffer swap time");
+                }
+                ui.with_layout(e::Layout::right_to_left(e::Align::Center), |ui| {
+                    if ui
+                        .link(RichText::new("Profiles ↗").small().color(GOLD))
+                        .on_hover_text("Profiles, sweeps & comparisons")
+                        .clicked()
+                    {
+                        self.drawer = Some("Measure");
+                    }
+                });
+            });
+        });
+    }
+
+    pub(super) fn lower_inspector(&mut self, ui: &mut e::Ui, s: &Value, out: &mut Vec<Value>) {
+        ui.spacing_mut().item_spacing.x = 14.;
+        ui.columns_const(|[perf, backdrop]| {
+            perf.spacing_mut().item_spacing.x = 7.;
+            backdrop.spacing_mut().item_spacing.x = 7.;
+            e::ScrollArea::vertical()
+                .id_salt("performance")
+                .show(perf, |ui| self.performance(ui, s, out));
+            e::ScrollArea::vertical()
+                .id_salt("backdrop")
+                .show(backdrop, |ui| card(ui, |ui| self.backdrop(ui, s, out)));
+        });
     }
 
     fn backdrop(&mut self, ui: &mut e::Ui, s: &Value, out: &mut Vec<Value>) {
@@ -562,7 +580,7 @@ mod tests {
                 |ui| {
                     let mut commands = vec![];
                     inspector.inspector(ui, &status, &mut commands);
-                    assert!(commands.is_empty());
+                    assert_eq!(commands, Vec::<Value>::new());
                 },
             )
         };

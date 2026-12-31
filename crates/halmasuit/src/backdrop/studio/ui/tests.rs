@@ -187,15 +187,32 @@ fn pointer_keyboard_transport_parity() {
             });
             (output, commands)
         };
-        for (label, key, expected) in [
-            ("Play", Key::Space, op("play")),
-            ("Reverse", Key::J, op("reverse")),
-            ("−1f", Key::ArrowLeft, json!({"op":"step","frames":-1})),
-            ("+1f", Key::ArrowRight, json!({"op":"step","frames":1})),
+        for (icon, key, expected) in [
+            (Icon::Play, Key::Space, op("play")),
+            (Icon::Reverse, Key::J, op("reverse")),
+            (Icon::Back, Key::ArrowLeft, json!({"op":"step","frames":-1})),
+            (
+                Icon::Forward,
+                Key::ArrowRight,
+                json!({"op":"step","frames":1}),
+            ),
         ] {
             draw(vec![]);
             let (output, _) = draw(vec![]);
-            let (_, pointer) = draw(click_at(text_center(&output, label)));
+            // Click the rendered icon, including the circular play control.
+            let target = output
+                .shapes
+                .iter()
+                .find_map(|shape| {
+                    let e::Shape::Rect(rect) = &shape.shape else {
+                        return None;
+                    };
+                    let center = rect.rect.center();
+                    (rect.brush.as_ref()?.uv == icon.uv() && shape.clip_rect.contains(center))
+                        .then_some(center)
+                })
+                .unwrap_or_else(|| panic!("Missing visible icon for {key:?} at {scale}×"));
+            let (_, pointer) = draw(click_at(target));
             let (_, keyboard) = draw(vec![Event::Key {
                 key,
                 pressed: true,
@@ -203,7 +220,7 @@ fn pointer_keyboard_transport_parity() {
                 physical_key: None,
                 modifiers: Modifiers::NONE,
             }]);
-            assert_eq!(pointer, [expected], "{label} at {scale}×");
+            assert_eq!(pointer, [expected], "{key:?} at {scale}×");
             assert_eq!(pointer, keyboard);
         }
     }

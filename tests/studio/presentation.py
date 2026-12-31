@@ -55,9 +55,9 @@ def capture(env):
                 pixels.append(data[i:i + 3])
         return pixels
 
-    # The default 16:9 preview is centered left of the 336-point inspector.
+    # In a tall tile the inspector sits below the full-width preview.
     # Stay inside the image, clear of controls, telemetry and the timeline.
-    return sample(80, 456, 800, 840), sample(960, 80, 1240, 1320)
+    return sample(80, 260, 1160, 615), sample(50, 964, 1190, 1280)
 
 
 def colors(pixels):
