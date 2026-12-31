@@ -73,7 +73,7 @@ class Studio:
         proc = subprocess.run([self.binary, *args], **self.options, capture_output=True,
                               timeout=10, text=True)
         if rejected:
-            assert proc.returncode and (proc.stderr or proc.stdout), (args, proc)
+            assert proc.returncode > 0 and (proc.stderr or proc.stdout), (args, proc)
             return
         assert proc.returncode == 0, (args, proc.stderr, proc.stdout[:500])
         return json.loads(proc.stdout)
@@ -99,7 +99,9 @@ class Studio:
         command = json.dumps(dict(op=op, **kwargs), default=str)
         proc = subprocess.run([self.binary, "attach", self.target, command],
                               **self.options, capture_output=True, text=True, timeout=10)
-        if reject and proc.returncode and not proc.stdout:
+        if reject:
+            assert proc.returncode > 0, (command, proc.returncode)
+        if reject and not proc.stdout:
             assert proc.stderr.strip(), command
             return
         reply = json.loads(proc.stdout)
@@ -119,11 +121,15 @@ class Studio:
 
         return wait(description, check, timeout)
 
-    def rendered(self):
-        return self.until("paused frame for current revision", lambda s: (
+    @staticmethod
+    def ready(s):
+        return (
             not s["playing"] and not s["diagnostic"] and s["rendered_revision"] == s["revision"]
             and s["rendered_ms"] == s["ms"]
-        ))
+        )
+
+    def rendered(self):
+        return self.until("paused frame for current revision", self.ready)
 
     def job(self, op, **kwargs):
         start = self.call(op, **kwargs)
@@ -151,8 +157,10 @@ class Studio:
             if requested:
                 assert live["render_node"] == str(Path(requested).resolve(strict=True))
 
-    def parity(self):
-        state = self.rendered()
+    def parity(self, state=None):
+        if state is None:
+            state = self.rendered()
+        assert self.ready(state)
         live, still = self.root / "live.png", self.root / "capture.png"
         for path in (live, still):
             path.unlink(missing_ok=True)
@@ -181,12 +189,15 @@ def subscription(app):
         events.register(watcher.stdout, selectors.EVENT_READ)
         pending = bytearray()
 
+        def drain():
+            chunk = os.read(watcher.stdout.fileno(), 4096)
+            assert chunk, "watch disconnected"
+            pending.extend(chunk)
+
         def event(deadline):
             while b"\n" not in pending:
                 assert events.select(max(0, deadline - time.monotonic())), "watch timed out"
-                chunk = os.read(watcher.stdout.fileno(), 65536)
-                assert chunk, "watch disconnected"
-                pending.extend(chunk)
+                drain()
             line, _, tail = pending.partition(b"\n")
             pending[:] = tail
             return json.loads(line)
@@ -213,8 +224,18 @@ def subscription(app):
         # Count actual draws so slow software rendering cannot skip the test.
         app.call("seek", ms=0)
         playing = app.call("play")
-        advanced = app.until("playback while watch is blocked",
-                             lambda s: s["playing"] and s["frame"] >= playing["frame"] + 250, 35)
+        # The server expires a stalled write after 10 s. On slower renderers
+        # free one pipeful every 4 s, retaining every byte for the gap check.
+        next_read = time.monotonic() + 4
+
+        def advanced_enough(state):
+            nonlocal next_read
+            if time.monotonic() >= next_read and events.select(0):
+                drain()
+                next_read = time.monotonic() + 4
+            return state["playing"] and state["frame"] >= playing["frame"] + 250
+
+        advanced = app.until("playback with slow watch", advanced_enough, 35)
         assert advanced["ms"] > playing["ms"]
         paused = app.call("pause")
         assert paused["frame"] >= advanced["frame"] and not paused["playing"]
@@ -248,16 +269,13 @@ def timeline(app):
     assert app.call("seek", ms=24000)["phase"].lower() == "shutdown"
     app.call("layout", width=320, height=180, heads=2, hz=60)
     app.call("cue", phase="desktop")
-    app.call("step", frames=1)
-    assert 8016 <= app.call()["ms"] <= 8017
-    app.call("step", frames=-1)
-    assert app.call()["ms"] == 8000
-    assert app.call()["manifest"]["controls"]["tiltMax"]["unit"] == "rad"
+    assert 8016 <= app.call("step", frames=1)["ms"] <= 8017
+    back = app.call("step", frames=-1)
+    assert back["ms"] == 8000
+    assert back["manifest"]["controls"]["tiltMax"]["unit"] == "rad"
     app.call("set", key="tiltMax", value=0.1575)
-    app.call("cue", phase="lock")
-    assert app.call()["values"]["tiltMax"] == 0.1575
-    app.call("reset", key="tiltMax")
-    assert app.call()["values"]["tiltMax"] == 0.19
+    assert app.call("cue", phase="lock")["values"]["tiltMax"] == 0.1575
+    assert app.call("reset", key="tiltMax")["values"]["tiltMax"] == 0.19
     app.call("nativeTurns", value=True)
     app.call("set", phase="lock", key="frontSunCount", value=2,
              duration_ms=800, delay_ms=100, easing="linear")
@@ -265,7 +283,7 @@ def timeline(app):
     state = app.rendered()
     assert (state["width"], state["height"], state["heads"]) == (320, 180, 2)
     assert state["sampled"]["hexrain"]["frontSunCount"] == 4.5
-    first = app.parity()
+    first = app.parity(state)
     stride = 640 * 3
     left, right = (b"".join(first[i:i + stride // 2] for i in range(offset, len(first), stride))
                    for offset in (0, stride // 2))
@@ -360,7 +378,7 @@ def shader_recovery(app, shader):
     app.call("import", path=shader, type="shader")
     good = app.rendered()
     assert good["source_text"] == SHADER
-    original = before = app.parity()
+    original = before = app.parity(good)
     for atomic, blue in ((False, "0.5"), (True, "0.75")):
         def write(text):
             path = shader.with_suffix(".tmp") if atomic else shader
@@ -382,8 +400,8 @@ def shader_recovery(app, shader):
         source = SHADER.replace("0.25", blue)
         write(source)
         good = app.until("shader hot reload", lambda s: s["source_text"] == source
-                         and not s["diagnostic"] and s["revision"] == s["rendered_revision"])
-        after = app.parity()
+                         and app.ready(s))
+        after = app.parity(good)
         assert after != before
         assert max(abs(channel - 255 * float(blue)) for channel in after[2::3]) <= 1
         before = after
@@ -424,7 +442,8 @@ def project(app, shader, image, video):
     assert state["export_errors"]
     app.call("export", path=app.root / "mixed", reject=True)
     app.call("save", path=image / "bad.json", reject=True)
-    assert app.call()["draft"] == state["draft"] and app.call()["dirty"]
+    failed = app.call()
+    assert failed["draft"] == state["draft"] and failed["dirty"]
     path = app.root / "mixed.json"
     app.call("save", path=path)
     saved = json.loads(path.read_text())
@@ -501,7 +520,7 @@ def hexrain_export(app, native):
         app.call("source", text=source["source_text"] + "\n// turnPitch is unused here\n")
     state = app.rendered()
     assert state["sampled"]["hexrain"]["stage"] == 2.25
-    live = app.parity()
+    live = app.parity(state)
     # A warm radeonsi shader variant used to round differently on a repeat draw.
     again = app.call("seek", ms=13500)
     assert again["frame"] > state["frame"]
@@ -562,8 +581,9 @@ def export(app):
     for source in ("hanami", "horizon"):
         app.call("assign", phase="all", type="shader", source=source)
         app.call("seek", ms=9700)
-        assert app.rendered()["rendered_source"] == source
-        app.parity()
+        state = app.rendered()
+        assert state["rendered_source"] == source
+        app.parity(state)
     app.call("assign", phase="all", type="shader", source="hexrain")
     app.call("set", key="frontSunCount", value=5)
     dest = app.root / "base-export"
@@ -615,6 +635,11 @@ def export(app):
 def exercise(app, shader, image, video):
     assert not app.targets()
     app.cli("attach", "missing", '{"op":"status"}', rejected=True)
+    # A valid offline edit must fail at attachment, even for a well-formed
+    # target ID that reaches the socket connect path.
+    for target in ("missing", "0" * 16):
+        app.cli("attach", target, "set", "frontSunCount", "6", rejected=True)
+        assert not (app.root / "halmasuit-studio.json").exists()
     with child(app.binary, "open", **app.options) as window:
         first = app.start(window, set())
         app.call("cue", phase="desktop")

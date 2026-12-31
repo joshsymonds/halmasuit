@@ -5,7 +5,7 @@ import shutil
 import socket
 from pathlib import Path
 
-from fixtures import SHADER, ffmpeg
+from fixtures import MARKERS, SHADER, ffmpeg, marked_clip
 
 
 def shared_editor(app, peer, shader):
@@ -91,23 +91,47 @@ def overlap(app, clip):
         app.call("import", phase=phase, path=copy, type="video")
         app.call("assign", phase=phase, effect="crossfade", ms=24000)
     app.call("seek", ms=13700)
-    assert len(set(app.rendered()["rendered_source"])) == 5
-    app.parity()
+    state = app.rendered()
+    assert len(set(state["rendered_source"])) == 5
+    app.parity(state)
+
+
+def check_origins(rgb, ms):
+    # Each successive 24 s crossfade attenuates every earlier layer.
+    expected = dict.fromkeys(MARKERS, 0)
+    for start in (0, 3000, 5000, 8000, 13000, 16000, 19500):
+        if start >= ms:
+            break
+        alpha = (ms - start) / 24000 if start else 1
+        for frame in expected:
+            expected[frame] *= 1 - alpha
+        expected[(ms - start) * 12 // 1000] = 255 * alpha
+    assert len(rgb) == 320 * 180 * 3
+    # Sample the center of each 12 px marker in the doubled viewport.
+    for frame, left in MARKERS.items():
+        offset = (90 * 320 + 2 * (left + 6)) * 3
+        sample = rgb[offset:offset + 3]
+        # Allow rounding through seven normalized GLES blends.
+        assert max(abs(channel - expected[frame]) for channel in sample) <= 3, (
+            ms, frame, list(sample), expected[frame])
 
 
 def shared_clip(app):
-    # At 14 s the first five clips need frames 168, 132, 108, 72 and 12.
-    # Each is in a different decoder batch despite the identical path.
     path = app.root / "shared.mp4"
-    ffmpeg("-f", "lavfi", "-i", "testsrc2=s=160x90:r=12:d=21", "-c:v", "libx264", "-g", "12", path)
+    marked_clip(path)
+    app.call("layout", width=320, height=180, heads=1, hz=60)
     app.call("seek", ms=0)
     for phase in ("boot", "luks", "greeter", "desktop", "lock", "unlock", "shutdown"):
         app.call("import", phase=phase, path=path, type="video")
         app.call("assign", phase=phase, effect="crossfade", ms=24000)
+    seen = {}
     for ms, layers in ((14000, 5), (20000, 7), (14000, 5)):
         app.call("seek", ms=ms)
-        assert len(set(app.rendered()["rendered_source"])) == layers
-        app.parity()
+        state = app.rendered()
+        assert len(set(state["rendered_source"])) == layers
+        rgb = app.parity(state)
+        check_origins(rgb, ms)
+        assert seen.setdefault(ms, rgb) == rgb, ms
 
 
 def close_with_queued_edit(app):

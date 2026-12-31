@@ -32,6 +32,23 @@ def ffmpeg(*args):
     )
 
 
+# Frame numbers at 14 and 20 seconds, relative to each active cue at 12 fps.
+MARKERS = {
+    frame: 8 + 12 * column
+    for column, frame in enumerate((168, 132, 108, 72, 12, 240, 204, 180, 144, 84, 48, 6))
+}
+
+
+def marked_clip(path):
+    # Preserve motion around a central strip. Each requested frame lights a
+    # different column so even the 1/48 shutdown contribution is measurable.
+    filters = ["drawbox=0:36:160:18:black:fill"]
+    for frame, left in MARKERS.items():
+        filters.append(f"drawbox={left}:36:12:18:white:fill:enable='eq(n,{frame})'")
+    ffmpeg("-f", "lavfi", "-i", "testsrc2=s=160x90:r=12:d=21", "-vf", ",".join(filters),
+           "-c:v", "libx264", "-crf", "0", "-g", "12", path)
+
+
 def pixels(path):
     if path.suffix == ".png":
         with Image.open(path) as image:
