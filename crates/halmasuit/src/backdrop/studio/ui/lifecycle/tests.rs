@@ -190,13 +190,13 @@ fn early_shutdown_and_locked_logout_audition_the_actual_source() {
             assert!(Rect::from_min_size(e::Pos2::ZERO, size).contains(pos));
             let (_, out) = frame(&ctx, &mut editor, size, click_at(pos));
             assert_eq!(out, [] as [Value; 0]);
-            let selection = editor.selection().unwrap();
+            let (panel, _) = frame(&ctx, &mut editor, size, vec![]);
+            let selection = editor.preview.expect("visible audition after selection");
             assert_eq!(
                 (selection.from, selection.row),
                 (Some(from), row),
                 "{label} at {size:?}"
             );
-            let (panel, _) = frame(&ctx, &mut editor, size, vec![]);
             text_center(&panel, &format!("{} → {}", name(from), name(row)));
         }
     }
