@@ -588,29 +588,17 @@ fn run<T: Send>(
     })
 }
 
-// Cache encoded bytes only. Every test still gets an independent file
-// to replace, pin or delete and drives the real probe and decoder.
 #[cfg(test)]
 pub(super) fn encode(path: &Path, source: &str, lossless: bool) -> io::Result<()> {
-    use std::sync::{LazyLock, Mutex};
-    type Encodes = HashMap<(String, bool), Vec<u8>>;
-    static ENCODED: LazyLock<Mutex<Encodes>> = LazyLock::new(Mutex::default);
-    let mut encoded = ENCODED.lock().unwrap();
-    match encoded.entry((source.to_owned(), lossless)) {
-        Entry::Occupied(slot) => std::fs::write(path, slot.get()),
-        Entry::Vacant(slot) => {
-            let mut ffmpeg = Command::new("ffmpeg");
-            ffmpeg.args([
-                "-v", "error", "-y", "-f", "lavfi", "-i", source, "-threads", "1",
-            ]);
-            if lossless {
-                ffmpeg.args(["-c:v", "ffv1"]);
-            }
-            assert!(ffmpeg.arg(path).status()?.success());
-            slot.insert(std::fs::read(path)?);
-            Ok(())
-        }
+    let mut ffmpeg = Command::new("ffmpeg");
+    ffmpeg.args([
+        "-v", "error", "-y", "-f", "lavfi", "-i", source, "-threads", "1",
+    ]);
+    if lossless {
+        ffmpeg.args(["-c:v", "ffv1"]);
     }
+    assert!(ffmpeg.arg(path).status()?.success());
+    Ok(())
 }
 
 #[cfg(test)]

@@ -90,27 +90,13 @@ fn write_media(path: &Path, kind: &str, color: &str, rgb: [u8; 3]) -> io::Result
     Ok(())
 }
 
-#[test]
-fn invalidate_reopens_replaced_images_and_clips() -> io::Result<()> {
-    let dir = tempfile::tempdir()?;
-    let capture = dir.path().join("frame.png");
-    let mut scene = Scene::new(preview_renderer()?)?;
-    for (kind, name) in [("image", "still.png"), ("video", "clip.mkv")] {
-        let path = dir.path().join(name);
-        let draft =
-            json!({"phases":[{"type":kind,"source":"local"}],"assets":{"local":{"path":path}}});
-        for (color, rgb) in [("red", [255, 0, 0]), ("blue", [0, 0, 255])] {
-            write_media(&path, kind, color, rgb)?;
-            scene.invalidate_media();
-            scene.draw(&draft, 0., [32, 24, 1], true)?;
-            scene.capture(&capture)?;
-            let pixels = image::open(&capture).map_err(io::Error::other)?.into_rgb8();
-            let actual = pixels.get_pixel(10, 10).0;
-            for (got, expected) in actual.into_iter().zip(rgb) {
-                // Allow for the video codec's RGB/YUV round trip.
-                assert!(got.abs_diff(expected) < 15, "{kind} {color}: {actual:?}");
-            }
-        }
+fn check_capture(scene: &mut Scene, capture: &Path, rgb: [u8; 3]) -> io::Result<()> {
+    scene.capture(capture)?;
+    let pixels = image::open(capture).map_err(io::Error::other)?.into_rgb8();
+    let actual = pixels.get_pixel(10, 10).0;
+    for (got, expected) in actual.into_iter().zip(rgb) {
+        // Allow for the video codec's RGB/YUV round trip.
+        assert!(got.abs_diff(expected) < 15, "{actual:?}");
     }
     Ok(())
 }
@@ -236,7 +222,7 @@ fn audition_uses_its_own_shader_history_and_preserves_main_on_error() -> io::Res
 }
 
 #[test]
-fn audition_pins_its_own_images_and_video_even_for_the_same_path() -> io::Result<()> {
+fn audition_pins_replacements_until_main_invalidates_images_and_clips() -> io::Result<()> {
     let dir = tempfile::tempdir()?;
     for (kind, name) in [("image", "still.png"), ("video", "clip.mkv")] {
         let mut scene = Scene::new(preview_renderer()?)?;
@@ -246,6 +232,8 @@ fn audition_pins_its_own_images_and_video_even_for_the_same_path() -> io::Result
         let layout = [32, 24, 1];
         write_media(&path, kind, "red", [255, 0, 0])?;
         scene.draw(&draft, 0., layout, true)?;
+        let capture = dir.path().join("frame.png");
+        check_capture(&mut scene, &capture, [255, 0, 0])?;
         let red = scene.readback()?;
         assert!(red.get_pixel(10, 10)[0] > 240);
         let replacement = dir.path().join(format!("new-{name}"));
@@ -272,6 +260,9 @@ fn audition_pins_its_own_images_and_video_even_for_the_same_path() -> io::Result
         assert!(scene.audition.inputs.reader(&path).is_err());
         scene.draw(&draft, 0., layout, true)?;
         assert_eq!(scene.readback()?, red);
+        scene.invalidate_media();
+        scene.draw(&draft, 0., layout, true)?;
+        check_capture(&mut scene, &capture, [0, 0, 255])?;
     }
     Ok(())
 }
@@ -288,6 +279,11 @@ fn pending_seek_retires_video() -> io::Result<()> {
     let layout = [32, 24, 1];
     scene.draw(&draft, 0., layout, true)?;
     let before = scene.readback()?;
+    assert!(scene.draw(&draft, 3500., layout, false).is_err());
+    assert!(video_textures(&scene).is_empty());
+    assert_eq!(before, scene.readback()?);
+    scene.invalidate_media();
+    scene.draw(&draft, 0., layout, true)?;
     std::fs::copy(&path, dir.path().join("two.mkv"))?;
     assert_eq!(
         scene.draw(&draft, 3500., layout, false).unwrap_err().kind(),
