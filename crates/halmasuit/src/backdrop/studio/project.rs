@@ -36,11 +36,31 @@ pub(super) fn preset_dir(id: &str) -> PathBuf {
         .join(id)
 }
 
+pub(super) const PASSES: [&str; 5] = [
+    "chrome_hexrain.frag",
+    "chrome_hexrain_cells.frag",
+    "chrome_hexrain_light.frag",
+    "chrome_hexrain_scatter.frag",
+    "chrome_hexrain_desktop.frag",
+];
+
 pub(super) fn hexrain_files(asset: &Value) -> io::Result<&Value> {
     if !asset["text"].is_null() {
         return Err(io::Error::other(
             "assets.hexrain.text is ambiguous. Put each pass in assets.hexrain.files",
         ));
+    }
+    if let Some(files) = asset.get("files") {
+        for (name, text) in files
+            .as_object()
+            .ok_or_else(|| io::Error::other("expected Hexrain pass map"))?
+        {
+            if !PASSES.contains(&name.as_str()) || !text.is_string() {
+                return Err(io::Error::other(format!(
+                    "expected only compiled Hexrain passes with text, invalid pass {name}"
+                )));
+            }
+        }
     }
     Ok(&asset["files"])
 }
@@ -319,24 +339,6 @@ pub fn clip_loop(asset: &Value) -> io::Result<bool> {
         })
 }
 
-fn valid_passes(asset: &Value) -> bool {
-    let Some(files) = asset.get("files") else {
-        return true;
-    };
-    files.as_object().is_some_and(|passes| {
-        passes.iter().all(|(file, text)| {
-            matches!(
-                file.as_str(),
-                "chrome_hexrain.frag"
-                    | "chrome_hexrain_cells.frag"
-                    | "chrome_hexrain_light.frag"
-                    | "chrome_hexrain_scatter.frag"
-                    | "chrome_hexrain_desktop.frag"
-            ) && text.is_string()
-        })
-    })
-}
-
 pub fn validate(draft: &Value) -> io::Result<()> {
     if draft["format"] != "halmasuit-studio-draft"
         || draft["version"] != 1
@@ -368,7 +370,6 @@ pub fn validate(draft: &Value) -> io::Result<()> {
             hexrain_files(a)?;
         }
         if id.is_empty()
-            || (id == "hexrain" && !valid_passes(a))
             || (BUILTINS.contains(&id.as_str())
                 && (a["type"] != "shader" || !a["path"].is_null() || !a["manifest"].is_null()))
             || !a["name"].is_string()

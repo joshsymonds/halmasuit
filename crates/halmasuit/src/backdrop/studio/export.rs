@@ -401,15 +401,9 @@ fn shader(draft: &Value, id: &str) -> io::Result<Plan> {
     })
 }
 
-const PASSES: [&str; 5] = [
-    "chrome_hexrain.frag",
-    "chrome_hexrain_cells.frag",
-    "chrome_hexrain_light.frag",
-    "chrome_hexrain_scatter.frag",
-    "chrome_hexrain_desktop.frag",
-];
+use super::project::PASSES;
 
-fn native(draft: &Value) -> io::Result<bool> {
+pub(super) fn native(draft: &Value) -> io::Result<bool> {
     draft.get("nativeTurns").map_or(Ok(true), |v| {
         v.as_bool()
             .ok_or_else(|| io::Error::other("nativeTurns must be boolean"))
@@ -483,13 +477,6 @@ fn hexrain(draft: &Value) -> io::Result<Plan> {
     let native = native(draft)?;
     let dir = bundle(native);
     let edited = super::project::hexrain_files(&draft["assets"]["hexrain"])?;
-    if !edited.is_null()
-        && !edited
-            .as_object()
-            .is_some_and(|m| m.keys().all(|k| PASSES.contains(&k.as_str())))
-    {
-        return Err(io::Error::other("expected only compiled Hexrain passes"));
-    }
     for name in PASSES {
         let source = if let Some(text) = edited.get(name) {
             text.as_str()

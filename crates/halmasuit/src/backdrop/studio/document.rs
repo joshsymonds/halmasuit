@@ -205,13 +205,7 @@ fn video(draft: &mut Value, id: &str, cmd: &Value) -> io::Result<()> {
     Ok(())
 }
 
-const PASSES: [&str; 5] = [
-    "chrome_hexrain.frag",
-    "chrome_hexrain_cells.frag",
-    "chrome_hexrain_light.frag",
-    "chrome_hexrain_scatter.frag",
-    "chrome_hexrain_desktop.frag",
-];
+use super::project::PASSES;
 
 fn source_path(draft: &Value, id: &str, file: &str) -> Option<PathBuf> {
     match id {

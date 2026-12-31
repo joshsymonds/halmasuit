@@ -1,7 +1,6 @@
 //! One synchronized offscreen draw per sample, including all heads.
 //! No readback, JSON processing or shader compilation inside the timer.
 use std::collections::BTreeMap;
-use std::fs;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -364,37 +363,11 @@ pub(super) fn expand_sweep(
     Ok(values)
 }
 
-// Keep the same fixed input set as scene::sources::rain. Only shader
-// passes are editable. Never use arbitrary draft keys as filesystem paths.
-const PASSES: [&str; 5] = [
-    "chrome_hexrain.frag",
-    "chrome_hexrain_cells.frag",
-    "chrome_hexrain_light.frag",
-    "chrome_hexrain_scatter.frag",
-    "chrome_hexrain_desktop.frag",
-];
-
-fn overlay(base: &Path, files: &Value) -> io::Result<tempfile::TempDir> {
-    let passes = files
-        .as_object()
-        .ok_or_else(|| io::Error::other("expected Hexrain pass map"))?;
-    for (name, text) in passes {
-        if !PASSES.contains(&name.as_str()) || !text.is_string() {
-            return Err(io::Error::other(format!("invalid Hexrain pass {name}")));
-        }
-    }
-    let dir = tempfile::tempdir()?;
-    for name in PASSES {
-        let dest = dir.path().join(name);
-        if let Some(text) = files[name].as_str() {
-            fs::write(dest, text)?;
-        } else {
-            fs::copy(base.join(name), dest)?;
-        }
-    }
-    fs::copy(base.join("scene.json"), dir.path().join("scene.json"))?;
-    Ok(dir)
-}
+use super::{
+    jobs::Inputs,
+    project::{PASSES, hexrain_files},
+    scene::rain_overlay,
+};
 
 fn open_render(
     draft: &Value,
@@ -407,16 +380,14 @@ fn open_render(
         result["bundle"] = json!(path);
         return Render::new(Path::new(path), layout);
     }
-    let native = draft.get("nativeTurns").map_or(Ok(true), |value| {
-        value
-            .as_bool()
-            .ok_or_else(|| io::Error::other("nativeTurns must be boolean"))
-    })?;
+    let native = super::export::native(draft)?;
+    let files = hexrain_files(&draft["assets"]["hexrain"])?;
+    let mut inputs = Inputs::default();
     let base = super::export::bundle(native);
     result["bundle"] = json!(base);
     let edited;
-    let root = if let Some(files) = draft["assets"]["hexrain"].get("files") {
-        edited = overlay(&base, files)?;
+    let root = if !files.is_null() {
+        edited = rain_overlay(&base, files, &mut inputs)?;
         result["editedPasses"] = json!(
             PASSES
                 .into_iter()
@@ -560,12 +531,14 @@ mod tests {
 
     #[test]
     fn draft_passes_replace_only_selected_sources() -> io::Result<()> {
+        use std::fs;
         let stock = tempfile::tempdir()?;
         for name in PASSES.into_iter().chain(["scene.json"]) {
             fs::write(stock.path().join(name), name)?;
         }
         let files = json!({"chrome_hexrain.frag":"edited", "chrome_hexrain_light.frag":"light"});
-        let edited = overlay(stock.path(), &files)?;
+        let mut inputs = Inputs::default();
+        let edited = rain_overlay(stock.path(), &files, &mut inputs)?;
         for name in PASSES.into_iter().chain(["scene.json"]) {
             assert_eq!(
                 fs::read_to_string(edited.path().join(name))?,
@@ -573,7 +546,7 @@ mod tests {
             );
             assert_eq!(fs::read_to_string(stock.path().join(name))?, name);
         }
-        assert!(overlay(stock.path(), &json!({"scene.json":"invalid"})).is_err());
+        assert!(hexrain_files(&json!({"files":{"scene.json":"invalid"}})).is_err());
         Ok(())
     }
 
@@ -689,7 +662,8 @@ mod tests {
             let spec = serde_json::from_str(MANIFEST)?;
             let flags = Flags::from([("--bundle", ".")]);
             for words in [&["profile"][..], &["sweep", "frontSunCount", "0..2"]] {
-                let err = run(&spec, &Edits::default(), words, flags.clone(), &Value::Null).unwrap_err();
+                let err =
+                    run(&spec, &Edits::default(), words, flags.clone(), &Value::Null).unwrap_err();
                 assert!(
                     err.to_string()
                         .contains("expected a private Studio directory"),
