@@ -61,8 +61,14 @@ draft independently of which backdrop is selected at a given cue.
 
 Open [profiles.html](profiles.html) in a browser and choose a profile or
 sweep JSON file. The viewer reads it locally. Select GPU, submission or wall
-time and jump to the slowest sample to see its capture command. Add
-`--draft PATH` and `--bundle DIR` when replaying custom inputs.
+time and jump to the slowest sample to see its capture command. For a replay,
+use the same `--draft PATH` and pass the report's `bundle` as `--bundle DIR`.
+Keep both inputs unchanged. The report names the base directory and lists
+overridden passes in `editedPasses`. Capture, profile and sweep apply
+`assets.hexrain.files` over that directory even with an explicit bundle.
+The resulting color pass must match the draft's `nativeTurns` (default
+`true`). To use an export's passes unchanged, omit pass edits from the
+replay draft and set its turn mode to match the export.
 
 The creator package includes the native-turn shader bundle. To compare shader
 revisions, pass `--bundle DIR` with the five compiled passes and scene. A local
