@@ -13,6 +13,8 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+from legacy import legacy_project
+
 
 @contextmanager
 def child(*args, env):
@@ -158,7 +160,7 @@ def main():
             if preview_node or sway_node:
                 client["HALMASUIT_PREVIEW_RENDER_NODE"] = preview_node or sway_node
             binary = args.studio.absolute()
-            with child(binary, "open", env=client) as studio:
+            with child(binary, "open", legacy_project(root), env=client) as studio:
                 check_window(binary, studio, client)
 
 
