@@ -654,7 +654,7 @@ mod tests {
                 &edits,
                 &["seek", "login"],
                 Flags::from([("--frame", frame)]),
-                None,
+                &Value::Null,
             )
         };
         assert_eq!(seek("73")?["first"], expected.describe());
