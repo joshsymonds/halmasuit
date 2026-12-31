@@ -57,8 +57,12 @@ def rehearse(root):
 
     lock("shared lock", accept=True)
     check("shared pin", accept=True)
-    check("local alias", accept=True, studio=(
-        "{ inputs, ... }: let editor = " + STUDIO + "; in { home.packages = [ editor ]; }"))
+    bound = "{ inputs, pkgs, ... }: let editor = " + STUDIO + "; in { home.packages = [ editor ]; }"
+    check("local alias", accept=True, studio=bound)
+    check("unused alias", must_reject=True, studio=bound.replace(
+        "[ editor ]", "[ pkgs.halmasuit-studio ]"))
+    check("shadowed alias", must_reject=True, studio=bound.replace(
+        "[ editor ]", "let editor = pkgs.halmasuit-studio; in [ editor ]"))
     check("different module overrides compositor", override="{ package = pkgs.halmasuit; }",
           must_reject=True)
     check("different module disables initrd", override="{ fromInitrd.enable = false; }",

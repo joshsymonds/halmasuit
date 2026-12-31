@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -18,41 +19,77 @@ GATES = ["login-flash", "visual-halmasuit-clear", "vt-cooperative-switch", "luks
          "halmasuit-shutdown-probe-phase0"]
 
 
-def keys(root, vm):
+def keys(trees, vm):
     group, names = ("checks", GATES) if vm else ("packages", PACKAGES)
     fields = ["drvPath", "outPath"]
     if not vm:
         # The Studio launcher uses the backdrop binary and its vendor tree.
         fields.append('(if name == "halmasuit-studio" then creator.cargoDeps.drvPath else cargoDeps.drvPath)')
         fields.append('(builtins.hashString "sha256" (if name == "halmasuit-studio" then creator.src else src).lockFileContents)')
-    expression = """p: builtins.listToAttrs (map (name: {
+    # Each tree is a real flake. Bound the number of NixOS configurations
+    # retained by one evaluator while sharing startup across edits.
+    expression = """trees: map (tree:
+      let p = (builtins.getFlake tree).%s.x86_64-linux;
+      in builtins.listToAttrs (map (name: {
         inherit name;
         value = with p.${name}; [ %s ];
-    }) [ %s ])""" % (" ".join(fields), " ".join(map(json.dumps, names)))
-    return json.loads(subprocess.check_output([
-        "nix", "eval", "--json", f"path:{root}#{group}.x86_64-linux", "--apply", expression,
-    ]))
+      }) [ %s ])) trees""" % (group, " ".join(fields), " ".join(map(json.dumps, names)))
+    size = 3 if vm else len(trees)
+    for start in range(0, len(trees), size):
+        refs = [f"path:{tree}" for tree in trees[start:start + size]]
+        yield from json.loads(subprocess.check_output([
+            "nix", "eval", "--json", "--impure", "--expr",
+            f"({expression}) (builtins.fromJSON (builtins.getEnv \"PROBE_TREES\"))",
+        ], env={**os.environ, "PROBE_TREES": json.dumps(refs)}))
+
+
+def add_edge(lock, parent, edge):
+    head, marker, tail = lock.partition(f'name = "{parent}"\n'.encode())
+    assert marker and b"dependencies = [" in tail.split(b"[[package]]", 1)[0], parent
+    return head + marker + tail.replace(b"dependencies = [", b'dependencies = [\n "' + edge + b'",', 1)
+
+
+def convergence(lock, split):
+    # A fixed registry fixture independent of how many calloop versions
+    # Cargo resolves today. Only the creator can reach the second version.
+    for version in ([1, 2] if split else [1]):
+        lock += f"""
+[[package]]
+name = "qualification-probe"
+version = "{version}.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "{str(version) * 64}"
+""".encode()
+    for parent in ("halmasuit", "halmasuit-session", "egui_glow"):
+        edge = b"qualification-probe"
+        if split:
+            edge += b" 2.0.0" if parent == "egui_glow" else b" 1.0.0"
+        lock = add_edge(lock, parent, edge)
+    return lock
 
 
 def check(root, vm):
-    original = keys(root, vm)
+    trees = [root]
+    cases = []
 
-    def edit(path, change, packages, gates, *, vendor=False, replace=None):
-        file = root / path
-        before = file.read_bytes()
+    def snapshot(changes):
+        tree = root.parent / str(len(trees))
+        shutil.copytree(root, tree, symlinks=True, copy_function=os.link)
+        for path, data in changes.items():
+            # Break the hard link before writing so siblings stay pristine.
+            (tree / path).unlink()
+            (tree / path).write_bytes(data)
+        trees.append(tree)
+        return len(trees) - 1
+
+    def edit(path, change, packages, gates, *, vendor=False, replace=None, label=None):
+        before = (root / path).read_bytes()
         if replace is not None:
             assert before.count(replace) == 1, path
-            file.write_bytes(before.replace(replace, change))
+            data = before.replace(replace, change)
         else:
-            file.write_bytes(before + change)
-        changed = keys(root, vm)
-        file.write_bytes(before)
-        expected = gates if vm else packages
-        for index, field in enumerate(("drv", "out") if vm else ("drv", "out", "vendor", "lock")):
-            actual = {k for k in original if original[k][index] != changed[k][index]}
-            want = expected if field in ("drv", "out") or vendor else set()
-            if actual != want:
-                raise AssertionError(f"{path} changed {field} for {actual}, expected {want}")
+            data = before + change
+        cases.append((label or path, 0, snapshot({path: data}), gates if vm else packages, vendor))
 
     studio = {"halmasuit-studio"}
     creators = studio | {"halmasuit-backdrop"}
@@ -60,28 +97,31 @@ def check(root, vm):
     compositor = {"login-flash", "visual-halmasuit-clear", "vt-cooperative-switch"}
     # Exercise the creator manifest and vendor lock independently. Cargo
     # unifies features on shared dependencies across the workspace. These
-    # pins enter through wayland-sys, wayland-backend and cc respectively.
+    # pins enter through wayland-sys, wayland-backend, cc and getrandom.
+    # The compositor also resolves both web pins through zbus -> uuid.
+    # Check shared checksum changes separately from the creator-only edges.
     lock = (root / "Cargo.lock").read_bytes()
     packages = tomllib.loads(lock.decode())["package"]
-    for name in ("dlib", "scoped-tls", "jobserver", "egui_glow"):
+    for name in ("dlib", "scoped-tls", "jobserver", "js-sys", "wasm-bindgen", "egui_glow"):
         package, = (pkg for pkg in packages if pkg["name"] == name)
         checksum = package["checksum"].encode()
         # Evaluation only. Flip a hex digit without fetching a fake pin.
         alternate = (b"1" if checksum.startswith(b"0") else b"0") + checksum[1:]
-        edit("Cargo.lock", alternate, creators, set(), vendor=True, replace=checksum)
+        if name in ("js-sys", "wasm-bindgen"):
+            edit("Cargo.lock", alternate, builds, compositor, vendor=True, replace=checksum, label=name)
+            # Removing just this dependency of getrandom must leave the
+            # production lock unchanged, even though uuid retains the pin.
+            edge = f' "{name}",\n'.encode()
+            block, = (part for part in lock.split(b"[[package]]")
+                      if part.startswith(b'\nname = "getrandom"\n') and edge in part)
+            edit("Cargo.lock", block.replace(edge, b""), creators, set(), vendor=True,
+                 replace=block, label=f"getrandom -> {name}")
+        else:
+            edit("Cargo.lock", alternate, creators, set(), vendor=True, replace=checksum, label=name)
 
-    # Simulate the creator stack converging on production's calloop.
-    # Cargo then drops the version qualifier even on unchanged broker edges.
-    production, = (pkg for pkg in packages if pkg["name"] == "halmasuit")
-    retained, = (edge for edge in production["dependencies"] if edge.startswith("calloop "))
-    blocks = lock.split(b"[[package]]")
-    unified = blocks[0]
-    for block in blocks[1:]:
-        pkg = tomllib.loads(block.decode())
-        if pkg["name"] != "calloop" or f'calloop {pkg["version"]}' == retained:
-            unified += b"[[package]]" + block
-    unified = re.sub(rb'"calloop [^"]+"', b'"calloop"', unified)
-    edit("Cargo.lock", unified, creators, set(), vendor=True, replace=lock)
+    split = snapshot({"Cargo.lock": convergence(lock, split=True)})
+    unified = snapshot({"Cargo.lock": convergence(lock, split=False)})
+    cases.append(("version convergence", split, unified, set() if vm else creators, True))
 
     # Change just the version requirement, even if the dependency was
     # reordered or written as an inline table. Keep the locked pin valid.
@@ -119,13 +159,22 @@ def check(root, vm):
 
     # Like the LUKS prompt change, add a build dependency already locked
     # elsewhere. Both source and vendor paths must change only for LUKS.
-    lock = root / "Cargo.lock"
-    contents = lock.read_text()
-    head, marker, tail = contents.partition('name = "halmasuit-luks"')
-    lock.write_text(head + marker + tail.replace('dependencies = [', 'dependencies = [\n "libc",', 1))
-    edit("crates/halmasuit-luks/Cargo.toml", b"\n[build-dependencies.libc]\nworkspace = true\n",
-         {"halmasuit-luks"}, {"luks-unlock"}, vendor=True)
-    lock.write_text(contents)
+    manifest = "crates/halmasuit-luks/Cargo.toml"
+    luks = snapshot({
+        "Cargo.lock": add_edge(lock, "halmasuit-luks", b"libc"),
+        manifest: (root / manifest).read_bytes() + b"\n[build-dependencies.libc]\nworkspace = true\n",
+    })
+    cases.append((manifest, 0, luks, {"luks-unlock"} if vm else {"halmasuit-luks"}, True))
+
+    results = list(keys(trees, vm))
+    fields = ("drv", "out") if vm else ("drv", "out", "vendor", "lock")
+    for label, before, after, expected, vendor in cases:
+        original, changed = results[before], results[after]
+        for index, field in enumerate(fields):
+            actual = {k for k in original if original[k][index] != changed[k][index]}
+            want = expected if field in ("drv", "out") or vendor else set()
+            if actual != want:
+                raise AssertionError(f"{label} changed {field} for {actual}, expected {want}")
 
 
 if __name__ == "__main__":
@@ -133,7 +182,7 @@ if __name__ == "__main__":
     parser.add_argument("--vm", action="store_true", help="evaluate VM gates instead of packages")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
-        tree = Path(tmp)
+        tree = Path(tmp) / "base"
         for path in subprocess.check_output(["git", "ls-files", "-z"]).decode().split("\0"):
             if path:
                 (tree / path).parent.mkdir(parents=True, exist_ok=True)

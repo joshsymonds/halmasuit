@@ -75,8 +75,26 @@ def pixels(path):
             data = image.convert("RGB").tobytes()
     else:
         data = ffmpeg("-i", path, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-")
-    assert data and min(data) != max(data), f"empty or blank frame at {path}"
+    assert data and len(data) % 3 == 0, f"invalid RGB frame at {path}"
     return data
+
+
+def check_content(rgb, state, solid=None):
+    """Check each head independently, even when both readbacks agree."""
+    width, height, heads = state["width"], state["height"], state["heads"]
+    assert len(rgb) == width * heads * height * 3
+    frame = Image.frombytes("RGB", (width * heads, height), rgb)
+    if solid is not None:
+        # Decode the actual fixture, including ffmpeg's color conversion.
+        expected = pixels(solid)[:3]
+        for (low, high), channel in zip(frame.getextrema(), expected, strict=True):
+            assert channel - 2 <= low <= high <= channel + 2, (solid, channel, low, high)
+        return
+    for head in range(heads):
+        bounds = (head * width, 0, (head + 1) * width, height)
+        extrema = frame.crop(bounds).getextrema()
+        assert any(low != high for low, high in extrema), (
+            "uniform frame", state["rendered_source"], state["ms"], head, extrema)
 
 
 def media(root, phase_b):

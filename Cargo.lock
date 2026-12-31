@@ -1084,6 +1084,7 @@ dependencies = [
  "raw-window-handle",
  "serde",
  "serde_json",
+ "shlex 2.0.1",
  "smithay",
  "smithay-client-toolkit 0.20.0",
  "tempfile",

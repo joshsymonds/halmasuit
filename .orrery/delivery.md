@@ -139,7 +139,8 @@ halmasuit, log out the user, or reboot to prove the new version.
 ## Verify and recover
 
 - Match /run/current-system and the configured profile generation to next,
-  the service executable to the planned store path, and the boot loader's
+  the next-boot service executable to the accepted input's `$compositor`
+  store path, and the boot loader's
   default entry and initrd to that generation (`bootctl list` and the entry
   for the selected generation). Report /run/booted-system, the still-running
   initrd renderer PID, start time and /proc executable separately. The old

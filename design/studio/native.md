@@ -83,6 +83,9 @@ use a private Unix socket below XDG_RUNTIME_DIR. A queued edit can finish
 after the caller disconnects. Recheck state before retrying. The protocol
 accepts a JSON command object or console arguments. For optimistic edits
 include the last revision as an integer in JSON or pass `--revision N`.
+The console accepts the same JSON object, including spaces in strings.
+For text commands, quote paths such as `import image "/tmp/Blue Sky.png"`.
+Studio splits arguments locally and does not run shell commands.
 Crossing a cue during playback advances the revision. The console checks
 the same revision as an attached edit. Commands received after close has
 been accepted are rejected.
@@ -100,11 +103,18 @@ draft and source text first. It retains the revision and frame identity.
 
 Viewport reads the live scene once, excluding UI. Capture, profile, sweep
 and compare run asynchronously. Wait for busy to clear and check job.error
-before reading results. The scene clock suspends during offscreen work.
+before reading results. The scene clock suspends for capture and profiling.
+Comparing saved images or exporting a draft leaves playback active.
+Closing waits for an accepted viewport write to finish. Keep draining the
+reader when writing to a pipe.
 The editor remains editable. Use cancel between samples. A replay loads
 the measured draft into undo history and seeks the selected frame.
 Opening another document clears the replay and discards late results. Check
 rendered_revision, rendered_ms and diagnostic before comparing pixels.
+Use `--phase desktop` on a sweep to change the Desktop target while
+preserving its timing. Omitting the phase sweeps the base value. The
+worker keeps private copies of contributing files for the last measured
+run. Budget temporary storage for the selected clips and images.
 
 ```sh
 halmasuit-studio attach "$T" sweep frontSunCount 4..8 --step 2 --frames 30 --warmup 4

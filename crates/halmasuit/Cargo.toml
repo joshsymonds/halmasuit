@@ -34,12 +34,13 @@ frame_audit = ["dep:png"]
 preview = ["frame_audit"]
 # Public creator tools. Independent of frame auditing and the seat.
 backdrop = [
-    "dep:smithay-client-toolkit", "dep:tempfile", "dep:anyhow",
+    "dep:smithay-client-toolkit", "dep:tempfile", "dep:anyhow", "dep:shlex",
     "dep:egui", "dep:egui-winit", "dep:egui_glow", "dep:glow",
     "dep:glutin", "dep:glutin-winit", "dep:winit", "dep:raw-window-handle",
 ]
 
 [dependencies]
+shlex = { version = "2", optional = true }
 wayland-scanner.workspace = true
 halmasuit-introspect = { path = "../halmasuit-introspect", version = "0.1" }
 halmasuit-events = { path = "../halmasuit-events", version = "0.1" }

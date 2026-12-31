@@ -96,6 +96,7 @@ impl Control {
             "integer" | "float" => value.as_f64().is_some_and(|n| {
                 self.min.is_some_and(|min| n >= min)
                     && self.max.is_some_and(|max| n <= max)
+                    && (self.kind != "float" || n.abs() <= f64::from(f32::MAX))
                     && (self.kind != "integer" || n.fract() == 0.0)
             }),
             _ => false,
@@ -112,12 +113,13 @@ impl Control {
             .strip_suffix(if degrees { "deg" } else { unit })
             .unwrap_or(raw);
         let n = number.parse::<f64>().map_err(io::Error::other)?;
+        let n = if degrees { n.to_radians() } else { n };
         if self.kind == "integer" && n.fract() == 0.0 {
             return Ok(json!(
                 format!("{n:.0}").parse::<i64>().map_err(io::Error::other)?
             ));
         }
-        Ok(json!(if degrees { n.to_radians() } else { n }))
+        Ok(json!(n))
     }
 }
 
@@ -176,7 +178,7 @@ impl Manifest {
     fn validate(&self, edits: &Edits) -> io::Result<()> {
         for (key, value) in &edits.base {
             let c = self.control(key)?;
-            if c.phase_defaults.is_some() || !c.valid(value) {
+            if c.phase_defaults.as_ref().is_some_and(|p| !p.is_empty()) || !c.valid(value) {
                 return Err(io::Error::other(format!("invalid base value for {key}")));
             }
         }
@@ -389,8 +391,56 @@ pub(super) fn run() -> io::Result<()> {
 mod tests {
     use super::*;
 
+    // Keep process-wide environment changes out of the parallel test runner.
+    // Require a fresh completion marker even if libtest selects zero tests.
+    pub(super) fn in_runtime(
+        cases: &[&str],
+        check: impl FnOnce(&str) -> io::Result<()>,
+    ) -> io::Result<()> {
+        const CASE: &str = "HALMASUIT_TEST_RUNTIME_CASE";
+        const DONE: &str = "HALMASUIT_TEST_RUNTIME_DONE";
+        if let Ok(case) = std::env::var(CASE) {
+            assert!(cases.contains(&case.as_str()));
+            check(&case)?;
+            return fs::write(std::env::var_os(DONE).unwrap(), case);
+        }
+        for case in cases {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::tempdir()?;
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+            let done = dir.path().join("done");
+            let mut child = std::process::Command::new(std::env::current_exe()?);
+            child
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(CASE, case)
+                .env(DONE, &done)
+                .env("HALMASUIT_PREVIEW_RENDER_NODE", dir.path().join("absent"));
+            match *case {
+                "private" => child.env("XDG_RUNTIME_DIR", dir.path()),
+                "invalid" => {
+                    let file = dir.path().join("file");
+                    fs::write(&file, [])?;
+                    child.env("XDG_RUNTIME_DIR", file)
+                }
+                "absent" => child.env_remove("XDG_RUNTIME_DIR"),
+                _ => unreachable!(),
+            };
+            assert!(child.status()?.success(), "{case}");
+            assert_eq!(
+                fs::read_to_string(done).as_deref().ok(),
+                Some(*case),
+                "child did not complete {case} checks"
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn file_render_rejects_invalid_pass_text_before_egl() -> io::Result<()> {
+        in_runtime(&["private"], |_| invalid_pass())
+    }
+
+    fn invalid_pass() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("draft.json");
         let draft = json!({"format":"halmasuit-studio-draft","version":1,
@@ -399,12 +449,15 @@ mod tests {
         for command in ["capture out.png", "profile", "sweep frontSunCount 0..3"] {
             let mut args: Vec<_> = command.split_whitespace().map(String::from).collect();
             args.extend(["--draft".into(), path.display().to_string()]);
-            assert!(
-                execute(&args)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("chrome_hexrain.frag")
-            );
+            for extra in [&[][..], &["--bundle", "."]] {
+                let mut input = args.clone();
+                input.extend(extra.iter().copied().map(String::from));
+                let err = execute(&input).unwrap_err();
+                assert!(
+                    err.to_string().contains("chrome_hexrain.frag"),
+                    "{command}: {err}"
+                );
+            }
         }
         Ok(())
     }

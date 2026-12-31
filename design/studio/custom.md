@@ -50,7 +50,8 @@ void mainImage(out vec4 color, in vec2 fragCoord) {
 }
 ```
 
-Declare each uniform separately. Use a unique `uniform.NAME` binding for
+Uniforms of the same type can share a declaration, as in
+`uniform float uSpeed, uGain;`. Use a unique `uniform.NAME` binding for
 each key. Studio checks the declaration against `integer` (GLSL `int`),
 `float` (GLSL `float`) or `color` (GLSL `vec3`, stored as `#RRGGBB`).
 Avoid arrays, macros, built-in names and conditional declarations. The

@@ -69,6 +69,7 @@ impl App {
             message: String::new(),
             draw_state: Draw::Pending,
             last: Instant::now(),
+            delayed: Duration::ZERO,
             check: Instant::now(),
             close: Close::Open,
         })
@@ -82,6 +83,15 @@ enum Draw {
     WaitingForVideo,
 }
 
+impl Draw {
+    // Retry a late batch at one timestamp so slow decoders can make
+    // progress. The following tick includes the full playback interval.
+    fn playback_elapsed(&self, delayed: &mut Duration, elapsed: Duration) -> Option<Duration> {
+        *delayed += elapsed;
+        (*self != Self::WaitingForVideo).then(|| std::mem::take(delayed))
+    }
+}
+
 enum Close {
     Open,
     Confirm,
@@ -93,12 +103,14 @@ struct Viewport {
     reply: Option<(Request, Value)>,
 }
 
-fn rendered_assets(draft: &Value, sources: &Value) -> Value {
+fn watched_path(details: &Value) -> Option<&str> {
+    let id = details["asset_id"].as_str()?;
+    details["draft"]["assets"][id]["path"].as_str()
+}
+
+fn rendered_assets<'a>(draft: &Value, ids: impl Iterator<Item = &'a str>) -> Value {
     let mut assets = json!({});
-    let ids = sources
-        .as_array()
-        .map_or_else(|| std::slice::from_ref(sources), Vec::as_slice);
-    for id in ids.iter().filter_map(Value::as_str) {
+    for id in ids {
         let asset = &draft["assets"][id];
         if !asset.is_null() {
             assets[id] = json!({"name":asset["name"],"path":asset["path"],"type":asset["type"]});
@@ -139,6 +151,7 @@ struct App {
     message: String,
     draw_state: Draw,
     last: Instant,
+    delayed: Duration,
     check: Instant,
     close: Close,
 }
@@ -162,18 +175,20 @@ fn checked_command(
     if cmd["op"] != "console" {
         return Ok(Cow::Borrowed(cmd));
     }
-    let args = field(cmd, "line")?
-        .split_whitespace()
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
+    let line = field(cmd, "line")?.trim();
+    let args = if line.starts_with('{') {
+        vec![line.to_owned()]
+    } else {
+        shlex::split(line).ok_or_else(|| io::Error::other("unfinished quote or escape"))?
+    };
     let parsed = commands::parse(&args)?;
     check(&parsed)?;
     Ok(Cow::Owned(parsed))
 }
 
 impl App {
-    fn status(&self) -> Value {
-        let mut state = self.clock.status();
+    fn update_status(&mut self) {
+        let state = self.clock.status();
         let mut metrics = self.metrics.status();
         if !self.monitor {
             metrics = json!({"renderer":metrics["renderer"],"disabled":true,
@@ -189,18 +204,25 @@ impl App {
             "width":self.layout.width,"height":self.layout.height,"heads":self.layout.heads,
             "hz":self.hz,"monitor":self.monitor,"metrics":metrics,"busy":self.jobs.busy(),
             "job":self.job,"diagnostic":self.diagnostic.as_ref().or(self.reload_error.as_ref()),"reload_error":self.reload_error,"message":self.message});
-        if let Value::Object(map) = &mut state {
-            for fields in [&info, &self.details] {
+        // Keep the document and shader strings in place across UI passes.
+        // Only a wire reply needs an owned copy of the resulting object.
+        if let Value::Object(map) = &mut self.details {
+            for fields in [info, state] {
                 if let Value::Object(fields) = fields {
-                    map.extend(fields.clone());
+                    map.extend(fields);
                 }
             }
         }
-        state
     }
     fn refresh(&mut self) {
         self.doc.watch_active(self.clock.index());
-        self.details = self.doc.inspect(self.clock.index());
+        let next = self.doc.inspect(self.clock.index());
+        if self.details["active"] != next["active"]
+            || watched_path(&self.details) != watched_path(&next)
+        {
+            self.reload_error = None;
+        }
+        self.details = next;
     }
     fn changed(&mut self) {
         self.revision += 1;
@@ -271,9 +293,13 @@ impl App {
                 if op == "export" && cmd.get("backend").is_some_and(|v| v != "halmasuit") {
                     return Err(io::Error::other("supported backend: halmasuit"));
                 }
-                let status = self.status();
-                self.jobs
-                    .start_with_inputs(self.doc.draft(), &status, cmd, self.scene.inputs())?;
+                self.update_status();
+                self.jobs.start_with_inputs(
+                    self.doc.draft(),
+                    &self.details,
+                    cmd,
+                    self.scene.inputs(),
+                )?;
                 self.job = json!({"busy":true,"op":op});
                 return Ok(Value::Null);
             }
@@ -308,7 +334,7 @@ impl App {
                     return Ok(Value::Null);
                 }
                 self.doc = Document::open(Some(Path::new(field(cmd, "path")?)))?;
-                self.ui = Ui::default();
+                self.ui.reset_document();
                 self.jobs.reset();
                 self.job = Value::Null;
                 self.close = Close::Open;
@@ -320,6 +346,7 @@ impl App {
             | "audition" => {
                 let index = self.clock.index();
                 self.clock.apply(cmd, self.hz)?;
+                self.delayed = Duration::ZERO;
                 self.transport_changed(index);
                 return Ok(Value::Null);
             }
@@ -349,7 +376,7 @@ impl App {
         self.jobs.busy() && self.job["op"] == "export"
     }
     fn draw(&mut self, completion: &Completion) {
-        if (self.jobs.busy() && !self.exporting()) || self.draw_state == Draw::Idle {
+        if self.jobs.blocks_scene() || self.draw_state == Draw::Idle {
             return;
         }
         let lease = match isolation::live() {
@@ -392,7 +419,7 @@ impl App {
                 self.rendered = self.revision;
                 self.rendered_ms = Some(self.clock.ms);
                 self.source = self.scene.rendered_source();
-                self.rendered_assets = rendered_assets(self.doc.draft(), &self.source);
+                self.rendered_assets = rendered_assets(self.doc.draft(), self.scene.rendered_ids());
                 self.rendered_layout = json!({"width":self.layout.width,"height":self.layout.height,
                     "heads":self.layout.heads,"hz":self.hz});
                 self.sampled = self.scene.sampled();
@@ -411,7 +438,7 @@ impl App {
         let now = Instant::now();
         let elapsed = now.duration_since(self.last);
         self.last = now;
-        let paused = self.profiling || self.draw_state == Draw::WaitingForVideo;
+        let paused = self.profiling;
         self.profiling = match isolation::live() {
             Ok(lease) => lease.is_none(),
             Err(e) => {
@@ -420,10 +447,12 @@ impl App {
                 false
             }
         };
-        if !paused
+        if !self.clock.playing {
+            self.delayed = Duration::ZERO;
+        } else if !paused
             && !self.profiling
-            && (!self.jobs.busy() || self.exporting())
-            && self.clock.playing
+            && !self.jobs.blocks_scene()
+            && let Some(elapsed) = self.draw_state.playback_elapsed(&mut self.delayed, elapsed)
         {
             let i = self.clock.index();
             self.clock.tick(elapsed);
@@ -474,7 +503,8 @@ impl App {
         self.draw(completion);
     }
     fn finish_export(&mut self) {
-        let mut reply = self.status();
+        self.update_status();
+        let mut reply = self.details.clone();
         if let Some(error) = self.job["error"].as_str() {
             reply["error"] = json!(error);
             self.message = error.to_owned();
@@ -513,6 +543,7 @@ impl App {
                 });
         }
         if let Close::Closing(start) = self.close
+            && self.viewport.is_none()
             && start.elapsed() > Duration::from_millis(100)
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -543,6 +574,10 @@ impl window::App for App {
         }
         if self.doc.dirty() || self.ui.pending() {
             self.close = Close::Confirm;
+            return false;
+        }
+        if self.viewport.is_some() {
+            self.close = Close::Closing(Instant::now());
             return false;
         }
         true
@@ -591,7 +626,8 @@ impl window::App for App {
                 req.command["op"].as_str(),
                 Some("status" | "stats" | "viewport" | "get" | "describe" | "resolve")
             );
-            let mut reply = self.status();
+            self.update_status();
+            let mut reply = self.details.clone();
             match result {
                 Ok(value) => reply["result"] = value,
                 Err(e) => reply["error"] = json!(e.to_string()),
@@ -605,7 +641,8 @@ impl window::App for App {
         repaint
     }
     fn update(&mut self, root: &mut egui::Ui, textures: &[egui::TextureId]) {
-        let status = self.status();
+        self.update_status();
+        let status = &self.details;
         self.server.publish(
             json!({"op":"frame","frame":self.frame,"revision":self.revision,
             "rendered_revision":self.rendered,"rendered_ms":self.rendered_ms,
@@ -616,8 +653,12 @@ impl window::App for App {
             self.close_dialog(root.ctx());
             return;
         }
-        for cmd in self.ui.show(root, textures, &status) {
-            self.message = match self.dispatch(&cmd) {
+        for cmd in self.ui.show(root, textures, status) {
+            let result = self.dispatch(&cmd);
+            if result.is_ok() && cmd["op"] == "source" {
+                self.ui.source_applied(&self.details);
+            }
+            self.message = match result {
                 Ok(Value::Null) => format!(
                     "{} · r{}",
                     cmd["op"].as_str().unwrap_or_default(),
@@ -638,7 +679,7 @@ mod tests {
     #[test]
     fn retained_identity_does_not_resolve_through_reused_id() {
         let mut draft = json!({"assets":{"file-1":{"type":"shader","name":"sky","path":"/a.glsl","text":"old"}}});
-        let identity = rendered_assets(&draft, &json!(["file-1", "solid"]));
+        let identity = rendered_assets(&draft, ["file-1"].into_iter());
         draft["assets"]["file-1"]["path"] = json!("/b.glsl");
         assert_eq!(identity["file-1"]["path"], "/a.glsl");
         assert!(identity["file-1"].get("text").is_none());
@@ -679,7 +720,8 @@ mod tests {
             let previous = app.frame;
             app.draw(&completion);
             app.completion_error(io::Error::other("fence failed"));
-            let state = app.status();
+            app.update_status();
+            let state = &app.details;
             assert_eq!(state["frame"], previous + 1);
             assert_eq!(state["rendered_revision"], state["revision"]);
             assert_eq!(state["rendered_ms"], state["ms"]);
@@ -697,6 +739,37 @@ mod tests {
                     .unwrap()
                     .contains("fence failed")
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn video_retries_keep_elapsed_time_until_the_first_new_draw() {
+        let mut delayed = Duration::ZERO;
+        let tick = Duration::from_millis(25);
+        for _ in 0..4 {
+            assert_eq!(
+                Draw::WaitingForVideo.playback_elapsed(&mut delayed, tick),
+                None
+            );
+        }
+        assert_eq!(
+            Draw::Idle.playback_elapsed(&mut delayed, tick),
+            Some(5 * tick)
+        );
+        assert_eq!(Draw::Idle.playback_elapsed(&mut delayed, tick), Some(tick));
+    }
+
+    #[test]
+    fn console_preserves_paths_and_checks_json_revision() -> io::Result<()> {
+        let cmd = json!({"op":"import","type":"image","path":"/tmp/Blue Sky.png","revision":3});
+        for line in [
+            cmd.to_string(),
+            r#"import image "/tmp/Blue Sky.png" --revision 3"#.into(),
+        ] {
+            let console = json!({"op":"console","line":line});
+            assert_eq!(checked_command(&console, 3, false)?.as_ref(), &cmd);
+            assert!(checked_command(&console, 4, false).is_err());
         }
         Ok(())
     }

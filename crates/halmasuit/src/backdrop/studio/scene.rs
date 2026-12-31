@@ -42,10 +42,11 @@ void main() {
 pub struct Scene {
     front: Vec<GlesTexture>,
     rendered: Vec<Value>,
+    asset_layers: Vec<bool>,
     values: Value,
     back: Vec<GlesTexture>,
     scratch: Option<GlesTexture>,
-    sources: HashMap<String, Option<Cached>>,
+    sources: HashMap<(String, Option<usize>), Option<Cached>>,
     gradient: GlesPixelProgram,
     media: Media,
     inputs: Inputs,
@@ -88,6 +89,7 @@ impl Scene {
         Ok(Self {
             front: Vec::new(),
             rendered: Vec::new(),
+            asset_layers: Vec::new(),
             values: Value::Object(serde_json::Map::new()),
             back: Vec::new(),
             scratch: None,
@@ -134,6 +136,15 @@ impl Scene {
         self.media.set_poll_exact(true);
     }
 
+    fn retain_sources(&mut self, phases: &Value, layers: &[Layer]) {
+        self.sources.retain(|(id, origin), _| {
+            layers.iter().any(|layer| {
+                phases[layer.index]["source"] == *id
+                    && sources::video_origin(phases, layer.index) == *origin
+            })
+        });
+    }
+
     fn prime(&mut self, draft: &Value, ms: f64, layers: &[Layer], exact: bool) -> io::Result<()> {
         for layer in layers {
             if draft["phases"][layer.index]["type"] == "video" {
@@ -175,6 +186,14 @@ impl Scene {
                 other => return other,
             }
         }
+    }
+
+    pub(super) fn rendered_ids(&self) -> impl Iterator<Item = &str> {
+        self.rendered
+            .iter()
+            .zip(&self.asset_layers)
+            .filter(|(_, asset)| **asset)
+            .filter_map(|(id, _)| id.as_str())
     }
 
     pub(super) fn rendered_source(&self) -> Value {
@@ -235,9 +254,9 @@ impl Scene {
             self.prime(draft, ms, &layers, false)?;
         }
         self.allocate(size.into(), heads.into())?;
-        self.sources
-            .retain(|id, _| layers.iter().any(|l| phases[l.index]["source"] == *id));
+        self.retain_sources(phases, &layers);
         let mut rendered = Vec::with_capacity(layers.len());
+        let mut asset_layers = Vec::with_capacity(layers.len());
         let mut sample = Sample {
             values: Value::Object(serde_json::Map::new()),
             draft,
@@ -258,12 +277,14 @@ impl Scene {
                     .as_str()
                     .ok_or_else(|| io::Error::other("missing phase source"))?;
                 rendered.push(id.into());
+                let key = (id.into(), sources::video_origin(phases, layer.index));
                 Some(sample.prepare(
                     &mut self.renderer,
-                    self.sources.entry(id.into()).or_default(),
+                    self.sources.entry(key).or_default(),
                     layer.index,
                 )?)
             };
+            asset_layers.push(source.is_some());
             for (i, target) in self.back.iter_mut().enumerate() {
                 let x = i32::try_from(i).map_err(io::Error::other)? * size.0;
                 if layer.width <= x {
@@ -303,6 +324,7 @@ impl Scene {
             self.replay = false;
         }
         self.rendered = rendered;
+        self.asset_layers = asset_layers;
         self.values = sample.values;
         std::mem::swap(&mut self.front, &mut self.back);
         if self.back.len() != self.front.len()

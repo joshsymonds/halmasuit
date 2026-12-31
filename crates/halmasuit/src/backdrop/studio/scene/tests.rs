@@ -116,3 +116,60 @@ fn invalidate_reopens_replaced_images_and_clips() -> io::Result<()> {
     }
     Ok(())
 }
+
+fn video_textures(scene: &Scene) -> Vec<u32> {
+    let mut ids: Vec<_> = scene
+        .sources
+        .values()
+        .flatten()
+        .filter_map(|cached| match &cached.source {
+            Source::Video(_, texture) => Some(texture.tex_id()),
+            _ => None,
+        })
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
+#[test]
+fn overlapping_runs_reuse_only_active_video_textures() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("runs.mkv");
+    assert!(
+        Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=32x24:rate=12:duration=6",
+                "-threads",
+                "1"
+            ])
+            .arg(&path)
+            .status()?
+            .success()
+    );
+    let draft = json!({
+        "phases":[{"type":"video","source":"clip"},
+                  {"type":"solid","a":"#113355","effect":"crossfade","ms":10000},
+                  {"type":"video","source":"clip","effect":"crossfade","ms":10000},
+                  {"type":"hold"},{"type":"hold"}],
+        "assets":{"clip":{"path":path}}
+    });
+    let mut scene = Scene::new(preview_renderer()?)?;
+    let layout = [32, 24, 1];
+    scene.draw(&draft, 5500., layout, true)?;
+    let ids = video_textures(&scene);
+    assert_eq!(ids.len(), 2);
+    assert_ne!(ids[0], ids[1]);
+    for ms in [5508., 5516.] {
+        scene.draw(&draft, ms, layout, false)?;
+        assert_eq!(video_textures(&scene), ids);
+    }
+    scene.draw(&draft, 4999., layout, true)?;
+    let remaining = video_textures(&scene);
+    assert_eq!(remaining.len(), 1);
+    Ok(())
+}

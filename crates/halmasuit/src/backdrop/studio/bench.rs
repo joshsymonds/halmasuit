@@ -369,21 +369,16 @@ use super::{
     scene::rain_overlay,
 };
 
-fn open_render(
+fn open_render<T>(
     draft: &Value,
     bundle: Option<&str>,
-    layout: Layout,
     result: &mut Value,
-) -> io::Result<Render> {
-    // An explicit export supplies its own sources and turn mode.
-    if let Some(path) = bundle {
-        result["bundle"] = json!(path);
-        return Render::new(Path::new(path), layout);
-    }
+    open: impl FnOnce(&Path) -> io::Result<(T, bool)>,
+) -> io::Result<T> {
     let native = super::export::native(draft)?;
     let files = hexrain_files(&draft["assets"]["hexrain"])?;
     let mut inputs = Inputs::default();
-    let base = super::export::bundle(native);
+    let base = bundle.map_or_else(|| super::export::bundle(native), Into::into);
     result["bundle"] = json!(base);
     let edited;
     let root = if files.is_null() {
@@ -398,12 +393,13 @@ fn open_render(
         );
         edited.path()
     };
-    let render = Render::new(root, layout)?;
-    if native == render.scene.scaled_turns() {
+    let (render, scaled_turns) = open(root)?;
+    if native == scaled_turns {
         return Err(io::Error::other(
             "Hexrain bundle conflicts with draft nativeTurns",
         ));
     }
+    result["nativeTurns"] = json!(native);
     Ok(render)
 }
 
@@ -411,8 +407,19 @@ pub(super) fn run(
     manifest: &Manifest,
     edits: &Edits,
     words: &[&str],
+    flags: Flags<'_>,
+    draft: &Value,
+) -> io::Result<Value> {
+    run_with_renderer(manifest, edits, words, flags, draft, Render::new)
+}
+
+fn run_with_renderer(
+    manifest: &Manifest,
+    edits: &Edits,
+    words: &[&str],
     mut flags: Flags<'_>,
     draft: &Value,
+    open: impl FnOnce(&Path, Layout) -> io::Result<Render>,
 ) -> io::Result<Value> {
     let invalid = || io::Error::other(HELP);
     let phase = match words {
@@ -466,8 +473,11 @@ pub(super) fn run(
     } else {
         offline_lease(|_| isolation::capture())?
     };
-    let mut render = open_render(draft, bundle, opts.layout, &mut result)?;
-    result["nativeTurns"] = json!(!render.scene.scaled_turns());
+    let mut render = open_render(draft, bundle, &mut result, |root| {
+        let render = open(root, opts.layout)?;
+        let scaled = render.scene.scaled_turns();
+        Ok((render, scaled))
+    })?;
     let Layout {
         width,
         height,
@@ -537,15 +547,27 @@ mod tests {
             fs::write(stock.path().join(name), name)?;
         }
         let files = json!({"chrome_hexrain.frag":"edited", "chrome_hexrain_light.frag":"light"});
-        let mut inputs = Inputs::default();
-        let edited = rain_overlay(stock.path(), &files, &mut inputs)?;
-        for name in PASSES.into_iter().chain(["scene.json"]) {
-            assert_eq!(
-                fs::read_to_string(edited.path().join(name))?,
-                files[name].as_str().unwrap_or(name)
-            );
-            assert_eq!(fs::read_to_string(stock.path().join(name))?, name);
-        }
+        let draft = json!({"nativeTurns":true,"assets":{"hexrain":{"files":files}}});
+        let bundle = stock.path().to_str().unwrap();
+        let mut report = json!({});
+        open_render(&draft, Some(bundle), &mut report, |root| {
+            for name in PASSES.into_iter().chain(["scene.json"]) {
+                assert_eq!(
+                    fs::read_to_string(root.join(name))?,
+                    files[name].as_str().unwrap_or(name)
+                );
+                assert_eq!(fs::read_to_string(stock.path().join(name))?, name);
+            }
+            Ok(((), false))
+        })?;
+        assert_eq!(report["bundle"], bundle);
+        assert_eq!(report["nativeTurns"], true);
+        assert_eq!(
+            report["editedPasses"],
+            json!(["chrome_hexrain.frag", "chrome_hexrain_light.frag"])
+        );
+        let conflict = open_render(&draft, Some(bundle), &mut report, |_| Ok(((), true)));
+        assert!(conflict.unwrap_err().to_string().contains("nativeTurns"));
         assert!(hexrain_files(&json!({"files":{"scene.json":"invalid"}})).is_err());
         Ok(())
     }
@@ -652,61 +674,62 @@ mod tests {
 
     #[test]
     fn offline_jobs_take_lease_before_renderer_setup() -> io::Result<()> {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-        const CHILD: &str = "HALMASUIT_TEST_OFFLINE_LEASE";
-        if std::env::var_os(CHILD).is_some() {
-            if std::env::var_os("XDG_RUNTIME_DIR").is_none() {
+        super::super::tests::in_runtime(&["private", "invalid", "absent"], |case| {
+            if case == "absent" {
                 assert!(offline_lease(isolation::profile)?.is_none());
                 assert!(offline_lease(isolation::sample)?.is_none());
-                return Ok(());
             }
             let spec = serde_json::from_str(MANIFEST)?;
-            let flags = Flags::from([("--bundle", ".")]);
-            if std::env::var_os("XDG_RUNTIME_DIR").is_some_and(|p| Path::new(&p).is_dir()) {
-                let err = run(
+            if case == "private" {
+                let _held = isolation::profile(&AtomicBool::new(false))?;
+                let error = run_with_renderer(
                     &spec,
                     &Edits::default(),
                     &["capture", "unused.png"],
-                    flags,
+                    Flags::from([("--bundle", ".")]),
                     &Value::Null,
+                    |_, _| panic!("capture reached renderer during profile"),
                 )
                 .unwrap_err();
-                assert_eq!(err.to_string(), "profiling in progress");
-                return Ok(());
+                assert_eq!(error.to_string(), "profiling in progress");
             }
             for words in [
                 &["profile"][..],
                 &["sweep", "frontSunCount", "0..2"],
                 &["capture", "unused.png"],
             ] {
-                let err =
-                    run(&spec, &Edits::default(), words, flags.clone(), &Value::Null).unwrap_err();
-                assert!(
-                    err.to_string()
-                        .contains("expected a private Studio directory"),
-                    "{err}"
-                );
+                let err = run_with_renderer(
+                    &spec,
+                    &Edits::default(),
+                    words,
+                    Flags::from([("--bundle", ".")]),
+                    &Value::Null,
+                    |_, _| {
+                        if case == "private" {
+                            assert_eq!(
+                                isolation::live()?.is_some(),
+                                words[0] == "capture",
+                                "{words:?}"
+                            );
+                        }
+                        Err(io::Error::other("renderer setup"))
+                    },
+                )
+                .unwrap_err();
+                if case == "invalid" {
+                    assert!(
+                        err.to_string()
+                            .contains("expected a private Studio directory"),
+                        "{err}"
+                    );
+                } else {
+                    assert_eq!(err.to_string(), "renderer setup");
+                }
+                if case == "private" {
+                    assert!(isolation::live()?.is_some());
+                }
             }
-            return Ok(());
-        }
-        // Run with a non-directory runtime and an absent render node in a child
-        // so no other tests see changed process-wide environment variables.
-        let dir = tempfile::tempdir()?;
-        let invalid = tempfile::NamedTempFile::new_in(dir.path())?;
-        let mut child = std::process::Command::new(std::env::current_exe()?);
-        child
-            .arg("offline_jobs_take_lease_before_renderer_setup")
-            .env(CHILD, "1")
-            .env("XDG_RUNTIME_DIR", invalid.path())
-            .env("HALMASUIT_PREVIEW_RENDER_NODE", dir.path().join("absent"));
-        assert!(child.status()?.success());
-        assert!(child.env_remove("XDG_RUNTIME_DIR").status()?.success());
-        let runtime = dir.path().join("halmasuit-studio");
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
-        std::fs::DirBuilder::new().mode(0o700).create(&runtime)?;
-        let held = std::fs::File::create(runtime.join("profile"))?;
-        held.try_lock()?;
-        assert!(child.env("XDG_RUNTIME_DIR", dir.path()).status()?.success());
-        Ok(())
+            Ok(())
+        })
     }
 }

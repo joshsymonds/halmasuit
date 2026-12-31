@@ -17,7 +17,7 @@ fn replay_uses_original_source_layout_clock_and_nondefault_sweep_value() -> io::
     let mut draft = json!({"nativeTurns":false,"assets":{"local":{"text":"unsaved"}},
         "controls":{"hexrain":{"base":{},"phases":{}}}});
     let mut status = json!({"revision":17,"ms":8500,"width":640,"height":360,
-        "heads":2,"hz":120,"active":"hexrain"});
+        "heads":2,"hz":120,"active":"hexrain","asset_id":"hexrain"});
     let cmd = json!({"op":"sweep","key":"frontSunCount","min":4,"max":6,
         "step":1,"frames":4,"warmup":0});
     let snapshot = Snapshot::new(&draft, &status, &cmd)?;
@@ -76,6 +76,7 @@ fn compare_runs_without_egl_and_reports_once() -> io::Result<()> {
     let cmd = json!({"op":"compare","before":before,"after":after});
     jobs.start(&Value::Null, &json!({"revision":5}), &cmd)?;
     assert!(jobs.busy());
+    assert!(!jobs.blocks_scene());
     assert!(jobs.start(&Value::Null, &Value::Null, &cmd).is_err());
     let report = finish(&mut jobs);
     assert_eq!(report["revision"], 5);
@@ -137,7 +138,7 @@ fn tracked_clip(path: &std::path::Path) -> io::Result<Snapshot> {
     }});
     let state = json!({"ms":0,"width":640,"height":360,"heads":1,"hz":60});
     let mut snapshot = Snapshot::new(&draft, &state, &json!({"op":"profile"}))?;
-    snapshot.track_media()?;
+    snapshot.track_media(&AtomicBool::new(false))?;
     snapshot.replay(0, 0)?;
     Ok(snapshot)
 }
@@ -157,6 +158,20 @@ fn replay_rejects_replaced_media_but_ignores_unused_assets() -> io::Result<()> {
     assert_ne!(original.inode, replacement.inode);
     original.changed = replacement.changed;
     assert!(snapshot.replay(0, 0).is_err());
+    Ok(())
+}
+
+#[test]
+fn replay_keeps_sampled_bytes_even_when_the_filesystem_stamp_repeats() -> io::Result<()> {
+    let clip = tempfile::NamedTempFile::new()?;
+    std::fs::write(clip.path(), b"red")?;
+    let mut snapshot = tracked_clip(clip.path())?;
+    std::fs::write(clip.path(), b"blu")?;
+    // Model a dirty shared page rewritten within one timestamp.
+    let (path, original) = tracked_stamp(&mut snapshot)?;
+    original.changed = stamp(path)?.changed;
+    let mut frame = snapshot.selected(0)?;
+    assert_eq!(std::fs::read(frame.pin(clip.path())?)?, b"red");
     Ok(())
 }
 
@@ -183,7 +198,7 @@ fn dispatch_freezes_visible_input_before_worker_planning() -> io::Result<()> {
     tempfile::NamedTempFile::new_in(dir.path())?.persist(&path)?;
     assert!(
         snapshot
-            .track_media()
+            .track_media(&AtomicBool::new(false))
             .and_then(|()| snapshot.verify_media())
             .is_err()
     );
@@ -219,7 +234,7 @@ fn disk_shader_changes_only_invalidate_contributing_frames() -> io::Result<()> {
         "assets":{"sky":{"type":"shader","path":file.path(),"text":null}}});
     let status = json!({"width":32,"height":24,"heads":1,"hz":100,"ms":2990});
     let mut run = Snapshot::new(&draft, &status, &json!({"op":"profile","frames":2}))?;
-    run.track_media()?;
+    run.track_media(&AtomicBool::new(false))?;
     let held = run.selected(0)?;
     std::fs::remove_file(file.path())?;
     assert!(held.verify().is_err());
@@ -230,7 +245,7 @@ fn disk_shader_changes_only_invalidate_contributing_frames() -> io::Result<()> {
 
 #[test]
 fn attached_sweep_uses_manifest_units_defaults_and_bounds() -> io::Result<()> {
-    let status = json!({"active":"hexrain","width":640,"height":360,"heads":1,"hz":60,"ms":0});
+    let status = json!({"active":"hexrain","asset_id":"hexrain","width":640,"height":360,"heads":1,"hz":60,"ms":0});
     let points = |cmd: &Value| Snapshot::new(&json!({}), &status, cmd).map(|s| s.values);
     let command = |s: &str| {
         super::super::commands::parse(&s.split_whitespace().map(str::to_owned).collect::<Vec<_>>())
@@ -266,10 +281,50 @@ fn attached_sweep_uses_active_shader_step_and_unit() -> io::Result<()> {
         "min":0,"max":10,"step":2,"unit":"px","animatable":true}}});
     let draft = json!({"assets":{"local":{"type":"shader","text":"uniform int count;",
         "manifest":manifest}},"controls":{}});
-    let status = json!({"active":"local","width":640,"height":360,"heads":1,"hz":60,"ms":0});
+    let status = json!({"active":"local","asset_id":"local","width":640,"height":360,"heads":1,"hz":60,"ms":0});
     let cmd = json!({"op":"sweep","key":"lights","min":"2px","max":6});
     let snapshot = Snapshot::new(&draft, &status, &cmd)?;
     assert_eq!(snapshot.values, [json!(2), json!(4), json!(6)]);
     assert_eq!(snapshot.point(1)?["controls"]["local"]["base"]["lights"], 4);
+    let mut draft = snapshot.point(1)?;
+    project::edit(
+        &mut draft,
+        "local",
+        &json!({"op":"set","phase":"desktop",
+        "key":"lights","value":9,"duration_ms":0}),
+    )?;
+    let mut status = status;
+    status["asset_id"] = Value::Null;
+    assert!(Snapshot::new(&draft, &status, &cmd).is_err());
+    status["asset_id"] = json!("local");
+    status["ms"] = json!(10000);
+    let mut cmd = cmd;
+    cmd["phase"] = json!("desktop");
+    let snapshot = Snapshot::new(&draft, &status, &cmd)?;
+    for (i, value) in snapshot.values.iter().enumerate() {
+        let (point, _) = snapshot.replay(i, 0)?;
+        let edits = &point["controls"]["local"];
+        assert_eq!(edits["base"]["lights"], 4);
+        let target = &edits["phases"]["desktop"]["lights"];
+        assert_eq!(target["duration_ms"], 0);
+        assert_eq!(&target["value"], value);
+    }
+    Ok(())
+}
+
+#[test]
+fn custom_integer_checks_integrality_in_storage_units() -> io::Result<()> {
+    let manifest = json!({"version":1,"transition":{"default":{"duration_ms":400,
+        "delay_ms":0,"easing":"linear"},"max_ms":5000,"easings":["linear"]},
+        "controls":{"angle":{"binding":"uniform.angle","type":"integer","default":0,
+        "min":0,"max":10,"step":1,"unit":"rad","animatable":false,"phaseDefaults":{}}}});
+    let mut draft = json!({"assets":{"local":{"type":"shader","text":"uniform int angle;",
+        "manifest":manifest}},"controls":{}});
+    let set = |value: &str| json!({"op":"set","key":"angle","value":value});
+    assert_eq!(
+        project::edit(&mut draft, "local", &set("3rad"))?["value"],
+        3
+    );
+    assert!(project::edit(&mut draft, "local", &set("3deg")).is_err());
     Ok(())
 }

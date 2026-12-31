@@ -8,7 +8,7 @@ use super::super::{Edits, MANIFEST, Manifest, check_phase};
 
 // Preserve declaration order and duplicates for validation and export.
 pub fn declarations(source: &str) -> Vec<(String, String)> {
-    // Recognize single, non-array uniform declarations, excluding comments.
+    // Tokenize declarations without comments.
     let mut words = Vec::new();
     let mut rest = source;
     while let Some(first) = rest.as_bytes().first() {
@@ -30,22 +30,28 @@ pub fn declarations(source: &str) -> Vec<(String, String)> {
             rest = tail;
         }
     }
-    words
-        .split_inclusive(|w| *w == ";")
-        .filter_map(|stmt| {
-            let i = stmt.iter().position(|s| *s == "uniform")?;
-            let fields = stmt[i + 1..].strip_suffix(&[";"])?;
-            Some(match fields {
-                ["highp" | "mediump" | "lowp", kind, name] | [kind, name] => {
-                    ((*kind).to_owned(), (*name).to_owned())
-                }
-                _ => return None,
-            })
-        })
-        .collect()
+    let mut uniforms = Vec::new();
+    for stmt in words.split_inclusive(|w| *w == ";") {
+        let Some(i) = stmt.iter().position(|s| *s == "uniform") else {
+            continue;
+        };
+        let (["highp" | "mediump" | "lowp", kind, names @ .., ";"] | [kind, names @ .., ";"]) =
+            &stmt[i + 1..]
+        else {
+            continue;
+        };
+        // Require a complete list of plain names before accepting any binding.
+        let fields = names.split(|w| *w == ",");
+        if fields.clone().all(|field| {
+            matches!(field, [name] if name.starts_with(|c: char| c == '_' || c.is_ascii_alphabetic()))
+        }) {
+            uniforms.extend(fields.map(|field| ((*kind).to_owned(), field[0].to_owned())));
+        }
+    }
+    uniforms
 }
 
-fn check_custom(raw: &Value, source: &str) -> io::Result<()> {
+fn check_custom(raw: &Value, source: Option<&str>) -> io::Result<()> {
     let spec: Manifest = serde_json::from_value(raw.clone())?;
     let timing = &spec.transition;
     let default = &timing.default;
@@ -63,7 +69,7 @@ fn check_custom(raw: &Value, source: &str) -> io::Result<()> {
             "invalid controls version or transition defaults",
         ));
     }
-    let uniforms = super::declarations(source);
+    let uniforms = source.map(super::declarations);
     let mut used = BTreeSet::new();
     for (key, c) in &spec.controls {
         let invalid =
@@ -75,10 +81,18 @@ fn check_custom(raw: &Value, source: &str) -> io::Result<()> {
             "color" => "vec3",
             _ => return Err(invalid()),
         };
-        let mut matches = uniforms.iter().filter(|(_, declared)| declared == name);
+        // A missing linked shader still has a manifest and possibly edits.
+        // Only matching the declarations must wait for relink.
+        if let Some(uniforms) = &uniforms {
+            let mut matches = uniforms.iter().filter(|(_, declared)| declared == name);
+            if matches.next().is_none_or(|(ty, _)| ty != kind) || matches.next().is_some() {
+                return Err(invalid());
+            }
+        }
         if key.is_empty()
             || !c.valid(&c.default)
             || !name.starts_with(|ch: char| ch == '_' || ch.is_ascii_alphabetic())
+            || !name.bytes().all(|b| b == b'_' || b.is_ascii_alphanumeric())
             || name.starts_with("gl_")
             || matches!(
                 name,
@@ -91,8 +105,6 @@ fn check_custom(raw: &Value, source: &str) -> io::Result<()> {
                     | "_type"
             )
             || !used.insert(name)
-            || matches.next().is_none_or(|(ty, _)| ty != kind)
-            || matches.next().is_some()
             || (kind != "vec3" && !c.step.is_some_and(|s| s > 0.0))
         {
             return Err(invalid());
@@ -102,6 +114,14 @@ fn check_custom(raw: &Value, source: &str) -> io::Result<()> {
                 .into_iter()
                 .flatten()
                 .any(|n| n.fract() != 0.0 || n < f64::from(i32::MIN) || n > f64::from(i32::MAX))
+        {
+            return Err(invalid());
+        }
+        if kind == "float"
+            && [c.min, c.max]
+                .into_iter()
+                .flatten()
+                .any(|v| v.abs() > f64::from(f32::MAX))
         {
             return Err(invalid());
         }
@@ -126,7 +146,11 @@ pub fn describe(draft: &Value, id: &str) -> io::Result<Value> {
     if asset["type"] != "shader" || !raw.is_object() {
         return Err(io::Error::other(format!("no controls for {id}")));
     }
-    check_custom(raw, asset["text"].as_str().unwrap_or_default())?;
+    let missing = asset.get("text").is_none() && asset["path"].is_string();
+    check_custom(
+        raw,
+        (!missing).then(|| asset["text"].as_str().unwrap_or_default()),
+    )?;
     Ok(raw.clone())
 }
 
@@ -240,16 +264,27 @@ fn speed_manifest() -> Value {
 }
 
 #[test]
+fn custom_float_must_fit_the_uniform_but_its_span_can_be_wider() {
+    let mut manifest = speed_manifest();
+    let source = "uniform float iChannelGain;";
+    manifest["controls"]["speed"]["min"] = json!(-2e38);
+    manifest["controls"]["speed"]["max"] = json!(2e38);
+    assert!(check_custom(&manifest, Some(source)).is_ok());
+    manifest["controls"]["speed"]["max"] = json!(4e38);
+    assert!(check_custom(&manifest, Some(source)).is_err());
+}
+
+#[test]
 fn binding_requires_one_complete_uniform_declaration() {
     let mut manifest = speed_manifest();
     manifest["controls"]["speed"]["binding"] = json!("uniform.gain");
-    assert!(check_custom(&manifest, "uniform /* // */ highp float gain;").is_ok());
+    assert!(check_custom(&manifest, Some("uniform /* // */ highp float gain;")).is_ok());
     for source in [
         "uniform float gain",
         "uniform float gain; uniform int gain;",
         "uniform float gain; uniform float gain;",
     ] {
-        assert!(check_custom(&manifest, source).is_err(), "{source}");
+        assert!(check_custom(&manifest, Some(source)).is_err(), "{source}");
     }
 }
 
@@ -260,5 +295,33 @@ fn channel_prefix_and_url_in_comment_are_legal() {
         declarations(source),
         [("float".into(), "iChannelGain".into())]
     );
-    assert!(check_custom(&speed_manifest(), source).is_ok());
+    assert!(check_custom(&speed_manifest(), Some(source)).is_ok());
+}
+
+#[test]
+fn describe_checks_each_uniform_in_a_shared_declaration() {
+    let mut manifest = speed_manifest();
+    manifest["controls"]["speed"]["binding"] = json!("uniform.uSpeed");
+    manifest["controls"]["gain"] = manifest["controls"]["speed"].clone();
+    manifest["controls"]["gain"]["binding"] = json!("uniform.uGain");
+    let describe_source = |source: &str| {
+        let draft = json!({"assets":{"local":{"type":"shader","manifest":manifest,"text":source}}});
+        describe(&draft, "local")
+    };
+    for source in [
+        "uniform float uSpeed, uGain;",
+        "uniform highp float uSpeed /* , ignored */, uGain;",
+    ] {
+        assert_eq!(describe_source(source).unwrap(), manifest);
+    }
+    for source in [
+        "uniform float uSpeed, uGain",
+        "uniform float uSpeed, uGain, uSpeed;",
+        "uniform float uSpeed, uGain; uniform float uGain;",
+        "uniform float uSpeed; uniform int other, uGain;",
+        "uniform float uSpeed, uGain[2];",
+        "uniform float uSpeed,, uGain;",
+    ] {
+        assert!(describe_source(source).is_err(), "{source}");
+    }
 }

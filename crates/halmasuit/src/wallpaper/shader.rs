@@ -575,8 +575,12 @@ mod tests {
                 c = vec4(vec3(ubuf.brightness), 1.0);
             }";
         let result = ShaderBackend::preview_source(&mut renderer, "sky", source, bindings.clone());
-        assert!(matches!(result, Err(error)
-            if error.to_string() == "sky: inactive or incompatible uniform brightness"));
+        let Err(error) = result else {
+            panic!("ubuf.brightness satisfied a top-level brightness binding");
+        };
+        let diagnostic = error.to_string();
+        assert!(diagnostic.contains("sky"), "{diagnostic}");
+        assert!(diagnostic.contains("brightness"), "{diagnostic}");
 
         let both = source.replace("ubuf.brightness", "ubuf.brightness + brightness");
         ShaderBackend::preview_source(&mut renderer, "sky", &both, bindings)?;

@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use nix::fcntl::{AT_FDCWD, RenameFlags, renameat2};
 use serde_json::{Value, json};
 
+use super::jobs::Inputs;
 use super::{Edits, MANIFEST, Manifest, PHASES};
 use crate::wallpaper::Phase;
 
@@ -41,7 +42,8 @@ in {
 
 enum File {
     Text(String),
-    Copy(PathBuf),
+    Video(PathBuf),
+    Image(PathBuf),
 }
 
 #[derive(Default)]
@@ -73,7 +75,7 @@ fn check(cancel: &AtomicBool) -> io::Result<()> {
     Ok(())
 }
 
-fn copy_chunks(
+pub(super) fn copy_chunks(
     mut source: impl io::Read,
     mut dest: impl io::Write,
     cancel: &AtomicBool,
@@ -93,9 +95,21 @@ fn copy_chunks(
     }
 }
 
+#[cfg(test)]
+fn write_cancellable(draft: &Value, dir: &Path, cancel: &AtomicBool) -> io::Result<Value> {
+    let inputs = Inputs::for_export(draft, &Inputs::default())?;
+    write_pinned(draft, dir, cancel, &inputs)
+}
+
 /// The worker validates shaders on its GL context before staging this draft.
-pub fn write_cancellable(draft: &Value, dir: &Path, cancel: &AtomicBool) -> io::Result<Value> {
+pub(super) fn write_pinned(
+    draft: &Value,
+    dir: &Path,
+    cancel: &AtomicBool,
+    inputs: &Inputs,
+) -> io::Result<Value> {
     check(cancel)?;
+    inputs.verify()?;
     let mut errors = Vec::new();
     let plan = plan(draft, &mut errors)?;
     if !errors.is_empty() {
@@ -113,11 +127,20 @@ pub fn write_cancellable(draft: &Value, dir: &Path, cancel: &AtomicBool) -> io::
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let mut dest = fs::File::create_new(path)?;
+        let mut dest = fs::File::create_new(&path)?;
         match file {
             File::Text(text) => io::Write::write_all(&mut dest, text.as_bytes())?,
-            File::Copy(source) => {
-                copy_chunks(fs::File::open(source)?, &mut dest, cancel)?;
+            File::Video(source) | File::Image(source) => {
+                copy_chunks(inputs.reader(source)?, dest, cancel)?;
+                if matches!(file, File::Image(_)) {
+                    check(cancel)?;
+                    // Decode the staged bytes with the wallpaper backend's
+                    // format detection, independent of the input filename.
+                    let image = image::load_from_memory(&fs::read(&path)?)
+                        .map_err(|e| io::Error::other(format!("decode {name}: {e}")))?;
+                    i32::try_from(image.width()).map_err(io::Error::other)?;
+                    i32::try_from(image.height()).map_err(io::Error::other)?;
+                }
             }
         }
     }
@@ -136,6 +159,7 @@ pub fn write_cancellable(draft: &Value, dir: &Path, cancel: &AtomicBool) -> io::
     });
     // Commit in one step. A cancellation or failed rename leaves neither
     // an empty reservation nor a partially populated destination.
+    inputs.verify()?;
     check(cancel)?;
     renameat2(
         AT_FDCWD,
@@ -325,8 +349,8 @@ fn custom(draft: &Value, id: &str, source: &str) -> io::Result<Value> {
         {
             return Err(io::Error::other(format!("{key}: invalid manifest default")));
         }
-        let animated =
-            c.phase_defaults.is_some() || edits.phases.values().any(|p| p.contains_key(key));
+        let animated = c.phase_defaults.as_ref().is_some_and(|p| !p.is_empty())
+            || edits.phases.values().any(|p| p.contains_key(key));
         uniforms[name] = if animated {
             if ty != "float" {
                 return Err(io::Error::other(format!(
@@ -451,6 +475,12 @@ fn hexrain(draft: &Value) -> io::Result<Plan> {
         }
     }
     let stage = track(&manifest, &edits, "stage", true)?;
+    // Native Boot travels one stage every three seconds. After it
+    // reaches 1, a delayed ramp to 1 cannot change the trajectory.
+    let initial = stage["initial"]
+        .as_f64()
+        .ok_or_else(|| io::Error::other("expected numeric initial stage"))?;
+    let native_end_ms = super::story::turn_ms(initial, 1., false)?;
     // LuksPromptShown is an event, not a visual Phase. Without an explicit
     // target Motion::cue leaves Boot running, while Studio turns back to 1.
     if let Some(boot) = edits.phases.get("boot").and_then(|p| p.get("stage"))
@@ -459,7 +489,8 @@ fn hexrain(draft: &Value) -> io::Result<Plan> {
             .get("luks")
             .is_some_and(|p| p.contains_key("stage"))
         && (boot.value.as_f64() != Some(1.)
-            || f64::from(boot.delay_ms + boot.duration_ms) > super::story::START[1])
+            || (f64::from(boot.delay_ms) < native_end_ms
+                && f64::from(boot.delay_ms + boot.duration_ms) > super::story::START[1]))
     {
         return Err(io::Error::other(
             "Edited Boot stage may continue through LUKS. Set an explicit LUKS stage target or restore native Boot.",
@@ -515,7 +546,7 @@ fn media(draft: &Value, rows: &[&Value], kind: &str, id: &str) -> io::Result<Pla
         let file = media_path(draft, id, kind)?;
         return Ok(Plan {
             config: json!({"type":"image","source":"image.png"}),
-            files: BTreeMap::from([("image.png".into(), File::Copy(file.into()))]),
+            files: BTreeMap::from([("image.png".into(), File::Image(file.into()))]),
         });
     }
     let mut plan = Plan::default();
@@ -538,7 +569,7 @@ fn media(draft: &Value, rows: &[&Value], kind: &str, id: &str) -> io::Result<Pla
         let name = names
             .entry(key)
             .or_insert_with(|| format!("clip-{index}.mp4"));
-        plan.files.insert(name.clone(), File::Copy(path.into()));
+        plan.files.insert(name.clone(), File::Video(path.into()));
         let repeat = super::project::clip_loop(asset)?;
         let clip = json!({"source":name,"loop":repeat});
         if previous.is_none() {
@@ -581,7 +612,7 @@ fn media(draft: &Value, rows: &[&Value], kind: &str, id: &str) -> io::Result<Pla
             .ok_or_else(|| io::Error::other("expected fallback image id"))?;
         plan.files.insert(
             "fallback.png".into(),
-            File::Copy(media_path(draft, key, "image")?.into()),
+            File::Image(media_path(draft, key, "image")?.into()),
         );
         plan.config["fallback"] = json!("fallback.png");
     }
