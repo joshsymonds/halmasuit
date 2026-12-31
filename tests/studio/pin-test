@@ -58,6 +58,11 @@ def rehearse(root):
     for selection in ["\n# " + MODULE + "\n", MODULE + "-extra", "other." + MODULE]:
         check(selection, compositor=CONTINUITY.replace(MODULE, selection))
     check("unused module", compositor=CONTINUITY.replace("imports", "example"))
+    check("foreign module and stale native flag", compositor=(
+        "imports = [ other.inputs.halmasuit.nixosModules.continuity ]; "
+        "nativeTurns = false; old_nativeTurns = true;"))
+    check("stale native flag", compositor=CONTINUITY.replace(
+        "nativeTurns = true;", "nativeTurns = false; old_nativeTurns = true;"))
     check("commented native", compositor=CONTINUITY.replace("nativeTurns", "# nativeTurns"))
     check("unrelated native", compositor=CONTINUITY.replace("nativeTurns", "nonnativeTurns"))
     check("overridden package", compositor=CONTINUITY.replace(
