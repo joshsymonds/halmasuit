@@ -14,6 +14,7 @@ struct Steps {
 }
 
 pub(super) struct Clock {
+    schedule: story::Schedule,
     pub ms: f64,
     pub playing: bool,
     reverse: bool,
@@ -25,6 +26,7 @@ pub(super) struct Clock {
 impl Default for Clock {
     fn default() -> Self {
         Self {
+            schedule: story::DEFAULT,
             ms: 10_000.,
             playing: false,
             reverse: false,
@@ -36,8 +38,15 @@ impl Default for Clock {
     }
 }
 impl Clock {
+    pub fn sync(&mut self, draft: &Value) {
+        let next = story::Schedule::read(&draft["phases"]);
+        if self.schedule != next {
+            self.schedule = next;
+            self.seek(self.ms);
+        }
+    }
     pub fn index(&self) -> usize {
-        story::phase(self.ms)
+        self.schedule.phase(self.ms)
     }
     pub fn status(&self) -> Value {
         json!({"ms":self.ms,"playing":self.playing,"phase":PHASES[self.index()],
@@ -87,12 +96,20 @@ impl Clock {
                     .iter()
                     .position(|name| name.eq_ignore_ascii_case(phase))
                     .ok_or_else(invalid)?;
-                self.seek(story::START[i]);
+                self.seek(self.schedule.start(i));
             }
             "audition" => {
                 let i = self.index();
-                self.seek(story::START[i]);
-                self.until = Some(story::START.get(i + 1).copied().unwrap_or(END));
+                let start = self.schedule.start(i);
+                let end = self.schedule.start(i + 1);
+                if cmd["retry"] == true {
+                    let marker = start.midpoint(end);
+                    self.seek(marker - 450.);
+                    self.until = Some((marker + 800.).min(end - 1.));
+                } else {
+                    self.seek(start);
+                    self.until = Some(end);
+                }
                 self.reverse = false;
                 self.playing = true;
             }
@@ -240,4 +257,35 @@ mod tests {
             );
         }
     }
+}
+
+#[test]
+fn retimed_transport_and_renderer_agree_at_exact_cut() -> io::Result<()> {
+    let mut clock = Clock::default();
+    clock.sync(&json!({"phases":[{},{},{"start_ms":6500}]}));
+    clock.apply(&json!({"op":"cue","phase":"luks"}), 120)?;
+    clock.apply(&json!({"op":"audition"}), 120)?;
+    clock.tick(Duration::from_millis(3499));
+    assert_eq!(clock.index(), 1);
+    clock.tick(Duration::from_millis(2));
+    assert_eq!(clock.index(), 2);
+    assert!(!clock.playing);
+    clock.apply(&json!({"op":"cue","phase":"greeter"}), 120)?;
+    assert_eq!(clock.ms.to_bits(), 6500_f64.to_bits());
+    let manifest = serde_json::from_str(super::MANIFEST)?;
+    let frame = story::sample_at(&manifest, &super::Edits::default(), 8000., clock.schedule)?;
+    assert_eq!(frame["stage"], 1.5);
+    Ok(())
+}
+
+#[test]
+fn retry_preview_stops_in_the_same_prompt() -> io::Result<()> {
+    let mut clock = Clock::default();
+    clock.seek(3100.);
+    clock.apply(&json!({"op":"audition","retry":true}), 120)?;
+    assert!(clock.playing && clock.ms < 4000.);
+    clock.tick(Duration::from_secs(5));
+    assert!(!clock.playing && clock.ms > 4000.);
+    assert_eq!(clock.index(), 1);
+    Ok(())
 }

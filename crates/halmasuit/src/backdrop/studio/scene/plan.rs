@@ -45,7 +45,9 @@ pub(super) fn clip_origin(phases: &Value, index: usize) -> usize {
 pub(super) fn plan(phases: &Value, ms: f64, width: i32) -> io::Result<Vec<Layer>> {
     let mut layers = vec![Layer::black()];
     let mut previous_was_video = false;
-    for (index, &start) in story::START.iter().enumerate().take(story::phase(ms) + 1) {
+    let schedule = story::Schedule::read(phases);
+    for index in 0..=schedule.phase(ms) {
+        let start = schedule.start(index);
         let p = &phases[index];
         if p["type"] == "hold" {
             continue;

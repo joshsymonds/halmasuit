@@ -1,9 +1,10 @@
 use super::{
-    CUES, GOLD, Id, PHASES, Pos2, Rect, RichText, START, Value,
+    CUES, GOLD, INK, Id, PHASES, Pos2, Rect, RichText, Value,
     chrome::{Art, EDGE, Icon, Kind, MUTED},
     combo, display, e, index, json, number, op, play, vec2,
 };
 use e::Color32 as Color;
+use std::fmt::Write as _;
 
 pub(super) fn show(ui: &mut e::Ui, art: &Art, s: &Value, out: &mut Vec<Value>) {
     let frame = e::Frame::NONE
@@ -73,108 +74,284 @@ pub(super) fn show(ui: &mut e::Ui, art: &Art, s: &Value, out: &mut Vec<Value>) {
                 );
             }
         });
-        timeline(ui, s, out);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.;
-            ui.spacing_mut().button_padding.x = 2.;
-            let width = ui.available_width() / 7.;
-            for (n, name) in (0u8..).zip(CUES) {
-                if art.cue(ui, n, name, width, index(s) == usize::from(n)) {
-                    out.push(json!({"op":"cue","phase":PHASES[usize::from(n)]}));
-                }
-            }
-        });
+        timeline(ui, art, s, out);
     });
 }
 
-fn timeline(ui: &mut e::Ui, s: &Value, out: &mut Vec<Value>) {
-    let (_, rect) = ui.allocate_space(vec2(ui.available_width(), 57.));
-    let response = ui
-        .interact(rect, Id::new("storyboard"), e::Sense::click_and_drag())
-        .on_hover_cursor(e::CursorIcon::PointingHand);
-    let time_x = |ms: f32| rect.left() + rect.width() * ms / 24000.;
-    let painter = ui.painter();
-    let baseline = rect.top() + 25.;
-    painter.hline(rect.x_range(), baseline, (1., EDGE));
-    for i in 0..=96_u16 {
-        let position = time_x(f32::from(i) * 250.);
-        if i % 12 == 0 && (rect.width() > 450. || i % 24 == 0) {
-            let align = if i == 96 {
-                e::Align2::RIGHT_TOP
-            } else {
-                e::Align2::LEFT_TOP
-            };
-            painter.text(
-                Pos2::new(position, rect.top()),
-                align,
-                format!("{}s", i / 4),
-                e::FontId::monospace(10.5),
-                MUTED,
-            );
-        }
-        painter.vline(
-            position,
-            (baseline - if i % 4 == 0 { 7. } else { 4. })..=baseline,
-            (1., Color::from_rgb(65, 75, 91)),
-        );
-    }
-    let colors = [
-        ([52, 69, 94], [66, 121, 188]),
-        ([66, 108, 161], [73, 85, 121]),
-        ([92, 89, 134], [147, 129, 159]),
-        ([80, 122, 166], [64, 156, 152]),
-        ([55, 100, 103], [86, 87, 122]),
-        ([112, 100, 148], [146, 114, 79]),
-        ([153, 104, 76], [70, 55, 56]),
-    ];
-    for (n, (span, (a, b))) in START.windows(2).zip(colors).enumerate() {
-        let band = Rect::from_min_max(
-            Pos2::new(time_x(span[0].into()), baseline + 5.),
-            Pos2::new(time_x(span[1].into()) - 2., rect.bottom()),
-        );
-        let active = n == index(s);
-        let shade = |[red, green, blue]: [u8; 3]| {
-            Color::from_rgb(red, green, blue).gamma_multiply(if active { 1. } else { 0.78 })
-        };
-        let band = band.shrink(1.);
-        let mut mesh = e::Mesh::default();
-        for (pos, c) in [
-            (band.left_top(), a),
-            (band.right_top(), b),
-            (band.right_bottom(), b),
-            (band.left_bottom(), a),
-        ] {
-            mesh.colored_vertex(pos, shade(c));
-        }
-        mesh.add_triangle(0, 1, 2);
-        mesh.add_triangle(0, 2, 3);
-        painter.add(e::Shape::mesh(mesh));
+use super::super::story::{DEFAULT, MIN_MS, Schedule};
+use e::emath::Numeric;
 
-        if active {
-            painter.rect_stroke(
-                band,
-                1.,
-                (1., Color::from_white_alpha(150)),
-                e::StrokeKind::Inside,
+struct Strip {
+    rect: Rect,
+    times: Schedule,
+}
+
+impl Strip {
+    fn x(&self, ms: f32) -> f32 {
+        self.rect.left() + self.rect.width() * ms / 24000.
+    }
+    fn edge(&self, i: usize) -> f32 {
+        self.x(self.times.0[i].into())
+    }
+    fn ms(&self, pos: Pos2) -> u16 {
+        let at = ((pos.x - self.rect.left()) / self.rect.width()).clamp(0., 1.) * 24000.;
+        u16::from_f64(f64::from(at.round()))
+    }
+    fn band(&self, i: usize) -> Rect {
+        Rect::from_min_max(
+            Pos2::new(self.edge(i) + 2., self.rect.top() + 34.),
+            Pos2::new(self.edge(i + 1) - 2., self.rect.bottom() - 2.),
+        )
+    }
+    fn handle(&self, i: usize) -> Rect {
+        Rect::from_center_size(
+            Pos2::new(self.edge(i), self.rect.top() + 52.),
+            vec2(12., 58.),
+        )
+    }
+
+    fn edges(&mut self, ui: &e::Ui, out: &mut Vec<Value>) -> Option<usize> {
+        let mut active = None;
+        for (i, phase) in PHASES.iter().enumerate().skip(1) {
+            let response = ui
+                .interact(
+                    self.handle(i),
+                    Id::new(("cue-edge", i)),
+                    e::Sense::click_and_drag(),
+                )
+                .on_hover_cursor(e::CursorIcon::ResizeHorizontal);
+            if response.hovered() || response.dragged() {
+                active = Some(i);
+            }
+            if response.double_clicked() {
+                self.times.0[i] =
+                    DEFAULT.0[i].clamp(self.times.0[i - 1] + MIN_MS, self.times.0[i + 1] - MIN_MS);
+            } else if (response.dragged() || response.drag_stopped())
+                && let Some(pos) = response.interact_pointer_pos()
+            {
+                self.times.0[i] = ((self.ms(pos) + 50) / 100 * 100)
+                    .clamp(self.times.0[i - 1] + MIN_MS, self.times.0[i + 1] - MIN_MS);
+            }
+            if response.drag_stopped() || response.double_clicked() {
+                out.push(json!({"op":"retime","phase":phase,"ms":self.times.0[i]}));
+            }
+            response.on_hover_text(format!(
+                "Drag to move {}. Double-click to restore its start.",
+                CUES[i]
+            ));
+        }
+        active
+    }
+
+    fn ruler(&self, ui: &e::Ui, drag: Option<usize>) {
+        let painter = ui.painter();
+        let top = self.rect.top();
+        for tick in 0..=96_u16 {
+            let x = self.x(f32::from(tick) * 250.);
+            painter.vline(
+                x,
+                (if tick % 4 == 0 { top + 20. } else { top + 25. })..=top + 30.,
+                (1., EDGE),
             );
         }
+        let mut last = self.rect.left() - 50.;
+        for (i, ms) in self.times.0.into_iter().enumerate() {
+            let x = self.edge(i);
+            let color = if drag == Some(i) { GOLD } else { super::LABEL };
+            let align = match i {
+                0 => e::Align2::LEFT_TOP,
+                7 => e::Align2::RIGHT_TOP,
+                _ => e::Align2::CENTER_TOP,
+            };
+            if i == 7
+                || drag == Some(i)
+                || (x - last > 36.
+                    && self.rect.right() - x > 44.
+                    && drag.is_none_or(|d| d < i || self.edge(d) - x > 40.))
+            {
+                painter.text(
+                    Pos2::new(x, top),
+                    align,
+                    format!("{}s", f32::from(ms) / 1000.),
+                    e::FontId::monospace(11.5),
+                    color,
+                );
+                last = x;
+            }
+            if (1..7).contains(&i) {
+                painter.vline(
+                    x,
+                    top + 17. ..=self.rect.bottom() - 2.,
+                    (1., color.gamma_multiply(0.65)),
+                );
+                let grip = Rect::from_center_size(Pos2::new(x, top + 31.), vec2(10., 9.));
+                painter.rect_filled(grip, 3., color);
+                for dx in [-1.5, 1.5] {
+                    painter.vline(
+                        x + dx,
+                        grip.top() + 2. ..=grip.bottom() - 2.,
+                        (1., super::BG),
+                    );
+                }
+            }
+        }
     }
-    let position = time_x(number(&s["ms"], 0.).clamp(0., 24000.));
-    let tip = Pos2::new(position, rect.top());
-    painter.vline(position, rect.top() + 8.0..=rect.bottom() + 2., (2., GOLD));
-    let points =
-        [(-6., 1.), (6., 1.), (6., 9.), (0., 15.), (-6., 9.)].map(|(a, b)| tip + vec2(a, b));
-    painter.add(e::Shape::convex_polygon(
-        points.to_vec(),
-        GOLD,
-        e::Stroke::NONE,
-    ));
+}
+
+fn label(ui: &e::Ui, art: &Art, band: Rect, n: u8, active: bool) {
+    let name = CUES[usize::from(n)];
+    let color = if active { GOLD } else { INK };
+    let center = band.center() - vec2(0., 3.);
+    let painter = ui.painter().with_clip_rect(band);
+    let font = e::FontId::proportional(if band.width() < 54. {
+        10.
+    } else if band.width() < 77. {
+        11.5
+    } else {
+        13.
+    });
+    let text = painter.layout_no_wrap(name.into(), font, color);
+    let width = text.size().x;
+    let icon = |x| {
+        art.cue(
+            ui,
+            n,
+            Rect::from_center_size(Pos2::new(x, center.y), vec2(15., 15.)),
+            color,
+        );
+    };
+    if band.width() > width + 6. {
+        let both = band.width() > width + 33.;
+        if both {
+            icon(width.mul_add(-0.5, center.x) - 3.);
+        }
+        painter.galley(
+            center - text.size() * 0.5 + vec2(if both { 11. } else { 0. }, 0.),
+            text,
+            color,
+        );
+    } else if band.width() > 16. {
+        icon(center.x);
+    }
+}
+
+fn band(
+    ui: &e::Ui,
+    art: &Art,
+    strip: &Strip,
+    s: &Value,
+    n: u8,
+    response: e::Response,
+    out: &mut Vec<Value>,
+) {
+    let i = usize::from(n);
+    let rect = strip.band(i);
+    let active = index(s) == i;
+    let painter = ui.painter();
+    let [red, green, blue] = [
+        [105, 167, 239],
+        [137, 147, 233],
+        [192, 155, 236],
+        [92, 204, 186],
+        [107, 163, 211],
+        [228, 174, 116],
+        [220, 126, 107],
+    ][i];
+    let tint = Color::from_rgb(red, green, blue);
+    let fill = if active {
+        0.31
+    } else if response.hovered() {
+        0.27
+    } else {
+        0.17
+    };
+    painter.rect_filled(rect, 5., tint.gamma_multiply(fill));
+    if active {
+        painter.rect_stroke(rect, 5., (1.5, GOLD), e::StrokeKind::Inside);
+    }
+    label(ui, art, rect, n, active);
+    let track = Rect::from_min_max(
+        rect.left_bottom() + vec2(3., -9.),
+        rect.right_bottom() - vec2(3., 4.),
+    );
+    painter.rect_filled(track, 2., super::FIELD);
+    let mut hint = format!(
+        "{}   {}–{} s",
+        CUES[i],
+        strip.times.start(i) / 1000.,
+        strip.times.start(i + 1) / 1000.
+    );
+    if let Some(spans) = s["transitions"][i].as_array() {
+        if spans.is_empty() {
+            hint.push_str("\nHold");
+        }
+        for span in spans {
+            let start = number(&span[0], 0.);
+            let end = number(&span[1], 0.);
+            let area = Rect::from_x_y_ranges(strip.x(start)..=strip.x(end), track.y_range())
+                .intersect(track);
+            if area.is_positive() {
+                painter.rect_filled(area, 2., tint);
+            }
+            let _ = write!(hint, "\nTransition   {}–{} s", start / 1000., end / 1000.);
+        }
+    }
+    if s["draft"]["phases"][i]["chrome"] == "failure" {
+        painter.circle_filled(track.center(), 4., super::mock::ERROR);
+        hint.push_str("\nSimulated retry halfway through");
+    }
+    if response.clicked() {
+        out.push(json!({"op":"cue","phase":PHASES[i]}));
+    } else if response.dragged()
+        && let Some(pos) = response.interact_pointer_pos()
+    {
+        out.push(json!({"op":"seek","ms":strip.ms(pos)}));
+    }
+    response.on_hover_text(hint);
+}
+
+fn timeline(ui: &mut e::Ui, art: &Art, s: &Value, out: &mut Vec<Value>) {
+    let (_, rect) = ui.allocate_space(vec2(ui.available_width(), 86.));
+    let mut strip = Strip {
+        rect,
+        times: Schedule::read(&s["draft"]["phases"]),
+    };
+    let ruler = Rect::from_min_size(rect.min, vec2(rect.width(), 32.));
+    let response = ui
+        .interact(ruler, Id::new("storyboard"), e::Sense::click_and_drag())
+        .on_hover_cursor(e::CursorIcon::PointingHand);
     if (response.clicked() || response.dragged())
         && let Some(pos) = response.interact_pointer_pos()
     {
-        let ms = ((pos.x - rect.left()) / rect.width()).clamp(0., 1.) * 24000.;
-        out.push(
-            json!({"op":"seek","ms":<u16 as e::emath::Numeric>::from_f64(f64::from(ms.round()))}),
-        );
+        out.push(json!({"op":"seek","ms":strip.ms(pos)}));
     }
+    response.on_hover_text("Scrub time · Colored strips show transitions, dark strips show holds");
+    // Give edge grips priority over the neighbouring bars.
+    let responses = std::array::from_fn::<_, 7, _>(|i| {
+        ui.interact(
+            strip.band(i),
+            Id::new(("cue-bar", i)),
+            e::Sense::click_and_drag(),
+        )
+        .on_hover_cursor(e::CursorIcon::PointingHand)
+    });
+    let drag = strip.edges(ui, out);
+    for (n, response) in (0_u8..).zip(responses) {
+        band(ui, art, &strip, s, n, response, out);
+    }
+    strip.ruler(ui, drag);
+    let x = strip.x(number(&s["ms"], 0.).clamp(0., 24000.));
+    let y = rect.top() + 19.;
+    let p = ui.painter();
+    p.vline(x, y..=rect.top() + 40., (1.5, GOLD));
+    p.vline(x, rect.bottom() - 15. ..=rect.bottom(), (1.5, GOLD));
+    p.add(e::Shape::convex_polygon(
+        vec![
+            Pos2::new(x - 5., y),
+            Pos2::new(x + 5., y),
+            Pos2::new(x, y + 8.),
+        ],
+        GOLD,
+        e::Stroke::NONE,
+    ));
 }

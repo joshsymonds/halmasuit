@@ -501,3 +501,60 @@ fn held_duration_drag_cannot_move_into_the_next_cue() {
     status["revision"] = json!(18);
     assert_eq!(draw(&status, moved(35.)).1, Vec::<Value>::new());
 }
+
+#[test]
+fn retimed_bars_follow_cue_positions_and_drag_once() {
+    let ctx = Context::default();
+    ctx.set_fonts(super::super::fonts::load().unwrap());
+    let mut ui = Ui::default();
+    for _ in 0..3 {
+        run(&ctx, &mut ui, vec![]);
+    }
+    let ruler = ctx.read_response(Id::new("storyboard")).unwrap().rect;
+    let bar = |i: usize| ctx.read_response(Id::new(("cue-bar", i))).unwrap().rect;
+    for (i, seconds) in [0., 3., 5., 8., 13., 16., 19.5].into_iter().enumerate() {
+        assert!((bar(i).left() - ruler.left() - ruler.width() * seconds / 24.).abs() < 3.);
+        assert_eq!(
+            run(&ctx, &mut ui, click_at(bar(i).center())),
+            [json!({"op":"cue","phase":PHASES[i]})]
+        );
+    }
+    let pos = ctx
+        .read_response(Id::new(("cue-edge", 2_usize)))
+        .unwrap()
+        .rect
+        .center();
+    let dest = pos + vec2(ruler.width() / 24., 0.);
+    let mut press = click_at(pos);
+    press.pop();
+    run(&ctx, &mut ui, press);
+    assert_eq!(
+        run(&ctx, &mut ui, vec![Event::PointerMoved(dest)]),
+        Vec::<Value>::new()
+    );
+    let release = click_at(dest).pop().unwrap();
+    assert_eq!(
+        run(&ctx, &mut ui, vec![release]),
+        [json!({"op":"retime","phase":"greeter","ms":6000})]
+    );
+}
+
+#[test]
+fn simulated_retry_is_reversible_and_never_requests_text_input() {
+    let ctx = Context::default();
+    ctx.set_fonts(super::super::fonts::load().unwrap());
+    let mut ui = Ui::default();
+    let mut s = json!({"phase":"luks","rendered_layout":{"width":800,"height":450},
+        "draft":{"phases":[{},{"start_ms":3500,"chrome":"failure"}]}});
+    for (ms, failed) in [(4249, false), (4250, true), (4600, true), (3900, false)] {
+        s["ms"] = json!(ms);
+        let output = ctx.run_ui(RawInput::default(), |root| {
+            ui.show(root, &[TextureId::User(1)], &s);
+        });
+        assert!(output.shapes.iter().any(
+            |shape| matches!(&shape.shape,e::Shape::Text(t) if t.galley.text()=="Unlock disk")
+        ));
+        assert_eq!(output.shapes.iter().any(|shape|matches!(&shape.shape,e::Shape::Text(t) if t.galley.text()=="Unlock failed. Try again.")),failed);
+        assert!(!ctx.egui_wants_keyboard_input());
+    }
+}

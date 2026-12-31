@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 mod chrome;
 mod deck;
 mod inspector;
+mod mock;
 use chrome::{Art, EDGE, FIELD, Icon, Kind, LABEL, MUTED};
 mod panels;
 #[cfg(test)]
@@ -19,7 +20,6 @@ const BG: Color = Color::from_rgb(9, 12, 19);
 const CUES: [&str; 7] = [
     "Boot", "LUKS", "Greeter", "Desktop", "Lock", "Unlock", "Shutdown",
 ];
-const START: [u16; 8] = [0, 3000, 5000, 8000, 13000, 16000, 19500, 24000];
 
 #[derive(Default)]
 pub struct Ui {
@@ -165,7 +165,7 @@ impl Ui {
                         .rect_filled(rect, 12., e::Color32::from_rgb(5, 8, 13));
                 }
                 let stage = ui.new_child(e::UiBuilder::new().max_rect(rect));
-                canvas(&stage, textures, &s["rendered_layout"]);
+                canvas(&stage, textures, s);
                 if !full {
                     overlay(ui, rect, &art, s, &mut out);
                 }
@@ -493,7 +493,8 @@ fn fullscreen(ctx: &Context, enabled: bool) {
     ctx.send_viewport_cmd(e::ViewportCommand::Fullscreen(enabled));
 }
 
-fn canvas(ui: &e::Ui, textures: &[TextureId], layout: &Value) {
+fn canvas(ui: &e::Ui, textures: &[TextureId], s: &Value) {
+    let layout = &s["rendered_layout"];
     let bounds = ui.max_rect();
     let ratio = number(&layout["width"], 16.).max(1.) / number(&layout["height"], 9.).max(1.);
     let count = f32::from(u16::try_from(textures.len()).unwrap_or(u16::MAX).max(1));
@@ -507,6 +508,7 @@ fn canvas(ui: &e::Ui, textures: &[TextureId], layout: &Value) {
             Rect::from_min_max(Pos2::ZERO, Pos2::new(1., 1.)),
             Color::WHITE,
         );
+        mock::paint(ui, Rect::from_min_size(corner, size), s);
         corner.x += w;
     }
     if textures.is_empty() {

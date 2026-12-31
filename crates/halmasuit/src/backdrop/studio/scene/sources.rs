@@ -309,7 +309,7 @@ pub(super) fn video(
     media.frame(
         origin,
         &inputs.pin(path(asset)?)?,
-        ms - story::START[origin],
+        ms - story::Schedule::read(&draft["phases"]).start(origin),
         super::super::project::clip_loop(asset)?,
         exact,
     )
@@ -383,6 +383,7 @@ impl Sample<'_> {
     }
 
     fn animate(&mut self, c: &mut Cached, id: &str) -> io::Result<()> {
+        let schedule = story::Schedule::read(&self.draft["phases"]);
         if let Some(m) = &c.manifest {
             let raw = &self.draft["controls"][id];
             let edits = if raw.is_null() {
@@ -390,7 +391,7 @@ impl Sample<'_> {
             } else {
                 serde_json::from_value(raw.clone())?
             };
-            let values = story::sample(m, &edits, self.ms)?;
+            let values = story::sample_at(m, &edits, self.ms, schedule)?;
             match &mut c.source {
                 Source::Rain(r, previous) => {
                     let stage = serde_json::from_value(values["stage"].clone())?;
@@ -408,11 +409,10 @@ impl Sample<'_> {
         }
         if let Source::Shader(s) = &mut c.source {
             let mut cues = super::super::super::CUES;
-            for ((at, _), start) in cues.iter_mut().zip(story::START) {
-                *at = u16::try_from(std::time::Duration::from_secs_f64(start / 1000.).as_millis())
-                    .map_err(io::Error::other)?;
+            for ((at, _), start) in cues.iter_mut().zip(schedule.0) {
+                *at = start;
             }
-            s.replay(&cues[..=story::phase(self.ms)]);
+            s.replay(&cues[..=schedule.phase(self.ms)]);
         }
         Ok(())
     }

@@ -224,6 +224,29 @@ pub fn active(draft: &Value, index: usize) -> &str {
         .unwrap_or_default()
 }
 
+fn preview(draft: &mut Value, cmd: &Value) -> io::Result<()> {
+    let name = field(cmd, "phase")?;
+    let i = PHASES
+        .iter()
+        .position(|p| *p == name)
+        .ok_or_else(|| io::Error::other("unknown phase"))?;
+    let phase = &mut draft["phases"][i];
+    let (key, value, reset) = if cmd["op"] == "chrome" {
+        ("chrome", &cmd["mode"], json!("off"))
+    } else {
+        if i == 0 {
+            return Err(io::Error::other("Boot starts at zero"));
+        }
+        ("start_ms", &cmd["ms"], json!(super::story::DEFAULT.0[i]))
+    };
+    if *value == reset {
+        phase.as_object_mut().expect("validated phase").remove(key);
+    } else {
+        phase[key] = value.clone();
+    }
+    Ok(())
+}
+
 fn assign(draft: &mut Value, i: usize, cmd: &Value) -> io::Result<()> {
     let index = match cmd["phase"].as_str() {
         Some("all") | None => i,
@@ -403,6 +426,7 @@ impl Document {
             "set" | "get" | "reset" => result = project::edit(&mut next, &id, cmd)?,
             "nativeTurns" => next["nativeTurns"] = cmd["value"].clone(),
             "video" => video(&mut next, &id, cmd)?,
+            "retime" | "chrome" => preview(&mut next, cmd)?,
             "assign" => assign(&mut next, index, cmd)?,
             "import" => {
                 let kind = field(cmd, "type")?;
@@ -531,6 +555,7 @@ impl Document {
         };
         let mut details = json!({"draft":draft,"active":active(draft, i),"asset_id":asset,"path":self.path,"dirty":self.dirty(),"manifest":manifest,"values":values,
             "files":files,"file":file,
+            "transitions":super::story::transitions(draft),
             "export_errors":super::export::diagnostics(draft)});
         details["source_text"] = Value::String(source(draft, id, file));
         details
@@ -965,4 +990,69 @@ mod tests {
         }
         Ok(())
     }
+}
+
+#[test]
+fn retimed_cues_validate_round_trip_and_undo() -> io::Result<()> {
+    let mut doc = Document::open(None)?;
+    let original = doc.draft().clone();
+    let move_to = |ms| json!({"op":"retime","phase":"greeter","ms":ms});
+    doc.edit(0, &move_to(6500))?;
+    assert_eq!(doc.draft()["phases"][2]["start_ms"], 6500);
+    let edited = doc.draft().clone();
+    for ms in [3000, 3999, 7001, 8000, -1] {
+        assert!(doc.edit(0, &move_to(ms)).is_err());
+        assert_eq!(doc.draft(), &edited);
+    }
+    doc.edit(0, &json!({"op":"undo"}))?;
+    assert_eq!(doc.draft(), &original);
+    doc.edit(0, &json!({"op":"redo"}))?;
+    assert_eq!(doc.draft(), &edited);
+    doc.edit(0, &json!({"op":"retime","phase":"greeter","ms":5000}))?;
+    assert_eq!(doc.draft(), &original);
+    Ok(())
+}
+
+#[test]
+fn retimed_blend_begins_at_new_boundary() -> io::Result<()> {
+    let phases =
+        json!([{"type":"solid"},{"type":"solid","start_ms":4000,"effect":"crossfade","ms":800}]);
+    let visible = |ms| super::scene::contributing(&phases, ms, 800);
+    assert!(visible(3999.)?.eq([0]));
+    assert!(visible(4400.)?.eq([0, 1]));
+    assert!(visible(4800.)?.eq([1]));
+    Ok(())
+}
+
+#[test]
+fn chrome_and_failed_attempts_are_scoped_to_each_prompt() -> io::Result<()> {
+    let mut doc = Document::open(None)?;
+    for (i, phase) in PHASES.into_iter().enumerate() {
+        let cmd = |mode: &str| json!({"op":"chrome","phase":phase,"mode":mode});
+        doc.edit(0, &cmd("on"))?;
+        let result = doc.edit(0, &cmd("failure"));
+        assert_eq!(result.is_ok(), matches!(phase, "luks" | "greeter" | "lock"));
+        assert!(doc.edit(0, &cmd("other")).is_err());
+        assert_eq!(
+            doc.draft()["phases"][i]["chrome"],
+            if result.is_ok() { "failure" } else { "on" }
+        );
+    }
+    doc.edit(0, &json!({"op":"chrome","phase":"greeter","mode":"off"}))?;
+    assert!(doc.draft()["phases"][2]["chrome"].is_null());
+    assert_eq!(doc.draft()["phases"][1]["chrome"], "failure");
+    Ok(())
+}
+
+#[test]
+fn retimed_turns_preserve_real_elapsed_time() -> io::Result<()> {
+    let mut doc = Document::open(None)?;
+    let initial = doc.inspect(0);
+    assert_eq!(initial["transitions"][1], json!([]));
+    assert_eq!(initial["transitions"][3], json!([[8000., 11000.]]));
+    doc.edit(0, &json!({"op":"retime","phase":"greeter","ms":6500}))?;
+    let status = doc.inspect(2);
+    assert_eq!(status["transitions"][2], json!([[6500., 8000.]]));
+    assert_eq!(status["transitions"][3], json!([[8000., 12500.]]));
+    Ok(())
 }

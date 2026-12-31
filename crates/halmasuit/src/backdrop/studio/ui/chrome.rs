@@ -85,19 +85,9 @@ impl Art {
             .uv(uv)
             .tint(color)
     }
-    pub(super) fn cue(&self, ui: &mut e::Ui, n: u8, text: &str, width: f32, active: bool) -> bool {
-        let color = if active { GOLD } else { LABEL };
-        let image = self.glyph(cell(18 + n), 14., color).alt_text(text);
-        let button = if width >= 86. {
-            e::Button::image_and_text(image, RichText::new(text).size(12.).color(color))
-        } else if width >= 60. {
-            e::Button::new(RichText::new(text).size(11.).color(color))
-        } else {
-            e::Button::image(image)
-        };
-        ui.add_sized(vec2(width, 26.), button.frame_when_inactive(false))
-            .on_hover_text(text)
-            .clicked()
+    pub(super) fn cue(&self, ui: &e::Ui, n: u8, rect: Rect, color: Color) {
+        self.glyph(cell(18 + n), rect.width(), color)
+            .paint_at(ui, rect);
     }
 
     pub(super) fn button(

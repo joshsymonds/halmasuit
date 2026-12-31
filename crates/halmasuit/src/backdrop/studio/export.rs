@@ -491,7 +491,7 @@ fn hexrain(draft: &Value) -> io::Result<Plan> {
             .is_some_and(|p| p.contains_key("stage"))
         && (boot.value.as_f64() != Some(1.)
             || (f64::from(boot.delay_ms) < native_end_ms
-                && f64::from(boot.delay_ms + boot.duration_ms) > super::story::START[1]))
+                && f64::from(boot.delay_ms + boot.duration_ms) > super::story::DEFAULT.start(1)))
     {
         return Err(io::Error::other(
             "Edited Boot stage may continue through LUKS. Set an explicit LUKS stage target or restore native Boot.",

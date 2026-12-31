@@ -35,6 +35,8 @@ pub fn parse(args: &[String]) -> io::Result<Value> {
                 cmd = json!({"op":"cue","phase":at});
             }
         }
+        ["retime", phase, ms] => cmd = json!({"op":"retime","phase":phase,"ms":number(ms)?}),
+        ["chrome", phase, mode] => cmd = json!({"op":"chrome","phase":phase,"mode":mode}),
         ["cue", phase] => cmd["phase"] = json!(phase),
         ["set", key, raw] => {
             cmd["key"] = json!(key);

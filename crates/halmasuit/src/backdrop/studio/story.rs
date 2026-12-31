@@ -1,4 +1,6 @@
 //! Random-access replay of the Studio storyboard. Isolated benchmarks use timeline.
+mod spans;
+pub(super) use spans::transitions;
 use std::fmt::Write;
 use std::io;
 use std::time::Duration;
@@ -7,7 +9,36 @@ use serde_json::{Value, json};
 
 use super::{Control, Edits, Manifest, PHASES};
 
-pub const START: [f64; 7] = [0., 3000., 5000., 8000., 13000., 16000., 19500.];
+pub const DEFAULT: Schedule = Schedule([0, 3000, 5000, 8000, 13000, 16000, 19500, 24000]);
+pub const MIN_MS: u16 = 1000;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Schedule(pub [u16; 8]);
+
+impl Schedule {
+    // Draft validation checks any explicit overrides before playback.
+    pub fn read(phases: &Value) -> Self {
+        let mut schedule = DEFAULT;
+        for i in 0..PHASES.len() {
+            if let Some(ms) = phases[i]["start_ms"]
+                .as_u64()
+                .and_then(|t| u16::try_from(t).ok())
+            {
+                schedule.0[i] = ms;
+            }
+        }
+        schedule
+    }
+
+    pub fn start(self, i: usize) -> f64 {
+        f64::from(self.0[i])
+    }
+    pub fn phase(self, ms: f64) -> usize {
+        self.0[..PHASES.len()]
+            .partition_point(|&start| f64::from(start) <= ms)
+            .saturating_sub(1)
+    }
+}
 
 fn renderer_value(value: f64) -> io::Result<f32> {
     let value: f32 = serde_json::from_value(json!(value))?;
@@ -22,12 +53,6 @@ pub(super) fn turn_ms(from: f64, to: f64, shutdown: bool) -> io::Result<f64> {
     let distance = (renderer_value(to)? - renderer_value(from)?).abs();
     let seconds = distance * if shutdown { 1.5 } else { 3. };
     Ok(Duration::from_secs_f32(seconds).as_secs_f64() * 1000.)
-}
-
-pub fn phase(ms: f64) -> usize {
-    START
-        .partition_point(|&start| start <= ms)
-        .saturating_sub(1)
 }
 
 struct Ramp {
@@ -85,6 +110,7 @@ impl Track {
         control: &Control,
         edits: &Edits,
         ms: f64,
+        schedule: Schedule,
         read: impl Fn(&Value) -> io::Result<f64>,
     ) -> io::Result<Self> {
         let base = read(edits.base.get(key).unwrap_or(&control.default))?;
@@ -92,9 +118,9 @@ impl Track {
             base,
             ramps: Vec::new(),
         };
-        for (i, cue) in PHASES.into_iter().enumerate().take(phase(ms) + 1) {
+        for (i, cue) in PHASES.into_iter().enumerate().take(schedule.phase(ms) + 1) {
             let target = edits.phases.get(cue).and_then(|map| map.get(key));
-            let start = START[i] + target.map_or(0., |t| f64::from(t.delay_ms));
+            let start = schedule.start(i) + target.map_or(0., |t| f64::from(t.delay_ms));
             // Hexrain starts turning toward stage 1 before it receives Boot.
             // A delayed Boot edit leaves that native turn running.
             if cue == "boot" && control.binding == "track.stage" && start > 0. {
@@ -111,7 +137,7 @@ impl Track {
             }
             // A newer cue replaces a still pending retarget. Until the delay
             // expires the previous ramp remains active, even across the cue.
-            if start > ms || START.get(i + 1).is_some_and(|next| start > *next) {
+            if start > ms || start > schedule.start(i + 1) {
                 continue;
             }
             let from = track.at(start);
@@ -195,10 +221,16 @@ fn number(value: &Value) -> io::Result<f64> {
         .ok_or_else(|| io::Error::other("expected numeric storyboard control"))
 }
 
-fn color(key: &str, control: &Control, edits: &Edits, ms: f64) -> io::Result<Value> {
+fn color(
+    key: &str,
+    control: &Control,
+    edits: &Edits,
+    ms: f64,
+    schedule: Schedule,
+) -> io::Result<Value> {
     let mut result = String::from("#");
     for offset in [1, 3, 5] {
-        let channel = Track::replay(key, control, edits, ms, |value| {
+        let channel = Track::replay(key, control, edits, ms, schedule, |value| {
             value
                 .as_str()
                 .and_then(|s| s.get(offset..offset + 2))
@@ -217,7 +249,17 @@ fn color(key: &str, control: &Control, edits: &Edits, ms: f64) -> io::Result<Val
     Ok(json!(result))
 }
 
+#[cfg(test)]
 pub fn sample(manifest: &Manifest, edits: &Edits, ms: f64) -> io::Result<Value> {
+    sample_at(manifest, edits, ms, DEFAULT)
+}
+
+pub fn sample_at(
+    manifest: &Manifest,
+    edits: &Edits,
+    ms: f64,
+    schedule: Schedule,
+) -> io::Result<Value> {
     if !ms.is_finite() || !(0.0..=24_000.).contains(&ms) {
         return Err(io::Error::other("storyboard time outside 0..24000 ms"));
     }
@@ -234,10 +276,10 @@ pub fn sample(manifest: &Manifest, edits: &Edits, ms: f64) -> io::Result<Value> 
             continue;
         }
         if control.kind == "color" {
-            values[key] = color(key, control, edits, ms)?;
+            values[key] = color(key, control, edits, ms, schedule)?;
             continue;
         }
-        let track = Track::replay(key, control, edits, ms, number)?;
+        let track = Track::replay(key, control, edits, ms, schedule, number)?;
         if control.kind == "integer" && !hexrain {
             // GLSL integers step only at completion. Hexrain light counts
             // instead weight the final light continuously.
@@ -372,9 +414,9 @@ mod tests {
     fn shared_clock_replays_turns_after_shutdown() -> io::Result<()> {
         let manifest = serde_json::from_str(MANIFEST)?;
         let edits = Edits::default();
-        for (i, start) in START.into_iter().enumerate() {
-            assert_eq!(phase(start), i);
-            assert_eq!(phase(start - 0.1), i.saturating_sub(1));
+        for (i, start) in DEFAULT.0.into_iter().take(7).map(f64::from).enumerate() {
+            assert_eq!(DEFAULT.phase(start), i);
+            assert_eq!(DEFAULT.phase(start - 0.1), i.saturating_sub(1));
         }
         let times = [
             0., 1500., 3000., 5000., 6500., 8000., 11000., 13000., 16000., 19500., 21750., 24000.,

@@ -34,7 +34,8 @@ impl App {
         let scene = Scene::new(renderer)?;
         crate::audit_renderer()?;
         let server = Server::bind().map_err(io::Error::other)?;
-        let clock = Clock::default();
+        let mut clock = Clock::default();
+        clock.sync(doc.draft());
         doc.watch_active(clock.index());
         let details = doc.inspect(clock.index());
         Ok(Self {
@@ -220,6 +221,7 @@ impl App {
         }
     }
     fn refresh(&mut self) {
+        self.clock.sync(self.doc.draft());
         self.doc.watch_active(self.clock.index());
         let next = self.doc.inspect(self.clock.index());
         if self.details["active"] != next["active"]

@@ -247,6 +247,18 @@ def subscription(app):
 
 
 def timeline(app):
+    app.call("retime", phase="greeter", ms=6000)
+    app.call("retime", phase="greeter", ms=8000, reject=True)
+    assert app.call("cue", phase="greeter")["ms"] == 6000
+    assert app.call("seek", ms=5999)["phase"] == "luks"
+    app.call("seek", ms=7100)
+    state = app.rendered()
+    assert abs(state["sampled"]["hexrain"]["stage"] - (1 + 1100 / 3000)) < 1e-6
+    clear = app.parity(state)
+    app.call("chrome", phase="greeter", mode="failure")
+    assert app.parity() == clear
+    app.call("undo")
+    app.call("undo")
     cues = dict(boot=0, luks=3000, greeter=5000, desktop=8000,
                 lock=13000, unlock=16000, shutdown=19500)
     for phase, ms in cues.items():

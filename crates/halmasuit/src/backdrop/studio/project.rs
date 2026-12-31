@@ -369,8 +369,29 @@ pub fn validate(draft: &Value) -> io::Result<()> {
     {
         return Err(io::Error::other("invalid Studio draft header or phases"));
     }
+    let schedule = super::story::Schedule::read(&draft["phases"]);
+    if schedule.0[0] != 0
+        || schedule
+            .0
+            .windows(2)
+            .any(|w| w[1].saturating_sub(w[0]) < super::story::MIN_MS)
+    {
+        return Err(io::Error::other(
+            "Start Boot at zero and leave at least one second per cue",
+        ));
+    }
     for (i, cue) in CUES.iter().enumerate() {
         let p = &draft["phases"][i];
+        if p.get("start_ms")
+            .is_some_and(|v| v.as_u64() != Some(u64::from(schedule.0[i])))
+            || p.get("chrome").is_some_and(|v| {
+                !(v == "on" || (v == "failure" && matches!(PHASES[i], "luks" | "greeter" | "lock")))
+            })
+        {
+            return Err(io::Error::other(format!(
+                "invalid Studio preview for {cue}"
+            )));
+        }
         if p["cue"] != *cue
             || !valid_source(draft, p, i)
             || !matches!(

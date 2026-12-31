@@ -29,7 +29,24 @@ Home Manager module receiving inputs and pkgs.
 }
 ```
 
-Use the timeline, cue labels or arrow keys to navigate. Space toggles
+Click a phase bar to jump to its start. Scrub the ruler or drag across
+the bars to seek. The default boundaries are Boot at 0 s, LUKS at 3 s,
+Greeter at 5 s, Desktop at 8 s, Lock at 13 s, Unlock at 16 s and
+Shutdown at 19.5 s. Colored strips show scheduled transitions, including
+Hexrain turns. Dark gaps are holds. The shader can still animate during
+a hold. Drag a divider to move it in 100 ms steps, keeping at least
+one second per phase. Double-click it to restore its default time
+within those limits. The draft stores these simulated timings. Actual
+boot and login advance on system events.
+
+Choose **Add chrome** in Backdrop to preview the current phase with
+a mock prompt, desktop windows or a progress indicator. **Simulate
+failure** on LUKS, Greeter or Lock plays a retry at the red midpoint
+marker. Click again to clear it. These overlays accept no input and
+never receive real authentication results. They are saved with the draft
+and excluded from backdrop captures, profiling and runtime exports.
+
+Use arrow keys to step frames. Space toggles
 playback, J/K/L reverse, pause and play. F toggles fullscreen and Escape
 returns. Slash focuses the console. Seek accepts seconds or a cue name.
 The 24 s storyboard is independent of the 12.5 s backdrop preview and
@@ -70,6 +87,9 @@ halmasuit-studio list
 halmasuit-studio attach "$T" status
 halmasuit-studio attach "$T" pause
 halmasuit-studio attach "$T" layout --heads 2 --width 640 --height 360 --hz 120
+halmasuit-studio attach "$T" retime greeter 6000
+halmasuit-studio attach "$T" chrome greeter failure
+halmasuit-studio attach "$T" chrome desktop on
 halmasuit-studio attach "$T" seek 13.5
 halmasuit-studio attach "$T" set frontSunCount 6 --phase lock --duration-ms 800
 halmasuit-studio attach "$T" viewport "$PWD/before.png"

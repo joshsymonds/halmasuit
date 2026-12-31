@@ -155,6 +155,7 @@ impl Ui {
                 }
             });
         });
+        super::mock::controls(ui, s, out);
         if p["type"] == "video" {
             ui.push_id(string(&s["active"]), |ui| video(ui, s, out));
         }
@@ -494,10 +495,11 @@ fn parameter(
 // earlier ramp contributes its in-flight value, not its eventual destination.
 fn native_turn_ms(s: &Value, edits: &Value, cue: &str, value: &Value) -> Option<u64> {
     use super::super::story;
-    let start = story::START[PHASES.iter().position(|&p| p == cue)?];
+    let schedule = story::Schedule::read(&s["draft"]["phases"]);
+    let start = schedule.start(PHASES.iter().position(|&p| p == cue)?);
     let manifest = serde_json::from_value(s["manifest"].clone()).ok()?;
     let edits = serde_json::from_value(edits.clone()).ok()?;
-    let from = story::sample(&manifest, &edits, start).ok()?["stage"].as_f64()?;
+    let from = story::sample_at(&manifest, &edits, start, schedule).ok()?["stage"].as_f64()?;
     let duration = story::turn_ms(from, value.as_f64()?, cue == "shutdown").ok()?;
     Some(<u64 as e::emath::Numeric>::from_f64(duration.round()))
 }
