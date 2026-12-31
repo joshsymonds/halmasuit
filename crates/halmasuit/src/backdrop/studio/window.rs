@@ -451,6 +451,10 @@ impl Gpu {
         // SAFETY: This thread just bound the window context.
         unsafe {
             self.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            // After surfaceless rendering the default framebuffer can still have
+            // GL_NONE selected on NVIDIA. Restore the window buffers before painting.
+            self.gl.draw_buffers(&[glow::BACK]);
+            self.gl.read_buffer(glow::BACK);
             self.gl.disable(glow::SCISSOR_TEST);
             self.gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
         }
