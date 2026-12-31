@@ -271,5 +271,35 @@ fn attached_sweep_uses_active_shader_step_and_unit() -> io::Result<()> {
     let snapshot = Snapshot::new(&draft, &status, &cmd)?;
     assert_eq!(snapshot.values, [json!(2), json!(4), json!(6)]);
     assert_eq!(snapshot.point(1)?["controls"]["local"]["base"]["lights"], 4);
+    let mut draft = snapshot.point(1)?;
+    project::edit(&mut draft, "local", &json!({"op":"set","phase":"desktop",
+        "key":"lights","value":9,"duration_ms":0}))?;
+    let mut status = status;
+    status["ms"] = json!(10000);
+    let mut cmd = cmd;
+    cmd["phase"] = json!("desktop");
+    let snapshot = Snapshot::new(&draft, &status, &cmd)?;
+    for (i, value) in snapshot.values.iter().enumerate() {
+        let (point, _) = snapshot.replay(i, 0)?;
+        let edits = &point["controls"]["local"];
+        assert_eq!(edits["base"]["lights"], 4);
+        let target = &edits["phases"]["desktop"]["lights"];
+        assert_eq!(target["duration_ms"], 0);
+        assert_eq!(&target["value"], value);
+    }
+    Ok(())
+}
+
+#[test]
+fn custom_integer_checks_integrality_in_storage_units() -> io::Result<()> {
+    let manifest = json!({"version":1,"transition":{"default":{"duration_ms":400,
+        "delay_ms":0,"easing":"linear"},"max_ms":5000,"easings":["linear"]},
+        "controls":{"angle":{"binding":"uniform.angle","type":"integer","default":0,
+        "min":0,"max":10,"step":1,"unit":"rad","animatable":false,"phaseDefaults":{}}}});
+    let mut draft = json!({"assets":{"local":{"type":"shader","text":"uniform int angle;",
+        "manifest":manifest}},"controls":{}});
+    let set = |value: &str| json!({"op":"set","key":"angle","value":value});
+    assert_eq!(project::edit(&mut draft, "local", &set("3rad"))?["value"], 3);
+    assert!(project::edit(&mut draft, "local", &set("3deg")).is_err());
     Ok(())
 }
