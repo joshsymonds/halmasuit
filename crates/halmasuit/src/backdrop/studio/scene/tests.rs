@@ -1,3 +1,4 @@
+use super::super::story::history::Action;
 use super::*;
 use crate::studio_gl::preview_renderer;
 use serde_json::json;
@@ -161,6 +162,7 @@ fn overlapping_runs_reuse_only_active_video_textures() -> io::Result<()> {
     let mut scene = Scene::new(preview_renderer()?)?;
     let layout = [32, 24, 1];
     scene.draw(&draft, 5500., layout, true)?;
+    let reference = scene.readback()?;
     let ids = video_textures(&scene);
     assert_eq!(ids.len(), 2);
     assert_ne!(ids[0], ids[1]);
@@ -171,5 +173,50 @@ fn overlapping_runs_reuse_only_active_video_textures() -> io::Result<()> {
     scene.draw(&draft, 4999., layout, true)?;
     let remaining = video_textures(&scene);
     assert_eq!(remaining.len(), 1);
+
+    // Shift both transitions by sixteen complete loops. The old run
+    // keeps playing while the new one starts at the actual Greeter cue.
+    let mut history = History::new();
+    history.record(99_000., Action::ShowLuks)?;
+    for i in 1..=8 {
+        history.record(99_000. + f64::from(i), Action::Retry)?;
+    }
+    history.record(101_000., Action::UnlockDisk)?;
+    scene.draw_history(&draft, &history, 101_500., layout, true)?;
+    assert_eq!(video_textures(&scene).len(), 2);
+    assert_eq!(scene.readback()?, reference);
+    Ok(())
+}
+
+#[test]
+fn mixed_custom_shader_replays_desktop_controls_on_unlock() -> io::Result<()> {
+    let mut history = History::new();
+    history.record(500., Action::ShowGreeter)?;
+    history.record(700., Action::Login)?;
+    history.record(1200., Action::Lock)?;
+    history.record(90_000., Action::Retry)?;
+    history.record(99_000., Action::Unlock)?;
+    let mut draft = shader_draft();
+    draft["controls"]["sky"]["phases"]["desktop"] =
+        draft["controls"]["sky"]["phases"]["luks"].clone();
+    draft["phases"] = json!([
+        {"type":"solid","a":"#000000"}, {"type":"image","source":"skipped"},
+        {"type":"hold"}, {"type":"shader","source":"sky","effect":"cut"},
+        {"type":"solid","a":"#000000","effect":"cut"},
+        {"type":"shader","source":"sky","effect":"crossfade","ms":1000},
+        {"type":"hold"}
+    ]);
+    let mut scene = Scene::new(preview_renderer()?)?;
+    let mut draw = |ms| -> io::Result<_> {
+        scene.draw_history(&draft, &history, ms, [32, 24, 1], true)?;
+        Ok((scene.rendered_source(), scene.sampled(), scene.readback()?))
+    };
+    let mid = draw(99_500.)?;
+    assert_eq!(mid.0, json!(["solid", "sky"]));
+    assert_eq!(mid.1, json!({"sky":{"level":0.5}}));
+    assert!(mid.2.get_pixel(0, 0)[0].abs_diff(64) <= 1);
+    assert_eq!(draw(90_000.)?.0, "solid");
+    assert_eq!(draw(950.)?.1, json!({"sky":{"level":0.25}}));
+    assert_eq!(draw(99_500.)?, mid);
     Ok(())
 }

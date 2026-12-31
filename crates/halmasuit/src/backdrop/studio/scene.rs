@@ -6,7 +6,7 @@ mod sources;
 #[cfg(test)]
 mod tests;
 
-use super::jobs::Inputs;
+use super::{jobs::Inputs, journey, story::history::History};
 pub(super) use sources::{input_paths, rain_overlay, validate_shader};
 
 use std::collections::HashMap;
@@ -55,13 +55,15 @@ pub struct Scene {
 }
 
 pub(super) fn contributing(
-    phases: &Value,
+    draft: &Value,
     ms: f64,
     width: i32,
 ) -> io::Result<impl Iterator<Item = usize>> {
-    Ok(plan(phases, ms, width)?
-        .into_iter()
-        .map(|layer| layer.index))
+    Ok(
+        plan(&draft["phases"], &journey::history(draft)?, ms, width)?
+            .into_iter()
+            .map(|layer| layer.index),
+    )
 }
 
 fn checked_layout(layout: [u32; 3]) -> io::Result<Layout> {
@@ -139,23 +141,23 @@ impl Scene {
     fn retain_sources(&mut self, phases: &Value, layers: &[Layer]) {
         self.sources.retain(|(id, origin), _| {
             layers.iter().any(|layer| {
-                phases[layer.index]["source"] == *id
-                    && sources::video_origin(phases, layer.index) == *origin
+                phases[layer.index]["source"] == *id && layer.run.map(|run| run.origin) == *origin
             })
+        });
+    }
+
+    fn retain_runs(&mut self, layers: &[Layer]) {
+        self.media.retain_runs(|origin| {
+            layers
+                .iter()
+                .any(|l| l.run.is_some_and(|r| r.origin == origin))
         });
     }
 
     fn prime(&mut self, draft: &Value, ms: f64, layers: &[Layer], exact: bool) -> io::Result<()> {
         for layer in layers {
             if draft["phases"][layer.index]["type"] == "video" {
-                sources::video(
-                    &mut self.media,
-                    &mut self.inputs,
-                    draft,
-                    layer.index,
-                    ms,
-                    exact,
-                )?;
+                sources::video(&mut self.media, &mut self.inputs, draft, *layer, ms, exact)?;
             }
         }
         Ok(())
@@ -174,7 +176,8 @@ impl Scene {
             .checked_mul(layout[2])
             .and_then(|w| i32::try_from(w).ok())
             .ok_or_else(|| io::Error::other("invalid canvas"))?;
-        let layers = plan(&draft["phases"], ms, canvas)?;
+        let layers = plan(&draft["phases"], &journey::history(draft)?, ms, canvas)?;
+        self.retain_runs(&layers);
         loop {
             super::jobs::check(cancel)?;
             let result = self.prime(draft, ms, &layers, true);
@@ -235,6 +238,17 @@ impl Scene {
         layout: [u32; 3],
         exact: bool,
     ) -> io::Result<()> {
+        self.draw_history(draft, &journey::history(draft)?, ms, layout, exact)
+    }
+
+    fn draw_history(
+        &mut self,
+        draft: &Value,
+        history: &History,
+        ms: f64,
+        layout: [u32; 3],
+        exact: bool,
+    ) -> io::Result<()> {
         let Layout {
             width,
             height,
@@ -246,7 +260,8 @@ impl Scene {
         let size = (i32::from(width), i32::from(height));
         let canvas = Size::from((size.0 * i32::from(heads), size.1));
         let phases = &draft["phases"];
-        let layers = plan(phases, ms, canvas.w)?;
+        let layers = plan(phases, history, ms, canvas.w)?;
+        self.retain_runs(&layers);
         if self.replay {
             self.inputs.verify()?;
         }
@@ -260,6 +275,7 @@ impl Scene {
         let mut asset_layers = Vec::with_capacity(layers.len());
         let mut sample = Sample {
             values: Value::Object(serde_json::Map::new()),
+            history,
             draft,
             ms,
             exact,
@@ -278,11 +294,11 @@ impl Scene {
                     .as_str()
                     .ok_or_else(|| io::Error::other("missing phase source"))?;
                 rendered.push(id.into());
-                let key = (id.into(), sources::video_origin(phases, layer.index));
+                let key = (id.into(), layer.run.map(|run| run.origin));
                 Some(sample.prepare(
                     &mut self.renderer,
                     self.sources.entry(key).or_default(),
-                    layer.index,
+                    layer,
                 )?)
             };
             asset_layers.push(source.is_some());
@@ -327,13 +343,17 @@ impl Scene {
         self.rendered = rendered;
         self.asset_layers = asset_layers;
         self.values = sample.values;
+        self.swap_buffers(size.into());
+        Ok(())
+    }
+
+    fn swap_buffers(&mut self, size: Size<i32, Buffer>) {
         std::mem::swap(&mut self.front, &mut self.back);
         if self.back.len() != self.front.len()
-            || self.back.first().is_some_and(|t| t.size() != size.into())
+            || self.back.first().is_some_and(|t| t.size() != size)
         {
             self.back.clear();
         }
-        Ok(())
     }
 
     pub(crate) fn capture(&mut self, path: &Path) -> io::Result<()> {
