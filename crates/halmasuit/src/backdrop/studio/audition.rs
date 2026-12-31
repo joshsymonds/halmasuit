@@ -8,6 +8,7 @@ use std::{io, time::Duration};
 pub struct Selection {
     pub from: Option<usize>,
     pub row: usize,
+    pub imported_resume: bool,
 }
 
 pub struct Clip {
@@ -34,7 +35,11 @@ const fn path(row: usize) -> &'static [Action] {
 
 impl Clip {
     pub fn new(draft: &Value, selection: Selection) -> io::Result<Self> {
-        let Selection { from, row } = selection;
+        let Selection {
+            from,
+            row,
+            imported_resume,
+        } = selection;
         let mut history = History::new();
         let mut at = 0.;
         let mut duration = super::journey::duration(draft, &history)?;
@@ -44,9 +49,35 @@ impl Clip {
             (Some(3 | 4), 2) => Some(Action::Logout),
             _ => path(row).last().copied(),
         };
-        for action in path(from.unwrap_or(row)).iter().copied().chain(edge) {
+        // Only a seven-cue route can carry imported defaults. Include
+        // its disk prompt so the history marks the correct cue indices.
+        let legacy = match (from, row) {
+            (_, 5) => imported_resume,
+            (None, _) | (Some(0), 1) | (Some(1), 2) | (Some(2), 3) | (Some(3), 4) => {
+                super::journey::imported(draft, row)
+            }
+            _ => false,
+        };
+        let route = [
+            Action::ShowLuks,
+            Action::UnlockDisk,
+            Action::Login,
+            Action::Lock,
+            Action::Unlock,
+            Action::Shutdown,
+        ];
+        let mut actions = path(from.unwrap_or(row)).to_vec();
+        actions.extend(edge);
+        if legacy {
+            actions = route[..row].to_vec();
+            history.mark_imported(1)?;
+        }
+        for action in actions {
             at += duration + 1000.;
             history.record(at, action)?;
+            if legacy {
+                history.mark_imported(history.events().len())?;
+            }
             duration = super::journey::duration(draft, &history)?;
         }
         // Let the author see both sides of a cut, including an immediate
@@ -94,6 +125,7 @@ mod tests {
             Selection {
                 from: Some(4),
                 row: 5,
+                imported_resume: false,
             },
         )?;
         assert_eq!(clip.history.events().last().unwrap().action, Action::Unlock);
@@ -120,7 +152,14 @@ mod tests {
 #[test]
 fn legacy_resume_loops_the_independent_unlock_track() -> io::Result<()> {
     let doc = super::document::Document::open(None)?;
-    let clip = Clip::new(doc.draft(), Selection { from: Some(4), row: 5 })?;
+    let clip = Clip::new(
+        doc.draft(),
+        Selection {
+            from: Some(4),
+            row: 5,
+            imported_resume: true,
+        },
+    )?;
     assert!(clip.history.events().last().unwrap().legacy());
     Ok(())
 }

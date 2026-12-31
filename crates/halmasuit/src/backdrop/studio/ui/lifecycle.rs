@@ -16,6 +16,7 @@ pub(super) struct Editor {
     open: bool,
     icons: Option<Art>,
     following: bool,
+    imported_resume: bool,
     pub(super) scenario_open: bool,
     pub(super) import: Option<usize>,
     live: Vec<e::TextureId>,
@@ -29,6 +30,7 @@ impl Default for Editor {
             open: false,
             icons: None,
             following: false,
+            imported_resume: false,
             scenario_open: false,
             import: None,
             live: Vec::new(),
@@ -62,6 +64,7 @@ impl Editor {
         } else {
             Some(super::super::audition::Selection {
                 from: self.from,
+                imported_resume: self.imported_resume,
                 row: self.row,
             })
         }
@@ -81,6 +84,7 @@ impl Editor {
     }
 
     pub(super) fn show(&mut self, ui: &mut e::Ui, s: &Value, out: &mut Vec<Value>) {
+        self.imported_resume = s["imported_resume"] == true;
         let area = ui.available_rect_before_wrap();
         let narrow = area.width() < 850.;
         let mut graph = area;

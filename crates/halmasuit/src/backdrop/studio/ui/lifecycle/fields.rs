@@ -108,18 +108,22 @@ pub(super) fn transition(ui: &mut e::Ui, s: &Value, row: usize, out: &mut Vec<Va
     }
     if row == 1 {
         ui.label("The optional LUKS prompt has no native Hexrain stage turn.");
-        return;
     }
     let stages = &s["draft"]["controls"]["hexrain"]["phases"];
     let target = &stages[phase]["stage"];
     let authored = target["duration_ms"].as_u64();
-    let resume = row == 5 && super::super::super::journey::inherits(&s["draft"]);
+    let resume = row == 5 && s["imported_resume"] != true;
     let inherited = resume && authored.is_none() && !stages["desktop"]["stage"].is_null();
     let default = if row == 6 { 1800 } else { 3000 };
     let turn = |ms: Option<u64>| json!({"op":"turn","phase":phase,"ms":ms});
+    if row == 5 {
+        ui.small("Without an override, imported Unlock cues use their own defaults. New Resume events inherit Desktop. A ramp here applies to both.");
+    }
     ui.label("Timing");
     ui.horizontal_wrapped(|ui| {
-        let reset = if resume {
+        let reset = if row == 1 {
+            "Remove override"
+        } else if resume {
             "Inherit Desktop"
         } else {
             "Native turn"
@@ -159,6 +163,8 @@ pub(super) fn transition(ui: &mut e::Ui, s: &Value, row: usize, out: &mut Vec<Va
         if row == 6 {
             ui.label(RichText::new("A stage ramp replaces the native close to black.").color(GOLD));
         }
+    } else if row == 1 {
+        ui.small("A prompt ramp is preview-only and prevents native export.");
     } else if inherited {
         ui.label("Resume follows the Sign in ramp until you set its own duration.");
     } else if row == 6 {

@@ -19,11 +19,6 @@ struct Steps {
     frames: i32,
 }
 
-enum Range {
-    Storyboard,
-    Journey,
-}
-
 #[derive(PartialEq, Eq)]
 enum Chrome {
     Visible,
@@ -33,7 +28,7 @@ enum Chrome {
 pub(super) struct Clock {
     history: History,
     end: f64,
-    range: Range,
+    scenario: Option<String>,
     chrome: Chrome,
     pub ms: f64,
     pub playing: bool,
@@ -48,7 +43,7 @@ impl Default for Clock {
         Self {
             history: History::legacy(story::DEFAULT).expect("default journey"),
             end: END,
-            range: Range::Storyboard,
+            scenario: None,
             chrome: Chrome::Visible,
             ms: 10_000.,
             playing: false,
@@ -63,15 +58,12 @@ impl Default for Clock {
 impl Clock {
     pub fn sync(&mut self, draft: &Value) {
         let next = journey::history(draft).expect("validated journey");
-        self.range = if draft.get("journeys").is_some() {
-            Range::Journey
-        } else {
-            Range::Storyboard
-        };
+        let selected = draft["journeys"]["selected"].as_str();
         self.end = journey::end(draft);
-        if self.history != next {
+        if self.history != next || self.scenario.as_deref() != selected {
+            self.scenario = selected.map(str::to_owned);
             self.history = next;
-            self.seek(if matches!(self.range, Range::Journey) {
+            self.seek(if self.scenario.is_some() {
                 journey::cursor(draft)
             } else {
                 self.ms.min(self.end)
@@ -95,8 +87,8 @@ impl Clock {
         let state = current.phase.name().trim_start_matches("halmasuit.visual.");
         json!({"ms":self.ms,"playing":self.playing,"phase":PHASES[current.row()],
                "speed":self.speed,"loop":self.looping,"reverse":self.reverse,
-               "chrome_visible":self.chrome==Chrome::Visible,"end_ms":self.end.max(self.ms),"event_index":prefix.len()-1,
-               "state":state,"prompt":prompt,"actions":current.actions(),
+               "chrome_visible":self.chrome==Chrome::Visible,"end_ms":self.end,"event_index":prefix.len()-1,
+               "legacy_cue":current.legacy(),"state":state,"prompt":prompt,"actions":current.actions(),
                "failures":prefix.iter().rev().take_while(|e|e.action==Action::Retry).count(),
                "session":prefix.iter().filter(|e|e.action==Action::Login).count()})
     }
@@ -123,7 +115,7 @@ impl Clock {
             && at >= limit
         {
             self.seek(limit);
-        } else if matches!(self.range, Range::Journey) && (self.end == 0. || self.ms > self.end) {
+        } else if self.scenario.is_some() && (self.end == 0. || self.ms > self.end) {
             if at <= 0. {
                 self.seek(0.);
             } else {
@@ -198,13 +190,13 @@ impl Clock {
                 // Even at u16::MAX Hz, an overflowing step is far past either end.
                 steps.frames = steps.frames.saturating_add(frames);
                 let ms = steps.origin_ms + f64::from(steps.frames) * 1000. / f64::from(hz);
-                let at = if matches!(self.range, Range::Journey) {
+                let at = if self.scenario.is_some() {
                     ms.max(0.)
                 } else {
                     ms.clamp(0., self.end)
                 };
                 self.seek(at);
-                if ms > 0. && (matches!(self.range, Range::Journey) || ms < self.end) {
+                if ms > 0. && (self.scenario.is_some() || ms < self.end) {
                     self.steps = Some(steps);
                 }
             }
@@ -212,8 +204,7 @@ impl Clock {
                 cmd["ms"]
                     .as_f64()
                     .filter(|x| {
-                        journey::valid_ms(*x)
-                            && (matches!(self.range, Range::Journey) || *x <= self.end)
+                        journey::valid_ms(*x) && (self.scenario.is_some() || *x <= self.end)
                     })
                     .ok_or_else(invalid)?,
             ),
@@ -399,7 +390,10 @@ fn same_events_restore_scenario_cursor_without_moving_playback_end() -> io::Resu
     let mut doc = super::document::Document::simulator(None)?;
     for (name, advance) in [("A", false), ("B", true)] {
         doc.edit(0, &json!({"op":"new_scenario","name":name}))?;
-        doc.edit(0, &json!({"op":"record","ms":1.25,"action":"show_greeter","advance":advance}))?;
+        doc.edit(
+            0,
+            &json!({"op":"record","ms":1.25,"action":"show_greeter","advance":advance}),
+        )?;
     }
     let mut clock = Clock::default();
     clock.sync(doc.draft());

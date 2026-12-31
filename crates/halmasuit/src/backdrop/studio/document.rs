@@ -17,6 +17,7 @@ pub struct Document {
     saved: Value,
     reserved_imports: HashSet<u64>,
     held_row: Option<usize>,
+    current_resume: Option<bool>,
     back: Vec<Vec<Change>>,
     forward: Vec<Vec<Change>>,
     watch: Option<ShaderWatch>,
@@ -34,6 +35,7 @@ enum Change {
         len: usize,
         previous: String,
     },
+    Tail(usize, Vec<Value>),
     Replace(Value),
 }
 
@@ -56,7 +58,11 @@ impl Change {
                     changes.push(Self::Member(key.clone(), None));
                 }
             }
-            (Value::Array(a), Value::Array(b)) if a.len() == b.len() => {
+            (Value::Array(a), Value::Array(b)) => {
+                if a.len() != b.len() {
+                    let shared = a.len().min(b.len());
+                    changes.push(Self::Tail(shared, a[shared..].to_vec()));
+                }
                 for (i, (value, next)) in a.iter().zip(b).enumerate() {
                     let nested = Self::between(value, next);
                     if !nested.is_empty() {
@@ -124,6 +130,14 @@ impl Change {
                     let removed = text[range.clone()].to_owned();
                     text.replace_range(range, previous);
                     *len = previous.len();
+                    *previous = removed;
+                }
+                Self::Tail(shared, previous) => {
+                    let items = current
+                        .as_array_mut()
+                        .expect("history tail belongs to array");
+                    let removed = items.split_off(*shared);
+                    items.append(previous);
                     *previous = removed;
                 }
                 Self::Replace(value) => std::mem::swap(value, current),
@@ -248,7 +262,7 @@ fn preview(draft: &mut Value, cmd: &Value) -> io::Result<()> {
     Ok(())
 }
 
-fn turn(draft: &mut Value, cmd: &Value) -> io::Result<Value> {
+fn turn(draft: &mut Value, cmd: &Value, imported_resume: bool) -> io::Result<Value> {
     let phase = field(cmd, "phase")?;
     if phase == "boot" || cmd.get("ms").is_none() {
         return Err(io::Error::other("select an incoming turn and duration"));
@@ -257,18 +271,24 @@ fn turn(draft: &mut Value, cmd: &Value) -> io::Result<Value> {
         json!({"op":"reset","phase":phase,"key":"stage"})
     } else {
         let phases = &draft["controls"]["hexrain"]["phases"];
-        let target =
-            if phase == "unlock" && phases[phase]["stage"].is_null() && journey::inherits(draft) {
-                "desktop"
-            } else {
-                phase
-            };
+        let target = if phase == "unlock" && phases[phase]["stage"].is_null() && !imported_resume {
+            "desktop"
+        } else {
+            phase
+        };
         let value = project::edit(
             draft,
             "hexrain",
             &json!({"op":"get","phase":target,"key":"stage"}),
         )?;
-        json!({"op":"set","key":"stage","phase":phase,"value":value["value"],"duration_ms":cmd["ms"],"easing":cmd["easing"].as_str().unwrap_or("linear"),"delay_ms":cmd["delay_ms"].as_u64().unwrap_or(0)})
+        let timing = |key: &str, default| {
+            cmd.get(key)
+                .or_else(|| value["target"].get(key))
+                .cloned()
+                .unwrap_or(default)
+        };
+        json!({"op":"set","key":"stage","phase":phase,"value":value["value"],
+            "duration_ms":cmd["ms"],"easing":timing("easing",json!("linear")),"delay_ms":timing("delay_ms",json!(0))})
     };
     project::edit(draft, "hexrain", &edit)
 }
@@ -373,6 +393,7 @@ impl Document {
         let project = Project::open(path)?;
         Ok(Self {
             held_row: None,
+            current_resume: None,
             reserved_imports: import_numbers(&project.draft).collect(),
             saved: project.draft.clone(),
             project,
@@ -399,12 +420,22 @@ impl Document {
     // A hold after Logout can inherit a different source than the same
     // row after Boot. The inspector and file watcher follow the visit.
     pub fn follow(&mut self, clock: &super::transport::Clock) {
+        self.current_resume = clock
+            .prefix()
+            .last()
+            .filter(|e| e.row() == 5)
+            .map(super::story::history::Event::legacy);
         self.held_row = clock
             .prefix()
             .iter()
             .rev()
             .map(super::story::history::Event::row)
             .find(|&i| self.draft()["phases"][i]["type"] != "hold");
+    }
+
+    fn imported_resume(&self) -> bool {
+        self.current_resume
+            .unwrap_or_else(|| journey::imported(self.draft(), 5))
     }
 
     pub const fn draft(&self) -> &Value {
@@ -510,7 +541,7 @@ impl Document {
             "record" | "scenario" | "new_scenario" | "retime_event" => {
                 journey::edit(&mut next, cmd)?;
             }
-            "turn" => result = turn(&mut next, cmd)?,
+            "turn" => result = turn(&mut next, cmd, self.imported_resume())?,
             "retime" if next.get("journeys").is_some() => {
                 let phase = field(cmd, "phase")?;
                 let h = journey::history(&next)?;
@@ -623,7 +654,18 @@ impl Document {
             .map(|m| {
                 let edits: Edits =
                     serde_json::from_value(draft["controls"][id].clone()).unwrap_or_default();
-                m.resolve(&edits, Some(PHASES[i]))
+                let parent = match i {
+                    5 if !self.imported_resume() => "desktop",
+                    1 if !journey::imported(draft, 1) => "boot",
+                    _ => return m.resolve(&edits, Some(PHASES[i])),
+                };
+                let mut values = m.resolve(&edits, Some(parent));
+                if let Some(targets) = edits.phases.get(PHASES[i]) {
+                    for (key, target) in targets {
+                        values[key] = target.value.clone();
+                    }
+                }
+                values
             });
         let (files, file) = if id == "hexrain" {
             (PASSES.as_slice(), self.selected.as_str())
@@ -636,6 +678,7 @@ impl Document {
             "files":files,"file":file,
             "transitions":super::story::transitions(draft),
             "export_errors":super::export::diagnostics(draft)});
+        details["imported_resume"] = json!(self.imported_resume());
         journey::describe(draft, &mut details);
         details["source_text"] = Value::String(source(draft, id, file));
         details
@@ -1161,7 +1204,10 @@ fn journey_branch_is_a_reversible_document_edit() -> io::Result<()> {
 #[test]
 fn undo_stores_only_the_changed_tail_for_recordings_and_branches() {
     let mut live = json!([{"events":[0,1,2,3]}]);
-    for next in [json!([{"events":[0,1,2,3,4]}]), json!([{"events":[0,1,2,3,4]},{"events":[0]}])] {
+    for next in [
+        json!([{"events":[0,1,2,3,4]}]),
+        json!([{"events":[0,1,2,3,4]},{"events":[0]}]),
+    ] {
         fn copies_array(change: &Change) -> bool {
             match change {
                 Change::Field(_, items) | Change::Item(_, items) => items.iter().any(copies_array),
@@ -1183,7 +1229,10 @@ fn undo_stores_only_the_changed_tail_for_recordings_and_branches() {
 #[test]
 fn duration_only_preserves_the_existing_ramp() -> io::Result<()> {
     let mut doc = Document::simulator(None)?;
-    doc.edit(3, &json!({"op":"turn","phase":"desktop","ms":500,"delay_ms":125,"easing":"smoothstep"}))?;
+    doc.edit(
+        3,
+        &json!({"op":"turn","phase":"desktop","ms":500,"delay_ms":125,"easing":"smoothstep"}),
+    )?;
     doc.edit(3, &json!({"op":"turn","phase":"desktop","ms":800}))?;
     let target = &doc.draft()["controls"]["hexrain"]["phases"]["desktop"]["stage"];
     assert_eq!(target["delay_ms"], 125);

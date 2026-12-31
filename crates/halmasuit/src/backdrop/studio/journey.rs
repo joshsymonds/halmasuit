@@ -285,6 +285,18 @@ pub fn edit(draft: &mut Value, cmd: &Value) -> io::Result<()> {
     Ok(())
 }
 
+/// An imported prefix can end before Unlock on a fork. Other paths
+/// still constrain export, but do not determine this path's turn.
+pub fn imported(draft: &Value, row: usize) -> bool {
+    active(draft).map_or_else(
+        || draft.get("journeys").is_none(),
+        |path| {
+            path["legacy_count"].as_u64().unwrap_or_default()
+                > u64::try_from(row).expect("phase index")
+        },
+    )
+}
+
 pub fn inherits(draft: &Value) -> bool {
     paths(draft).is_some_and(|list| {
         list.iter()

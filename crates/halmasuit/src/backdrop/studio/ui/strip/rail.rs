@@ -207,7 +207,11 @@ pub(super) fn show(ui: &mut e::Ui, art: &Art, s: &Value, out: &mut Vec<Value>, e
     let (_, rect) = ui.allocate_space(vec2(ui.available_width(), super::rail_height(expanded)));
     let rail = Rail {
         rect,
-        end: s["end_ms"].as_f64().unwrap_or_default().max(1.),
+        end: s["end_ms"]
+            .as_f64()
+            .unwrap_or_default()
+            .max(s["ms"].as_f64().unwrap_or_default())
+            .max(1.),
     };
     let response = ui
         .interact(rect, Id::new("storyboard"), e::Sense::click_and_drag())
