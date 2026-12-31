@@ -194,6 +194,13 @@ impl Files {
             display(&s["rendered_source"]),
             display(&s["rendered_revision"])
         ));
+        if let Some(assets) = s["rendered_assets"].as_object() {
+            for (id, asset) in assets {
+                if let Some(path) = asset["path"].as_str() {
+                    ui.label(format!("{id} · {path}"));
+                }
+            }
+        }
         if !s["diagnostic"].is_null() {
             ui.colored_label(GOLD, display(&s["diagnostic"]));
         }

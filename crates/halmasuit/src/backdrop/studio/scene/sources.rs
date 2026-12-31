@@ -14,6 +14,7 @@ use smithay::backend::renderer::{
 };
 
 use super::super::{Edits, MANIFEST, Manifest, media::Media, story};
+use super::Inputs;
 use crate::wallpaper::{
     ShaderBackend,
     config::{StaticValue, UniformBinding},
@@ -44,31 +45,73 @@ fn path(asset: &Value) -> io::Result<&Path> {
         .ok_or_else(|| io::Error::other("relink missing Studio asset"))
 }
 
-fn rain(renderer: &mut GlesRenderer, files: &Value, native: bool) -> io::Result<Hexrain> {
-    let dir = super::super::export::bundle(native);
-    let edited;
-    let root = if let Some(files) = files.as_object() {
-        edited = tempfile::tempdir()?;
-        for name in [
-            "chrome_hexrain_cells.frag",
-            "chrome_hexrain_light.frag",
-            "chrome_hexrain.frag",
-            "chrome_hexrain_scatter.frag",
-            "chrome_hexrain_desktop.frag",
-            "scene.json",
-        ] {
-            let dest = edited.path().join(name);
-            if let Some(text) = files.get(name).and_then(Value::as_str) {
-                fs::write(dest, text)?;
-            } else {
-                fs::copy(dir.join(name), dest)?;
-            }
-        }
-        edited.path()
-    } else {
-        &dir
+const RAIN_FILES: [&str; 6] = [
+    "chrome_hexrain_cells.frag",
+    "chrome_hexrain_light.frag",
+    "chrome_hexrain.frag",
+    "chrome_hexrain_scatter.frag",
+    "chrome_hexrain_desktop.frag",
+    "scene.json",
+];
+
+fn builtin_dir(id: &str) -> PathBuf {
+    std::env::var_os("HALMASUIT_STUDIO_BACKDROPS")
+        .map(PathBuf::from)
+        .or_else(|| option_env!("HALMASUIT_STUDIO_BACKDROPS").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../backdrops"))
+        .join(id)
+}
+
+pub(in super::super) fn input_paths(draft: &Value, index: usize) -> Vec<PathBuf> {
+    let phase = &draft["phases"][index];
+    let Some(id) = phase["source"].as_str() else {
+        return vec![];
     };
-    let scene = Hexrain::new(renderer, root, HashMap::new())?;
+    let asset = &draft["assets"][id];
+    match (phase["type"].as_str(), id) {
+        (Some("shader"), "hexrain") => {
+            let root = super::super::export::bundle(draft["nativeTurns"].as_bool().unwrap_or(true));
+            RAIN_FILES
+                .into_iter()
+                .filter(|name| !asset["files"][*name].is_string())
+                .map(|name| root.join(name))
+                .collect()
+        }
+        (Some("shader"), "hanami" | "horizon") => {
+            let root = builtin_dir(id);
+            let mut paths = vec![root.join("wallpaper.json")];
+            if !asset["text"].is_string() {
+                paths.push(root.join("main.glsl"));
+            }
+            paths
+        }
+        (Some("shader"), _) if asset["text"].is_string() => vec![],
+        (Some("shader" | "video" | "image"), _) => asset["path"]
+            .as_str()
+            .map(PathBuf::from)
+            .into_iter()
+            .collect(),
+        _ => vec![],
+    }
+}
+
+fn rain(
+    renderer: &mut GlesRenderer,
+    files: &Value,
+    native: bool,
+    inputs: &mut Inputs,
+) -> io::Result<Hexrain> {
+    let dir = super::super::export::bundle(native);
+    let edited = tempfile::tempdir()?;
+    for name in RAIN_FILES {
+        let dest = edited.path().join(name);
+        if let Some(text) = files[name].as_str() {
+            fs::write(dest, text)?;
+        } else {
+            std::os::unix::fs::symlink(inputs.pin(&dir.join(name))?, dest)?;
+        }
+    }
+    let scene = Hexrain::new(renderer, edited.path(), HashMap::new())?;
     if scene.scaled_turns() == native {
         return Err(io::Error::other(
             "Hexrain color pass conflicts with nativeTurns",
@@ -125,16 +168,18 @@ fn shader(
     id: &str,
     asset: &Value,
     manifest: Option<&Manifest>,
+    inputs: &mut Inputs,
 ) -> io::Result<ShaderBackend> {
     let mut bindings = HashMap::new();
-    let dir = std::env::var_os("HALMASUIT_STUDIO_BACKDROPS")
-        .map(PathBuf::from)
-        .or_else(|| option_env!("HALMASUIT_STUDIO_BACKDROPS").map(PathBuf::from))
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../backdrops"))
-        .join(id);
+    let dir = builtin_dir(id);
     let builtin = matches!(id, "hanami" | "horizon");
     if builtin {
-        bindings = super::super::super::manifest(&dir)?;
+        let root = tempfile::tempdir()?;
+        std::os::unix::fs::symlink(
+            inputs.pin(&dir.join("wallpaper.json"))?,
+            root.path().join("wallpaper.json"),
+        )?;
+        bindings = super::super::super::manifest(root.path())?;
     }
     if let Some(m) = manifest {
         for (name, value) in uniforms(m, &m.resolve(&Edits::default(), None))? {
@@ -146,9 +191,9 @@ fn shader(
         text
     } else {
         file = if builtin {
-            fs::read_to_string(dir.join("main.glsl"))?
+            fs::read_to_string(inputs.pin(&dir.join("main.glsl"))?)?
         } else {
-            fs::read_to_string(path(asset)?)?
+            fs::read_to_string(inputs.pin(path(asset)?)?)?
         };
         &file
     };
@@ -176,6 +221,7 @@ pub(in super::super) fn validate_shader(draft: &Value) -> io::Result<()> {
         id,
         &draft["assets"][id],
         draft["nativeTurns"].as_bool().unwrap_or(true),
+        &mut Inputs::default(),
     )?;
     Ok(())
 }
@@ -185,10 +231,11 @@ fn compile(
     id: &str,
     asset: &Value,
     native: bool,
+    inputs: &mut Inputs,
 ) -> io::Result<(Option<Manifest>, Source)> {
     if id == "hexrain" {
         let manifest = serde_json::from_str(MANIFEST)?;
-        let rain = rain(renderer, &asset["files"], native)?;
+        let rain = rain(renderer, &asset["files"], native, inputs)?;
         return Ok((Some(manifest), Source::Rain(Box::new(rain), Value::Null)));
     }
     let manifest = asset
@@ -196,14 +243,18 @@ fn compile(
         .filter(|v| !v.is_null())
         .map(|v| serde_json::from_value(v.clone()))
         .transpose()?;
-    let shader = shader(renderer, id, asset, manifest.as_ref())?;
+    let shader = shader(renderer, id, asset, manifest.as_ref(), inputs)?;
     Ok((manifest, Source::Shader(Box::new(shader))))
 }
 
 // Wallpaper is opaque. Flatten straight-alpha image pixels over black
 // once at import, before filtering or crossfading in premultiplied GLES.
 fn picture(renderer: &mut GlesRenderer, path: &Path) -> io::Result<GlesTexture> {
-    let mut pixels = image::open(path).map_err(io::Error::other)?.into_rgba8();
+    let mut pixels = image::ImageReader::open(path)?
+        .with_guessed_format()?
+        .decode()
+        .map_err(io::Error::other)?
+        .into_rgba8();
     for pixel in pixels.pixels_mut() {
         let [r, g, b, a] = pixel.0;
         if a != 255 {
@@ -234,6 +285,29 @@ pub(super) struct Sample<'a> {
     pub ms: f64,
     pub exact: bool,
     pub media: &'a mut Media,
+    pub inputs: &'a mut Inputs,
+}
+
+pub(super) fn video(
+    media: &mut Media,
+    inputs: &mut Inputs,
+    draft: &Value,
+    index: usize,
+    ms: f64,
+    exact: bool,
+) -> io::Result<Arc<RgbaImage>> {
+    let origin = super::plan::clip_origin(&draft["phases"], index);
+    let id = draft["phases"][index]["source"]
+        .as_str()
+        .ok_or_else(|| io::Error::other("missing video"))?;
+    let asset = &draft["assets"][id];
+    media.frame(
+        origin,
+        &inputs.pin(path(asset)?)?,
+        ms - story::START[origin],
+        super::super::project::clip_loop(asset)?,
+        exact,
+    )
 }
 
 impl Sample<'_> {
@@ -257,12 +331,12 @@ impl Sample<'_> {
                 || (id == "hexrain" && c.native != native)
         });
         if kind == "video" {
-            let origin = super::plan::clip_origin(&self.draft["phases"], index);
-            let pixels = self.media.frame(
-                origin,
-                path(asset)?,
-                self.ms - story::START[origin],
-                super::super::project::clip_loop(asset)?,
+            let pixels = video(
+                self.media,
+                self.inputs,
+                self.draft,
+                index,
+                self.ms,
                 self.exact,
             )?;
             if reload
@@ -280,8 +354,11 @@ impl Sample<'_> {
             }
         } else if reload {
             let (manifest, source) = match kind {
-                "shader" => compile(renderer, id, asset, native)?,
-                "image" => (None, Source::Picture(picture(renderer, path(asset)?)?)),
+                "shader" => compile(renderer, id, asset, native, self.inputs)?,
+                "image" => (
+                    None,
+                    Source::Picture(picture(renderer, &self.inputs.pin(path(asset)?)?)?),
+                ),
                 _ => return Err(io::Error::other(format!("unknown source type {kind}"))),
             };
             *slot = Some(Cached {

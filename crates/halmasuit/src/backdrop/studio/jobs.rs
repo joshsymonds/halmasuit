@@ -32,7 +32,18 @@ struct Running {
 }
 
 impl Jobs {
+    #[cfg(test)]
     pub(crate) fn start(&mut self, draft: &Value, status: &Value, cmd: &Value) -> io::Result<()> {
+        self.start_with_inputs(draft, status, cmd, &Inputs::default())
+    }
+
+    pub(crate) fn start_with_inputs(
+        &mut self,
+        draft: &Value,
+        status: &Value,
+        cmd: &Value,
+        inputs: &Inputs,
+    ) -> io::Result<()> {
         if self.busy() {
             return Err(io::Error::other("Studio worker busy"));
         }
@@ -40,7 +51,9 @@ impl Jobs {
         let exporting = (op == "export").then(|| draft.clone());
         let snapshot = match op {
             "compare" | "export" => None,
-            "profile" | "sweep" | "capture" => Some(Snapshot::new(draft, status, cmd)?),
+            "profile" | "sweep" | "capture" => {
+                Some(Snapshot::with_inputs(draft, status, cmd, inputs)?)
+            }
             _ => return Err(io::Error::other("unknown Studio job")),
         };
         let header = json!({"op":op,"revision":status["revision"],"frame":status["frame"],
@@ -56,7 +69,7 @@ impl Jobs {
                 if let Some(draft) = exporting {
                     let path = Path::new(string(&cmd, "path")?);
                     if draft["phases"][0]["type"] == "shader" {
-                        let _lease = isolation::live()
+                        let _lease = isolation::live()?
                             .ok_or_else(|| io::Error::other("profiling in progress"))?;
                         scene::validate_shader(&draft)?;
                     }
@@ -72,12 +85,14 @@ impl Jobs {
                 };
                 snapshot.track_media()?;
                 let _lease = if cmd["op"] == "capture" {
-                    isolation::live().ok_or_else(|| io::Error::other("profiling in progress"))?
+                    isolation::live()?.ok_or_else(|| io::Error::other("profiling in progress"))?
                 } else {
                     isolation::profile(&flag)?
                 };
                 check(&flag)?;
                 let mut offline = timer::Offline::new()?;
+                offline.scene.bind_inputs(snapshot.media.clone());
+                offline.scene.poll_exact();
                 if cmd["op"] == "capture" {
                     let path = Path::new(string(&cmd, "path")?);
                     snapshot.capture(&mut offline.scene, path, &flag)?;
@@ -145,11 +160,14 @@ impl Jobs {
         Some(header)
     }
 
-    pub(crate) fn replay(&self, point: usize, index: usize) -> io::Result<(Value, Value)> {
-        self.last
+    pub(crate) fn replay(&self, point: usize, index: usize) -> io::Result<(Value, Value, Inputs)> {
+        let snapshot = self
+            .last
             .as_ref()
-            .ok_or_else(|| io::Error::other("no completed profile"))?
-            .replay(point, index)
+            .ok_or_else(|| io::Error::other("no completed profile"))?;
+        let (draft, state) = snapshot.replay(point, index)?;
+        let selected = snapshot.selected(u16::try_from(index).map_err(io::Error::other)?)?;
+        Ok((draft, state, selected))
     }
 }
 
@@ -159,7 +177,7 @@ impl Drop for Jobs {
     }
 }
 
-fn check(flag: &AtomicBool) -> io::Result<()> {
+pub(super) fn check(flag: &AtomicBool) -> io::Result<()> {
     if flag.load(Ordering::Relaxed) {
         return Err(io::Error::new(
             io::ErrorKind::Interrupted,
@@ -215,27 +233,108 @@ fn range(cmd: &Value) -> io::Result<Vec<Value>> {
     Ok(values)
 }
 
-// Keep original project paths usable for editing and saving. Reject stale
-// captures and replay if any selected external media changes on disk.
-#[derive(PartialEq, Eq)]
-struct MediaStamp {
+// Use the same open file for every decoder and every check. In particular,
+// a symlink can change targets twice while a decoder is reading.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct MediaStamp {
     device: u64,
     inode: u64,
     changed: (i64, i64),
 }
 
+impl MediaStamp {
+    fn from_metadata(m: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            device: m.dev(),
+            inode: m.ino(),
+            changed: (m.ctime(), m.ctime_nsec()),
+        }
+    }
+}
+
 fn stamp(path: &str) -> io::Result<MediaStamp> {
-    use std::os::unix::fs::MetadataExt;
-    let m = std::fs::metadata(path).map_err(|e| io::Error::other(format!("{path}: {e}")))?;
-    Ok(MediaStamp {
-        device: m.dev(),
-        inode: m.ino(),
-        changed: (m.ctime(), m.ctime_nsec()),
-    })
+    std::fs::metadata(path)
+        .map(|m| MediaStamp::from_metadata(&m))
+        .map_err(|e| io::Error::other(format!("{path}: {e}")))
+}
+
+#[derive(Clone)]
+struct Input {
+    file: Arc<std::fs::File>,
+    original: MediaStamp,
+}
+
+impl Input {
+    fn open(path: &str) -> io::Result<Self> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = std::fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+            .map_err(|e| io::Error::other(format!("{path}: {e}")))?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(io::Error::other(format!("expected a file: {path}")));
+        }
+        Ok(Self {
+            file: Arc::new(file),
+            original: MediaStamp::from_metadata(&metadata),
+        })
+    }
+
+    fn verify(&self, path: &str) -> io::Result<()> {
+        if stamp(path)? != self.original
+            || MediaStamp::from_metadata(&self.file.metadata()?) != self.original
+        {
+            return Err(io::Error::other(format!(
+                "media changed since snapshot: {path}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Inputs(std::collections::BTreeMap<String, Input>);
+
+impl Inputs {
+    pub(super) fn pin(&mut self, path: &Path) -> io::Result<std::path::PathBuf> {
+        use std::os::fd::AsRawFd;
+        let key = path
+            .to_str()
+            .ok_or_else(|| io::Error::other("non UTF-8 asset path"))?;
+        if !self.0.contains_key(key) {
+            self.0.insert(key.to_owned(), Input::open(key)?);
+        }
+        let fd = self.0[key].file.as_raw_fd();
+        // FFmpeg is a separate process, so /proc/self would name the child.
+        Ok(format!("/proc/{}/fd/{fd}", std::process::id()).into())
+    }
+
+    pub(super) fn verify(&self) -> io::Result<()> {
+        for (path, input) in &self.0 {
+            input.verify(path)?;
+        }
+        Ok(())
+    }
+
+    fn subset(&self, paths: &std::collections::BTreeSet<String>) -> io::Result<Self> {
+        let mut used = Self::default();
+        for path in paths {
+            let input = self
+                .0
+                .get(path)
+                .ok_or_else(|| io::Error::other(format!("unavailable at dispatch: {path}")))?;
+            input.verify(path)?;
+            used.0.insert(path.clone(), input.clone());
+        }
+        Ok(used)
+    }
 }
 
 struct Snapshot {
-    media: std::collections::BTreeMap<String, MediaStamp>,
+    media: Inputs,
     draft: Value,
     state: Value,
     layout: [u32; 3],
@@ -248,7 +347,17 @@ struct Snapshot {
 }
 
 impl Snapshot {
+    #[cfg(test)]
     fn new(draft: &Value, status: &Value, cmd: &Value) -> io::Result<Self> {
+        Self::with_inputs(draft, status, cmd, &Inputs::default())
+    }
+
+    fn with_inputs(
+        draft: &Value,
+        status: &Value,
+        cmd: &Value,
+        displayed: &Inputs,
+    ) -> io::Result<Self> {
         let dimension = |name: &str| {
             status[name]
                 .as_u64()
@@ -277,9 +386,17 @@ impl Snapshot {
         ] {
             state[key] = status[key].clone();
         }
+        // Freeze candidates at dispatch, before the worker can be deferred.
+        // Only require readable files for layers that actually contribute.
+        let mut media = displayed.clone();
+        for index in 0..super::PHASES.len() {
+            for path in scene::input_paths(draft, index) {
+                let _ = media.pin(&path);
+            }
+        }
         Ok(Self {
             draft: draft.clone(),
-            media: std::collections::BTreeMap::new(),
+            media,
             state,
             key,
             values,
@@ -298,41 +415,44 @@ impl Snapshot {
         })
     }
 
-    fn track_media(&mut self) -> io::Result<()> {
-        let phases = &self.draft["phases"];
+    fn paths(
+        &self,
+        indices: impl Iterator<Item = u16>,
+    ) -> io::Result<std::collections::BTreeSet<String>> {
         let [width, _, heads] = self.layout;
         let canvas = width
             .checked_mul(heads)
             .and_then(|n| i32::try_from(n).ok())
             .ok_or_else(|| io::Error::other("invalid canvas width"))?;
-        // Warmup wraps over the same samples and sweep points only edit controls.
-        // Plan each timestamp once, before timing, including interrupted blends.
         let mut used = std::collections::BTreeSet::new();
-        for i in 0..self.frames {
-            used.extend(super::scene::contributing(phases, self.ms(i), canvas)?);
+        for i in indices {
+            used.extend(scene::contributing(
+                &self.draft["phases"],
+                self.ms(i),
+                canvas,
+            )?);
         }
-        for index in used {
-            let phase = &phases[index];
-            if matches!(phase["type"].as_str(), Some("image" | "video")) {
-                let asset = &self.draft["assets"][string(phase, "source")?];
-                let path = string(asset, "path")?;
-                if !self.media.contains_key(path) {
-                    self.media.insert(path.to_owned(), stamp(path)?);
-                }
-            }
-        }
+        used.into_iter()
+            .flat_map(|i| scene::input_paths(&self.draft, i))
+            .map(|p| {
+                p.into_os_string()
+                    .into_string()
+                    .map_err(|_| io::Error::other("expected UTF-8 path"))
+            })
+            .collect()
+    }
+
+    fn selected(&self, index: u16) -> io::Result<Inputs> {
+        self.media.subset(&self.paths(std::iter::once(index))?)
+    }
+
+    fn track_media(&mut self) -> io::Result<()> {
+        self.media = self.media.subset(&self.paths(0..self.frames)?)?;
         Ok(())
     }
 
     fn verify_media(&self) -> io::Result<()> {
-        for (path, original) in &self.media {
-            if stamp(path)? != *original {
-                return Err(io::Error::other(format!(
-                    "media changed since snapshot: {path}"
-                )));
-            }
-        }
-        Ok(())
+        self.media.verify()
     }
 
     fn ms(&self, index: u16) -> f64 {
@@ -360,7 +480,7 @@ impl Snapshot {
             .ok()
             .filter(|&i| i < self.frames)
             .ok_or_else(|| io::Error::other("invalid sample index"))?;
-        self.verify_media()?;
+        self.selected(index)?;
         let mut state = self.state.clone();
         state["ms"] = json!(self.ms(index));
         Ok((self.point(point)?, state))
@@ -368,6 +488,7 @@ impl Snapshot {
 
     fn capture(&self, scene: &mut Scene, path: &Path, flag: &AtomicBool) -> io::Result<()> {
         check(flag)?;
+        scene.wait_for_video(&self.draft, self.start, self.layout, flag)?;
         scene.draw(&self.draft, self.start, self.layout, true)?;
         check(flag)?;
         let temp = tempfile::Builder::new()
@@ -389,8 +510,13 @@ impl Snapshot {
             for (warmup, count) in [(true, self.warmup), (false, self.frames)] {
                 for i in 0..count {
                     check(flag)?;
-                    let _sample = isolation::sample()?;
-                    let timing = offline.sample(&draft, self.ms(i % self.frames), self.layout)?;
+                    let ms = self.ms(i % self.frames);
+                    offline
+                        .scene
+                        .wait_for_video(&draft, ms, self.layout, flag)?;
+                    let _sample = isolation::sample(flag)?;
+                    check(flag)?;
+                    let timing = offline.sample(&draft, ms, self.layout)?;
                     if !warmup {
                         samples.push(i, &timing);
                     }
@@ -490,7 +616,7 @@ mod scope_tests {
             "assets":{"missing":{"path":"missing.png"},"clip":{"path":file.path()}}});
         let mut capture = snapshot(&draft, 5000, &json!({"op":"capture"}))?;
         capture.track_media()?;
-        assert!(capture.media.is_empty());
+        assert!(capture.media.0.is_empty());
         let mut boot = snapshot(
             &json!({"phases":[{"type":"shader","source":"hexrain"},
                 {"type":"hold"},{"type":"hold"},{"type":"hold"},{"type":"hold"},{"type":"hold"},
@@ -498,6 +624,12 @@ mod scope_tests {
             1000,
             &json!({"op":"profile","frames":1,"warmup":0}),
         )?;
+        let dependencies = boot.paths(0..1)?;
+        assert!(dependencies.iter().any(|path| path.ends_with("scene.json")));
+        assert!(!dependencies.contains("missing.png"));
+        // Keep the replay fixture independent of the installed Hexrain bundle.
+        boot.draft["phases"][0]["source"] = json!("embedded");
+        boot.draft["assets"]["embedded"]["text"] = json!("source");
         boot.track_media()?;
         boot.replay(0, 0)?;
         let mut run = snapshot(
@@ -508,6 +640,7 @@ mod scope_tests {
         run.track_media()?;
         run.replay(0, 1)?;
         std::fs::remove_file(file.path())?;
+        run.replay(0, 0)?;
         assert!(run.replay(0, 1).is_err());
         Ok(())
     }

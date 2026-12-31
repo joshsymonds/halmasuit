@@ -112,7 +112,7 @@ fn cancellation_preserves_previous_profile() -> io::Result<()> {
     jobs.cancel();
     send.send(()).map_err(io::Error::other)?;
     assert_eq!(finish(&mut jobs)["cancelled"], true);
-    let (draft, replay) = jobs.replay(0, 1)?;
+    let (draft, replay, _) = jobs.replay(0, 1)?;
     assert_eq!(draft["nativeTurns"], false);
     assert_eq!(replay["ms"], 24000.);
     Ok(())
@@ -121,7 +121,9 @@ fn cancellation_preserves_previous_profile() -> io::Result<()> {
 fn tracked_stamp(snapshot: &mut Snapshot) -> io::Result<(&String, &mut MediaStamp)> {
     snapshot
         .media
+        .0
         .iter_mut()
+        .map(|(path, input)| (path, &mut input.original))
         .next()
         .ok_or_else(|| io::Error::other("missing clip"))
 }
@@ -164,5 +166,62 @@ fn replay_rejects_ctime_change_on_same_inode() -> io::Result<()> {
     let (_, original) = tracked_stamp(&mut snapshot)?;
     original.changed.0 -= 1;
     assert!(snapshot.replay(0, 0).is_err());
+    Ok(())
+}
+
+#[test]
+fn dispatch_freezes_visible_input_before_worker_planning() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("displayed.png");
+    std::fs::write(&path, b"old")?;
+    let draft = json!({"phases":[{"type":"image","source":"image"}],
+        "assets":{"image":{"type":"image","path":path}}});
+    let status = json!({"width":32,"height":24,"heads":1,"hz":60,"ms":0,"frame":1});
+    let mut snapshot = Snapshot::new(&draft, &status, &json!({"op":"capture"}))?;
+    tempfile::NamedTempFile::new_in(dir.path())?.persist(&path)?;
+    assert!(
+        snapshot
+            .track_media()
+            .and_then(|()| snapshot.verify_media())
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn decoder_reads_pinned_input_even_during_symlink_retarget() -> io::Result<()> {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir()?;
+    let red = dir.path().join("red");
+    let blue = dir.path().join("blue");
+    let link = dir.path().join("current");
+    std::fs::write(&red, b"red")?;
+    std::fs::write(&blue, b"blue")?;
+    symlink(&red, &link)?;
+    let mut run = tracked_clip(&link)?;
+    let mut replay = run.selected(0)?;
+    std::fs::remove_file(&link)?;
+    symlink(&blue, &link)?;
+    assert!(replay.verify().is_err());
+    assert_eq!(std::fs::read(run.media.pin(&link)?)?, b"red");
+    assert_eq!(std::fs::read(replay.pin(&link)?)?, b"red");
+    std::fs::remove_file(&link)?;
+    symlink(&red, &link)?;
+    run.verify_media()
+}
+
+#[test]
+fn disk_shader_changes_only_invalidate_contributing_frames() -> io::Result<()> {
+    let file = tempfile::NamedTempFile::new()?;
+    let draft = json!({"phases":[{"type":"shader","source":"sky"},{"type":"solid","effect":"cut"}],
+        "assets":{"sky":{"type":"shader","path":file.path(),"text":null}}});
+    let status = json!({"width":32,"height":24,"heads":1,"hz":100,"ms":2990});
+    let mut run = Snapshot::new(&draft, &status, &json!({"op":"profile","frames":2}))?;
+    run.track_media()?;
+    let held = run.selected(0)?;
+    std::fs::remove_file(file.path())?;
+    assert!(held.verify().is_err());
+    assert!(run.replay(0, 0).is_err());
+    run.replay(0, 1)?;
     Ok(())
 }

@@ -48,6 +48,11 @@ pub fn open(path: Option<&Path>) -> io::Result<()> {
             last_swap: None,
             swap_ns: None,
             source: Value::Null,
+            rendered_assets: Value::Null,
+            rendered_layout: Value::Null,
+            video_wait: false,
+            reload_error: None,
+            viewport: None,
             sampled: Value::Null,
             export_reply: None,
             profiling: false,
@@ -69,6 +74,25 @@ enum Close {
     Closing(Instant),
 }
 
+struct Viewport {
+    writer: std::thread::JoinHandle<io::Result<()>>,
+    reply: Option<(Request, Value)>,
+}
+
+fn rendered_assets(draft: &Value, sources: &Value) -> Value {
+    let mut assets = json!({});
+    let ids = sources
+        .as_array()
+        .map_or_else(|| std::slice::from_ref(sources), Vec::as_slice);
+    for id in ids.iter().filter_map(Value::as_str) {
+        let asset = &draft["assets"][id];
+        if !asset.is_null() {
+            assets[id] = json!({"name":asset["name"],"path":asset["path"],"type":asset["type"]});
+        }
+    }
+    assets
+}
+
 struct App {
     server: Server,
     doc: Document,
@@ -87,6 +111,11 @@ struct App {
     last_swap: Option<Instant>,
     swap_ns: Option<u128>,
     source: Value,
+    rendered_assets: Value,
+    rendered_layout: Value,
+    video_wait: bool,
+    reload_error: Option<String>,
+    viewport: Option<Viewport>,
     sampled: Value,
     export_reply: Option<Request>,
     profiling: bool,
@@ -142,10 +171,11 @@ impl App {
         let info = json!({"target":self.server.target(),"revision":self.revision,
             "rendered_revision":self.rendered,"rendered_source":self.source,
             "rendered_ms":self.rendered_ms,"frame":self.frame,
+            "rendered_assets":self.rendered_assets,"rendered_layout":self.rendered_layout,
             "sampled":self.sampled,"profiling":self.profiling,
             "width":self.layout.width,"height":self.layout.height,"heads":self.layout.heads,
             "hz":self.hz,"monitor":self.monitor,"metrics":metrics,"busy":self.jobs.busy(),
-            "job":self.job,"diagnostic":self.diagnostic,"message":self.message});
+            "job":self.job,"diagnostic":self.diagnostic.as_ref().or(self.reload_error.as_ref()),"reload_error":self.reload_error,"message":self.message});
         if let Value::Object(map) = &mut state {
             for fields in [&info, &self.details] {
                 if let Value::Object(fields) = fields {
@@ -199,17 +229,37 @@ impl App {
                 if self.frame == 0 {
                     return Err(io::Error::other("no rendered frame"));
                 }
-                let _lease =
-                    isolation::live().ok_or_else(|| io::Error::other("profiling in progress"))?;
-                self.scene.capture(Path::new(field(cmd, "path")?))?;
-                return Ok(json!({"frame":self.frame,"rendered_revision":self.rendered}));
+                if self.viewport.is_some() {
+                    return Err(io::Error::other("viewport write in progress"));
+                }
+                let path = std::path::PathBuf::from(field(cmd, "path")?);
+                let pixels = {
+                    let _lease = isolation::live()?
+                        .ok_or_else(|| io::Error::other("profiling in progress"))?;
+                    self.scene.readback()?
+                };
+                let writer = std::thread::Builder::new()
+                    .name("studio-viewport".into())
+                    .spawn(move || {
+                        pixels
+                            .save_with_format(path, image::ImageFormat::Png)
+                            .map_err(io::Error::other)
+                    })?;
+                self.viewport = Some(Viewport {
+                    writer,
+                    reply: None,
+                });
+                return Ok(json!({"frame":self.frame,"rendered_revision":self.rendered,
+                    "rendered_ms":self.rendered_ms,"rendered_layout":self.rendered_layout,
+                    "rendered_source":self.source,"rendered_assets":self.rendered_assets}));
             }
             "export" | "capture" | "profile" | "sweep" | "compare" => {
                 if op == "export" && cmd.get("backend").is_some_and(|v| v != "halmasuit") {
                     return Err(io::Error::other("supported backend: halmasuit"));
                 }
                 let status = self.status();
-                self.jobs.start(self.doc.draft(), &status, cmd)?;
+                self.jobs
+                    .start_with_inputs(self.doc.draft(), &status, cmd, self.scene.inputs())?;
                 self.job = json!({"busy":true,"op":op});
                 return Ok(Value::Null);
             }
@@ -219,9 +269,11 @@ impl App {
             }
             "replay" => {
                 let index = |k: &str| serde_json::from_value(cmd[k].clone());
-                let (draft, state) = self.jobs.replay(index("point")?, index("index")?)?;
+                let (draft, state, inputs) = self.jobs.replay(index("point")?, index("index")?)?;
                 self.doc.replace(draft)?;
                 self.dimensions(&state)?;
+                self.scene.replay(inputs);
+                self.clock.playing = false;
                 self.clock
                     .seek(serde_json::from_value(state["ms"].clone())?);
             }
@@ -260,7 +312,10 @@ impl App {
             "get" => return self.doc.edit(self.clock.index(), cmd),
             _ => result = self.doc.edit(self.clock.index(), cmd)?,
         }
-        if matches!(op, "open" | "relink" | "reload" | "replay")
+        if matches!(op, "open" | "relink" | "reload" | "replay") {
+            self.reload_error = None;
+        }
+        if matches!(op, "open" | "relink" | "reload")
             || (op == "import" && matches!(cmd["type"].as_str(), Some("video" | "image")))
         {
             self.scene.invalidate_media();
@@ -283,12 +338,27 @@ impl App {
         if (self.jobs.busy() && !self.exporting()) || !self.redraw {
             return;
         }
-        let Some(_lease) = isolation::live() else {
-            return;
+        let _lease = match isolation::live() {
+            Ok(Some(lease)) => lease,
+            Ok(None) => return,
+            Err(error) => {
+                self.diagnostic = Some(error.to_string());
+                self.clock.playing = false;
+                return;
+            }
         };
         self.attempt += 1;
         if self.monitor {
-            self.metrics.begin(self.scene.renderer(), self.attempt);
+            self.metrics.begin(
+                self.scene.renderer(),
+                self.attempt,
+                [
+                    self.layout.width,
+                    self.layout.height,
+                    self.layout.heads,
+                    self.hz,
+                ],
+            );
         }
         let dims = [self.layout.width, self.layout.height, self.layout.heads].map(u32::from);
         let result = self
@@ -298,17 +368,25 @@ impl App {
             self.metrics
                 .end(self.scene.renderer(), self.revision, result.is_ok());
         }
+        let result = self.scene.finish().and(result);
         self.redraw = false;
+        self.video_wait = false;
         match result {
             Ok(()) => {
                 self.frame = self.attempt;
                 self.rendered = self.revision;
                 self.rendered_ms = Some(self.clock.ms);
                 self.source = self.scene.rendered_source();
+                self.rendered_assets = rendered_assets(self.doc.draft(), &self.source);
+                self.rendered_layout = json!({"width":self.layout.width,"height":self.layout.height,
+                    "heads":self.layout.heads,"hz":self.hz});
                 self.sampled = self.scene.sampled();
                 self.diagnostic = None;
             }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => self.redraw = true,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                self.redraw = true;
+                self.video_wait = true;
+            }
             Err(e) => {
                 self.diagnostic = Some(e.to_string());
                 self.clock.playing = false;
@@ -319,8 +397,20 @@ impl App {
         let now = Instant::now();
         let elapsed = now.duration_since(self.last);
         self.last = now;
-        self.profiling = isolation::live().is_none();
-        if !self.profiling && (!self.jobs.busy() || self.exporting()) && self.clock.playing {
+        let paused = self.profiling || self.video_wait;
+        self.profiling = match isolation::live() {
+            Ok(lease) => lease.is_none(),
+            Err(e) => {
+                self.diagnostic = Some(e.to_string());
+                self.clock.playing = false;
+                false
+            }
+        };
+        if !paused
+            && !self.profiling
+            && (!self.jobs.busy() || self.exporting())
+            && self.clock.playing
+        {
             let i = self.clock.index();
             self.clock.tick(elapsed);
             if self.clock.index() != i {
@@ -339,9 +429,32 @@ impl App {
         if self.check.elapsed() >= Duration::from_millis(150) {
             self.check = now;
             match self.doc.changed_on_disk(self.clock.index()) {
-                Ok(true) => self.changed(),
-                Err(e) => self.diagnostic = Some(e.to_string()),
+                Ok(true) => {
+                    self.reload_error = None;
+                    self.changed();
+                }
+                Err(e) => self.reload_error = Some(e.to_string()),
                 Ok(false) => {}
+            }
+        }
+        if self
+            .viewport
+            .as_ref()
+            .is_some_and(|v| v.writer.is_finished())
+        {
+            let write = self.viewport.take().expect("finished viewport");
+            let result = write
+                .writer
+                .join()
+                .unwrap_or_else(|_| Err(io::Error::other("viewport worker panicked")));
+            if let Some((request, mut snapshot)) = write.reply {
+                if let Err(error) = result {
+                    snapshot["error"] = json!(error.to_string());
+                    snapshot["result"] = Value::Null;
+                }
+                request.reply(snapshot);
+            } else if let Err(error) = result {
+                self.message = error.to_string();
             }
         }
         self.draw();
@@ -374,7 +487,13 @@ impl App {
                     if ui.button("Keep editing").clicked() {
                         self.close = Close::Open;
                     }
-                    if ui.button("Discard and close").clicked() {
+                    if ui
+                        .add_enabled(
+                            !self.exporting() && self.export_reply.is_none(),
+                            egui::Button::new("Discard and close"),
+                        )
+                        .clicked()
+                    {
                         self.close = Close::Closing(Instant::now());
                     }
                 });
@@ -414,23 +533,56 @@ impl window::App for App {
         }
         true
     }
-    fn prepare(&mut self) {
+    fn needs_redraw(&self) -> bool {
+        self.clock.playing || self.redraw || matches!(self.close, Close::Closing(_))
+    }
+    fn prepare(&mut self) -> bool {
+        let old = (
+            self.frame,
+            self.revision,
+            self.jobs.busy(),
+            self.diagnostic.clone(),
+            self.reload_error.clone(),
+        );
         self.advance();
+        let mut repaint = old
+            != (
+                self.frame,
+                self.revision,
+                self.jobs.busy(),
+                self.diagnostic.clone(),
+                self.reload_error.clone(),
+            );
         if let Some(req) = self.server.next() {
             let exporting = self.exporting();
+            let writing = self.viewport.is_some();
+            let revision = self.revision;
             let result = self.dispatch(&req.command);
             if result.is_ok() && !exporting && self.exporting() {
                 self.export_reply = Some(req);
-                return;
+                return true;
             }
-            self.draw();
+            // A read-only command must reply against the exact frame seen
+            // by dispatch, even when a decoder becomes ready during readback.
+            if self.revision != revision {
+                self.draw();
+            }
+            repaint |= !matches!(
+                req.command["op"].as_str(),
+                Some("status" | "stats" | "viewport" | "get" | "describe" | "resolve")
+            );
             let mut reply = self.status();
             match result {
                 Ok(value) => reply["result"] = value,
                 Err(e) => reply["error"] = json!(e.to_string()),
             }
-            req.reply(reply);
+            if !writing && let Some(write) = self.viewport.as_mut() {
+                write.reply = Some((req, reply));
+            } else {
+                req.reply(reply);
+            }
         }
+        repaint
     }
     fn update(&mut self, root: &mut egui::Ui, textures: &[egui::TextureId]) {
         let status = self.status();
@@ -438,7 +590,7 @@ impl window::App for App {
             json!({"op":"frame","frame":self.frame,"revision":self.revision,
             "rendered_revision":self.rendered,"rendered_ms":self.rendered_ms,
             "ms":self.clock.ms,"metrics":status["metrics"],
-            "busy":self.jobs.busy(),"diagnostic":self.diagnostic}),
+            "busy":self.jobs.busy(),"diagnostic":status["diagnostic"],"rendered_layout":self.rendered_layout}),
         );
         if matches!(self.close, Close::Closing(_)) {
             self.close_dialog(root.ctx());
@@ -462,6 +614,15 @@ impl window::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retained_identity_does_not_resolve_through_reused_id() {
+        let mut draft = json!({"assets":{"file-1":{"type":"shader","name":"sky","path":"/a.glsl","text":"old"}}});
+        let identity = rendered_assets(&draft, &json!(["file-1", "solid"]));
+        draft["assets"]["file-1"]["path"] = json!("/b.glsl");
+        assert_eq!(identity["file-1"]["path"], "/a.glsl");
+        assert!(identity["file-1"].get("text").is_none());
+    }
 
     #[test]
     fn console_and_direct_commands_share_revision_and_close_checks() {

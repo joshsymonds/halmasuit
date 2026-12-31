@@ -6,7 +6,8 @@ mod sources;
 #[cfg(test)]
 mod tests;
 
-pub(super) use sources::validate_shader;
+use super::jobs::Inputs;
+pub(super) use sources::{input_paths, validate_shader};
 
 use std::collections::HashMap;
 use std::io;
@@ -47,6 +48,8 @@ pub struct Scene {
     sources: HashMap<String, Option<Cached>>,
     gradient: GlesPixelProgram,
     media: Media,
+    inputs: Inputs,
+    replay: bool,
     renderer: GlesRenderer,
 }
 
@@ -80,6 +83,8 @@ impl Scene {
             sources: HashMap::new(),
             gradient,
             media: Media::default(),
+            inputs: Inputs::default(),
+            replay: false,
             renderer,
         })
     }
@@ -95,12 +100,81 @@ impl Scene {
     /// File contents can change without a change to the asset descriptor.
     pub(super) fn invalidate_media(&mut self) {
         self.media = Media::default();
-        self.sources.retain(|_, cached| {
-            matches!(
-                cached.as_ref().map(|c| &c.source),
-                Some(Source::Shader(_) | Source::Rain(..))
-            )
-        });
+        self.inputs = Inputs::default();
+        self.sources.clear();
+        self.replay = false;
+    }
+
+    pub(super) const fn inputs(&self) -> &Inputs {
+        &self.inputs
+    }
+
+    pub(super) fn bind_inputs(&mut self, inputs: Inputs) {
+        self.invalidate_media();
+        self.inputs = inputs;
+    }
+
+    pub(super) fn replay(&mut self, inputs: Inputs) {
+        self.bind_inputs(inputs);
+        self.replay = true;
+    }
+
+    pub(super) fn poll_exact(&mut self) {
+        self.media.set_poll_exact(true);
+    }
+
+    fn prime(&mut self, draft: &Value, ms: f64, layers: &[Layer], exact: bool) -> io::Result<()> {
+        for layer in layers {
+            if draft["phases"][layer.index]["type"] == "video" {
+                sources::video(
+                    &mut self.media,
+                    &mut self.inputs,
+                    draft,
+                    layer.index,
+                    ms,
+                    exact,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    // Poll decoders outside the sample lease and the GL query. While waiting,
+    // other windows can repaint and the user can interrupt even a cold seek.
+    pub(super) fn wait_for_video(
+        &mut self,
+        draft: &Value,
+        ms: f64,
+        layout: [u32; 3],
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> io::Result<()> {
+        let canvas = layout[0]
+            .checked_mul(layout[2])
+            .and_then(|w| i32::try_from(w).ok())
+            .ok_or_else(|| io::Error::other("invalid canvas"))?;
+        let layers = plan(&draft["phases"], ms, canvas)?;
+        loop {
+            super::jobs::check(cancel)?;
+            let result = self.prime(draft, ms, &layers, true);
+            super::jobs::check(cancel)?;
+            match result {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5))
+                }
+                other => return other,
+            }
+        }
+    }
+
+    #[expect(
+        unsafe_code,
+        reason = "finish outstanding live work before releasing the profile lease"
+    )]
+    pub(super) fn finish(&mut self) -> io::Result<()> {
+        // SAFETY: with_context makes this renderer current for the call.
+        self.renderer
+            .with_context(|gl| unsafe { gl.Finish() })
+            .map_err(io::Error::other)
     }
 
     pub(super) fn rendered_source(&self) -> Value {
@@ -161,6 +235,12 @@ impl Scene {
         let canvas = Size::from((size.0 * i32::from(heads), size.1));
         let phases = &draft["phases"];
         let layers = plan(phases, ms, canvas.w)?;
+        if self.replay {
+            self.inputs.verify()?;
+        }
+        if !exact {
+            self.prime(draft, ms, &layers, false)?;
+        }
         self.allocate(size.into(), heads.into())?;
         self.sources
             .retain(|id, _| layers.iter().any(|l| phases[l.index]["source"] == *id));
@@ -171,6 +251,7 @@ impl Scene {
             ms,
             exact,
             media: &mut self.media,
+            inputs: &mut self.inputs,
         };
         for layer in layers {
             let phase = &phases[layer.index];
@@ -224,6 +305,10 @@ impl Scene {
                 pass.composite(&mut self.renderer, target, &mut self.scratch, element)?;
             }
         }
+        if self.replay {
+            sample.inputs.verify()?;
+            self.replay = false;
+        }
         self.rendered = rendered;
         self.values = sample.values;
         std::mem::swap(&mut self.front, &mut self.back);
@@ -236,6 +321,12 @@ impl Scene {
     }
 
     pub(crate) fn capture(&mut self, path: &Path) -> io::Result<()> {
+        self.readback()?
+            .save_with_format(path, image::ImageFormat::Png)
+            .map_err(io::Error::other)
+    }
+
+    pub(super) fn readback(&mut self) -> io::Result<RgbaImage> {
         let size = self
             .front
             .first()
@@ -269,9 +360,7 @@ impl Scene {
                 row[i * stride..(i + 1) * stride].copy_from_slice(src);
             }
         }
-        image
-            .save_with_format(path, image::ImageFormat::Png)
-            .map_err(io::Error::other)
+        Ok(image)
     }
 }
 
