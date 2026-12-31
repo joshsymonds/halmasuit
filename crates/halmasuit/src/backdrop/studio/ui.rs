@@ -6,7 +6,9 @@ use serde_json::{Value, json};
 mod chrome;
 mod deck;
 mod inspector;
+mod lifecycle;
 mod mock;
+mod strip;
 use chrome::{Art, EDGE, FIELD, Icon, Kind, LABEL, MUTED};
 mod panels;
 #[cfg(test)]
@@ -28,6 +30,9 @@ pub struct Ui {
     focus_console: bool,
     drawer: Option<&'static str>,
     inspector_hidden: bool,
+    lifecycle: lifecycle::Editor,
+    editing: bool,
+    expanded: Option<bool>,
     query: String,
     scope: Option<usize>,
     files: panels::Files,
@@ -150,35 +155,47 @@ impl Ui {
                 )
                 .exact_size(88.)
                 .show_inside(root, |ui| self.console(ui, &art, s, &mut out));
-            self.workspace_panels(root, &art, s, &mut out, pad, side);
+            if !self.editing && !s["events"].is_array() {
+                self.legacy_inspector(root, s, &mut out, pad, side);
+            }
+            self.timeline(root, &art, s, &mut out, pad);
         }
         e::CentralPanel::default()
-            .frame(e::Frame::NONE.fill(BG))
-            .show_inside(root, |ui| {
-                let mut rect = ui.max_rect();
-                if !full {
-                    rect.min += vec2(f32::from(pad), 14.);
-                    if !side {
-                        rect.max.x -= f32::from(pad);
-                    }
-                    ui.painter()
-                        .rect_filled(rect, 12., e::Color32::from_rgb(5, 8, 13));
+            .frame(e::Frame::NONE.fill(BG).inner_margin(if full {
+                e::Margin::ZERO
+            } else {
+                e::Margin {
+                    left: pad,
+                    right: if side && !s["events"].is_array() && !self.editing {
+                        0
+                    } else {
+                        pad
+                    },
+                    top: 12,
+                    bottom: 12,
                 }
-                let stage = ui.new_child(e::UiBuilder::new().max_rect(rect));
-                canvas(&stage, textures, s);
-                if !full {
-                    overlay(ui, rect, &art, s, &mut out);
+            }))
+            .show_inside(root, |ui| {
+                if full {
+                    canvas(ui, &art, textures, s);
+                } else if self.editing {
+                    self.lifecycle.show(ui, s, &mut out);
+                } else {
+                    self.simulator(ui, &art, textures, s, &mut out);
                 }
             });
-        self.art = Some(art);
+
         if !full && let Some(name) = self.drawer {
             let mut open = true;
             e::Window::new(name)
                 .open(&mut open)
-                .default_width(600.)
+                .default_width(if name == "Actions" { 320. } else { 600. })
                 .max_height(ctx.content_rect().height() * 0.8)
                 .show(ctx, |ui| {
-                    if name == "Inspector" {
+                    if name == "Actions" {
+                        e::ScrollArea::vertical()
+                            .show(ui, |ui| mock::actions(ui, &art, s, &mut out));
+                    } else if name == "Inspector" {
                         self.inspector(ui, s, &mut out);
                     } else {
                         e::ScrollArea::vertical().show(ui, |ui| match name {
@@ -192,13 +209,42 @@ impl Ui {
                 self.drawer = None;
             }
         }
+        self.art = Some(art);
         out
     }
 
-    fn workspace_panels(
+    fn timeline(&mut self, root: &mut e::Ui, art: &Art, s: &Value, out: &mut Vec<Value>, pad: i8) {
+        let width = root.available_width() - f32::from(pad + pad);
+        let expanded = self
+            .expanded
+            .get_or_insert_with(|| root.available_height() >= strip::height(width, true) + 320.);
+        let native = s["events"].is_array();
+        let height = if native {
+            strip::height(width, *expanded)
+        } else if width < 555. {
+            200.
+        } else {
+            162.
+        };
+        e::Panel::bottom("deck")
+            .frame(
+                e::Frame::NONE
+                    .fill(BG)
+                    .inner_margin(e::Margin::symmetric(pad, 0)),
+            )
+            .exact_size(height)
+            .show_inside(root, |ui| {
+                if native {
+                    strip::show(ui, art, s, out, expanded);
+                } else {
+                    deck::show(ui, art, s, out);
+                }
+            });
+    }
+
+    fn legacy_inspector(
         &mut self,
         root: &mut e::Ui,
-        art: &Art,
         s: &Value,
         out: &mut Vec<Value>,
         pad: i8,
@@ -231,20 +277,73 @@ impl Ui {
                 .size_range(340.0..=468.)
                 .show_inside(root, |ui| self.inspector(ui, s, out));
         }
-        let margin = e::Margin {
-            left: pad,
-            right: if side { 0 } else { pad },
-            top: 0,
-            bottom: 0,
-        };
-        e::Panel::bottom("deck")
-            .frame(e::Frame::NONE.fill(BG).inner_margin(margin))
-            .exact_size(if root.available_width() < 555. {
-                200.
-            } else {
-                162.
-            })
-            .show_inside(root, |ui| deck::show(ui, art, s, out));
+    }
+
+    fn simulator(
+        &mut self,
+        ui: &mut e::Ui,
+        art: &Art,
+        textures: &[TextureId],
+        s: &Value,
+        out: &mut Vec<Value>,
+    ) {
+        let mut bounds = ui.max_rect();
+        let native = s["events"].is_array();
+        let docked = native && !self.inspector_hidden && mock::dock(ui, art, s, out, &mut bounds);
+        ui.painter()
+            .rect(bounds, 12., SURFACE, (1., EDGE), e::StrokeKind::Inside);
+        let mut preview = ui.new_child(e::UiBuilder::new().max_rect(bounds.shrink(1.)));
+        let mut bar = bounds.shrink2(vec2(10., 0.));
+        bar.set_height(48.);
+        let mut toolbar = preview.new_child(e::UiBuilder::new().max_rect(bar));
+        toolbar.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.;
+            if bar.width() > 495. {
+                art.emblem(ui, Icon::Cube);
+                if let Some(id) = combo(
+                    ui,
+                    "scene",
+                    string(&s["active"]),
+                    &["hexrain", "hanami", "horizon"],
+                ) {
+                    out.push(json!({"op":"assign","phase":s["phase"],"type":"shader","source":id}));
+                }
+            }
+            if bar.width() > 354. {
+                ui.colored_label(MUTED, "/");
+                ui.strong(mock::title(s));
+            }
+            ui.with_layout(e::Layout::right_to_left(e::Align::Center), |ui| {
+                if art.button(ui, Icon::Inspector, "", "Open inspector", Kind::Plain) {
+                    self.drawer = Some("Inspector");
+                }
+                if art.button(ui, Icon::Expand, "", "Fullscreen (F)", Kind::Plain) {
+                    fullscreen(ui.ctx(), true);
+                }
+                if native && !docked && ui.button("Actions").clicked() {
+                    self.drawer = Some("Actions");
+                }
+                if native {
+                    chrome_button(ui, s, out);
+                }
+            });
+        });
+        let mut stage = bounds.shrink(1.);
+        stage.set_top(bar.bottom());
+        if stage.is_positive() {
+            ui.painter().rect_filled(
+                stage,
+                e::CornerRadius {
+                    nw: 0,
+                    ne: 0,
+                    sw: 11,
+                    se: 11,
+                },
+                FIELD,
+            );
+            let stage = preview.new_child(e::UiBuilder::new().max_rect(stage));
+            canvas(&stage, art, textures, s);
+        }
     }
 
     fn keys(&mut self, ctx: &Context, full: bool, s: &Value, out: &mut Vec<Value>) {
@@ -293,88 +392,113 @@ impl Ui {
     }
 
     fn header(&mut self, ui: &mut e::Ui, art: &Art, s: &Value, out: &mut Vec<Value>) {
-        let wide = ui.available_width() > 855.;
-        let compact = ui.available_width() < 625.;
+        let width = ui.available_width();
+        let native = s["events"].is_array();
         ui.horizontal_centered(|ui| {
-            ui.set_height(36.);
-            ui.spacing_mut().item_spacing.x = if compact { 2. } else { 8. };
-            if !compact {
+            ui.spacing_mut().item_spacing.x = if width < 850. { 3. } else { 7. };
+            if width >= 940. {
                 art.logo(ui, 139.);
-                ui.add_space(4.);
-                ui.separator();
-            }
-            ui.label(
-                RichText::new(if s["dirty"] == true {
-                    "Studio *"
-                } else {
-                    "Studio"
-                })
-                .size(15.)
-                .color(LABEL),
-            );
-            ui.with_layout(e::Layout::right_to_left(e::Align::Center), |ui| {
-                let label = |v: &'static str| if wide { v } else { "" };
-                if art.button(
-                    ui,
-                    Icon::Config,
-                    label("Config"),
-                    "Project configuration and export",
-                    Kind::Primary,
-                ) {
-                    self.drawer = Some("Config");
-                }
-                if art.button(
-                    ui,
-                    Icon::Folder,
-                    label("Open shader"),
-                    "Open shader",
-                    Kind::Plain,
-                ) {
-                    self.files.kind = "shader".into();
-                    self.drawer = Some("Open asset");
-                }
-                if art.button(
-                    ui,
-                    Icon::Code,
-                    label("Source"),
-                    "Edit shader source",
-                    Kind::Outline,
-                ) {
-                    self.drawer = Some("Source");
-                }
-                if art.button(
-                    ui,
-                    Icon::Terminal,
-                    label("Console"),
-                    "Focus console (/)",
-                    Kind::Plain,
-                ) {
-                    self.focus_console = true;
-                }
-                if art.button(ui, Icon::Inspector, "", "Toggle inspector", Kind::Plain) {
-                    if ui.ctx().content_rect().width() < 850. {
-                        self.drawer = Some("Inspector");
+                ui.label(
+                    RichText::new(if s["dirty"] == true {
+                        "Studio *"
                     } else {
-                        self.inspector_hidden = !self.inspector_hidden;
+                        "Studio"
+                    })
+                    .size(16.)
+                    .color(GOLD),
+                );
+                ui.add_space(width.mul_add(0.5, -350.).clamp(1., 260.));
+            }
+            if native {
+                for (name, editing) in [("Simulator", false), ("Lifecycle", true)] {
+                    let selected = self.editing == editing;
+                    let text =
+                        RichText::new(name)
+                            .size(14.)
+                            .color(if selected { GOLD } else { MUTED });
+                    let r = ui.add(
+                        e::Button::new(text)
+                            .frame_when_inactive(false)
+                            .min_size(vec2(if width < 700. { 76. } else { 110. }, 36.)),
+                    );
+                    if selected {
+                        ui.painter()
+                            .hline(r.rect.x_range(), r.rect.bottom() + 2., (2., GOLD));
+                    }
+                    if r.clicked() {
+                        self.editing = editing;
+                        self.drawer = None;
                     }
                 }
-                if !compact {
-                    ui.separator();
-                    for (name, icon, hint) in [
-                        ("redo", Icon::Redo, "Redo (Ctrl Shift Z)"),
-                        ("undo", Icon::Undo, "Undo (Ctrl Z)"),
-                    ] {
-                        if art.button(ui, icon, "", hint, Kind::Plain) {
-                            out.push(op(name));
-                        }
-                    }
+            }
+            ui.with_layout(e::Layout::right_to_left(e::Align::Center), |ui| {
+                if width < 830. || s["busy"] == true {
+                    ui.menu_button("Tools", |ui| {
+                        ui.horizontal(|ui| self.tools(ui, art, s, out, false));
+                    });
+                } else {
+                    self.tools(ui, art, s, out, width > 1190. && !self.editing);
                 }
-                if s["busy"] == true && ui.button("Cancel job").clicked() {
-                    out.push(op("cancel"));
+                if self.editing {
+                    chrome_button(ui, s, out);
                 }
             });
         });
     }
+
+    fn tools(&mut self, ui: &mut e::Ui, art: &Art, s: &Value, out: &mut Vec<Value>, wide: bool) {
+        let label = |v: &'static str| if wide { v } else { "" };
+        if art.button(
+            ui,
+            Icon::Config,
+            label("Config"),
+            "Project configuration and export",
+            Kind::Primary,
+        ) {
+            self.drawer = Some("Config");
+        }
+        if art.button(
+            ui,
+            Icon::Folder,
+            label("Open shader"),
+            "Open shader",
+            Kind::Plain,
+        ) {
+            self.files.kind = "shader".into();
+            self.drawer = Some("Open asset");
+        }
+        if art.button(
+            ui,
+            Icon::Code,
+            label("Source"),
+            "Edit shader source",
+            Kind::Outline,
+        ) {
+            self.drawer = Some("Source");
+        }
+        if art.button(ui, Icon::Terminal, "", "Focus console (/)", Kind::Plain) {
+            self.focus_console = true;
+        }
+        if !self.editing && art.button(ui, Icon::Inspector, "", "Toggle side panel", Kind::Plain) {
+            if ui.ctx().content_rect().width() < 850. && !s["events"].is_array() {
+                self.drawer = Some("Inspector");
+            } else {
+                self.inspector_hidden = !self.inspector_hidden;
+            }
+        }
+        for (name, icon, hint) in [
+            ("redo", Icon::Redo, "Redo (Ctrl Shift Z)"),
+            ("undo", Icon::Undo, "Undo (Ctrl Z)"),
+        ] {
+            if art.button(ui, icon, "", hint, Kind::Plain) {
+                out.push(op(name));
+            }
+        }
+        if s["busy"] == true && ui.button("Cancel job").clicked() {
+            out.push(op("cancel"));
+        }
+    }
+
     fn console(&mut self, ui: &mut e::Ui, art: &Art, s: &Value, out: &mut Vec<Value>) {
         e::Frame::NONE
             .fill(FIELD)
@@ -444,56 +568,20 @@ impl Ui {
     }
 }
 
-fn overlay(ui: &mut e::Ui, rect: Rect, art: &Art, s: &Value, out: &mut Vec<Value>) {
-    let mut layer = ui.new_child(e::UiBuilder::new().max_rect(rect.shrink(14.)));
-    let glass = e::Frame::NONE
-        .fill(FIELD.gamma_multiply(0.94))
-        .stroke((1., EDGE))
-        .corner_radius(8)
-        .inner_margin(e::Margin::symmetric(8, 3));
-    layer.horizontal(|ui| {
-        glass.show(ui, |ui| {
-            ui.horizontal(|ui| {
-                art.emblem(ui, Icon::Cube);
-                ui.visuals_mut().widgets.inactive.weak_bg_fill = Color::TRANSPARENT;
-                ui.visuals_mut().widgets.inactive.bg_stroke = e::Stroke::NONE;
-                let scenes = ["hexrain", "hanami", "horizon"];
-                if let Some(id) = combo(ui, "scene", string(&s["active"]), &scenes) {
-                    out.push(
-                        json!({"op":"assign", "phase":s["phase"],"type":"shader","source":id}),
-                    );
-                }
-            });
-        });
-    });
-    layer.with_layout(e::Layout::bottom_up(e::Align::Min), |ui| {
-        ui.horizontal(|ui| {
-            let status = if s["playing"] == true {
-                "Playing"
-            } else {
-                "Paused"
-            };
-            glass.show(ui, |ui| {
-                ui.label(
-                    RichText::new(format!("{}   /   {status}", CUES[index(s)]))
-                        .size(12.)
-                        .color(INK),
-                );
-            });
-            ui.with_layout(e::Layout::right_to_left(e::Align::Center), |ui| {
-                if art.button(ui, Icon::Expand, "", "Fullscreen (F)", Kind::Outline) {
-                    fullscreen(ui.ctx(), true);
-                }
-            });
-        });
-    });
+fn chrome_button(ui: &mut e::Ui, s: &Value, out: &mut Vec<Value>) {
+    let hidden = s["chrome_visible"] == false;
+    if ui.button(RichText::new(if hidden {"Show chrome"} else {"Hide chrome"}).color(TEAL))
+        .on_hover_text("Toggle simulated overlays on all screens and phases. Excluded from captures and exports.")
+        .clicked(){
+        out.push(json!({"op":"toggle_chrome","value":hidden}));
+    }
 }
 
 fn fullscreen(ctx: &Context, enabled: bool) {
     ctx.send_viewport_cmd(e::ViewportCommand::Fullscreen(enabled));
 }
 
-fn canvas(ui: &e::Ui, textures: &[TextureId], s: &Value) {
+fn canvas(ui: &e::Ui, art: &Art, textures: &[TextureId], s: &Value) {
     let layout = &s["rendered_layout"];
     let bounds = ui.max_rect();
     let ratio = number(&layout["width"], 16.).max(1.) / number(&layout["height"], 9.).max(1.);
@@ -508,7 +596,7 @@ fn canvas(ui: &e::Ui, textures: &[TextureId], s: &Value) {
             Rect::from_min_max(Pos2::ZERO, Pos2::new(1., 1.)),
             Color::WHITE,
         );
-        mock::paint(ui, Rect::from_min_size(corner, size), s);
+        mock::paint(ui, art, Rect::from_min_size(corner, size), s);
         corner.x += w;
     }
     if textures.is_empty() {
