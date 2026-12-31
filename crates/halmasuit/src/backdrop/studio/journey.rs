@@ -259,3 +259,52 @@ pub fn inherits(draft: &Value) -> bool {
             .all(|p| p["legacy_count"].as_u64().unwrap_or(0) == 0)
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backdrop::studio::{document::Document,export,transport::Clock};
+
+    #[test]
+    fn main_turns_follow_events_and_close_before_the_end()->io::Result<()> {
+        let mut doc=Document::simulator(None)?;
+        let details=doc.inspect(2);
+        let spans=&details["transitions"];
+        assert_eq!(spans[4],json!([[9000.,12000.]]));
+        assert_eq!(spans[6],json!([]));
+        assert_eq!(spans[8],json!([[23000.,24800.]]));
+        doc.edit(2,&json!({"op":"turn","phase":"desktop","ms":700}))?;
+        let details=doc.inspect(2);
+        assert_eq!(details["transitions"][7],json!([[18500.,19200.]]));
+        assert!(export::diagnostics(doc.draft()).is_empty());
+        doc.edit(2,&json!({"op":"turn","phase":"unlock","ms":400}))?;
+        assert!(export::diagnostics(doc.draft()).iter().any(|e|e.contains("share")));
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_tied_records_reopen_in_order_and_reject_invalid_inactive_paths()->io::Result<()> {
+        let mut doc=Document::simulator(None)?;
+        doc.edit(0,&json!({"op":"new_scenario","name":"Ties"}))?;
+        for action in ["show_greeter","retry","login","lock","unlock"]{
+            doc.edit(0,&json!({"op":"record","ms":90001.75,"action":action}))?;
+        }
+        let dir=tempfile::tempdir()?;
+        let path=dir.path().join("ties.json");
+        doc.save(path.to_str())?;
+        let mut doc=Document::open(Some(&path))?;
+        let mut clock=Clock::default();
+        clock.sync(doc.draft());
+        assert_eq!(doc.inspect(5)["scenarios"],json!(["Main","Ties"]));
+        assert_eq!(clock.status()["event_index"],5);
+        assert_eq!(clock.status()["session"],1);
+        assert_eq!(clock.status()["phase"],"unlock");
+        clock.apply(&json!({"op":"seek","ms":90001.5}),120)?;
+        assert_eq!(clock.status()["state"],"boot");
+        let mut broken=doc.draft().clone();
+        broken["journeys"]["paths"][0]["events"][4]["action"]=json!("unlock");
+        assert!(doc.replace(broken).is_err());
+        assert!(!doc.dirty());
+        Ok(())
+    }
+}
