@@ -43,7 +43,11 @@ draft before measuring or saving. A failed build keeps the previous
 rendered frame. The edited revision and the rendered revision can differ.
 Save a draft as JSON to preserve unsaved shader edits and media references.
 Direct edits and atomic replacements of the active local shader trigger
-reload. Undo can recover the previous text. If the project itself changed
+reload. Consecutive automatic reloads of one shader share an undo step.
+Undo restores the source and controls from before the first reload. Redo
+restores the last successful version. An explicit edit, manual reload,
+asset switch, undo, redo or successful save starts a new group.
+If the project itself changed
 on disk, use a fresh path or explicitly discard and reopen. Studio’s GUI
 and offline commands coordinate saves with an advisory directory lock.
 External editors can ignore it. Reserve .glsl paths for shader source.

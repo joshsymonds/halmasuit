@@ -132,6 +132,8 @@ struct ShaderWatch {
     id: String,
     path: String,
     baseline: Option<Stamp>,
+    // The top undo entry spans the current run of automatic reloads.
+    grouped: bool,
 }
 
 type Stamp = (u64, i64, i64, u64);
@@ -287,18 +289,30 @@ impl Document {
         self.project.save(&dest)?;
         self.path = Some(dest);
         self.saved = self.draft().clone();
+        self.end_reload_run();
         Ok(())
+    }
+    fn end_reload_run(&mut self) {
+        if let Some(watch) = &mut self.watch {
+            watch.grouped = false;
+        }
     }
     pub fn replace(&mut self, next: Value) -> io::Result<()> {
         project::validate(&next)?;
-        let changes = Change::between(self.draft(), &next);
-        if !changes.is_empty() {
-            self.reserved_imports.extend(import_numbers(&next));
-            self.project.draft = next;
-            self.back.push(changes);
-            self.forward.clear();
-        }
+        self.end_reload_run();
+        self.record(next);
         Ok(())
+    }
+    fn record(&mut self, next: Value) -> bool {
+        let changes = Change::between(self.draft(), &next);
+        if changes.is_empty() {
+            return false;
+        }
+        self.reserved_imports.extend(import_numbers(&next));
+        self.project.draft = next;
+        self.back.push(changes);
+        self.forward.clear();
+        true
     }
     pub fn edit(&mut self, index: usize, cmd: &Value) -> io::Result<Value> {
         let op = field(cmd, "op")?;
@@ -314,6 +328,7 @@ impl Document {
                 .ok_or_else(|| io::Error::other("no more history"))?;
             Change::exchange(&mut changes, &mut self.project.draft);
             to.push(changes);
+            self.end_reload_run();
             return Ok(Value::Null);
         }
         if op == "pass" {
@@ -322,6 +337,7 @@ impl Document {
                 return Err(io::Error::other("unknown pass"));
             }
             name.clone_into(&mut self.selected);
+            self.end_reload_run();
             return Ok(Value::Null);
         }
         let mut next = self.draft().clone();
@@ -376,7 +392,9 @@ impl Document {
             "reload" => project::reload(&mut next, &id)?,
             _ => return Err(io::Error::other("unknown Studio operation")),
         }
-        self.replace(next)?;
+        if op != "get" {
+            self.replace(next)?;
+        }
         Ok(result)
     }
     // Establish the baseline before returning an import or cue reply.
@@ -396,6 +414,7 @@ impl Document {
                 id: id.to_owned(),
                 path: path.to_owned(),
                 baseline: stamp(path).ok(),
+                grouped: false,
             });
         }
     }
@@ -412,10 +431,20 @@ impl Document {
         }
         // A failed read can recover without a new timestamp (permissions,
         // controls.json). Keep retrying until the whole reload succeeds.
-        self.edit(i, &json!({"op":"reload"}))?;
-        if let Some(watch) = &mut self.watch {
-            watch.baseline = Some(current);
+        let mut next = self.project.draft.clone();
+        project::reload(&mut next, &watch.id)?;
+        watch.baseline = Some(current);
+        if next == self.project.draft {
+            return Ok(true);
         }
+        // Once the replacement is validated, recover the pre-run draft
+        // and compute one reversible delta to the latest source and manifest.
+        if watch.grouped {
+            let mut previous = self.back.pop().expect("automatic reload entry");
+            Change::exchange(&mut previous, &mut self.project.draft);
+        }
+        let grouped = self.record(next);
+        self.watch.as_mut().expect("active watch").grouped = grouped;
         Ok(true)
     }
     pub fn inspect(&self, i: usize) -> Value {
@@ -468,6 +497,93 @@ mod tests {
         assert_eq!(doc.inspect(3)["values"]["frontSunCount"], 3);
         doc.edit(3, &json!({"op":"redo"}))?;
         assert!(!doc.dirty());
+        Ok(())
+    }
+
+    #[test]
+    fn distant_reloads_retain_one_span_across_undo_and_redo() -> io::Result<()> {
+        fn bytes(delta: &[Change]) -> usize {
+            delta
+                .iter()
+                .map(|change| match change {
+                    Change::Field(_, nested) => bytes(nested),
+                    Change::Text { previous, .. } => previous.len(),
+                    _ => panic!("expected a text edit"),
+                })
+                .sum()
+        }
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("local.glsl");
+        let swap = dir.path().join("swap");
+        let padding = " ".repeat(2 * 1024 * 1024);
+        let shader = |n: usize| format!("//{n}{padding}\nvoid main() {{}}\n//{n}");
+        fs::write(&path, shader(0))?;
+        let mut doc = Document::open(Some(&path))?;
+        doc.watch_active(1);
+        for n in 1..=6 {
+            fs::write(&swap, shader(n))?;
+            fs::rename(&swap, &path)?;
+            assert!(doc.changed_on_disk(1)?);
+            assert_eq!(doc.back.len(), 1);
+            assert!(bytes(&doc.back[0]) <= shader(n).len());
+        }
+        doc.save(dir.path().join("draft.json").to_str())?;
+        doc.edit(1, &json!({"op":"undo"}))?;
+        assert_eq!(doc.draft()["assets"]["file-1"]["text"], shader(0));
+        assert!(doc.dirty());
+        assert!(bytes(&doc.forward[0]) <= shader(6).len());
+        doc.edit(1, &json!({"op":"redo"}))?;
+        assert!(!doc.dirty());
+        assert!(bytes(&doc.back[0]) <= shader(0).len());
+        Ok(())
+    }
+
+    #[test]
+    fn reload_runs_stop_at_save_and_manual_edits() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("local.glsl");
+        let swap = dir.path().join("swap");
+        fs::write(&path, "first")?;
+        let mut doc = Document::open(Some(&path))?;
+        doc.watch_active(1);
+        let update = |doc: &mut Document, text: &str| -> io::Result<bool> {
+            fs::write(&swap, text)?;
+            fs::rename(&swap, &path)?;
+            doc.changed_on_disk(1)
+        };
+        update(&mut doc, "second")?;
+        update(&mut doc, "first")?;
+        assert_eq!(doc.back.len(), 0);
+        update(&mut doc, "saved")?;
+        doc.save(dir.path().join("draft.json").to_str())?;
+        update(&mut doc, "third")?;
+        doc.edit(1, &json!({"op":"source","text":"manual"}))?;
+        update(&mut doc, "fourth")?;
+        let controls = dir.path().join("controls.json");
+        fs::write(&controls, "broken")?;
+        assert!(update(&mut doc, "last").is_err());
+        assert_eq!(doc.back.len(), 4);
+        let example = include_str!("../../../../../design/studio/custom.md");
+        let manifest = example
+            .split_once("```json\n")
+            .unwrap()
+            .1
+            .split_once("```")
+            .unwrap()
+            .0;
+        fs::write(&controls, manifest)?;
+        assert!(doc.changed_on_disk(1)?);
+        let final_draft = doc.draft().clone();
+        assert_eq!(final_draft["assets"]["file-1"]["manifest"]["id"], "stripes");
+        for text in ["manual", "third", "saved"] {
+            doc.edit(1, &json!({"op":"undo"}))?;
+            assert_eq!(doc.inspect(1)["source_text"], text);
+        }
+        assert!(!doc.dirty());
+        for _ in 0..3 {
+            doc.edit(1, &json!({"op":"redo"}))?;
+        }
+        assert_eq!(doc.draft(), &final_draft);
         Ok(())
     }
 
