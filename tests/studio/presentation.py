@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from legacy import legacy_project
+from pointer import pointer
 
 
 @contextmanager
@@ -43,7 +44,7 @@ def wait(description, process, probe):
     raise TimeoutError(description)
 
 
-def capture(env):
+def capture(env, region=None):
     data = subprocess.check_output(
         ["grim", "-o", "HEADLESS-1", "-t", "ppm", "-"], env=env, timeout=5
     )
@@ -60,6 +61,9 @@ def capture(env):
                 i = row + 3 * x
                 pixels.append(data[i:i + 3])
         return pixels
+
+    if region:
+        return sample(*region)
 
     # In a tall tile the inspector sits below the full-width preview.
     # Stay inside the image, clear of controls, telemetry and the timeline.
@@ -116,7 +120,40 @@ def paused(phase, ms, attach, process, env, boot=None):
     return pixels
 
 
-def check_window(binary, process, env):
+def audition(attach, process, env, root, display):
+    """Selecting Sign in loops the edge, leaving the actual Greeter frame alone."""
+    before = root / "before.png"
+    during = root / "during.png"
+    state = wait("Main greeter", process, lambda: ready(attach("status")))
+    attach(json.dumps({"op": "viewport", "path": str(before)}))
+    with pointer(root, display, 1252, 1432) as click:
+        click(646, 29)  # Lifecycle
+        time.sleep(0.4)
+        click(525, 631)  # Sign in
+        # Sample only inside the live inspector canvas. A still or a hidden
+        # preview cannot satisfy this comparison.
+        region = (700, 156, 912, 262)
+        first = capture(env, region)
+        wait("moving transition", process,
+             lambda: difference(first, capture(env, region)) > 0.2)
+        now = attach(json.dumps({"op": "viewport", "path": str(during)}))
+        for field in ("scenario", "ms", "revision", "draft", "rendered_ms", "sampled"):
+            assert state[field] == now[field], field
+        assert before.read_bytes() == during.read_bytes()
+        click(1024, 170)  # Play in Simulator
+        wait("Play in Simulator", process, lambda: attach("status")["playing"])
+        attach("pause")
+
+
+def ready(state):
+    if state["diagnostic"]:
+        raise RuntimeError(state["diagnostic"])
+    if state["scenario"] == "Main" and state["rendered_ms"] == state["ms"] == 8500:
+        return state
+    return None
+
+
+def check_window(binary, process, env, root, display):
     def cli(*args):
         return json.loads(subprocess.check_output([binary, *args], env=env, timeout=5))
 
@@ -128,7 +165,8 @@ def check_window(binary, process, env):
             raise RuntimeError(state["error"])
         return state
 
-    attach("pause")
+    audition(attach, process, env, root, display)
+    attach(json.dumps({"op": "open", "path": str(legacy_project(root))}))
     boot = paused("boot", 1500, attach, process, env)
     paused("desktop", 8500, attach, process, env, boot)
 
@@ -160,8 +198,8 @@ def main():
             if preview_node or sway_node:
                 client["HALMASUIT_PREVIEW_RENDER_NODE"] = preview_node or sway_node
             binary = args.studio.absolute()
-            with child(binary, "open", legacy_project(root), env=client) as studio:
-                check_window(binary, studio, client)
+            with child(binary, "open", env=client) as studio:
+                check_window(binary, studio, client, root, display)
 
 
 if __name__ == "__main__":
