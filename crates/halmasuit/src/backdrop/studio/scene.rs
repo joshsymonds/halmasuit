@@ -1,6 +1,7 @@
 //! The live viewport and exact offline draws publish complete frames atomically.
 //! Keep two sets of heads and one reusable scratch texture for blended shaders.
 //! Only capture maps the finished frame back into CPU memory.
+mod audition;
 mod plan;
 mod sources;
 #[cfg(test)]
@@ -40,6 +41,19 @@ void main() {
 }";
 
 pub struct Scene {
+    main: RenderState,
+    audition: RenderState,
+    gpu: Gpu,
+}
+
+struct Gpu {
+    gradient: GlesPixelProgram,
+    renderer: GlesRenderer,
+}
+
+// All mutable frame and loader state belongs to one playback history.
+#[derive(Default)]
+struct RenderState {
     front: Vec<GlesTexture>,
     rendered: Vec<Value>,
     asset_layers: Vec<bool>,
@@ -47,11 +61,9 @@ pub struct Scene {
     back: Vec<GlesTexture>,
     scratch: Option<GlesTexture>,
     sources: HashMap<(String, Option<usize>), Option<Cached>>,
-    gradient: GlesPixelProgram,
     media: Media,
     inputs: Inputs,
     replay: bool,
-    renderer: GlesRenderer,
 }
 
 pub(super) fn contributing(
@@ -89,55 +101,127 @@ impl Scene {
             )
             .map_err(io::Error::other)?;
         Ok(Self {
-            front: Vec::new(),
-            rendered: Vec::new(),
-            asset_layers: Vec::new(),
-            values: Value::Object(serde_json::Map::new()),
-            back: Vec::new(),
-            scratch: None,
-            sources: HashMap::new(),
-            gradient,
-            media: Media::default(),
-            inputs: Inputs::default(),
-            replay: false,
-            renderer,
+            main: RenderState {
+                values: Value::Object(serde_json::Map::new()),
+                ..RenderState::default()
+            },
+            audition: RenderState::default(),
+            gpu: Gpu { gradient, renderer },
         })
     }
 
     pub(crate) const fn renderer(&mut self) -> &mut GlesRenderer {
-        &mut self.renderer
+        &mut self.gpu.renderer
     }
 
     pub(crate) fn textures(&self) -> Vec<u32> {
-        self.front.iter().map(GlesTexture::tex_id).collect()
+        self.main.front.iter().map(GlesTexture::tex_id).collect()
     }
 
     /// File contents can change without a change to the asset descriptor.
     pub(super) fn invalidate_media(&mut self) {
-        self.media = Media::default();
-        self.inputs = Inputs::default();
-        self.sources.clear();
-        self.replay = false;
+        self.main.media = Media::default();
+        self.main.inputs = Inputs::default();
+        self.main.sources.clear();
+        self.main.replay = false;
     }
 
     pub(super) const fn inputs(&mut self) -> &mut Inputs {
-        &mut self.inputs
+        &mut self.main.inputs
     }
 
     pub(super) fn bind_inputs(&mut self, inputs: Inputs) {
         self.invalidate_media();
-        self.inputs = inputs;
+        self.main.inputs = inputs;
     }
 
     pub(super) fn replay(&mut self, inputs: Inputs) {
         self.bind_inputs(inputs);
-        self.replay = true;
+        self.main.replay = true;
     }
 
     pub(super) const fn poll_exact(&mut self) {
-        self.media.set_poll_exact(true);
+        self.main.media.set_poll_exact(true);
     }
 
+    // Poll decoders outside the sample lease and the GL query. While waiting,
+    // other windows can repaint and the user can interrupt even a cold seek.
+    pub(super) fn wait_for_video(
+        &mut self,
+        draft: &Value,
+        ms: f64,
+        layout: [u32; 3],
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> io::Result<()> {
+        let canvas = layout[0]
+            .checked_mul(layout[2])
+            .and_then(|w| i32::try_from(w).ok())
+            .ok_or_else(|| io::Error::other("invalid canvas"))?;
+        let layers = plan(&draft["phases"], &journey::history(draft)?, ms, canvas)?;
+        self.main.retain_runs(&layers);
+        loop {
+            super::jobs::check(cancel)?;
+            let result = self.main.prime(draft, ms, &layers, true);
+            super::jobs::check(cancel)?;
+            match result {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                other => return other,
+            }
+        }
+    }
+
+    pub(super) fn rendered_ids(&self) -> impl Iterator<Item = &str> {
+        self.main
+            .rendered
+            .iter()
+            .zip(&self.main.asset_layers)
+            .filter(|(_, asset)| **asset)
+            .filter_map(|(id, _)| id.as_str())
+    }
+
+    pub(super) fn rendered_source(&self) -> Value {
+        match self.main.rendered.as_slice() {
+            [] => Value::Null,
+            [single] => single.clone(),
+            multiple => Value::Array(multiple.to_vec()),
+        }
+    }
+
+    pub(super) fn sampled(&self) -> Value {
+        self.main.values.clone()
+    }
+
+    pub(crate) fn draw(
+        &mut self,
+        draft: &Value,
+        ms: f64,
+        layout: [u32; 3],
+        exact: bool,
+    ) -> io::Result<()> {
+        self.main.draw_history(
+            &mut self.gpu,
+            draft,
+            &journey::history(draft)?,
+            ms,
+            layout,
+            exact,
+        )
+    }
+
+    pub(crate) fn capture(&mut self, path: &Path) -> io::Result<()> {
+        self.readback()?
+            .save_with_format(path, image::ImageFormat::Png)
+            .map_err(io::Error::other)
+    }
+
+    pub(super) fn readback(&mut self) -> io::Result<RgbaImage> {
+        self.main.readback(&mut self.gpu.renderer)
+    }
+}
+
+impl RenderState {
     fn retain_sources(&mut self, phases: &Value, layers: &[Layer]) {
         self.sources.retain(|(id, origin), _| {
             layers.iter().any(|layer| {
@@ -163,55 +247,12 @@ impl Scene {
         Ok(())
     }
 
-    // Poll decoders outside the sample lease and the GL query. While waiting,
-    // other windows can repaint and the user can interrupt even a cold seek.
-    pub(super) fn wait_for_video(
+    fn allocate(
         &mut self,
-        draft: &Value,
-        ms: f64,
-        layout: [u32; 3],
-        cancel: &std::sync::atomic::AtomicBool,
+        renderer: &mut GlesRenderer,
+        size: Size<i32, Buffer>,
+        heads: usize,
     ) -> io::Result<()> {
-        let canvas = layout[0]
-            .checked_mul(layout[2])
-            .and_then(|w| i32::try_from(w).ok())
-            .ok_or_else(|| io::Error::other("invalid canvas"))?;
-        let layers = plan(&draft["phases"], &journey::history(draft)?, ms, canvas)?;
-        self.retain_runs(&layers);
-        loop {
-            super::jobs::check(cancel)?;
-            let result = self.prime(draft, ms, &layers, true);
-            super::jobs::check(cancel)?;
-            match result {
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                other => return other,
-            }
-        }
-    }
-
-    pub(super) fn rendered_ids(&self) -> impl Iterator<Item = &str> {
-        self.rendered
-            .iter()
-            .zip(&self.asset_layers)
-            .filter(|(_, asset)| **asset)
-            .filter_map(|(id, _)| id.as_str())
-    }
-
-    pub(super) fn rendered_source(&self) -> Value {
-        match self.rendered.as_slice() {
-            [] => Value::Null,
-            [single] => single.clone(),
-            multiple => Value::Array(multiple.to_vec()),
-        }
-    }
-
-    pub(super) fn sampled(&self) -> Value {
-        self.values.clone()
-    }
-
-    fn allocate(&mut self, size: Size<i32, Buffer>, heads: usize) -> io::Result<()> {
         if self.back.len() != heads || self.back.first().is_none_or(|t| t.size() != size) {
             self.back.clear();
             self.scratch = None;
@@ -222,7 +263,7 @@ impl Scene {
             }
             for _ in 0..heads {
                 self.back.push(
-                    self.renderer
+                    renderer
                         .create_buffer(FORMAT, size)
                         .map_err(io::Error::other)?,
                 );
@@ -231,18 +272,9 @@ impl Scene {
         Ok(())
     }
 
-    pub(crate) fn draw(
-        &mut self,
-        draft: &Value,
-        ms: f64,
-        layout: [u32; 3],
-        exact: bool,
-    ) -> io::Result<()> {
-        self.draw_history(draft, &journey::history(draft)?, ms, layout, exact)
-    }
-
     fn draw_history(
         &mut self,
+        gpu: &mut Gpu,
         draft: &Value,
         history: &History,
         ms: f64,
@@ -269,7 +301,7 @@ impl Scene {
             self.inputs.use_live_loader();
             self.prime(draft, ms, &layers, false)?;
         }
-        self.allocate(size.into(), heads.into())?;
+        self.allocate(&mut gpu.renderer, size.into(), heads.into())?;
         self.retain_sources(phases, &layers);
         let mut rendered = Vec::with_capacity(layers.len());
         let mut asset_layers = Vec::with_capacity(layers.len());
@@ -296,7 +328,7 @@ impl Scene {
                 rendered.push(id.into());
                 let key = (id.into(), layer.run.map(|run| run.origin));
                 Some(sample.prepare(
-                    &mut self.renderer,
+                    &mut gpu.renderer,
                     self.sources.entry(key).or_default(),
                     layer,
                 )?)
@@ -313,10 +345,10 @@ impl Scene {
                     canvas,
                     layer,
                     phase,
-                    gradient: &self.gradient,
+                    gradient: &gpu.gradient,
                 };
                 let element = match source.as_deref_mut() {
-                    Some(Source::Rain(r, _)) => r.frame(&mut self.renderer, view, canvas, at)?,
+                    Some(Source::Rain(r, _)) => r.frame(&mut gpu.renderer, view, canvas, at)?,
                     Some(Source::Shader(s)) => s.frame(
                         view,
                         canvas,
@@ -325,15 +357,15 @@ impl Scene {
                         frame,
                     ),
                     Some(Source::Picture(t) | Source::Video(_, t)) => {
-                        pass.paint(&mut self.renderer, target, Some((t, pass.crop(t))))?;
+                        pass.paint(&mut gpu.renderer, target, Some((t, pass.crop(t))))?;
                         continue;
                     }
                     None => {
-                        pass.paint(&mut self.renderer, target, None)?;
+                        pass.paint(&mut gpu.renderer, target, None)?;
                         continue;
                     }
                 };
-                pass.composite(&mut self.renderer, target, &mut self.scratch, element)?;
+                pass.composite(&mut gpu.renderer, target, &mut self.scratch, element)?;
             }
         }
         if self.replay {
@@ -356,13 +388,7 @@ impl Scene {
         }
     }
 
-    pub(crate) fn capture(&mut self, path: &Path) -> io::Result<()> {
-        self.readback()?
-            .save_with_format(path, image::ImageFormat::Png)
-            .map_err(io::Error::other)
-    }
-
-    pub(super) fn readback(&mut self) -> io::Result<RgbaImage> {
+    fn readback(&mut self, renderer: &mut GlesRenderer) -> io::Result<RgbaImage> {
         let size = self
             .front
             .first()
@@ -374,16 +400,12 @@ impl Scene {
         let stride = usize::try_from(w * 4).map_err(io::Error::other)?;
         let mut image = RgbaImage::new(w * n, h);
         for (i, t) in self.front.iter_mut().enumerate() {
-            let fb = self.renderer.bind(t).map_err(io::Error::other)?;
-            let mapping = self
-                .renderer
+            let fb = renderer.bind(t).map_err(io::Error::other)?;
+            let mapping = renderer
                 .copy_framebuffer(&fb, Rectangle::from_size(size), FORMAT)
                 .map_err(io::Error::other)?;
             drop(fb);
-            let bytes = self
-                .renderer
-                .map_texture(&mapping)
-                .map_err(io::Error::other)?;
+            let bytes = renderer.map_texture(&mapping).map_err(io::Error::other)?;
             if bytes.len() != stride * usize::try_from(h).map_err(io::Error::other)? {
                 return Err(io::Error::other("invalid GLES readback size"));
             }

@@ -78,6 +78,26 @@ fn export_checks_linked_uniforms() -> io::Result<()> {
     Ok(())
 }
 
+fn write_media(path: &Path, kind: &str, color: &str, rgb: [u8; 3]) -> io::Result<()> {
+    if kind == "image" {
+        image::RgbImage::from_pixel(32, 24, image::Rgb(rgb))
+            .save(path)
+            .map_err(io::Error::other)?;
+    } else {
+        let pattern = format!("color={color}:size=32x24:rate=1:duration=1");
+        assert!(
+            Command::new("ffmpeg")
+                .args([
+                    "-v", "error", "-y", "-f", "lavfi", "-i", &pattern, "-threads", "1"
+                ])
+                .arg(path)
+                .status()?
+                .success()
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn invalidate_reopens_replaced_images_and_clips() -> io::Result<()> {
     let dir = tempfile::tempdir()?;
@@ -88,22 +108,7 @@ fn invalidate_reopens_replaced_images_and_clips() -> io::Result<()> {
         let draft =
             json!({"phases":[{"type":kind,"source":"local"}],"assets":{"local":{"path":path}}});
         for (color, rgb) in [("red", [255, 0, 0]), ("blue", [0, 0, 255])] {
-            if kind == "image" {
-                image::RgbImage::from_pixel(32, 24, image::Rgb(rgb))
-                    .save(&path)
-                    .map_err(io::Error::other)?;
-            } else {
-                let pattern = format!("color={color}:size=32x24:rate=1:duration=1");
-                assert!(
-                    Command::new("ffmpeg")
-                        .args([
-                            "-v", "error", "-y", "-f", "lavfi", "-i", &pattern, "-threads", "1"
-                        ])
-                        .arg(&path)
-                        .status()?
-                        .success()
-                );
-            }
+            write_media(&path, kind, color, rgb)?;
             scene.invalidate_media();
             scene.draw(&draft, 0., [32, 24, 1], true)?;
             scene.capture(&capture)?;
@@ -120,6 +125,7 @@ fn invalidate_reopens_replaced_images_and_clips() -> io::Result<()> {
 
 fn video_textures(scene: &Scene) -> Vec<u32> {
     let mut ids: Vec<_> = scene
+        .main
         .sources
         .values()
         .flatten()
@@ -182,7 +188,9 @@ fn overlapping_runs_reuse_only_active_video_textures() -> io::Result<()> {
         history.record(99_000. + f64::from(i), Action::Retry)?;
     }
     history.record(101_000., Action::UnlockDisk)?;
-    scene.draw_history(&draft, &history, 101_500., layout, true)?;
+    scene
+        .main
+        .draw_history(&mut scene.gpu, &draft, &history, 101_500., layout, true)?;
     assert_eq!(video_textures(&scene).len(), 2);
     assert_eq!(scene.readback()?, reference);
     Ok(())
@@ -208,7 +216,9 @@ fn mixed_custom_shader_replays_desktop_controls_on_unlock() -> io::Result<()> {
     ]);
     let mut scene = Scene::new(preview_renderer()?)?;
     let mut draw = |ms| -> io::Result<_> {
-        scene.draw_history(&draft, &history, ms, [32, 24, 1], true)?;
+        scene
+            .main
+            .draw_history(&mut scene.gpu, &draft, &history, ms, [32, 24, 1], true)?;
         Ok((scene.rendered_source(), scene.sampled(), scene.readback()?))
     };
     let mid = draw(99_500.)?;
@@ -218,5 +228,73 @@ fn mixed_custom_shader_replays_desktop_controls_on_unlock() -> io::Result<()> {
     assert_eq!(draw(90_000.)?.0, "solid");
     assert_eq!(draw(950.)?.1, json!({"sky":{"level":0.25}}));
     assert_eq!(draw(99_500.)?, mid);
+    Ok(())
+}
+
+#[test]
+fn audition_uses_its_own_shader_history_and_preserves_main_on_error() -> io::Result<()> {
+    let mut scene = Scene::new(preview_renderer()?)?;
+    let mut draft = shader_draft();
+    let mut history = History::new();
+    history.record(100., Action::ShowLuks)?;
+    scene.draw(&draft, 3500., [32, 24, 2], true)?;
+    let pixels = scene.readback()?;
+    let main = scene.textures();
+    assert_eq!(scene.audition_textures(), Vec::<u32>::new());
+    scene.audition(&draft, &history, 350., [16, 16, 1])?;
+    let preview = scene.audition_textures();
+    assert_eq!(scene.audition.values, json!({"sky":{"level":0.25}}));
+    assert_eq!(preview.len(), 1);
+    assert!(!main.contains(&preview[0]));
+    draft["phases"][1]["a"] = json!("invalid");
+    assert!(scene.audition(&draft, &history, 600., [32, 24, 2]).is_err());
+    assert_eq!(scene.audition_textures(), preview);
+    scene.clear_audition();
+    assert_eq!(scene.audition_textures(), Vec::<u32>::new());
+    assert_eq!(scene.textures(), main);
+    assert_eq!(scene.rendered_source(), json!(["sky", "solid"]));
+    assert_eq!(scene.sampled(), json!({"sky":{"level":0.5}}));
+    assert_eq!(scene.readback()?, pixels);
+    Ok(())
+}
+
+#[test]
+fn audition_pins_its_own_images_and_video_even_for_the_same_path() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    for (kind, name) in [("image", "still.png"), ("video", "clip.mkv")] {
+        let mut scene = Scene::new(preview_renderer()?)?;
+        let path = dir.path().join(name);
+        let draft =
+            json!({"phases":[{"type":kind,"source":"local"}],"assets":{"local":{"path":path}}});
+        let layout = [32, 24, 1];
+        write_media(&path, kind, "red", [255, 0, 0])?;
+        scene.draw(&draft, 0., layout, true)?;
+        let red = scene.readback()?;
+        assert!(red.get_pixel(10, 10)[0] > 240);
+        let replacement = dir.path().join(format!("new-{name}"));
+        write_media(&replacement, kind, "blue", [0, 0, 255])?;
+        std::fs::rename(replacement, &path)?;
+
+        let history = History::new();
+        let start = std::time::Instant::now();
+        loop {
+            match scene.audition(&draft, &history, 0., layout) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(start.elapsed() < Duration::from_secs(10), "{kind}");
+                    assert_eq!(scene.audition_textures(), Vec::<u32>::new());
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                result => break result?,
+            }
+        }
+        let blue = scene.audition.readback(&mut scene.gpu.renderer)?;
+        assert!(blue.get_pixel(10, 10)[2] > 240);
+        scene.audition.inputs.verify()?;
+        assert!(scene.inputs().verify().is_err());
+        scene.clear_audition();
+        assert!(scene.audition.inputs.reader(&path).is_err());
+        scene.draw(&draft, 0., layout, true)?;
+        assert_eq!(scene.readback()?, red);
+    }
     Ok(())
 }
