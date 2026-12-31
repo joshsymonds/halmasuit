@@ -272,6 +272,8 @@ fn invalid() -> io::Error {
 
 impl Index {
     fn probe(path: &Path, lifetime: &Weak<()>, full: bool) -> io::Result<Self> {
+        // Preserve /proc/<pid>/fd paths. Resolving links here would reopen
+        // the mutable asset name instead of the pinned file.
         let mut probe = Command::new("ffprobe");
         probe
             .args([
@@ -289,7 +291,7 @@ impl Index {
                 "compact=p=1:nk=1",
                 "-i",
             ])
-            .arg(path.canonicalize()?);
+            .arg(std::path::absolute(path)?);
         run(&mut probe, lifetime, |stdout| {
             Self::read_index(stdout, full)
         })
@@ -420,7 +422,7 @@ impl Index {
                 &format!("{seek:.0}us"),
                 "-i",
             ])
-            .arg(path.canonicalize()?)
+            .arg(std::path::absolute(path)?)
             .args([
                 "-map",
                 "0:v:0",
@@ -524,6 +526,27 @@ mod tests {
                 .success()
         );
         path
+    }
+
+    #[test]
+    fn probe_and_decode_use_the_pinned_file_after_replacement() -> io::Result<()> {
+        use super::super::jobs::Inputs;
+
+        let dir = tempfile::tempdir()?;
+        let path = fixture(
+            dir.path(),
+            "pin.mkv",
+            "testsrc=size=32x24:rate=1:duration=1",
+        );
+        let mut inputs = Inputs::default();
+        let pinned = inputs.pin(&path)?;
+        std::fs::remove_file(&path)?;
+        std::fs::write(&path, b"replacement")?;
+        // Publication must fail, but neither decoder may follow the new name.
+        assert!(inputs.verify().is_err());
+        let frame = Media::default().frame(0, &pinned, 0., false, true)?;
+        assert_eq!(frame.dimensions(), (32, 24));
+        Ok(())
     }
 
     #[test]
