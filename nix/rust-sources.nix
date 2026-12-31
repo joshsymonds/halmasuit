@@ -15,7 +15,7 @@ let
   # even when a registry crate has the same name.
   bySource = builtins.partition (pkg: !(pkg ? source)) lock.package;
   localNames = map (pkg: pkg.name) bySource.right;
-  locked = builtins.listToAttrs (lib.concatMap (pkg:
+  allLocked = builtins.listToAttrs (lib.concatMap (pkg:
     let
       versioned = "${pkg.name} ${pkg.version}";
       # Cargo qualifies a dependency only as far as needed for uniqueness.
@@ -23,7 +23,7 @@ let
     in
     map (key: lib.nameValuePair key pkg) keys
   ) (bySource.right ++ bySource.wrong));
-  closureFor = name: builtins.genericClosure {
+  closureFor = locked: name: builtins.genericClosure {
     startSet = [ { key = name; } ];
     operator = { key }: map (dep: { key = dep; }) (locked.${key}.dependencies or []);
   };
@@ -71,11 +71,38 @@ let
 in
 { name, frameAudit ? false, backdrop ? false }:
 let
+  # Cargo resolves optional dependencies even with their feature disabled.
+  # Project out backdrop's direct edges before walking the graph. Keep the
+  # empty feature for check-cfg, and retain edges also used by dev targets.
+  project = name == "halmasuit" && !backdrop;
+  compositor = packages.halmasuit.toml;
+  creatorDeps = map (edge:
+    assert lib.hasPrefix "dep:" edge;
+    let dep = lib.removePrefix "dep:" edge;
+    in assert compositor.dependencies.${dep}.optional; dep
+  ) compositor.features.backdrop;
+  projected = compositor // {
+    dependencies = removeAttrs compositor.dependencies creatorDeps;
+    features = compositor.features // { backdrop = []; };
+  };
+  removed = builtins.filter (dep:
+    !(projected.dev-dependencies or {} ? ${dep})
+    && !(projected.build-dependencies or {} ? ${dep})
+  ) creatorDeps;
+  locked = allLocked // lib.optionalAttrs project {
+    halmasuit = allLocked.halmasuit // {
+      dependencies = builtins.filter (edge:
+        !(builtins.elem allLocked.${edge}.name removed)
+      ) allLocked.halmasuit.dependencies;
+    };
+  };
   closure =
     assert lib.assertMsg (packages ? ${name} && builtins.elem name localNames)
       "rustSrcFor: ${name} must be a local package in Cargo.toml and Cargo.lock";
-    map ({ key }: locked.${key}) (closureFor name);
-  local = map (pkg: packages.${pkg.name}) (builtins.filter (pkg: !(pkg ? source)) closure);
+    map ({ key }: locked.${key}) (closureFor locked name);
+  local = map (pkg: packages.${pkg.name} // lib.optionalAttrs (project && pkg.name == name) {
+    toml = projected;
+  }) (builtins.filter (pkg: !(pkg ? source)) closure);
   selected = map (pkg: pkg.path) local;
   members = builtins.filter (path: builtins.elem path selected) manifest.workspace.members;
 
@@ -89,7 +116,8 @@ let
 
   # Preserve workspace settings, profiles and inherited dependencies. Cargo
   # opens even unused path patches, so omit those outside this resolution.
-  workspaceManifest = (pkgs.formats.toml {}).generate "Cargo.toml" (manifest // {
+  renderManifest = (pkgs.formats.toml {}).generate "Cargo.toml";
+  rootManifest = renderManifest (manifest // {
     workspace = manifest.workspace // {
       inherit members;
       dependencies = lib.getAttrs inherited manifest.workspace.dependencies;
@@ -108,7 +136,7 @@ let
     ../crates/halmasuit/tests
     ../crates/halmasuit-session/tests
     ../crates/halmasuit/src/preview.rs
-  ] ++ lib.optionals (!backdrop) [
+  ] ++ lib.optional project ../crates/halmasuit/Cargo.toml ++ lib.optionals (!backdrop) [
     ../crates/halmasuit/src/backdrop
     ../crates/halmasuit/src/studio_gl.rs
   ] ++ lib.optionals (!frameAudit) [
@@ -129,15 +157,22 @@ let
   };
 in
 pkgs.runCommandLocal "source" {
-  inherit files workspaceManifest;
+  inherit files;
+  # rust-deps compares generated manifests together and hashes each
+  # remaining member manifest directly from the filtered files tree.
+  workspaceManifest = if project then pkgs.linkFarm "manifests" {
+    "Cargo.toml" = rootManifest;
+    "crates/halmasuit/Cargo.toml" = renderManifest projected;
+  } else rootManifest;
   workspaceLock = pkgs.writeText "Cargo.lock" lockFileContents;
   passthru = {
-    inherit lockFileContents members;
+    inherit lockFileContents;
+    members = lib.subtractLists (lib.optional project packages.halmasuit.path) members;
     workspaceTargets = lib.concatMap (pkg: pkg.targets) local;
   };
 } ''
   cp -R "$files" "$out"
   chmod -R u+w "$out"
-  cp "$workspaceManifest" "$out/Cargo.toml"
+  ${if project then ''cp -RL "$workspaceManifest/." "$out/"'' else ''cp "$workspaceManifest" "$out/Cargo.toml"''}
   cp "$workspaceLock" "$out/Cargo.lock"
 ''

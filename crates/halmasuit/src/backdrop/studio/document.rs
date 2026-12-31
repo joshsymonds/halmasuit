@@ -14,11 +14,121 @@ pub struct Document {
     project: Project,
     pub path: Option<PathBuf>,
     saved: Value,
-    back: Vec<Value>,
-    forward: Vec<Value>,
+    last_import: u64,
+    back: Vec<Vec<Change>>,
+    forward: Vec<Vec<Change>>,
     watch: Option<(String, Option<Stamp>)>,
     pub selected: String,
 }
+
+// Each change exchanges its payload with the live draft. Undo and redo thus
+// share one representation and never retain unchanged assets or controls.
+enum Change {
+    Field(String, Vec<Self>),
+    Member(String, Option<Value>),
+    Item(usize, Vec<Self>),
+    Text {
+        start: usize,
+        len: usize,
+        previous: String,
+    },
+    Replace(Value),
+}
+
+impl Change {
+    fn between(old: &Value, new: &Value) -> Vec<Self> {
+        let mut changes = Vec::new();
+        match (old, new) {
+            (Value::Object(a), Value::Object(b)) => {
+                for (key, value) in a {
+                    if let Some(next) = b.get(key) {
+                        let nested = Self::between(value, next);
+                        if !nested.is_empty() {
+                            changes.push(Self::Field(key.clone(), nested));
+                        }
+                    } else {
+                        changes.push(Self::Member(key.clone(), Some(value.clone())));
+                    }
+                }
+                for key in b.keys().filter(|key| !a.contains_key(*key)) {
+                    changes.push(Self::Member(key.clone(), None));
+                }
+            }
+            (Value::Array(a), Value::Array(b)) if a.len() == b.len() => {
+                for (i, (value, next)) in a.iter().zip(b).enumerate() {
+                    let nested = Self::between(value, next);
+                    if !nested.is_empty() {
+                        changes.push(Self::Item(i, nested));
+                    }
+                }
+            }
+            _ if old == new => {}
+            (Value::String(a), Value::String(b)) => {
+                // Keep only the edited span, even for multi-megabyte GLSL.
+                let start = common_bytes(a.chars(), b.chars());
+                let tail = common_bytes(a[start..].chars().rev(), b[start..].chars().rev());
+                changes.push(Self::Text {
+                    start,
+                    len: b.len() - start - tail,
+                    previous: a[start..a.len() - tail].to_owned(),
+                });
+            }
+            _ => changes.push(Self::Replace(old.clone())),
+        }
+        changes
+    }
+
+    fn exchange(changes: &mut [Self], current: &mut Value) {
+        for change in changes {
+            match change {
+                Self::Field(key, nested) => Self::exchange(nested, &mut current[key.as_str()]),
+                Self::Item(i, nested) => Self::exchange(nested, &mut current[*i]),
+                Self::Member(key, value) => {
+                    let map = current
+                        .as_object_mut()
+                        .expect("history member belongs to object");
+                    *value = match value.take() {
+                        Some(v) => map.insert(key.clone(), v),
+                        None => map.remove(key),
+                    };
+                }
+                Self::Text {
+                    start,
+                    len,
+                    previous,
+                } => {
+                    let Value::String(text) = current else {
+                        unreachable!("history text belongs to string")
+                    };
+                    let range = *start..*start + *len;
+                    let removed = text[range.clone()].to_owned();
+                    text.replace_range(range, previous);
+                    *len = previous.len();
+                    *previous = removed;
+                }
+                Self::Replace(value) => std::mem::swap(value, current),
+            }
+        }
+    }
+}
+
+fn common_bytes(a: impl Iterator<Item = char>, b: impl Iterator<Item = char>) -> usize {
+    a.zip(b)
+        .take_while(|(x, y)| x == y)
+        .map(|(c, _)| c.len_utf8())
+        .sum()
+}
+
+fn highest_import(draft: &Value) -> u64 {
+    draft["assets"]
+        .as_object()
+        .into_iter()
+        .flat_map(serde_json::Map::keys)
+        .filter_map(|id| id.strip_prefix("file-")?.parse().ok())
+        .max()
+        .unwrap_or_default()
+}
+
 type Stamp = (u64, i64, i64, u64);
 
 fn stamp(path: &str) -> Option<Stamp> {
@@ -55,16 +165,13 @@ fn assign(draft: &mut Value, i: usize, cmd: &Value) -> io::Result<()> {
             .position(|p| *p == name)
             .ok_or_else(|| io::Error::other("unknown phase"))?,
     };
-    let mut value = draft["phases"][index].clone();
-    for key in ["type", "source", "effect", "ms", "a", "b"] {
-        if let Some(v) = cmd.get(key) {
-            value[key] = v.clone();
-        }
-    }
     for j in 0..PHASES.len() {
         if j == index || cmd["phase"] == "all" {
-            value["cue"] = draft["phases"][j]["cue"].clone();
-            draft["phases"][j] = value.clone();
+            for key in ["type", "source", "effect", "ms", "a", "b"] {
+                if let Some(v) = cmd.get(key) {
+                    draft["phases"][j][key] = v.clone();
+                }
+            }
         }
     }
     Ok(())
@@ -124,9 +231,14 @@ fn source(draft: &Value, id: &str, file: &str) -> String {
     if !matches!(id, "hexrain" | "horizon" | "hanami") && asset["type"] != "shader" {
         return String::new();
     }
-    asset["files"][file]
-        .as_str()
-        .or_else(|| asset["text"].as_str())
+    let embedded = if id == "hexrain" {
+        asset["files"][file]
+            .as_str()
+            .or_else(|| asset["text"].as_str())
+    } else {
+        asset["text"].as_str()
+    };
+    embedded
         .map(str::to_owned)
         .or_else(|| fs::read_to_string(source_path(draft, id, file)?).ok())
         .unwrap_or_default()
@@ -155,6 +267,7 @@ impl Document {
     pub fn open(path: Option<&Path>) -> io::Result<Self> {
         let project = Project::open(path)?;
         Ok(Self {
+            last_import: highest_import(&project.draft),
             saved: project.draft.clone(),
             project,
             path: path
@@ -187,9 +300,11 @@ impl Document {
     }
     pub fn replace(&mut self, next: Value) -> io::Result<()> {
         project::validate(&next)?;
-        if self.draft() != &next {
-            self.back
-                .push(std::mem::replace(&mut self.project.draft, next));
+        let changes = Change::between(self.draft(), &next);
+        if !changes.is_empty() {
+            self.last_import = self.last_import.max(highest_import(&next));
+            self.project.draft = next;
+            self.back.push(changes);
             self.forward.clear();
         }
         Ok(())
@@ -203,10 +318,19 @@ impl Document {
             } else {
                 (&mut self.forward, &mut self.back)
             };
-            let next = from
+            let mut changes = from
                 .pop()
                 .ok_or_else(|| io::Error::other("no more history"))?;
-            to.push(std::mem::replace(&mut self.project.draft, next));
+            Change::exchange(&mut changes, &mut self.project.draft);
+            to.push(changes);
+            return Ok(Value::Null);
+        }
+        if op == "pass" {
+            let name = field(cmd, "file")?;
+            if id != "hexrain" || !PASSES.contains(&name) {
+                return Err(io::Error::other("unknown pass"));
+            }
+            name.clone_into(&mut self.selected);
             return Ok(Value::Null);
         }
         let mut next = self.draft().clone();
@@ -218,7 +342,19 @@ impl Document {
             "assign" => assign(&mut next, index, cmd)?,
             "import" => {
                 let kind = field(cmd, "type")?;
-                let new = project::import(&mut next, Path::new(field(cmd, "path")?), kind)?;
+                // Project chooses the first vacant ID. A buffer can still
+                // refer to that ID after undo, so advance across branches.
+                let serial = self
+                    .last_import
+                    .checked_add(1)
+                    .ok_or_else(|| io::Error::other("asset IDs exhausted"))?;
+                let new = format!("file-{serial}");
+                let temporary = project::import(&mut next, Path::new(field(cmd, "path")?), kind)?;
+                if temporary != new {
+                    let assets = next["assets"].as_object_mut().expect("validated assets");
+                    let asset = assets.remove(&temporary).expect("imported asset");
+                    assets.insert(new.clone(), asset);
+                }
                 assign(
                     &mut next,
                     index,
@@ -240,13 +376,6 @@ impl Document {
                 if id == "hexrain" {
                     self.selected = file.to_owned();
                 }
-            }
-            "pass" => {
-                let name = field(cmd, "file")?;
-                if !PASSES.contains(&name) {
-                    return Err(io::Error::other("unknown pass"));
-                }
-                name.clone_into(&mut self.selected);
             }
             "reload" if matches!(id.as_str(), "hexrain" | "hanami" | "horizon") => {
                 let path = source_path(&next, &id, &self.selected)
@@ -306,13 +435,15 @@ impl Document {
                     serde_json::from_value(draft["controls"][id].clone()).unwrap_or_default();
                 m.resolve(&edits, Some(PHASES[i]))
             });
-        let files = if id == "hexrain" {
-            PASSES.as_slice()
+        let (files, file) = if id == "hexrain" {
+            (PASSES.as_slice(), self.selected.as_str())
+        } else if matches!(id, "hanami" | "horizon") || draft["assets"][id]["type"] == "shader" {
+            (["main"].as_slice(), "main")
         } else {
-            &[]
+            ([].as_slice(), "")
         };
         json!({"draft":draft,"active":id,"path":self.path,"dirty":self.dirty(),"manifest":manifest,"values":values,
-            "source_text":source(draft,id,&self.selected),"files":files,"file":self.selected,
+            "source_text":source(draft,id,file),"files":files,"file":file,
             "export_errors":super::export::diagnostics(draft)})
     }
 }
@@ -380,6 +511,83 @@ mod tests {
                     .eq_ignore_ascii_case(name)
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn history_retains_only_changed_spans_and_round_trips_extensions() -> io::Result<()> {
+        let mut doc = Document::open(None)?;
+        let large = "λ".repeat(100_000);
+        let mut before = doc.draft().clone();
+        before["extension"] = json!({"source":format!("{large}🌕tail"),"other":large,"old":null});
+        doc.replace(before.clone())?;
+        let mut after = before.clone();
+        after["extension"] = json!({"source":format!("{large}🌖!tail"),"other":large,"new":[1]});
+        doc.replace(after.clone())?;
+        let [Change::Field(key, nested)] = doc.back.last().unwrap().as_slice() else {
+            panic!("only the extension should be retained");
+        };
+        assert_eq!(key, "extension");
+        assert_eq!(nested.len(), 3);
+        assert!(nested.iter().any(|change| matches!(change,
+            Change::Field(k, span) if k == "source" && matches!(span.as_slice(),
+                [Change::Text {previous, ..}] if previous == "🌕"))));
+        for _ in 0..2 {
+            doc.edit(0, &json!({"op":"undo"}))?;
+            assert_eq!(doc.draft(), &before);
+            doc.edit(0, &json!({"op":"redo"}))?;
+            assert_eq!(doc.draft(), &after);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn apply_all_patches_only_requested_fields() -> io::Result<()> {
+        let mut doc = Document::open(None)?;
+        let mut draft = doc.draft().clone();
+        draft["phases"][0]["extension"] = json!({"custom":true});
+        draft["phases"][0]["ms"] = json!(42);
+        doc.replace(draft.clone())?;
+        doc.edit(3, &json!({"op":"assign","phase":"all","effect":"cut"}))?;
+        for phase in draft["phases"].as_array_mut().unwrap() {
+            phase["effect"] = json!("cut");
+        }
+        assert_eq!(doc.draft(), &draft);
+        Ok(())
+    }
+
+    #[test]
+    fn single_file_shaders_are_independent_of_hexrain_pass() -> io::Result<()> {
+        let mut doc = Document::open(None)?;
+        let pass = json!({"op":"pass","file":PASSES[2]});
+        doc.edit(0, &pass)?;
+        for id in ["hanami", "horizon"] {
+            doc.edit(1, &json!({"op":"assign","source":id}))?;
+            assert!(doc.edit(1, &pass).is_err());
+            doc.edit(1, &json!({"op":"source","file":"main","text":id}))?;
+            let view = doc.inspect(1);
+            assert_eq!(view["file"], "main");
+            assert_eq!(view["source_text"], id);
+        }
+        assert_eq!(doc.inspect(0)["file"], PASSES[2]);
+        Ok(())
+    }
+
+    #[test]
+    fn branching_after_undo_never_reuses_import_identity() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("local.glsl");
+        fs::write(&path, "first")?;
+        let mut doc = Document::open(Some(&path))?;
+        let import = json!({"op":"import","type":"shader","path":path});
+        assert_eq!(doc.edit(1, &import)?, "file-2");
+        doc.edit(1, &json!({"op":"undo"}))?;
+        fs::write(&path, "second")?;
+        assert_eq!(doc.edit(1, &import)?, "file-3");
+        assert!(doc.edit(1, &json!({"op":"redo"})).is_err());
+        assert_eq!(doc.inspect(1)["file"], "main");
+        assert_eq!(doc.inspect(1)["source_text"], "second");
+        assert!(doc.draft()["assets"].get("file-2").is_none());
         Ok(())
     }
 }

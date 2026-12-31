@@ -4,7 +4,7 @@ use std::time::Instant;
 use std::{fs, io};
 
 use serde_json::{Value, json};
-use smithay::backend::egl::native::EGLSurfacelessDisplay;
+use smithay::backend::egl::{EGLDevice, native::EGLSurfacelessDisplay};
 use smithay::backend::renderer::gles::{GlesRenderer, ffi};
 
 use crate::drm::create_renderer;
@@ -21,6 +21,36 @@ pub fn preview_renderer() -> io::Result<GlesRenderer> {
         .find(|d| d.render_device_path().is_ok_and(|p| p == path))
         .ok_or_else(|| io::Error::other(format!("no EGL device for {}", path.display())))?;
     create_renderer(device)
+}
+
+fn software(name: &str, egl: Option<bool>) -> Option<bool> {
+    let name = name.to_ascii_lowercase();
+    if ["llvmpipe", "softpipe", "swiftshader", "swrast"]
+        .iter()
+        .any(|s| name.contains(s))
+    {
+        Some(true)
+    } else {
+        egl
+    }
+}
+
+/// Identify the actual display serving this context. A requested node or a
+/// renderer model string alone cannot establish physical device identity.
+pub fn identity(renderer: &mut GlesRenderer) -> io::Result<(Value, i32)> {
+    let (mut info, bits) = renderer.with_context(device).map_err(io::Error::other)?;
+    let egl = EGLDevice::device_for_display(renderer.egl_context().display()).ok();
+    let soft = software(
+        info["renderer"].as_str().unwrap_or_default(),
+        egl.as_ref().map(EGLDevice::is_software),
+    );
+    info["software"] = json!(soft);
+    info["render_node"] = json!(
+        egl.and_then(|d| d.render_device_path().ok())
+            .and_then(|p| fs::canonicalize(p).ok())
+    );
+    let enabled = soft == Some(false) && (1..=64).contains(&bits);
+    Ok((info, if enabled { bits } else { 0 }))
 }
 
 pub struct Timing {
@@ -81,14 +111,18 @@ pub fn measure<T>(
     let mut disjoint = 0;
     // SAFETY: All calls run in the same current Smithay context, with
     // storage for one object/result. Only use EXT when the timer has bits.
-    renderer
+    let begin = renderer
         .with_context(|gl| unsafe {
             gl.Finish();
             if bits > 0 {
                 gl.GenQueriesEXT(1, &raw mut query);
                 gl.GetIntegerv(ffi::GPU_DISJOINT_EXT, &raw mut disjoint);
+            }
+            let start = Instant::now();
+            if bits > 0 {
                 gl.BeginQueryEXT(ffi::TIME_ELAPSED_EXT, query);
             }
+            start
         })
         .map_err(io::Error::other)?;
 
@@ -102,7 +136,7 @@ pub fn measure<T>(
                 gl.EndQueryEXT(ffi::TIME_ELAPSED_EXT);
             }
             gl.Finish();
-            let wall_ns = start.elapsed().as_nanos();
+            let wall_ns = begin.elapsed().as_nanos();
             let mut elapsed = 0;
             if bits > 0 {
                 gl.GetQueryObjectui64vEXT(query, ffi::QUERY_RESULT_EXT, &raw mut elapsed);
@@ -116,14 +150,36 @@ pub fn measure<T>(
     if error != ffi::NO_ERROR {
         return Err(io::Error::other(format!("profile GL error {error:#x}")));
     }
-    let valid = bits > 0 && disjoint == 0 && wall_ns < (1_u128 << bits);
     Ok((
         output,
-        Timing {
-            submit_ns,
-            wall_ns,
-            gl_elapsed_ns: valid.then_some(gl_ns),
-            disjoint: disjoint != 0,
-        },
+        timing(bits, disjoint != 0, submit_ns, wall_ns, gl_ns),
     ))
+}
+
+pub fn timing(bits: i32, disjoint: bool, submit_ns: u128, wall_ns: u128, elapsed: u64) -> Timing {
+    let valid = (1..=64).contains(&bits)
+        && !disjoint
+        && wall_ns < (1_u128 << bits)
+        && elapsed > 0
+        && u128::from(elapsed) <= wall_ns;
+    Timing {
+        submit_ns,
+        wall_ns,
+        gl_elapsed_ns: valid.then_some(elapsed),
+        disjoint,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn ambiguous_egl_cannot_promote_a_software_timer() {
+        for renderer in ["llvmpipe (LLVM)", "softpipe", "SwiftShader", "swrast"] {
+            assert_eq!(software(renderer, Some(false)), Some(true));
+        }
+        assert_eq!(software("other", None), None);
+        assert_eq!(software("other", Some(true)), Some(true));
+        assert_eq!(software("other", Some(false)), Some(false));
+    }
 }

@@ -35,6 +35,8 @@ use winit::{
 pub trait App {
     /// Draw and publish all heads before constructing UI shapes.
     fn prepare(&mut self);
+    /// Includes contention with a profiler in another Studio process.
+    fn profiling(&self) -> bool;
     fn update(&mut self, root: &mut egui::Ui, textures: &[TextureId]);
     /// Live GL_TEXTURE_2D names owned by the scene.
     fn textures(&self) -> Vec<u32>;
@@ -89,6 +91,8 @@ impl ApplicationHandler for Host {
             WindowEvent::CloseRequested => {
                 if studio.app.close_requested() {
                     events.exit();
+                } else {
+                    studio.redraw.input = true;
                 }
             }
             WindowEvent::RedrawRequested => self.update(events, true),
@@ -100,7 +104,7 @@ impl ApplicationHandler for Host {
                     window.resize_surface(&studio.gpu.surface, &studio.gpu.context);
                 }
                 if studio.input.on_window_event(window, &event).repaint {
-                    window.request_redraw();
+                    studio.redraw.input = true;
                 }
             }
         }
@@ -118,7 +122,9 @@ impl ApplicationHandler for Host {
             self.update(events, false);
         }
         if let Some(studio) = &self.studio {
-            studio.gpu.window.request_redraw();
+            if studio.redraw.requested(studio.app.profiling()) {
+                studio.gpu.window.request_redraw();
+            }
             events.set_control_flow(ControlFlow::WaitUntil(studio.deadline));
         }
     }
@@ -144,6 +150,25 @@ impl Host {
     }
 }
 
+// Keep the deadline ticking for IPC and CPU UI even when no swap is due.
+// A queued Wayland redraw may arrive after profiling has started.
+#[derive(Default)]
+struct Redraw {
+    input: bool,
+}
+
+impl Redraw {
+    const fn requested(&self, profiling: bool) -> bool {
+        self.input || !profiling
+    }
+
+    const fn take(&mut self, profiling: bool) -> bool {
+        let requested = self.requested(profiling);
+        self.input = false;
+        requested
+    }
+}
+
 // Field order keeps the external EGL objects alive until both renderers drop.
 struct Studio {
     app: Box<dyn App>,
@@ -151,6 +176,8 @@ struct Studio {
     ctx: egui::Context,
     painter: egui_glow::Painter,
     textures: Textures,
+    pending: egui::TexturesDelta,
+    redraw: Redraw,
     gpu: Gpu,
     deadline: Instant,
 }
@@ -178,6 +205,8 @@ impl Studio {
             ctx,
             painter,
             textures: Textures::default(),
+            pending: egui::TexturesDelta::default(),
+            redraw: Redraw::default(),
             gpu,
             deadline: Instant::now() + Duration::from_millis(100),
         })
@@ -186,14 +215,14 @@ impl Studio {
     fn update(&mut self, present: bool) -> io::Result<bool> {
         let window = &self.gpu.window;
         let size = window.inner_size();
-        let present = present && size.width != 0 && size.height != 0;
         let mut input = self.input.take_egui_input(window);
         let viewport = input.viewports.entry(ViewportId::ROOT).or_default();
         egui_winit::update_viewport_info(viewport, &self.ctx, window, false);
         // Front and back buffers swap every frame. Register this frame's
         // actual names before emitting the UI meshes which reference them.
+        let profiling = self.app.profiling();
         self.app.prepare();
-        self.gpu.current()?;
+        self.redraw.input |= profiling != self.app.profiling();
         self.textures
             .sync(&self.app.textures(), &mut self.painter)?;
         let output = self
@@ -216,23 +245,37 @@ impl Studio {
             );
         }
 
+        // CPU-only passes can grow the font atlas. Replay those patches in
+        // order on the next paint, including when a peer held the GPU.
+        self.pending.append(output.textures_delta);
+        if !present
+            || !self.redraw.take(self.app.profiling())
+            || size.width == 0
+            || size.height == 0
+        {
+            return Ok(false);
+        }
+        let Some(_guard) = super::isolation::interactive() else {
+            self.redraw.input = true;
+            return Ok(false);
+        };
         self.gpu.current()?;
-        for (id, delta) in &output.textures_delta.set {
+        self.textures
+            .for_each_sample(|texture| configure_sampling(self.painter.gl(), texture));
+        for (id, delta) in &self.pending.set {
             self.painter.set_texture(*id, delta);
         }
-        if present {
-            let meshes = self.ctx.tessellate(output.shapes, output.pixels_per_point);
-            self.painter.clear(size.into(), [0.04, 0.05, 0.07, 1.0]);
-            self.painter
-                .paint_primitives(size.into(), output.pixels_per_point, &meshes);
-            window.pre_present_notify();
-            self.gpu
-                .surface
-                .swap_buffers(&self.gpu.context)
-                .map_err(io::Error::other)?;
-            self.app.swapped();
-        }
-        for id in output.textures_delta.free {
+        let meshes = self.ctx.tessellate(output.shapes, output.pixels_per_point);
+        self.painter.clear(size.into(), [0.04, 0.05, 0.07, 1.0]);
+        self.painter
+            .paint_primitives(size.into(), output.pixels_per_point, &meshes);
+        window.pre_present_notify();
+        self.gpu
+            .surface
+            .swap_buffers(&self.gpu.context)
+            .map_err(io::Error::other)?;
+        self.app.swapped();
+        for id in self.pending.free.drain(..) {
             if let TextureId::Managed(_) = id
                 && let Some(texture) = self.painter.texture(id)
             {
@@ -240,6 +283,7 @@ impl Studio {
                 self.gpu.delete_managed(texture);
             }
         }
+        self.pending.set.clear();
         Ok(false)
     }
 }
@@ -254,18 +298,16 @@ impl Drop for Studio {
 
 #[derive(Default)]
 struct Textures {
-    live: HashMap<u32, TextureId>,
+    live: HashMap<NonZeroU32, TextureId>,
     ids: Vec<TextureId>,
 }
 
 impl Textures {
-    #[expect(
-        unsafe_code,
-        reason = "configure sampling for Smithay's level-zero targets"
-    )]
+    // Registration only changes the painter's map. Its private delete
+    // dispatch is a no-op, so retiring a borrowed name needs no GL context.
     fn sync(&mut self, names: &[u32], painter: &mut egui_glow::Painter) -> io::Result<()> {
         self.live.retain(|name, id| {
-            if names.contains(name) {
+            if names.contains(&name.get()) {
                 true
             } else {
                 painter.free_texture(*id);
@@ -276,33 +318,47 @@ impl Textures {
         for &name in names {
             let texture = NonZeroU32::new(name)
                 .ok_or_else(|| io::Error::other("Invalid Studio texture 0"))?;
-            let id = self.live.entry(name).or_insert_with(|| {
-                let texture = glow::NativeTexture(texture);
-                let gl = painter.gl();
-                // Smithay allocates only level zero. The GLES default minification
-                // filter needs mipmaps and would sample an incomplete texture as black.
-                // SAFETY: The scene holds this texture in the current GLES context.
-                unsafe {
-                    gl.bind_texture(glow::TEXTURE_2D, Some(texture));
-                    gl.tex_parameter_i32(
-                        glow::TEXTURE_2D,
-                        glow::TEXTURE_MIN_FILTER,
-                        glow::LINEAR.cast_signed(),
-                    );
-                    for axis in [glow::TEXTURE_WRAP_S, glow::TEXTURE_WRAP_T] {
-                        gl.tex_parameter_i32(
-                            glow::TEXTURE_2D,
-                            axis,
-                            glow::CLAMP_TO_EDGE.cast_signed(),
-                        );
-                    }
-                    gl.bind_texture(glow::TEXTURE_2D, None);
-                }
-                painter.register_native_texture(texture)
-            });
-            self.ids.push(*id);
+            self.track(texture, |native| painter.register_native_texture(native));
         }
         Ok(())
+    }
+
+    fn track(&mut self, name: NonZeroU32, register: impl FnOnce(glow::NativeTexture) -> TextureId) {
+        let id = self
+            .live
+            .entry(name)
+            .or_insert_with(|| register(glow::NativeTexture(name)));
+        self.ids.push(*id);
+    }
+
+    // A newly allocated GL object may reuse a still-cached numeric name.
+    // Only the egui ID survives reuse. Configure every live object on paint.
+    fn for_each_sample(&self, mut configure: impl FnMut(glow::NativeTexture)) {
+        for &name in self.live.keys() {
+            configure(glow::NativeTexture(name));
+        }
+    }
+}
+
+#[expect(
+    unsafe_code,
+    reason = "configure sampling for Smithay's level-zero targets"
+)]
+fn configure_sampling(gl: &glow::Context, texture: glow::NativeTexture) {
+    // Smithay allocates only level zero. The GLES default minification
+    // filter needs mipmaps and would sample an incomplete texture as black.
+    // SAFETY: The scene holds this texture in the current GLES context.
+    unsafe {
+        gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_MIN_FILTER,
+            glow::LINEAR.cast_signed(),
+        );
+        for axis in [glow::TEXTURE_WRAP_S, glow::TEXTURE_WRAP_T] {
+            gl.tex_parameter_i32(glow::TEXTURE_2D, axis, glow::CLAMP_TO_EDGE.cast_signed());
+        }
+        gl.bind_texture(glow::TEXTURE_2D, None);
     }
 }
 
@@ -432,5 +488,39 @@ impl Gpu {
         unsafe {
             self.gl.delete_texture(texture);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profiling_stops_the_redraw_chain_but_allows_input_and_resume() {
+        let mut redraw = Redraw::default();
+        assert!(redraw.requested(false));
+        assert!(!redraw.requested(true));
+        redraw.input = true;
+        assert!(redraw.requested(true));
+        assert!(redraw.take(true));
+        assert!(!redraw.take(true));
+        assert!(!redraw.requested(true));
+        assert!(redraw.requested(false));
+    }
+
+    #[test]
+    fn reused_name_gets_sampling_even_on_a_registration_hit() {
+        let mut textures = Textures::default();
+        let mut registrations = 0;
+        let mut samples = Vec::new();
+        for _ in 0..2 {
+            textures.track(NonZeroU32::MIN, |_| {
+                registrations += 1;
+                TextureId::User(7)
+            });
+            textures.for_each_sample(|texture| samples.push(texture.0));
+        }
+        assert_eq!(registrations, 1);
+        assert_eq!(samples, [NonZeroU32::MIN; 2]);
     }
 }

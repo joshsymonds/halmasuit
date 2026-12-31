@@ -5,6 +5,11 @@ Halmasuit backend and give it a **new directory** under an existing parent.
 No running compositor or local daemon installation is needed. Export never
 changes a system configuration, activates a generation or starts a service.
 
+Export runs on a snapshot. The attached export command waits for the result
+while the editor keeps accepting changes. Check the report’s `revision` to
+identify the exported source. Cancel interrupts media copies between chunks.
+Studio publishes the directory only after validating and staging all files.
+
 Review the returned `module`, `configuration` and `initrdAssets` before
 sharing the directory. `default.nix` sets only
 `services.halmasuit.wallpaper`. It reads the portable `wallpaper.json` and
@@ -50,12 +55,14 @@ A newer target replaces the pending one.
 * Use one shader or one PNG throughout, or a video timeline. Use auto or cut
   without an extra compositing effect. The backend has no timed source
   crossfade, wipe or dip. Mixed kinds, different shader or image sources,
-  solid, gradient and hold rows stay in the project. A diagnostic leaves
+  solid and gradient rows stay in the project. A hold inherits its previous
+  source. Boot has no previous source to inherit. A diagnostic leaves
   the draft intact. Make a separate exportable copy to preserve both choices.
 * Hanami and Horizon include the edited shader and the preset event tracks.
   A plain custom shader needs no manifest. The exporter takes the current
-  in-memory text. Preview trusted source before use. Export checks bindings
-  and settings but does not compile GLSL or decode media.
+  in-memory text. Preview trusted source before use. Export compiles the selected GLSL
+  on the preview device and checks bindings and settings. A failed build
+  leaves the destination absent. Media is copied without decoding.
 * Hexrain includes the five compiled passes and the edited base scene.
   Only `stage` supports event targets. Other controls must be base edits.
   Omitted stage targets keep the native distance-dependent turns.

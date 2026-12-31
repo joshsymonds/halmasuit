@@ -1,11 +1,12 @@
 # Force the actual service's generated wallpaper JSON, including store paths.
 let
   flake = builtins.getFlake (toString ../..);
+  module = builtins.toPath (builtins.getEnv "STUDIO_EXPORT");
   system = flake.inputs.nixpkgs.lib.nixosSystem {
     system = builtins.currentSystem;
     modules = [
       ../../nix/module.nix
-      (builtins.toPath (builtins.getEnv "STUDIO_EXPORT"))
+      module
       ({ pkgs, ... }: {
         services.halmasuit = {
           enable = true;
@@ -17,4 +18,14 @@ let
     ];
   };
   env = system.config.systemd.services.halmasuit.environment;
-in builtins.readFile env.HALMASUIT_WALLPAPER_CONFIG
+  json = builtins.readFile env.HALMASUIT_WALLPAPER_CONFIG;
+  initrd = import ../studio-export.nix {
+    hs = flake;
+    dir = builtins.dirOf module;
+  };
+in
+# The hand-written fixture has no portable export. For Studio modules,
+# also require the complete JSON and store-path checks in the initrd.
+assert builtins.baseNameOf module != "default.nix"
+  || builtins.fromJSON (builtins.unsafeDiscardStringContext json) == initrd;
+json

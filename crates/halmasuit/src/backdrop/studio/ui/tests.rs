@@ -105,6 +105,46 @@ fn painting_manifest_never_quantizes_presets() {
             assert_eq!(ui.show(ctx, &[], &status), Vec::<Value>::new());
         });
     }
+
+    ui.query = "stage".into();
+    let mut draw = |events| {
+        let mut commands = vec![];
+        let input = RawInput {
+            events,
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 1000.))),
+            ..Default::default()
+        };
+        let output = ctx.run_ui(input, |ctx| {
+            commands = ui.show(ctx, &[], &status);
+        });
+        (output, commands)
+    };
+    let (output, commands) = draw(vec![]);
+    assert_eq!(commands, Vec::<Value>::new());
+    let visible = |expected: &str| {
+        output.shapes.iter().any(|shape| {
+            matches!(&shape.shape, e::Shape::Text(t)
+                if t.galley.text().trim() == expected
+                    && shape.clip_rect.contains_rect(t.visual_bounding_rect()))
+        })
+    };
+    assert!(visible("1.23456"), "Stage editor lost precision");
+    assert!(
+        visible("float  ·  default 2  ·  1.23456"),
+        "Stage summary lost precision"
+    );
+
+    let (_, commands) = draw(click_at(text_center(&output, "linear")));
+    assert_eq!(commands, Vec::<Value>::new());
+    let (menu, commands) = draw(vec![]);
+    assert_eq!(commands, Vec::<Value>::new());
+    let (_, commands) = draw(click_at(text_center(&menu, "smoothstep")));
+    assert_eq!(
+        commands,
+        [json!({
+            "op":"set","key":"stage","phase":"lock","value":1.23456,"easing":"smoothstep"
+        })]
+    );
 }
 
 fn click_at(pos: Pos2) -> Vec<Event> {

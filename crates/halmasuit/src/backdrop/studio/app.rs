@@ -3,8 +3,8 @@ use super::{
     super::Layout,
     commands,
     document::{Document, field},
-    export,
-    ipc::Server,
+    ipc::{Request, Server},
+    isolation,
     jobs::Jobs,
     metrics::Metrics,
     scene::Scene,
@@ -48,6 +48,9 @@ pub fn open(path: Option<&Path>) -> io::Result<()> {
             last_swap: None,
             swap_ns: None,
             source: Value::Null,
+            sampled: Value::Null,
+            export_reply: None,
+            profiling: false,
             rendered_ms: None,
             diagnostic: None,
             job: Value::Null,
@@ -55,10 +58,15 @@ pub fn open(path: Option<&Path>) -> io::Result<()> {
             redraw: true,
             last: Instant::now(),
             check: Instant::now(),
-            exit: None,
-            confirm: false,
+            close: Close::Open,
         }))
     })
+}
+
+enum Close {
+    Open,
+    Confirm,
+    Closing(Instant),
 }
 
 struct App {
@@ -79,6 +87,9 @@ struct App {
     last_swap: Option<Instant>,
     swap_ns: Option<u128>,
     source: Value,
+    sampled: Value,
+    export_reply: Option<Request>,
+    profiling: bool,
     rendered_ms: Option<f64>,
     diagnostic: Option<String>,
     job: Value,
@@ -87,8 +98,35 @@ struct App {
     redraw: bool,
     last: Instant,
     check: Instant,
-    exit: Option<Instant>,
-    confirm: bool,
+    close: Close,
+}
+
+fn checked_command(
+    cmd: &Value,
+    revision: u64,
+    closing: bool,
+) -> io::Result<std::borrow::Cow<'_, Value>> {
+    use std::borrow::Cow;
+    if closing {
+        return Err(io::Error::other("Studio window closing"));
+    }
+    let check = |command: &Value| {
+        if command.get("revision").is_some_and(|n| n != revision) {
+            return Err(io::Error::other("stale revision, request status again"));
+        }
+        Ok(())
+    };
+    check(cmd)?;
+    if cmd["op"] != "console" {
+        return Ok(Cow::Borrowed(cmd));
+    }
+    let args = field(cmd, "line")?
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let parsed = commands::parse(&args)?;
+    check(&parsed)?;
+    Ok(Cow::Owned(parsed))
 }
 
 impl App {
@@ -96,13 +134,15 @@ impl App {
         let mut state = self.clock.status();
         let mut metrics = self.metrics.status();
         if !self.monitor {
-            metrics = json!({"renderer":metrics["renderer"],"disabled":true});
+            metrics = json!({"renderer":metrics["renderer"],"disabled":true,
+                "software":metrics["software"],"render_node":metrics["render_node"]});
         }
         metrics["swap_ns"] = json!(self.swap_ns);
         metrics["swap_source"] = json!("Wayland EGL buffer swaps");
         let info = json!({"target":self.server.target(),"revision":self.revision,
             "rendered_revision":self.rendered,"rendered_source":self.source,
             "rendered_ms":self.rendered_ms,"frame":self.frame,
+            "sampled":self.sampled,"profiling":self.profiling,
             "width":self.layout.width,"height":self.layout.height,"heads":self.layout.heads,
             "hz":self.hz,"monitor":self.monitor,"metrics":metrics,"busy":self.jobs.busy(),
             "job":self.job,"diagnostic":self.diagnostic,"message":self.message});
@@ -143,18 +183,8 @@ impl App {
         Ok(())
     }
     fn dispatch(&mut self, cmd: &Value) -> io::Result<Value> {
-        if cmd.get("revision").is_some_and(|n| n != self.revision) {
-            return Err(io::Error::other("stale revision, request status again"));
-        }
-        if cmd["op"] == "console" {
-            let args = field(cmd, "line")?
-                .split_whitespace()
-                .map(str::to_owned)
-                .collect::<Vec<_>>();
-            self.apply(&commands::parse(&args)?)
-        } else {
-            self.apply(cmd)
-        }
+        let command = checked_command(cmd, self.revision, matches!(self.close, Close::Closing(_)))?;
+        self.apply(&command)
     }
     fn apply(&mut self, cmd: &Value) -> io::Result<Value> {
         let op = field(cmd, "op")?;
@@ -169,10 +199,15 @@ impl App {
                 if self.frame == 0 {
                     return Err(io::Error::other("no rendered frame"));
                 }
+                let _lease =
+                    isolation::live().ok_or_else(|| io::Error::other("profiling in progress"))?;
                 self.scene.capture(Path::new(field(cmd, "path")?))?;
                 return Ok(json!({"frame":self.frame,"rendered_revision":self.rendered}));
             }
-            "capture" | "profile" | "sweep" | "compare" => {
+            "export" | "capture" | "profile" | "sweep" | "compare" => {
+                if op == "export" && cmd.get("backend").is_some_and(|v| v != "halmasuit") {
+                    return Err(io::Error::other("supported backend: halmasuit"));
+                }
                 let status = self.status();
                 self.jobs.start(self.doc.draft(), &status, cmd)?;
                 self.job = json!({"busy":true,"op":op});
@@ -190,46 +225,65 @@ impl App {
                 self.clock
                     .seek(serde_json::from_value(state["ms"].clone())?);
             }
-            "export" => {
-                if cmd.get("backend").is_some_and(|v| v != "halmasuit") {
-                    return Err(io::Error::other("supported backend: halmasuit"));
-                }
-                let report = export::write(self.doc.draft(), Path::new(field(cmd, "path")?))?;
-                self.details["initrd_assets"] = report["initrdAssets"].clone();
-                return Ok(report);
-            }
             "save" => {
                 self.doc.save(cmd["path"].as_str())?;
                 self.refresh();
                 return Ok(Value::Null);
             }
             "open" | "close" => {
+                if self.export_reply.is_some() || self.exporting() {
+                    return Err(io::Error::other("cancel or finish export first"));
+                }
                 if (self.doc.dirty() || self.ui.pending()) && cmd["discard"] != true {
                     return Err(io::Error::other("save edits first or explicitly discard"));
                 }
                 if op == "close" {
-                    self.exit = Some(Instant::now());
+                    self.close = Close::Closing(Instant::now());
                     return Ok(Value::Null);
                 }
                 self.doc = Document::open(Some(Path::new(field(cmd, "path")?)))?;
                 self.ui = Ui::default();
-                self.jobs.cancel();
+                self.jobs.reset();
+                self.job = Value::Null;
+                self.close = Close::Open;
                 self.clock.playing = false;
             }
             "layout" => self.dimensions(cmd)?,
             "monitor" => self.monitor = serde_json::from_value(cmd["value"].clone())?,
             "play" | "pause" | "reverse" | "seek" | "cue" | "loop" | "step" | "speed"
-            | "audition" => self.clock.apply(cmd, self.hz)?,
+            | "audition" => {
+                let index = self.clock.index();
+                self.clock.apply(cmd, self.hz)?;
+                self.transport_changed(index);
+                return Ok(Value::Null);
+            }
             "get" => return self.doc.edit(self.clock.index(), cmd),
             _ => result = self.doc.edit(self.clock.index(), cmd)?,
+        }
+        if matches!(op, "open" | "relink" | "reload" | "replay") {
+            self.scene.invalidate_media();
         }
         self.changed();
         Ok(result)
     }
+    fn transport_changed(&mut self, previous: usize) {
+        if previous == self.clock.index() {
+            self.revision += 1;
+            self.redraw = true;
+        } else {
+            self.changed();
+        }
+    }
+    fn exporting(&self) -> bool {
+        self.jobs.busy() && self.job["op"] == "export"
+    }
     fn draw(&mut self) {
-        if self.jobs.busy() || !self.redraw {
+        if (self.jobs.busy() && !self.exporting()) || !self.redraw {
             return;
         }
+        let Some(_lease) = isolation::live() else {
+            return;
+        };
         self.attempt += 1;
         if self.monitor {
             self.metrics.begin(self.scene.renderer(), self.attempt);
@@ -239,7 +293,8 @@ impl App {
             .scene
             .draw(self.doc.draft(), self.clock.ms, dims, false);
         if self.monitor {
-            self.metrics.end(self.scene.renderer());
+            self.metrics
+                .end(self.scene.renderer(), self.revision, result.is_ok());
         }
         self.redraw = false;
         match result {
@@ -247,7 +302,8 @@ impl App {
                 self.frame = self.attempt;
                 self.rendered = self.revision;
                 self.rendered_ms = Some(self.clock.ms);
-                self.source = self.details["active"].clone();
+                self.source = self.scene.rendered_source();
+                self.sampled = self.scene.sampled();
                 self.diagnostic = None;
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => self.redraw = true,
@@ -261,16 +317,20 @@ impl App {
         let now = Instant::now();
         let elapsed = now.duration_since(self.last);
         self.last = now;
-        if !self.jobs.busy() && self.clock.playing {
+        self.profiling = isolation::live().is_none();
+        if !self.profiling && (!self.jobs.busy() || self.exporting()) && self.clock.playing {
             let i = self.clock.index();
             self.clock.tick(elapsed);
             if self.clock.index() != i {
-                self.refresh();
+                self.changed();
             }
             self.redraw = true;
         }
         if let Some(report) = self.jobs.poll() {
             self.job = report;
+            if self.job["op"] == "export" {
+                self.finish_export();
+            }
             self.server
                 .publish(json!({"op":"job","job":self.job,"revision":self.revision}));
         }
@@ -284,29 +344,50 @@ impl App {
         }
         self.draw();
     }
+    fn finish_export(&mut self) {
+        let mut reply = self.status();
+        if let Some(error) = self.job["error"].as_str() {
+            reply["error"] = json!(error);
+            self.message = error.to_owned();
+        } else {
+            reply["result"] = self.job.clone();
+            self.message = format!(
+                "Exported r{} to {}",
+                self.job["revision"], self.job["module"]
+            );
+            if self.job["revision"] == self.revision {
+                self.details["initrd_assets"] = self.job["initrdAssets"].clone();
+            }
+        }
+        if let Some(request) = self.export_reply.take() {
+            request.reply(reply);
+        }
+    }
     fn close_dialog(&mut self, ctx: &egui::Context) {
-        if self.confirm {
+        if matches!(self.close, Close::Confirm) {
             egui::Window::new("Unsaved work")
                 .collapsible(false)
                 .show(ctx, |ui| {
                     ui.label("Save your draft in Config or discard all changes.");
                     if ui.button("Keep editing").clicked() {
-                        self.confirm = false;
+                        self.close = Close::Open;
                     }
                     if ui.button("Discard and close").clicked() {
-                        self.exit = Some(Instant::now());
+                        self.close = Close::Closing(Instant::now());
                     }
                 });
         }
-        if self
-            .exit
-            .is_some_and(|t| t.elapsed() > Duration::from_millis(100))
+        if let Close::Closing(start) = self.close
+            && start.elapsed() > Duration::from_millis(100)
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
 }
 impl window::App for App {
+    fn profiling(&self) -> bool {
+        self.profiling
+    }
     fn textures(&self) -> Vec<u32> {
         self.scene.textures()
     }
@@ -318,13 +399,28 @@ impl window::App for App {
             .map(|t| now.duration_since(t).as_nanos());
     }
     fn close_requested(&mut self) -> bool {
-        self.confirm = self.doc.dirty() || self.ui.pending();
-        !self.confirm
+        if self.exporting() {
+            self.message = "Cancel or finish export before closing".into();
+            return false;
+        }
+        if matches!(self.close, Close::Closing(_)) {
+            return false;
+        }
+        if self.doc.dirty() || self.ui.pending() {
+            self.close = Close::Confirm;
+            return false;
+        }
+        true
     }
     fn prepare(&mut self) {
         self.advance();
         if let Some(req) = self.server.next() {
+            let exporting = self.exporting();
             let result = self.dispatch(&req.command);
+            if result.is_ok() && !exporting && self.exporting() {
+                self.export_reply = Some(req);
+                return;
+            }
             self.draw();
             let mut reply = self.status();
             match result {
@@ -338,9 +434,14 @@ impl window::App for App {
         let status = self.status();
         self.server.publish(
             json!({"op":"frame","frame":self.frame,"revision":self.revision,
-            "rendered_revision":self.rendered,"ms":self.clock.ms,"metrics":status["metrics"],
+            "rendered_revision":self.rendered,"rendered_ms":self.rendered_ms,
+            "ms":self.clock.ms,"metrics":status["metrics"],
             "busy":self.jobs.busy(),"diagnostic":self.diagnostic}),
         );
+        if matches!(self.close, Close::Closing(_)) {
+            self.close_dialog(root.ctx());
+            return;
+        }
         for cmd in self.ui.show(root, textures, &status) {
             self.message = match self.dispatch(&cmd) {
                 Ok(Value::Null) => format!(
@@ -353,5 +454,20 @@ impl window::App for App {
             };
         }
         self.close_dialog(root.ctx());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn console_and_direct_commands_share_revision_and_close_checks() {
+        let console = json!({"op":"console","line":"seek 5 --revision 3"});
+        for cmd in [console, json!({"op":"seek","ms":5000,"revision":3})] {
+            assert_eq!(checked_command(&cmd, 3, false).unwrap()["op"], "seek");
+            assert!(checked_command(&cmd, 4, false).is_err());
+            assert!(checked_command(&cmd, 3, true).is_err());
+        }
     }
 }

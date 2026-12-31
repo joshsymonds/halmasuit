@@ -6,7 +6,8 @@ use serde_json::{Value, json};
 
 use super::super::{Edits, MANIFEST, Manifest, check_phase};
 
-fn declarations(source: &str) -> BTreeSet<(&str, &str)> {
+// Preserve declaration order and duplicates for validation and export.
+pub fn declarations(source: &str) -> Vec<(String, String)> {
     // Recognize single, non-array uniform declarations, excluding comments.
     let mut words = Vec::new();
     let mut rest = source;
@@ -30,12 +31,14 @@ fn declarations(source: &str) -> BTreeSet<(&str, &str)> {
         }
     }
     words
-        .split(|w| *w == ";")
+        .split_inclusive(|w| *w == ";")
         .filter_map(|stmt| {
             let i = stmt.iter().position(|s| *s == "uniform")?;
-            let fields = &stmt[i + 1..];
+            let fields = stmt[i + 1..].strip_suffix(&[";"])?;
             Some(match fields {
-                ["highp" | "mediump" | "lowp", kind, name] | [kind, name] => (*kind, *name),
+                ["highp" | "mediump" | "lowp", kind, name] | [kind, name] => {
+                    ((*kind).to_owned(), (*name).to_owned())
+                }
                 _ => return None,
             })
         })
@@ -60,7 +63,7 @@ fn check_custom(raw: &Value, source: &str) -> io::Result<()> {
             "invalid controls version or transition defaults",
         ));
     }
-    let uniforms = declarations(source);
+    let uniforms = super::declarations(source);
     let mut used = BTreeSet::new();
     for (key, c) in &spec.controls {
         let invalid =
@@ -72,17 +75,24 @@ fn check_custom(raw: &Value, source: &str) -> io::Result<()> {
             "color" => "vec3",
             _ => return Err(invalid()),
         };
+        let mut matches = uniforms.iter().filter(|(_, declared)| declared == name);
         if key.is_empty()
             || !c.valid(&c.default)
             || !name.starts_with(|ch: char| ch == '_' || ch.is_ascii_alphabetic())
             || name.starts_with("gl_")
-            || name.starts_with("iChannel")
             || matches!(
                 name,
-                "iTime" | "iTimeDelta" | "iFrame" | "iMouse" | "iResolution" | "halmasuitOrigin"
+                "iTime"
+                    | "iTimeDelta"
+                    | "iFrame"
+                    | "iMouse"
+                    | "iResolution"
+                    | "halmasuitOrigin"
+                    | "_type"
             )
             || !used.insert(name)
-            || !uniforms.contains(&(kind, name))
+            || matches.next().is_none_or(|(ty, _)| ty != kind)
+            || matches.next().is_some()
             || (kind != "vec3" && !c.step.is_some_and(|s| s > 0.0))
         {
             return Err(invalid());
@@ -212,4 +222,43 @@ pub fn edit(draft: &mut Value, id: &str, cmd: &Value) -> io::Result<Value> {
         draft["controls"][id] = serde_json::to_value(&edits)?;
     }
     Ok(json!({"key":key,"phase":phase,"value":value,"unit":control.unit,"target":target}))
+}
+
+#[cfg(test)]
+fn speed_manifest() -> Value {
+    json!({
+        "version": 1,
+        "transition": {
+            "default": {"duration_ms": 400, "delay_ms": 0, "easing": "linear"},
+            "max_ms": 5000, "easings": ["linear"]
+        },
+        "controls": {"speed": {
+            "binding": "uniform.iChannelGain", "type": "float", "default": 1.29,
+            "min": 0, "max": 10, "step": 0.1, "animatable": true
+        }}
+    })
+}
+
+#[test]
+fn binding_requires_one_complete_uniform_declaration() {
+    let mut manifest = speed_manifest();
+    manifest["controls"]["speed"]["binding"] = json!("uniform.gain");
+    assert!(check_custom(&manifest, "uniform /* // */ highp float gain;").is_ok());
+    for source in [
+        "uniform float gain",
+        "uniform float gain; uniform int gain;",
+        "uniform float gain; uniform float gain;",
+    ] {
+        assert!(check_custom(&manifest, source).is_err(), "{source}");
+    }
+}
+
+#[test]
+fn channel_prefix_and_url_in_comment_are_legal() {
+    let source = "/* https://example.org */\nuniform float iChannelGain;";
+    assert_eq!(
+        declarations(source),
+        [("float".into(), "iChannelGain".into())]
+    );
+    assert!(check_custom(&speed_manifest(), source).is_ok());
 }

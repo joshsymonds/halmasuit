@@ -94,10 +94,13 @@ halmasuit, log out the user, or reboot to prove the new version.
   active session leader and Niri identity, Home Manager status and journal.
 - In the user's normal environment check `type -a halmasuit halmasuit-studio`,
   compare the resolved Studio command and desktop entry with the built
-  package, and check the icon. As the ordinary user launch Studio from the
+  package, and check the icon. Require
+  `readlink -f "$(command -v halmasuit-studio)"` to match
+  `readlink -f "$studio/bin/halmasuit-studio"` and compare the resolved
+  launcher with `$studio/share/applications/org.halmasuit.Studio.desktop`. As the ordinary user launch Studio from the
   desktop entry in a private Wayland test session or an authorized desktop.
   Use `halmasuit-studio list` and explicitly select the new target. Exercise
-  status, seek, capture, profile and close as in design/studio/README.md.
+  status, seek, capture, profile and close as in design/studio/native.md.
   Confirm hardware identity, pixels and job results. Rehearse the authored
   export with `tests/studio/run` from HS using the installed command. It uses
   disposable projects and a test module. Leave the owner's wallpaper intact.

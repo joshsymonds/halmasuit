@@ -11,7 +11,9 @@ use std::{
 
 use image::RgbaImage;
 
-const SLOTS: usize = 4;
+// Long fades can keep every phase visible. A retry starts at the first
+// layer, so all paths must fit or it can evict a later layer's pending reply.
+const SLOTS: usize = super::PHASES.len();
 const BATCH_BYTES: usize = 32 * 1024 * 1024;
 
 type Frame = Arc<RgbaImage>;
@@ -541,13 +543,82 @@ mod tests {
         }
     }
 
+    fn sequential(path: &Path, width: usize, count: usize) -> Vec<Vec<u8>> {
+        let output = Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(path)
+            .args([
+                "-fps_mode",
+                "passthrough",
+                "-pix_fmt",
+                "rgba",
+                "-f",
+                "rawvideo",
+                "pipe:1",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let bytes = width * 24 * 4;
+        assert_eq!(output.stdout.len(), bytes * count);
+        output
+            .stdout
+            .chunks_exact(bytes)
+            .map(<[u8]>::to_vec)
+            .collect()
+    }
+
+    #[test]
+    fn paused_seek_retries_from_first_layer() {
+        let dir = tempfile::tempdir().unwrap();
+        let clip = fixture(
+            dir.path(),
+            "reference.mkv",
+            "testsrc=size=32x24:rate=4:duration=3",
+        );
+        let expected = sequential(&clip, 32, 12);
+        let paths = super::super::PHASES.map(|name| {
+            let path = dir.path().join(format!("{name}.mkv"));
+            std::fs::copy(&clip, &path).unwrap();
+            path
+        });
+        let mut live = Media::default();
+        for (ms, count) in [(14_000_u32, 5), (20_000, paths.len())] {
+            let layers: Vec<_> = paths[..count]
+                .iter()
+                .zip([0, 3000, 5000, 8000, 13000, 16000, 19500])
+                .map(|(path, start)| {
+                    let time = ms - start;
+                    let index = usize::try_from(time / 250 % 12).unwrap();
+                    (path, f64::from(time), &expected[index])
+                })
+                .collect();
+            // Like Scene, abandon the entire pass on the first pending layer.
+            let start = Instant::now();
+            'retry: loop {
+                for (path, time, expected) in &layers {
+                    match live.frame(path, *time, true, false) {
+                        Ok(frame) => assert_eq!(frame.as_raw(), *expected),
+                        Err(e) => {
+                            assert_eq!(e.kind(), io::ErrorKind::WouldBlock);
+                            assert!(start.elapsed() < Duration::from_secs(10), "stalled at {ms}");
+                            thread::sleep(Duration::from_millis(2));
+                            continue 'retry;
+                        }
+                    }
+                }
+                break;
+            }
+        }
+    }
+
     #[test]
     fn moving_crossfade_and_seek() {
         let dir = tempfile::tempdir().unwrap();
         let a = fixture(dir.path(), "a.mkv", "testsrc=size=32x24:rate=20:duration=3");
         let b = fixture(dir.path(), "b.mkv", "testsrc=size=48x24:rate=20:duration=3");
         let mut live = Media::default();
-        let mut offline = Media::default();
+        let reference = [sequential(&a, 32, 60), sequential(&b, 48, 60)];
         let start = Instant::now();
         let mut seen = [0_u32; 2];
         for tick in 0.. {
@@ -556,7 +627,8 @@ mod tests {
             for (i, path) in [&a, &b].into_iter().enumerate() {
                 match live.frame(path, ms, true, false) {
                     Ok(frame) => {
-                        assert_eq!(frame, offline.frame(path, ms, true, true).unwrap());
+                        let index = usize::try_from((tick % 300) / 5).unwrap();
+                        assert_eq!(frame.as_raw(), &reference[i][index]);
                         assert!(Arc::ptr_eq(
                             &frame,
                             &live.frame(path, ms, true, false).unwrap()
@@ -571,22 +643,10 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(2));
         }
-        let sequential = Command::new("ffmpeg")
-            .args(["-v", "error", "-i"])
-            .arg(&a)
-            .args(["-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"])
-            .output()
-            .unwrap();
-        assert!(sequential.status.success());
-        let reference = sequential.stdout.as_chunks::<{ 32 * 24 * 4 }>().0;
         for (ms, n) in [(2850., 57), (1300., 26), (10., 0)] {
             assert_eq!(
                 live.frame(&a, ms, true, true).unwrap().as_raw(),
-                &reference[n]
-            );
-            assert_eq!(
-                live.frame(&a, ms, true, true).unwrap(),
-                offline.frame(&a, ms, true, true).unwrap()
+                &reference[0][n]
             );
         }
     }

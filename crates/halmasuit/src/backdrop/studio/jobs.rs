@@ -8,7 +8,10 @@ use std::thread::{self, JoinHandle};
 
 use serde_json::{Value, json};
 
-use super::{bench, project, scene::Scene};
+use super::{
+    bench, export, isolation, project,
+    scene::{self, Scene},
+};
 use crate::studio_gl::Timing;
 
 #[cfg(test)]
@@ -23,6 +26,7 @@ pub struct Jobs {
 
 struct Running {
     cancel: Arc<AtomicBool>,
+    // Null once the owning project closes. Keep the handle until poll joins it.
     header: Value,
     handle: JoinHandle<io::Result<(Value, Option<Snapshot>)>>,
 }
@@ -33,8 +37,9 @@ impl Jobs {
             return Err(io::Error::other("Studio worker busy"));
         }
         let op = string(cmd, "op")?;
+        let exporting = (op == "export").then(|| draft.clone());
         let snapshot = match op {
-            "compare" => None,
+            "compare" | "export" => None,
             "profile" | "sweep" | "capture" => Some(Snapshot::new(draft, status, cmd)?),
             _ => return Err(io::Error::other("unknown Studio job")),
         };
@@ -48,6 +53,15 @@ impl Jobs {
             .name("studio-offline".into())
             .spawn(move || {
                 check(&flag)?;
+                if let Some(draft) = exporting {
+                    let path = Path::new(string(&cmd, "path")?);
+                    if draft["phases"][0]["type"] == "shader" {
+                        let _lease = isolation::live()
+                            .ok_or_else(|| io::Error::other("profiling in progress"))?;
+                        scene::validate_shader(&draft)?;
+                    }
+                    return Ok((export::write_cancellable(&draft, path, &flag)?, None));
+                }
                 let Some(mut snapshot) = snapshot else {
                     let diff = bench::compare(
                         Path::new(string(&cmd, "before")?),
@@ -57,6 +71,12 @@ impl Jobs {
                     return Ok((diff, None));
                 };
                 snapshot.track_media()?;
+                let _lease = if cmd["op"] == "capture" {
+                    isolation::live().ok_or_else(|| io::Error::other("profiling in progress"))?
+                } else {
+                    isolation::profile(&flag)?
+                };
+                check(&flag)?;
                 let mut offline = timer::Offline::new()?;
                 if cmd["op"] == "capture" {
                     let path = Path::new(string(&cmd, "path")?);
@@ -80,7 +100,17 @@ impl Jobs {
 
     pub(crate) fn cancel(&mut self) {
         if let Some(run) = &mut self.current {
-            run.header["cancel_requested"] = json!(true);
+            if !run.header.is_null() {
+                run.header["cancel_requested"] = json!(true);
+            }
+            run.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.last = None;
+        if let Some(run) = &mut self.current {
+            run.header = Value::Null;
             run.cancel.store(true, Ordering::Relaxed);
         }
     }
@@ -92,10 +122,13 @@ impl Jobs {
         let Running {
             handle, mut header, ..
         } = self.current.take()?;
-        match handle
+        let result = handle
             .join()
-            .unwrap_or_else(|_| Err(io::Error::other("Studio worker panicked")))
-        {
+            .unwrap_or_else(|_| Err(io::Error::other("Studio worker panicked")));
+        if header.is_null() {
+            return None;
+        }
+        match result {
             Ok((fields, snapshot)) => {
                 if snapshot.is_some() {
                     self.last = snapshot;
@@ -122,7 +155,7 @@ impl Jobs {
 
 impl Drop for Jobs {
     fn drop(&mut self) {
-        self.cancel();
+        self.reset();
     }
 }
 
@@ -231,6 +264,7 @@ impl Snapshot {
                     .ok_or_else(|| io::Error::other(format!("invalid {name}")))
             })
         };
+        let frames = count("frames", 120, 1)?;
         let (key, values) = if cmd["op"] == "sweep" {
             (Some(string(cmd, "key")?.to_owned()), range(cmd)?)
         } else {
@@ -259,17 +293,32 @@ impl Snapshot {
                 .as_f64()
                 .filter(|n| (0.0..=24000.).contains(n))
                 .ok_or_else(|| io::Error::other("invalid storyboard time"))?,
-            frames: count("frames", 120, 1)?,
+            frames: if cmd["op"] == "capture" { 1 } else { frames },
             warmup: count("warmup", 8, 0)?,
         })
     }
 
     fn track_media(&mut self) -> io::Result<()> {
-        for phase in self.draft["phases"].as_array().into_iter().flatten() {
+        let phases = &self.draft["phases"];
+        let [width, _, heads] = self.layout;
+        let canvas = width
+            .checked_mul(heads)
+            .and_then(|n| i32::try_from(n).ok())
+            .ok_or_else(|| io::Error::other("invalid canvas width"))?;
+        // Warmup wraps over the same samples and sweep points only edit controls.
+        // Plan each timestamp once, before timing, including interrupted blends.
+        let mut used = std::collections::BTreeSet::new();
+        for i in 0..self.frames {
+            used.extend(super::scene::contributing(phases, self.ms(i), canvas)?);
+        }
+        for index in used {
+            let phase = &phases[index];
             if matches!(phase["type"].as_str(), Some("image" | "video")) {
                 let asset = &self.draft["assets"][string(phase, "source")?];
                 let path = string(asset, "path")?;
-                self.media.insert(path.to_owned(), stamp(path)?);
+                if !self.media.contains_key(path) {
+                    self.media.insert(path.to_owned(), stamp(path)?);
+                }
             }
         }
         Ok(())
@@ -340,6 +389,7 @@ impl Snapshot {
             for (warmup, count) in [(true, self.warmup), (false, self.frames)] {
                 for i in 0..count {
                     check(flag)?;
+                    let _sample = isolation::sample()?;
                     let timing = offline.sample(&draft, self.ms(i % self.frames), self.layout)?;
                     if !warmup {
                         samples.push(i, &timing);
@@ -380,5 +430,85 @@ impl Samples {
     fn report(self, hz: u16) -> Value {
         json!({"submit":bench::stats(self.submit,hz),"wall":bench::stats(self.wall,hz),
             "gpu":bench::stats(self.gpu,hz),"disjoint":self.disjoint})
+    }
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+
+    fn snapshot(draft: &Value, ms: u32, cmd: &Value) -> io::Result<Snapshot> {
+        Snapshot::new(
+            draft,
+            &json!({"ms":ms,"width":640,"height":360,"heads":1,"hz":100}),
+            cmd,
+        )
+    }
+
+    #[test]
+    fn reset_discards_previous_and_late_profiles_without_detaching() -> io::Result<()> {
+        let profile = || snapshot(&json!({}), 0, &json!({"op":"profile"}));
+        let late = profile()?;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (send, recv) = std::sync::mpsc::channel();
+        let mut jobs = Jobs {
+            last: Some(profile()?),
+            current: Some(Running {
+                header: json!({}),
+                cancel: cancel.clone(),
+                handle: thread::spawn(move || {
+                    recv.recv().map_err(io::Error::other)?;
+                    Ok((json!({}), Some(late)))
+                }),
+            }),
+        };
+        jobs.reset();
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(jobs.replay(0, 0).is_err());
+        assert!(
+            jobs.start(&Value::Null, &Value::Null, &json!({"op":"compare"}))
+                .is_err()
+        );
+        jobs.cancel();
+        send.send(()).map_err(io::Error::other)?;
+        let start = std::time::Instant::now();
+        while jobs.busy() {
+            assert!(jobs.poll().is_none());
+            assert!(start.elapsed() < std::time::Duration::from_secs(5));
+            thread::yield_now();
+        }
+        assert!(jobs.replay(0, 0).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn capture_and_profile_track_only_sampled_layers() -> io::Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let draft = json!({"phases":[{"type":"image","source":"missing"},
+            {"type":"solid","effect":"cut"},{"type":"video","source":"clip","effect":"crossfade"},
+            {"type":"image","source":"missing","effect":"cut"}],
+            "assets":{"missing":{"path":"missing.png"},"clip":{"path":file.path()}}});
+        let mut capture = snapshot(&draft, 5000, &json!({"op":"capture"}))?;
+        capture.track_media()?;
+        assert!(capture.media.is_empty());
+        let mut boot = snapshot(
+            &json!({"phases":[{"type":"shader","source":"hexrain"},
+                {"type":"hold"},{"type":"hold"},{"type":"hold"},{"type":"hold"},{"type":"hold"},
+                {"type":"image","source":"missing"}]}),
+            1000,
+            &json!({"op":"profile","frames":1,"warmup":0}),
+        )?;
+        boot.track_media()?;
+        boot.replay(0, 0)?;
+        let mut run = snapshot(
+            &draft,
+            5000,
+            &json!({"op":"profile","frames":2,"warmup":400}),
+        )?;
+        run.track_media()?;
+        run.replay(0, 1)?;
+        std::fs::remove_file(file.path())?;
+        assert!(run.replay(0, 1).is_err());
+        Ok(())
     }
 }

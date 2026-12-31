@@ -101,7 +101,14 @@ fn uniforms(manifest: &Manifest, values: &Value) -> io::Result<HashMap<String, S
             .ok_or_else(|| io::Error::other(format!("invalid uniform binding for {key}")))?;
         let value = &values[key];
         let sample = match c.kind.as_str() {
-            "integer" => StaticValue::Int(serde_json::from_value(value.clone())?),
+            "integer" => StaticValue::Int(
+                value
+                    .as_f64()
+                    .ok_or_else(|| io::Error::other(format!("expected integer for {key}")))?
+                    .to_string()
+                    .parse()
+                    .map_err(io::Error::other)?,
+            ),
             "float" => StaticValue::Float(serde_json::from_value(value.clone())?),
             "color" => StaticValue::Vec3(color(value)?),
             _ => return Err(io::Error::other(format!("unknown control type for {key}"))),
@@ -148,6 +155,51 @@ fn shader(
     ShaderBackend::preview_source(renderer, id, text, bindings)
 }
 
+/// The export planner already checks that the rows represent one wallpaper.
+/// Legacy drafts without rows are Hexrain. Media exports need no EGL context.
+pub(in super::super) fn validate_shader(draft: &Value) -> io::Result<()> {
+    let id = if draft.get("phases").is_none() {
+        "hexrain"
+    } else {
+        let phase = &draft["phases"][0];
+        if phase["type"] != "shader" {
+            return Ok(());
+        }
+        phase["source"]
+            .as_str()
+            .ok_or_else(|| io::Error::other("missing phase source"))?
+    };
+    let mut renderer = crate::studio_gl::preview_renderer()?;
+    crate::audit_renderer()?;
+    compile(
+        &mut renderer,
+        id,
+        &draft["assets"][id],
+        draft["nativeTurns"].as_bool().unwrap_or(true),
+    )?;
+    Ok(())
+}
+
+fn compile(
+    renderer: &mut GlesRenderer,
+    id: &str,
+    asset: &Value,
+    native: bool,
+) -> io::Result<(Option<Manifest>, Source)> {
+    if id == "hexrain" {
+        let manifest = serde_json::from_str(MANIFEST)?;
+        let rain = rain(renderer, &asset["files"], native)?;
+        return Ok((Some(manifest), Source::Rain(Box::new(rain), Value::Null)));
+    }
+    let manifest = asset
+        .get("manifest")
+        .filter(|v| !v.is_null())
+        .map(|v| serde_json::from_value(v.clone()))
+        .transpose()?;
+    let shader = shader(renderer, id, asset, manifest.as_ref())?;
+    Ok((manifest, Source::Shader(Box::new(shader))))
+}
+
 // Wallpaper is opaque. Flatten straight-alpha image pixels over black
 // once at import, before filtering or crossfading in premultiplied GLES.
 fn picture(renderer: &mut GlesRenderer, path: &Path) -> io::Result<GlesTexture> {
@@ -177,6 +229,7 @@ fn upload(renderer: &mut GlesRenderer, image: &RgbaImage) -> io::Result<GlesText
 }
 
 pub(super) struct Sample<'a> {
+    pub values: Value,
     pub draft: &'a Value,
     pub ms: f64,
     pub exact: bool,
@@ -224,22 +277,9 @@ impl Sample<'_> {
                 });
             }
         } else if reload {
-            let manifest = if id == "hexrain" {
-                Some(serde_json::from_str(MANIFEST)?)
-            } else if asset["manifest"].is_null() {
-                None
-            } else {
-                Some(serde_json::from_value(asset["manifest"].clone())?)
-            };
-            let source = match kind {
-                "shader" if id == "hexrain" => Source::Rain(
-                    Box::new(rain(renderer, &asset["files"], native)?),
-                    Value::Null,
-                ),
-                "shader" => {
-                    Source::Shader(Box::new(shader(renderer, id, asset, manifest.as_ref())?))
-                }
-                "image" => Source::Picture(picture(renderer, path(asset)?)?),
+            let (manifest, source) = match kind {
+                "shader" => compile(renderer, id, asset, native)?,
+                "image" => (None, Source::Picture(picture(renderer, path(asset)?)?)),
                 _ => return Err(io::Error::other(format!("unknown source type {kind}"))),
             };
             *slot = Some(Cached {
@@ -258,7 +298,7 @@ impl Sample<'_> {
         Ok(&mut c.source)
     }
 
-    fn animate(&self, c: &mut Cached, id: &str) -> io::Result<()> {
+    fn animate(&mut self, c: &mut Cached, id: &str) -> io::Result<()> {
         if let Some(m) = &c.manifest {
             let raw = &self.draft["controls"][id];
             let edits = if raw.is_null() {
@@ -273,13 +313,14 @@ impl Sample<'_> {
                     previous["stage"] = values["stage"].clone();
                     if *previous != values {
                         r.preview_scene(&m.scene(&values)?)?;
-                        *previous = values;
+                        previous.clone_from(&values);
                     }
                     r.preview_stage(stage)?;
                 }
                 Source::Shader(s) => s.preview_values(&uniforms(m, &values)?),
                 _ => {}
             }
+            self.values[id] = values;
         }
         if let Source::Shader(s) = &mut c.source {
             let mut cues = super::super::super::CUES;
@@ -288,6 +329,35 @@ impl Sample<'_> {
                     .map_err(io::Error::other)?;
             }
             s.replay(&cues[..=story::phase(self.ms)]);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn glsl_integer_accepts_integral_numbers_only_in_range() -> io::Result<()> {
+        let manifest: Manifest = serde_json::from_value(json!({
+            "transition": {"default":{"duration_ms":0,"delay_ms":0,"easing":"linear"},
+                           "max_ms":1000,"easings":["linear"]},
+            "controls":{"count":{"type":"integer","binding":"uniform.n",
+                                 "default":3.0,"animatable":false}}
+        }))?;
+        for value in [json!(3), json!(3.0), serde_json::from_str("3e0")?] {
+            let bindings = uniforms(&manifest, &json!({"count":value}))?;
+            assert!(matches!(bindings["n"], StaticValue::Int(3)));
+        }
+        for value in [
+            json!(3.1),
+            json!(2_147_483_648_u64),
+            json!(-2_147_483_649_i64),
+            json!("3"),
+        ] {
+            assert!(uniforms(&manifest, &json!({"count":value})).is_err());
         }
         Ok(())
     }

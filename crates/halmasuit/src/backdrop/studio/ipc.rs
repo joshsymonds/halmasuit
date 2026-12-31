@@ -29,7 +29,7 @@ const CLIENTS: usize = 32;
 const WATCHERS: usize = 16;
 const TIMEOUT: Duration = Duration::from_secs(10);
 
-fn directory() -> Result<PathBuf> {
+pub(super) fn directory() -> Result<PathBuf> {
     let runtime = PathBuf::from(env::var_os("XDG_RUNTIME_DIR").context("missing XDG_RUNTIME_DIR")?);
     private_directory(&runtime)
 }
@@ -98,6 +98,31 @@ fn encode(value: &Value) -> Result<Vec<u8>> {
     ensure!(bytes.len() < LIMIT, "Studio message too large");
     bytes.push(b'\n');
     Ok(bytes)
+}
+
+// Preserve the command acknowledgement even when the optional inspector
+// snapshot does not fit a protocol frame. Never disconnect after a mutation.
+fn response(mut value: Value) -> Result<Vec<u8>> {
+    if let Ok(frame) = encode(&value) {
+        return Ok(frame);
+    }
+    let fields = value.as_object_mut().context("invalid Studio reply")?;
+    fields.remove("draft");
+    fields.remove("source_text");
+    fields.insert("compact".into(), Value::Bool(true));
+    if let Ok(frame) = encode(&value) {
+        return Ok(frame);
+    }
+    let mut ack = json!({"target":value["target"], "frame":value["frame"],
+        "revision":value["revision"],"rendered_revision":value["rendered_revision"],
+        "rendered_ms":value["rendered_ms"],"ms":value["ms"],"busy":value["busy"],
+        "compact":true,"result":value["result"],"error":value["error"]});
+    if let Ok(frame) = encode(&ack) {
+        return Ok(frame);
+    }
+    ack["result"] = Value::Null;
+    ack["error"] = json!("Studio result exceeds the message limit");
+    encode(&ack)
 }
 
 fn connect(dir: &Path, target: &str, command: &Value) -> Result<BufReader<UnixStream>> {
@@ -331,7 +356,7 @@ impl Peer {
                 State::Waiting(rx) => match rx.try_recv() {
                     Ok(value) => {
                         self.state = State::Finished;
-                        encode(&value)?
+                        response(value)?
                     }
                     Err(TryRecvError::Empty) => return Ok(true),
                     Err(TryRecvError::Disconnected) => return Ok(false),
@@ -339,7 +364,7 @@ impl Peer {
                 State::Watching(cursor) => {
                     let event = shared.events.lock().unwrap().read(cursor);
                     let Some(event) = event else { return Ok(true) };
-                    encode(&event)?
+                    encode(&event).or_else(|_| encode(&json!({"op":"gap","dropped":1})))?
                 }
                 State::Finished | State::Reading(_) => return Ok(false),
             };
@@ -397,6 +422,20 @@ fn serve(listener: &UnixListener, tx: &SyncSender<Request>, shared: &Shared) {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn large_project_keeps_its_acknowledgement() -> Result<()> {
+        let source = "x".repeat(LIMIT / 2);
+        let original = json!({"draft":{"text":source},"source_text":source,
+            "revision":12,"frame":4,"rendered_revision":11,"ms":1225,"result":"imported"});
+        assert!(encode(&original).is_err());
+        let reply = receive(&mut response(original)?.as_slice())?;
+        assert_eq!(reply["revision"], 12);
+        assert_eq!(reply["rendered_revision"], 11);
+        assert_eq!(reply["result"], "imported");
+        assert_eq!(reply["compact"], true);
+        Ok(())
+    }
 
     #[test]
     fn windows_route_independently() -> Result<()> {

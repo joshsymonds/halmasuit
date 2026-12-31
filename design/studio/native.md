@@ -44,7 +44,11 @@ rendered frame. The edited revision and the rendered revision can differ.
 Save a draft as JSON to preserve unsaved shader edits and media references.
 Direct edits and atomic replacements of the active local shader trigger
 reload. Undo can recover the previous text. If the project itself changed
-on disk, use a fresh path or explicitly discard and reopen.
+on disk, use a fresh path or explicitly discard and reopen. Studio’s GUI
+and offline commands coordinate saves with an advisory directory lock.
+External editors can ignore it. Reserve .glsl paths for shader source.
+Save As keeps pending text in the editor. If its source changed, compare
+the latest version before explicitly overwriting or discarding the edit.
 
 See the [control manifest example](custom.md), [video timing](video.md),
 [measurement notes](timing.md), [backend mapping](export.md) and
@@ -75,14 +79,27 @@ use a private Unix socket below XDG_RUNTIME_DIR. A queued edit can finish
 after the caller disconnects. Recheck state before retrying. The protocol
 accepts a JSON command object or console arguments. For optimistic edits
 include the last revision as an integer in JSON or pass `--revision N`.
+Crossing a cue during playback advances the revision. The console checks
+the same revision as an attached edit. Commands received after close has
+been accepted are rejected.
+
 Times in JSON are milliseconds. For example the command
 `'{"op":"seek","ms":13500}'` pauses mid-turn.
+
+The editor’s `active` and `values` describe the selected target.
+`rendered_source` identifies the last completed frame’s contributors
+(a single ID or an ordered list for a blend). `sampled` gives their
+actual shader values by ID at `rendered_ms`. A frame event carries
+both that time and the current clock in `ms`, even during decode retries.
+A reply exceeding the 1 MiB message limit sets `compact` and omits the
+draft and source text first. It retains the revision and frame identity.
 
 Viewport reads the live scene once, excluding UI. Capture, profile, sweep
 and compare run asynchronously. Wait for busy to clear and check job.error
 before reading results. The scene clock suspends during offscreen work.
 The editor remains editable. Use cancel between samples. A replay loads
-the measured draft into undo history and seeks the selected frame. Check
+the measured draft into undo history and seeks the selected frame.
+Opening another document clears the replay and discards late results. Check
 rendered_revision, rendered_ms and diagnostic before comparing pixels.
 
 ```sh

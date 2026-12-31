@@ -8,7 +8,6 @@ use std::time::Duration;
 use image::RgbaImage;
 use serde_json::{Value, json};
 use smithay::backend::allocator::Fourcc;
-use smithay::backend::egl::EGLDevice;
 use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture};
 use smithay::backend::renderer::{Bind, Color32F, ExportMem, Offscreen};
@@ -17,7 +16,7 @@ use smithay::utils::{Rectangle, Transform};
 use super::super::Layout;
 use super::timeline::Clip;
 use super::{Edits, HELP, Manifest};
-use crate::studio_gl::{Timing, device, measure, preview_renderer};
+use crate::studio_gl::{Timing, identity, measure, preview_renderer};
 use crate::wallpaper::hexrain::Hexrain;
 
 type Flags<'a> = BTreeMap<&'a str, &'a str>;
@@ -126,7 +125,6 @@ struct Render {
     renderer: GlesRenderer,
     device: Value,
     bits: i32,
-    hardware: bool,
     scene: Hexrain,
     targets: Vec<(GlesTexture, OutputDamageTracker)>,
     layout: Layout,
@@ -137,11 +135,7 @@ impl Render {
     fn new(bundle: &Path, layout: Layout) -> io::Result<Self> {
         let mut renderer = preview_renderer()?;
         crate::audit_renderer()?;
-        let (mut device, bits) = renderer.with_context(device).map_err(io::Error::other)?;
-        let software = EGLDevice::device_for_display(renderer.egl_context().display())
-            .ok()
-            .map(|d| d.is_software());
-        device["software"] = json!(software);
+        let (device, bits) = identity(&mut renderer)?;
         let scene = Hexrain::new(&mut renderer, bundle, std::collections::HashMap::new())?;
         let size = (i32::from(layout.width), i32::from(layout.height));
         let mut targets = Vec::new();
@@ -158,7 +152,6 @@ impl Render {
             renderer,
             device,
             bits,
-            hardware: software == Some(false),
             scene,
             targets,
             layout,
@@ -262,7 +255,7 @@ fn profile(
             if warmup {
                 continue;
             }
-            let elapsed = timing.gl_elapsed_ns.filter(|_| render.hardware);
+            let elapsed = timing.gl_elapsed_ns;
             submit.push((i, timing.submit_ns));
             wall.push((i, timing.wall_ns));
             if let Some(ns) = elapsed {
@@ -348,6 +341,7 @@ pub(super) fn run(
     edits: &Edits,
     words: &[&str],
     mut flags: Flags<'_>,
+    expected_native: Option<bool>,
 ) -> io::Result<Value> {
     let invalid = || io::Error::other(HELP);
     let phase = match words {
@@ -401,6 +395,12 @@ pub(super) fn run(
     let path = bundle
         .ok_or_else(|| io::Error::other("provide --bundle DIR from nix build .#hexrain-native"))?;
     let mut render = Render::new(Path::new(path), opts.layout)?;
+    if expected_native == Some(render.scene.scaled_turns()) {
+        return Err(io::Error::other(
+            "Hexrain bundle conflicts with draft nativeTurns",
+        ));
+    }
+    result["nativeTurns"] = json!(!render.scene.scaled_turns());
     let Layout {
         width,
         height,
@@ -540,6 +540,7 @@ mod tests {
                 &edits,
                 &["seek", "login"],
                 Flags::from([("--frame", frame)]),
+                None,
             )
         };
         assert_eq!(seek("73")?["first"], expected.describe());

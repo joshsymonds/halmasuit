@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
+use nix::fcntl::{AT_FDCWD, RenameFlags, renameat2};
 use serde_json::{Value, json};
 
 use super::{Edits, MANIFEST, Manifest, PHASES};
@@ -55,7 +57,44 @@ pub fn diagnostics(draft: &Value) -> Vec<String> {
     errors
 }
 
-pub fn write(draft: &Value, dir: &Path) -> io::Result<Value> {
+#[cfg(test)]
+fn write(draft: &Value, dir: &Path) -> io::Result<Value> {
+    write_cancellable(draft, dir, &AtomicBool::new(false))
+}
+
+fn check(cancel: &AtomicBool) -> io::Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "Studio export cancelled",
+        ));
+    }
+    Ok(())
+}
+
+fn copy_chunks(
+    mut source: impl io::Read,
+    mut dest: impl io::Write,
+    cancel: &AtomicBool,
+) -> io::Result<()> {
+    let mut buffer = vec![0; 128 * 1024];
+    loop {
+        check(cancel)?;
+        match source.read(&mut buffer) {
+            Ok(0) => return Ok(()),
+            Ok(n) => {
+                check(cancel)?;
+                dest.write_all(&buffer[..n])?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// The worker validates shaders on its GL context before staging this draft.
+pub fn write_cancellable(draft: &Value, dir: &Path, cancel: &AtomicBool) -> io::Result<Value> {
+    check(cancel)?;
     let mut errors = Vec::new();
     let plan = plan(draft, &mut errors)?;
     if !errors.is_empty() {
@@ -68,6 +107,7 @@ pub fn write(draft: &Value, dir: &Path) -> io::Result<Value> {
         .unwrap_or_else(|| Path::new("."));
     let output = tempfile::tempdir_in(parent)?;
     for (name, file) in &plan.files {
+        check(cancel)?;
         let path = output.path().join(name);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
@@ -76,7 +116,7 @@ pub fn write(draft: &Value, dir: &Path) -> io::Result<Value> {
         match file {
             File::Text(text) => io::Write::write_all(&mut dest, text.as_bytes())?,
             File::Copy(source) => {
-                io::copy(&mut fs::File::open(source)?, &mut dest)?;
+                copy_chunks(fs::File::open(source)?, &mut dest, cancel)?;
             }
         }
     }
@@ -93,8 +133,16 @@ pub fn write(draft: &Value, dir: &Path) -> io::Result<Value> {
         "initrdAssets":plan.files.keys().collect::<Vec<_>>(),
         "nativeTurns":(plan.config["type"]=="hexrain").then(||native(draft)).transpose()?
     });
-    fs::create_dir(dir)?;
-    fs::rename(output.path(), dir)?;
+    // Commit in one step. A cancellation or failed rename leaves neither
+    // an empty reservation nor a partially populated destination.
+    check(cancel)?;
+    renameat2(
+        AT_FDCWD,
+        output.path(),
+        AT_FDCWD,
+        dir,
+        RenameFlags::RENAME_NOREPLACE,
+    )?;
     Ok(report)
 }
 
@@ -108,6 +156,8 @@ fn plan(draft: &Value, errors: &mut Vec<String>) -> io::Result<Plan> {
         .ok_or_else(|| io::Error::other("expected seven Studio phases"))?;
     let kind = rows[0]["type"].as_str().unwrap_or_default();
     let id = rows[0]["source"].as_str().unwrap_or_default();
+    let mut resolved = Vec::with_capacity(rows.len());
+    let mut current = &rows[0];
     for (row, phase) in rows.iter().zip(PHASES) {
         if !row["cue"]
             .as_str()
@@ -115,6 +165,17 @@ fn plan(draft: &Value, errors: &mut Vec<String>) -> io::Result<Plan> {
         {
             errors.push(format!("expected {phase} in storyboard order"));
         }
+        // A hold preserves the running source, including a video's playback
+        // position. The phase still fires its event for shader tracks.
+        if row["type"] == "hold" {
+            if resolved.is_empty() {
+                errors.push("boot: cannot hold without a previous backdrop".into());
+            }
+            resolved.push(current);
+            continue;
+        }
+        current = row;
+        resolved.push(current);
         if row["type"] != kind || (kind != "video" && row["source"] != id) {
             errors.push(format!("{phase}: mixed backdrops require different sources; select one wallpaper or video cues"));
         }
@@ -131,7 +192,7 @@ fn plan(draft: &Value, errors: &mut Vec<String>) -> io::Result<Plan> {
     match (kind, id) {
         ("shader", "hexrain") => hexrain(draft),
         ("shader", _) => shader(draft, id),
-        ("image" | "video", _) => media(draft, rows, kind, id),
+        ("image" | "video", _) => media(draft, &resolved, kind, id),
         _ => Err(io::Error::other(format!(
             "unsupported wallpaper type {kind}"
         ))),
@@ -209,6 +270,7 @@ fn custom(draft: &Value, id: &str, source: &str) -> io::Result<Value> {
     }
     let manifest: Manifest = serde_json::from_value(raw.clone())?;
     let edits = edits(draft, id, &manifest)?;
+    let declarations = super::project::declarations(source);
     let mut uniforms = json!({});
     for (key, c) in &manifest.controls {
         let name = c
@@ -237,7 +299,10 @@ fn custom(draft: &Value, id: &str, source: &str) -> io::Result<Value> {
                     | "halmasuitOrigin"
                     | "_type"
             )
-            || !declared(source, ty, name)
+            || name.starts_with("gl_")
+            || !declarations
+                .iter()
+                .any(|(kind, key)| kind == ty && key == name)
         {
             return Err(io::Error::other(format!(
                 "{key}: expected unique uniform {ty} {name}"
@@ -287,35 +352,6 @@ fn custom(draft: &Value, id: &str, source: &str) -> io::Result<Value> {
         };
     }
     Ok(uniforms)
-}
-
-fn declared(source: &str, ty: &str, name: &str) -> bool {
-    let lines = source
-        .lines()
-        .map(|s| s.split("//").next().unwrap_or_default())
-        .collect::<Vec<_>>()
-        .join("\n");
-    let mut code = String::new();
-    let mut rest = lines.as_str();
-    while let Some((before, comment)) = rest.split_once("/*") {
-        code.push_str(before);
-        code.push(' ');
-        let Some((_, after)) = comment.split_once("*/") else {
-            return false;
-        };
-        rest = after;
-    }
-    code.push_str(rest);
-    code.split(';').any(|statement| {
-        let mut words = statement.split_whitespace().rev();
-        if words.next() != Some(name) || words.next() != Some(ty) {
-            return false;
-        }
-        match words.next() {
-            Some("lowp" | "mediump" | "highp") => words.next() == Some("uniform"),
-            word => word == Some("uniform"),
-        }
-    })
 }
 
 fn shader(draft: &Value, id: &str) -> io::Result<Plan> {
@@ -401,7 +437,7 @@ pub(super) fn bundle(native: bool) -> PathBuf {
         return path;
     }
     // A source checkout may point the generic variable at either bundle.
-    // The color pass below must still match the requested render mode.
+    // The worker checks the active color pass uniforms against the render mode.
     std::env::var_os("HALMASUIT_STUDIO_HEXRAIN").map_or_else(|| root.join("result"), PathBuf::from)
 }
 
@@ -448,8 +484,7 @@ fn hexrain(draft: &Value) -> io::Result<Plan> {
                 ))
             })?
         };
-        if source.trim().is_empty() || (name == PASSES[0] && source.contains("turnPitch") == native)
-        {
+        if source.trim().is_empty() {
             return Err(io::Error::other(format!(
                 "check {name} and the selected Hexrain bundle for nativeTurns={native}"
             )));
@@ -469,7 +504,7 @@ fn media_path<'a>(draft: &'a Value, id: &str, kind: &str) -> io::Result<&'a Path
         .ok_or_else(|| io::Error::other(format!("missing {kind} asset {id}")))
 }
 
-fn media(draft: &Value, rows: &[Value], kind: &str, id: &str) -> io::Result<Plan> {
+fn media(draft: &Value, rows: &[&Value], kind: &str, id: &str) -> io::Result<Plan> {
     if kind == "image" {
         let file = media_path(draft, id, kind)?;
         return Ok(Plan {

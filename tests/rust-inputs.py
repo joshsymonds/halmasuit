@@ -34,10 +34,14 @@ def keys(root, vm):
 def check(root, vm):
     original = keys(root, vm)
 
-    def edit(path, suffix, packages, gates, *, vendor=False):
+    def edit(path, change, packages, gates, *, vendor=False, replace=None):
         file = root / path
         before = file.read_bytes()
-        file.write_bytes(before + suffix)
+        if replace is not None:
+            assert before.count(replace) == 1, path
+            file.write_bytes(before.replace(replace, change))
+        else:
+            file.write_bytes(before + change)
         changed = keys(root, vm)
         file.write_bytes(before)
         expected = gates if vm else packages
@@ -51,11 +55,27 @@ def check(root, vm):
     creators = studio | {"halmasuit-backdrop"}
     builds = creators | {"halmasuit", "halmasuit-debug"}
     compositor = {"login-flash", "visual-halmasuit-clear", "vt-cooperative-switch"}
+    # Exercise the creator manifest and its vendor lock independently.
+    edge = b'[dependencies.egui_glow]\nversion = "0.34"'
+    edit("crates/halmasuit/Cargo.toml", edge.replace(b"0.34", b"0.34.1"),
+         creators, set(), replace=edge)
+
+    def glow_pin(version, checksum):
+        return (
+            f'name = "egui_glow"\nversion = "{version}"\n'
+            'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+            f'checksum = "{checksum}"'
+        ).encode()
+
+    current = glow_pin("0.34.3", "62b652957fa7e1ab01e8fecbfbf4e35f6e43a53fa98af8a562b50d5403cd44b9")
+    alternate = glow_pin("0.34.2", "6caa4eca47cc2358e2c5ae60843a94118e338f87099c6af4170e6e968e8d77cb")
+    edit("Cargo.lock", alternate, creators, set(), vendor=True, replace=current)
+
     comment = b"\n// cache probe\n"
     edit("crates/halmasuit/src/backdrop/template/main.glsl", comment, creators, set())
     edit("hexrain/controls.json", b"\n", creators, set())
     edit("crates/halmasuit/src/studio_gl.rs", comment, creators, set())
-    edit("crates/halmasuit/src/backdrop/studio.rs", comment, creators, set())
+    edit("crates/halmasuit/src/backdrop/studio/ui/inspector.rs", comment, creators, set())
     edit("packaging/org.halmasuit.Studio.svg", b"\n", studio, set())
     for name in ("hanami", "horizon"):
         edit(f"backdrops/{name}/main.glsl", comment, creators, set())

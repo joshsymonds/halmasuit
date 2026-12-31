@@ -3,6 +3,10 @@
 //! Only capture maps the finished frame back into CPU memory.
 mod plan;
 mod sources;
+#[cfg(test)]
+mod tests;
+
+pub(super) use sources::validate_shader;
 
 use std::collections::HashMap;
 use std::io;
@@ -36,12 +40,24 @@ void main() {
 
 pub struct Scene {
     front: Vec<GlesTexture>,
+    rendered: Vec<Value>,
+    values: Value,
     back: Vec<GlesTexture>,
     scratch: Option<GlesTexture>,
     sources: HashMap<String, Option<Cached>>,
     gradient: GlesPixelProgram,
     media: Media,
     renderer: GlesRenderer,
+}
+
+pub(super) fn contributing(
+    phases: &Value,
+    ms: f64,
+    width: i32,
+) -> io::Result<impl Iterator<Item = usize>> {
+    Ok(plan(phases, ms, width)?
+        .into_iter()
+        .map(|layer| layer.index))
 }
 
 impl Scene {
@@ -57,6 +73,8 @@ impl Scene {
             .map_err(io::Error::other)?;
         Ok(Self {
             front: Vec::new(),
+            rendered: Vec::new(),
+            values: Value::Object(serde_json::Map::new()),
             back: Vec::new(),
             scratch: None,
             sources: HashMap::new(),
@@ -72,6 +90,29 @@ impl Scene {
 
     pub(crate) fn textures(&self) -> Vec<u32> {
         self.front.iter().map(GlesTexture::tex_id).collect()
+    }
+
+    /// File contents can change without a change to the asset descriptor.
+    pub(super) fn invalidate_media(&mut self) {
+        self.media = Media::default();
+        self.sources.retain(|_, cached| {
+            matches!(
+                cached.as_ref().map(|c| &c.source),
+                Some(Source::Shader(_) | Source::Rain(..))
+            )
+        });
+    }
+
+    pub(super) fn rendered_source(&self) -> Value {
+        match self.rendered.as_slice() {
+            [] => Value::Null,
+            [single] => single.clone(),
+            multiple => Value::Array(multiple.to_vec()),
+        }
+    }
+
+    pub(super) fn sampled(&self) -> Value {
+        self.values.clone()
     }
 
     fn allocate(&mut self, size: Size<i32, Buffer>, heads: usize) -> io::Result<()> {
@@ -123,7 +164,9 @@ impl Scene {
         self.allocate(size.into(), heads.into())?;
         self.sources
             .retain(|id, _| layers.iter().any(|l| phases[l.index]["source"] == *id));
+        let mut rendered = Vec::with_capacity(layers.len());
         let mut sample = Sample {
+            values: Value::Object(serde_json::Map::new()),
             draft,
             ms,
             exact,
@@ -134,11 +177,13 @@ impl Scene {
             let mut source = if phase.is_null()
                 || matches!(phase["type"].as_str(), Some("solid" | "gradient"))
             {
+                rendered.push(phase["type"].as_str().unwrap_or("black").into());
                 None
             } else {
                 let id = phase["source"]
                     .as_str()
                     .ok_or_else(|| io::Error::other("missing phase source"))?;
+                rendered.push(id.into());
                 Some(sample.prepare(
                     &mut self.renderer,
                     self.sources.entry(id.into()).or_default(),
@@ -179,6 +224,8 @@ impl Scene {
                 pass.composite(&mut self.renderer, target, &mut self.scratch, element)?;
             }
         }
+        self.rendered = rendered;
+        self.values = sample.values;
         std::mem::swap(&mut self.front, &mut self.back);
         if self.back.len() != self.front.len()
             || self.back.first().is_some_and(|t| t.size() != size.into())

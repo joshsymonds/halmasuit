@@ -8,6 +8,7 @@ import argparse
 import json
 import os
 import selectors
+import struct
 import subprocess
 import sys
 import tempfile
@@ -15,6 +16,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "studio"))
+import regressions
 from fixtures import SHADER, child, display, media, pixels, wait
 
 
@@ -55,12 +57,13 @@ def main():
                 assert Path(config["fallback"]).read_bytes() == image.read_bytes()
                 print("Fixture self-test only. Studio was not exercised.")
                 return
-            studio = Studio(args.binary.absolute(), root, env)
-            exercise(studio, shader, image, video, args.software)
+            studio = Studio(args.binary.absolute(), root, env, args.software)
+            exercise(studio, shader, image, video)
 
 
 class Studio:
-    def __init__(self, binary, root, env):
+    def __init__(self, binary, root, env, software):
+        self.software = software
         self.binary = binary
         self.root = root
         self.options = dict(cwd=root, env=env)
@@ -119,35 +122,60 @@ class Studio:
     def rendered(self):
         return self.until("paused frame for current revision", lambda s: (
             not s["playing"] and not s["diagnostic"] and s["rendered_revision"] == s["revision"]
+            and s["rendered_ms"] == s["ms"]
         ))
 
     def job(self, op, **kwargs):
-        assert self.call(op, **kwargs)["busy"], op
+        start = self.call(op, **kwargs)
+        assert start["busy"], op
         state = self.until(op, lambda s: not s.get("busy", False) and s["job"]
                            and not s["job"].get("busy", False), 90)
         job = state["job"]
         assert not job.get("error"), job
-        return job
+        assert job["op"] == op
+        for key in ("ms", "frame", "revision"):
+            assert job[key] == start[key], (key, job[key], start[key])
+        assert job["layout"] == {k: start[k] for k in ("width", "height", "heads", "hz")}
+        self.check_device(start["metrics"], job["device"])
+        return state
+
+    def check_device(self, live, offline):
+        for device in (live, offline):
+            assert device["software"] is self.software, (live, offline)
+            if not self.software:
+                node = Path(device["render_node"])
+                assert node.is_char_device() and node.resolve() == node and node.match("/dev/dri/renderD*")
+        if not self.software:
+            assert live["render_node"] == offline["render_node"], (live, offline)
+            requested = self.options["env"].get("HALMASUIT_PREVIEW_RENDER_NODE")
+            if requested:
+                assert live["render_node"] == str(Path(requested).resolve(strict=True))
 
     def parity(self):
         state = self.rendered()
         live, still = self.root / "live.png", self.root / "capture.png"
         for path in (live, still):
             path.unlink(missing_ok=True)
-        self.call("viewport", path=live)
-        self.job("capture", path=still)
-        end = self.call()
-        for field in ("ms", "revision", "rendered_revision", "heads", "width", "height",
+        viewport = self.call("viewport", path=live)["result"]
+        for field in ("frame", "rendered_revision"):
+            assert viewport[field] == state[field]
+        end = self.job("capture", path=still)
+        assert end["job"]["capture"] == str(still)
+        for field in ("ms", "rendered_ms", "frame", "revision", "rendered_revision", "heads", "width", "height", "hz",
                       "playing", "rendered_source"):
             assert state[field] == end[field], field
         a, b = pixels(live), pixels(still)
-        assert live.read_bytes()[16:24] == still.read_bytes()[16:24]
+        width, height = state["width"] * state["heads"], state["height"]
+        for path in (live, still):
+            assert struct.unpack(">II", path.read_bytes()[16:24]) == (width, height)
+        assert len(a) == width * height * 3
         assert a == b, f"viewport/capture mismatch at {state['ms']} ms"
         print("pixel match", state["ms"], "ms", state["heads"], "heads", state["active"], flush=True)
         return a
 
 
 def subscription(app):
+    app.call("layout", width=160, height=90, heads=1, hz=60)
     with child(app.binary, "attach", app.target, "watch", stdout=subprocess.PIPE, pipesize=4096,
                **app.options) as watcher, selectors.DefaultSelector() as events:
         events.register(watcher.stdout, selectors.EVENT_READ)
@@ -181,15 +209,29 @@ def subscription(app):
         assert current["dirty"] and current["revision"] == revision
         app.call("console", line="undo")
         assert app.rendered()["values"][key] == 3
-        # Stop reading a small pipe while frames advance, then reconnect to
-        # the stream of current revisions without blocking normal requests.
-        app.call("play")
-        time.sleep(1)
+        # Fill the CLI pipe, Unix send buffer and bounded event history.
+        # Count actual draws so slow software rendering cannot skip the test.
+        app.call("seek", ms=0)
+        playing = app.call("play")
+        advanced = app.until("playback while watch is blocked",
+                             lambda s: s["playing"] and s["frame"] >= playing["frame"] + 250, 35)
+        assert advanced["ms"] > playing["ms"]
         paused = app.call("pause")
-        assert paused["frame"] > current["frame"]
+        assert paused["frame"] >= advanced["frame"] and not paused["playing"]
         deadline = time.monotonic() + 15
-        while event(deadline).get("revision", -1) < paused["revision"]:
+        dropped = 0
+        while True:
             assert time.monotonic() < deadline
+            item = event(deadline)
+            if item["op"] == "gap":
+                assert item["dropped"] > 0
+                dropped += item["dropped"]
+            elif item["op"] == "frame" and item["revision"] == paused["revision"]:
+                assert item["frame"] == paused["frame"]
+                assert item["rendered_ms"] == paused["rendered_ms"]
+                break
+        assert dropped > 0, "slow watch never reported dropped events"
+        print("watch recovered after dropping", dropped, flush=True)
     app.call("redo")
     assert app.rendered()["values"][key] == 7
 
@@ -220,8 +262,14 @@ def timeline(app):
     app.call("set", phase="lock", key="frontSunCount", value=2,
              duration_ms=800, delay_ms=100, easing="linear")
     app.call("seek", ms=13500)
-    assert app.rendered()["heads"] == 2
+    state = app.rendered()
+    assert (state["width"], state["height"], state["heads"]) == (320, 180, 2)
+    assert state["sampled"]["hexrain"]["frontSunCount"] == 4.5
     first = app.parity()
+    stride = 640 * 3
+    left, right = (b"".join(first[i:i + stride // 2] for i in range(offset, len(first), stride))
+                   for offset in (0, stride // 2))
+    assert left != right and min(left) != max(left) and min(right) != max(right)
     app.call("seek", ms=23500)
     app.call("seek", ms=13500)
     assert app.parity() == first
@@ -233,7 +281,7 @@ def timeline(app):
     app.call("layout", width=320, height=180, heads=1, hz=60)
 
 
-def monitoring(app, software):
+def monitoring(app):
     # Compare elapsed playback per observed frame with the same CLI sampling
     # cadence. This includes presentation throttling, never a GPU timer.
     readings = {False: [], True: []}
@@ -254,8 +302,12 @@ def monitoring(app, software):
         if enabled:
             metrics = end["metrics"]
             print("live metrics", json.dumps(metrics), flush=True)
-            if software:
+            if app.software:
                 assert "gpu_ns" in metrics and metrics["gpu_ns"] is None, metrics
+            assert metrics["success"] and metrics["revision"] == end["rendered_revision"]
+            if metrics["gpu_ns"] is not None:
+                assert metrics["gpu_success"] and metrics["gpu_revision"] <= metrics["revision"]
+                assert metrics["gpu_frame"] < metrics["frame"]
     off, on = [sum(values) / len(values) for values in readings.values()]
     print(json.dumps(dict(playback_ms_per_frame_off=off, playback_ms_per_frame_on=on,
                           monitoring_delta_ms=on - off)), flush=True)
@@ -264,31 +316,51 @@ def monitoring(app, software):
 def profiling(app):
     app.call("seek", ms=8500)
     initial = app.rendered()
-    job = app.job("profile", frames=4, warmup=1)
-    assert job["points"]
-    job = app.job("sweep", key="frontSunCount", min=4, max=6, step=2, frames=4, warmup=1)
-    assert [p["value"] for p in job["points"]] == [4, 6]
-    assert app.call()["draft"] == initial["draft"]
+    profile = app.job("profile", frames=4, warmup=1)
+    assert profile["job"]["points"]
+    if app.software:
+        assert all(point["gpu"] is None for point in profile["job"]["points"])
+    sweep = app.job("sweep", key="frontSunCount", min=4, max=6, step=2, frames=4, warmup=1)
+    assert [p["value"] for p in sweep["job"]["points"]] == [4, 6]
+    assert sweep["draft"] == initial["draft"]
     app.call("set", key="frontSunCount", value=9)
-    replay = app.call("replay", point=1, index=0)
-    at = replay["ms"]
+    app.call("layout", hz=120)
+    app.call("seek", ms=9400)
+    replay = app.call("replay", point=1, index=3)
+    at = 8500 + 3 * 1000 / 60
+    assert replay["ms"] == at and replay["hz"] == 60
+    assert replay["values"]["frontSunCount"] == 6
     first = app.parity()
     app.call("seek", ms=9400)
+    app.call("set", key="frontSunCount", value=9)
     app.call("set", key="frontSunCount", value=6)
     app.call("seek", ms=at)
     assert app.parity() == first
+    cancellation(app)
+
+
+def cancellation(app):
     app.call("seek", ms=8500)
-    app.call("sweep", key="frontSunCount", min=1, max=10, step=1, frames=120, warmup=1)
-    draft = app.call()["draft"]
+    initial = app.rendered()
+    started = app.call("sweep", key="frontSunCount", min=1, max=10, step=1, frames=120, warmup=1)
+    assert started["busy"] and started["job"]["op"] == "sweep"
+    edited = app.call("set", key="frontSunCount", value=8)
+    assert edited["busy"] and edited["revision"] > initial["revision"]
     app.call("cancel")
     stopped = app.until("cancellation", lambda s: not s.get("busy") and not (s["job"] or {}).get("busy"))
-    assert stopped["draft"] == draft
+    job = stopped["job"]
+    assert job["op"] == "sweep" and job["revision"] == initial["revision"]
+    assert job["cancel_requested"] is True and job["cancelled"] is True, job
+    assert "cancel" in job["error"].lower() and "points" not in job
+    assert stopped["draft"] == edited["draft"]
+    assert app.rendered()["values"]["frontSunCount"] == 8
 
 
 def shader_recovery(app, shader):
     app.call("import", path=shader, type="shader")
     good = app.rendered()
     assert good["source_text"] == SHADER
+    original = before = app.parity()
     for atomic, blue in ((False, "0.5"), (True, "0.75")):
         def write(text):
             path = shader.with_suffix(".tmp") if atomic else shader
@@ -296,8 +368,7 @@ def shader_recovery(app, shader):
             if atomic:
                 path.replace(shader)
 
-        before = app.parity()
-        write("void mainImage( { invalid GLSL")
+        write(f"void mainImage( {{ invalid GLSL // {blue}")
         failed = app.until("failed shader build", lambda s: s["diagnostic"])
         assert failed["revision"] > failed["rendered_revision"] == good["rendered_revision"]
         assert failed["rendered_source"] == good["rendered_source"]
@@ -306,14 +377,19 @@ def shader_recovery(app, shader):
         retained.unlink(missing_ok=True)
         app.call("viewport", path=retained)
         assert pixels(retained) == before
+        assert failed["rendered_ms"] == good["ms"]
+        assert failed["frame"] == good["frame"]
         source = SHADER.replace("0.25", blue)
         write(source)
         good = app.until("shader hot reload", lambda s: s["source_text"] == source
                          and not s["diagnostic"] and s["revision"] == s["rendered_revision"])
-        assert app.parity() != before
+        after = app.parity()
+        assert after != before
+        assert max(abs(channel - 255 * float(blue)) for channel in after[2::3]) <= 1
+        before = after
     app.call("source", text=SHADER)
     assert app.rendered()["dirty"]
-    app.parity()
+    assert app.parity() == original
 
 
 def project(app, shader, image, video):
@@ -324,14 +400,7 @@ def project(app, shader, image, video):
     app.call("cue", phase="lock")
     fallback = app.call("import", path=image, type="image")["result"]
     app.call("assign", phase="lock", effect="crossfade", ms=450)
-    # At exactly half the duration a dip is intentionally black.
-    app.call("seek", ms=13180)
-    crossfade = app.parity()
-    for effect in ("wipe", "dip", "cut"):
-        app.call("assign", phase="lock", effect=effect)
-        assert app.parity() != crossfade, effect
-    app.call("assign", phase="lock", effect="crossfade")
-    assert app.parity() == crossfade
+    effects(app)
     app.call("cue", phase="unlock")
     app.call("import", path=video, type="video")
     app.call("video", loop=False, fallback=fallback)
@@ -382,7 +451,7 @@ def project(app, shader, image, video):
     app.call("save", path=path, reject=True)
     assert path.read_bytes() == external and app.call()["draft"] == changed
     app.call("save", path=app.root / "resolved.json")
-    app.call("assign", phase="all", type="video", effect="auto")
+    app.call("assign", phase="all", type="video", source=phases[5]["source"], effect="auto")
     dest = app.root / "video-export"
     app.call("export", path=dest)
     config = evaluate(dest / "default.nix")
@@ -394,6 +463,100 @@ def project(app, shader, image, video):
     app.call("save", path=app.root / "video.json")
 
 
+def effects(app):
+    # Compare against the two opaque endpoints. SHADER is time independent.
+    app.call("seek", ms=12999)
+    outgoing = app.parity()
+    app.call("seek", ms=13450)
+    incoming = app.parity()
+    assert incoming != outgoing
+    app.call("seek", ms=13180)
+    crossfade = app.parity()
+    app.call("assign", phase="lock", effect="wipe")
+    wipe = app.parity()
+    app.call("assign", phase="lock", effect="dip")
+    dip = app.parity()
+    app.call("assign", phase="lock", effect="cut")
+    cut = app.parity()
+    assert len({crossfade, wipe, dip, cut}) == 4
+    assert cut == incoming
+    # 180 / 450 = 40%. Allow rounding of normalized GLES color channels.
+    assert max(abs(c - (0.6 * a + 0.4 * b))
+               for a, b, c in zip(outgoing, incoming, crossfade, strict=True)) <= 2
+    assert max(abs(d - 0.2 * a) for a, d in zip(outgoing, dip, strict=True)) <= 2
+    for row in range(180):
+        start = row * 320 * 3
+        edge = start + 128 * 3
+        end = start + 320 * 3
+        assert wipe[start:end] == incoming[start:edge] + outgoing[edge:end]
+    app.call("assign", phase="lock", effect="crossfade")
+    assert app.parity() == crossfade
+
+
+def hexrain_export(app, native):
+    source = app.call("nativeTurns", value=native)
+    if native:
+        # Only the linked program establishes turn mode. Comments are inert.
+        assert source["file"] == "chrome_hexrain.frag"
+        app.call("source", text=source["source_text"] + "\n// turnPitch is unused here\n")
+    state = app.rendered()
+    assert state["sampled"]["hexrain"]["stage"] == 2.25
+    live = app.parity()
+    # A warm radeonsi shader variant used to round differently on a repeat draw.
+    again = app.call("seek", ms=13500)
+    assert again["frame"] > state["frame"]
+    repeated = app.root / "repeat.png"
+    repeated.unlink(missing_ok=True)
+    assert app.call("viewport", path=repeated)["result"]["frame"] == again["frame"]
+    assert pixels(repeated) == live
+    state = again
+    dest = app.root / ("export" if native else "scaled-export")
+    report = app.call("export", path=dest)["result"]
+    assert report["nativeTurns"] is native and report["revision"] == state["revision"]
+    module, = dest.rglob("*.nix")
+    assert report["module"] == str(module) and module == dest / "default.nix"
+    config = evaluate(module)
+    assert config["type"] == "hexrain"
+    bundle = Path(config["source"])
+    assert bundle.parent == Path("/nix/store") and bundle.is_dir()
+    assert {p.name for p in bundle.iterdir()} == {*state["files"], "scene.json"}
+    scene = json.loads((bundle / "scene.json").read_text())
+    assert scene["shader"]["frontSunCount"] == 3
+    track = config["uniforms"]["stage"]
+    target = dict(value=1.5, duration_ms=1000, delay_ms=0)
+    event = "halmasuit.visual.locked"
+    assert track == dict(kind="event_track", initial=0, targets={event: target})
+
+    # File-mode capture replaces scene controls from its draft. Reconstruct
+    # the edits solely from the evaluated assets and require full scene equality.
+    draft = app.root / "evaluated.json"
+    lock = dict(track["targets"][event], easing="linear")
+    edits = dict(base={}, phases=dict(lock=dict(stage=lock)))
+    draft.write_text(json.dumps(dict(format="halmasuit-studio-draft", version=1,
+                                     controls=dict(hexrain=edits), nativeTurns=native)))
+    assert app.cli("scene", "--draft", draft, "--phase", "lock") == scene
+    output = app.root / f"{dest.name}.png"
+    rendered = app.cli("capture", output, "--draft", draft, "--bundle", bundle,
+                       "--phase", "lock", "--progress", "0.5", "--ms", "13500",
+                       "--size", "320x180", "--heads", "2", "--hz", "60")
+    assert rendered["bundle"] == str(bundle) and rendered["values"]["stage"] == 2.25
+    assert rendered["nativeTurns"] is native
+    app.check_device(state["metrics"], rendered["device"])
+    assert pixels(output) == live
+    if native:
+        assert (bundle / state["file"]).read_text() == state["source_text"]
+        app.call("undo")
+    else:
+        # Emulate a source build resolving a native bundle for a scaled draft.
+        env = dict(app.options["env"], HALMASUIT_STUDIO_HEXRAIN_SCALED=str(app.root / "export/hexrain"))
+        wrong = app.root / "wrong.png"
+        result = subprocess.run([app.binary, "capture", wrong, "--draft", draft,
+                                 "--phase", "lock", "--progress", "0.5"],
+                                env=env, cwd=app.root, capture_output=True, timeout=15)
+        assert result.returncode and b"nativeTurns" in result.stderr and not wrong.exists()
+    return live
+
+
 def export(app):
     app.call("cue", phase="desktop")
     for source in ("hanami", "horizon"):
@@ -403,12 +566,22 @@ def export(app):
         app.parity()
     app.call("assign", phase="all", type="shader", source="hexrain")
     app.call("set", key="frontSunCount", value=5)
-    dest = app.root / "export"
+    dest = app.root / "base-export"
     app.call("export", path=dest)
-    module, = dest.rglob("*.nix") if dest.is_dir() else [dest]
-    config = evaluate(module)
-    assert config["type"] == "hexrain"
-    assert Path(config["source"]).exists()
+    base = evaluate(dest / "default.nix")
+    assert base["type"] == "hexrain"
+    assert json.loads((Path(base["source"]) / "scene.json").read_text())["shader"]["frontSunCount"] == 5
+    app.call("reset", key="frontSunCount")
+    app.call("set", phase="lock", key="stage", value=1.5,
+             duration_ms=1000, delay_ms=0, easing="linear")
+    app.call("layout", width=320, height=180, heads=2, hz=60)
+    app.call("seek", ms=13500)
+    native = hexrain_export(app, True)
+    scaled = hexrain_export(app, False)
+    assert native != scaled
+    app.call("layout", width=320, height=180, heads=1, hz=60)
+    app.call("nativeTurns", value=True)
+    app.call("cue", phase="desktop")
 
     # Exercise the documented custom bindings with the real renderer and module.
     example = (Path(__file__).resolve().parents[1] / "design/studio/custom.md").read_text()
@@ -439,7 +612,7 @@ def export(app):
     assert targets["halmasuit.visual.desktop"] == dict(value=1, duration_ms=432, delay_ms=32)
 
 
-def exercise(app, shader, image, video, software):
+def exercise(app, shader, image, video):
     assert not app.targets()
     app.cli("attach", "missing", '{"op":"status"}', rejected=True)
     with child(app.binary, "open", **app.options) as window:
@@ -447,7 +620,7 @@ def exercise(app, shader, image, video, software):
         app.call("cue", phase="desktop")
         subscription(app)
         timeline(app)
-        monitoring(app, software)
+        monitoring(app)
         profiling(app)
         app.call("save", path=app.root / "first.json")
         with child(app.binary, "open", **app.options) as other:
@@ -460,13 +633,19 @@ def exercise(app, shader, image, video, software):
             app.target = second
             export(app)
             app.call("save", path=app.root / "second.json")
-            app.call("close")
+            app.target = first
+            regressions.shared_editor(app, second, shader)
+            app.target = second
+            regressions.close_with_queued_edit(app)
             assert other.wait(timeout=10) == 0
             app.cli("attach", second, '{"op":"status"}', rejected=True)
         assert app.targets() == {first}
         app.target = first
         project(app, shader, image, video)
-        app.call("close")
+        regressions.revisions(app, shader)
+        regressions.overlap(app, video)
+        regressions.replace_media(app, image, video)
+        app.call("close", discard=True)
         assert window.wait(timeout=10) == 0
     assert not app.targets()
     assert not (app.root / "halmasuit-studio.json").exists()

@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use super::PHASES;
-pub use parameters::{describe, edit};
+pub use parameters::{declarations, describe, edit};
 
 const CUES: [&str; 7] = [
     "Boot", "LUKS", "Greeter", "Desktop", "Lock", "Unlock", "Shutdown",
@@ -83,10 +83,7 @@ impl Project {
             saved: None,
         };
         let Some(path) = path else { return Ok(project) };
-        if path
-            .extension()
-            .is_some_and(|s| s.eq_ignore_ascii_case("glsl"))
-        {
+        if shader_path(path) {
             let id = import(&mut project.draft, path, "shader")?;
             for index in 0..PHASES.len() {
                 project.draft["phases"][index]["source"] = json!(id);
@@ -131,36 +128,66 @@ impl Project {
 
     pub fn save(&mut self, path: &Path) -> io::Result<()> {
         validate(&self.draft)?;
-        let path = if path.try_exists()? {
-            path.canonicalize()?
-        } else {
-            let path = std::path::absolute(path)?;
-            parent(&path)?.canonicalize()?.join(
-                path.file_name()
-                    .ok_or_else(|| io::Error::other("missing filename"))?,
-            )
-        };
+        let path = destination(path)?;
         let base = parent(&path)?;
         let mut draft = self.draft.clone();
         paths(&mut draft, base, true)?;
-        let mut bytes = serde_json::to_vec_pretty(&draft)?;
-        bytes.push(b'\n');
-        let mut temp = tempfile::NamedTempFile::new_in(base)?;
-        temp.write_all(&bytes)?;
-        temp.as_file().sync_all()?;
-        if let Some((_, original)) = self.saved.as_ref().filter(|(saved, _)| saved == &path) {
-            if fs::read(&path)? != *original {
-                return Err(io::Error::other(
-                    "draft changed on disk, reload or save to a new path",
-                ));
-            }
-            temp.persist(&path)?;
-        } else {
-            temp.persist_noclobber(&path)?;
-        }
+        let original = self
+            .saved
+            .as_ref()
+            .filter(|(saved, _)| saved == &path)
+            .map(|(_, bytes)| bytes.as_slice());
+        let bytes = persist(&path, &draft, original)?;
         self.saved = Some((path, bytes));
         Ok(())
     }
+}
+
+fn shader_path(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|s| s.eq_ignore_ascii_case("glsl"))
+}
+
+pub(super) fn destination(path: &Path) -> io::Result<PathBuf> {
+    let resolved = if path.try_exists()? {
+        path.canonicalize()?
+    } else {
+        let path = std::path::absolute(path)?;
+        parent(&path)?.canonicalize()?.join(
+            path.file_name()
+                .ok_or_else(|| io::Error::other("missing filename"))?,
+        )
+    };
+    if shader_path(path) || shader_path(&resolved) {
+        return Err(io::Error::other(
+            "choose a JSON draft path instead of a GLSL shader",
+        ));
+    }
+    Ok(resolved)
+}
+
+pub(super) fn persist(path: &Path, draft: &Value, original: Option<&[u8]>) -> io::Result<Vec<u8>> {
+    let base = parent(path)?;
+    let mut bytes = serde_json::to_vec_pretty(draft)?;
+    bytes.push(b'\n');
+    let mut temp = tempfile::NamedTempFile::new_in(base)?;
+    temp.write_all(&bytes)?;
+    temp.as_file().sync_all()?;
+    // The directory remains stable across atomic replacement. Both Studio
+    // writers hold its advisory lock from the snapshot check through rename.
+    let directory = fs::File::open(base)?;
+    directory.lock()?;
+    if let Some(original) = original {
+        if fs::read(path)? != original {
+            return Err(io::Error::other(
+                "draft changed on disk, reload or save to a new path",
+            ));
+        }
+        temp.persist(path)?;
+    } else {
+        temp.persist_noclobber(path)?;
+    }
+    Ok(bytes)
 }
 
 fn load_shader(asset: &mut Value, path: &Path) -> io::Result<()> {
@@ -264,6 +291,24 @@ pub fn clip_loop(asset: &Value) -> io::Result<bool> {
         })
 }
 
+fn valid_passes(asset: &Value) -> bool {
+    let Some(files) = asset.get("files") else {
+        return true;
+    };
+    files.as_object().is_some_and(|passes| {
+        passes.iter().all(|(file, text)| {
+            matches!(
+                file.as_str(),
+                "chrome_hexrain.frag"
+                    | "chrome_hexrain_cells.frag"
+                    | "chrome_hexrain_light.frag"
+                    | "chrome_hexrain_scatter.frag"
+                    | "chrome_hexrain_desktop.frag"
+            ) && text.is_string()
+        })
+    })
+}
+
 pub fn validate(draft: &Value) -> io::Result<()> {
     if draft["format"] != "halmasuit-studio-draft"
         || draft["version"] != 1
@@ -292,6 +337,7 @@ pub fn validate(draft: &Value) -> io::Result<()> {
         .ok_or_else(|| io::Error::other("invalid assets"))?;
     for (id, a) in assets {
         if id.is_empty()
+            || (id == "hexrain" && !valid_passes(a))
             || (BUILTINS.contains(&id.as_str())
                 && (a["type"] != "shader" || !a["path"].is_null() || !a["manifest"].is_null()))
             || !a["name"].is_string()
@@ -309,4 +355,48 @@ pub fn validate(draft: &Value) -> io::Result<()> {
         }
     }
     parameters::validate(draft)
+}
+
+#[test]
+fn draft_cannot_be_saved_as_shader() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let shader = dir.path().join("source.GLSL");
+    assert!(Project::open(None)?.save(&shader).is_err());
+    assert!(!shader.exists());
+    Ok(())
+}
+
+#[test]
+fn malformed_hexrain_passes_are_rejected_before_editing() {
+    let mut draft = defaults();
+    for files in [
+        json!([]),
+        json!("text"),
+        json!({"unknown.frag":"source"}),
+        json!({"chrome_hexrain.frag":42}),
+    ] {
+        draft["assets"]["hexrain"] = json!({"type":"shader","name":"hexrain","files":files});
+        assert!(validate(&draft).is_err(), "{files}");
+    }
+}
+
+#[test]
+fn concurrent_writers_cannot_both_replace_one_snapshot() -> io::Result<()> {
+    use std::sync::Barrier;
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("scene.json");
+    let original = b"{}";
+    fs::write(&file, original)?;
+    let start = Barrier::new(2);
+    let write = |value| {
+        start.wait();
+        persist(&file, &json!({"value":value}), Some(original))
+    };
+    let (first, second) = std::thread::scope(|scope| {
+        let other = scope.spawn(|| write(1));
+        (write(2), other.join().unwrap())
+    });
+    assert_ne!(first.is_ok(), second.is_ok());
+    assert_eq!(fs::read(file)?, first.or(second)?);
+    Ok(())
 }

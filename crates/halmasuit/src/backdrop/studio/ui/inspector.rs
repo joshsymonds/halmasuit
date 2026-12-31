@@ -287,10 +287,12 @@ fn parameter(
         spec["unit"].as_str().unwrap_or_default()
     ));
     if phase.is_some() {
+        let transition = &s["manifest"]["transition"];
+        let (max_ms, easings) = timing_options(transition);
         let timing = if overridden {
             target
         } else {
-            &s["manifest"]["transition"]["default"]
+            &transition["default"]
         };
         ui.horizontal_wrapped(|ui| {
             for (name, label) in [("duration_ms", "Ramp "), ("delay_ms", "Delay ")] {
@@ -300,20 +302,15 @@ fn parameter(
                         e::DragValue::new(&mut t)
                             .prefix(label)
                             .suffix(" ms")
-                            .range(0..=60000),
+                            .range(0..=max_ms),
                     )
                     .changed()
                 {
-                    event[name] = json!(t);
+                    event[name] = json!(t.min(max_ms));
                     changed = true;
                 }
             }
-            if let Some(ease) = combo(
-                ui,
-                "ease",
-                string(&timing["easing"]),
-                &["linear", "smoothstep"],
-            ) {
+            if let Some(ease) = combo(ui, "ease", string(&timing["easing"]), &easings) {
                 event["easing"] = json!(ease);
                 changed = true;
             }
@@ -324,6 +321,24 @@ fn parameter(
     }
 }
 
+fn timing_options(transition: &Value) -> (u64, Vec<&str>) {
+    let max_ms = transition["max_ms"].as_u64().unwrap_or_default();
+    let easings = transition["easings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    (max_ms, easings)
+}
+
+// Manifest validation accepts integral JSON numbers regardless of spelling.
+fn integer(value: &Value) -> Option<i32> {
+    let n = value.as_f64()?;
+    (n.fract() == 0. && (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&n))
+        .then(|| <i32 as e::emath::Numeric>::from_f64(n))
+}
+
 fn edit_value(ui: &mut e::Ui, spec: &Value, value: &Value) -> Option<Value> {
     if spec["type"] == "color" {
         let result = color(ui, value);
@@ -331,16 +346,18 @@ fn edit_value(ui: &mut e::Ui, spec: &Value, value: &Value) -> Option<Value> {
         return result;
     }
     if spec["type"] == "integer" {
-        let mut n = value.as_i64()?;
-        let range = spec["min"].as_i64()?..=spec["max"].as_i64()?;
+        let mut n = integer(value)?;
+        let min = integer(&spec["min"])?;
+        let max = integer(&spec["max"])?;
         return ui
             .add(
-                e::Slider::new(&mut n, range)
+                e::Slider::new(&mut n, min..=max)
                     .clamping(e::SliderClamping::Edits)
                     .step_by(spec["step"].as_f64().unwrap_or(1.)),
             )
             .changed()
-            .then(|| json!(n));
+            // egui snaps to the step after clamping to the range.
+            .then(|| json!(n.clamp(min, max)));
     }
     let mut n = value.as_f64()?;
     let range = spec["min"].as_f64()?..=spec["max"].as_f64()?;
@@ -379,4 +396,119 @@ fn edit_value(ui: &mut e::Ui, spec: &Value, value: &Value) -> Option<Value> {
         return Some(json!(n.clamp(*range.start(), *range.end())));
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn press_at(pos: e::Pos2) -> Vec<e::Event> {
+        let press = e::Event::PointerButton {
+            pos,
+            button: e::PointerButton::Primary,
+            pressed: true,
+            modifiers: e::Modifiers::NONE,
+        };
+        vec![e::Event::PointerMoved(pos), press]
+    }
+
+    #[test]
+    fn timing_edits_respect_manifest_and_preserve_radians() {
+        check_timing("Ramp", "duration_ms");
+        check_timing("Delay", "delay_ms");
+    }
+
+    fn check_timing(label: &str, field: &str) {
+        let ctx = e::Context::default();
+        ctx.set_fonts(super::super::super::fonts::load().unwrap());
+        let radians = 0.123_456_789_012_345;
+        let spec = json!({"type":"float","unit":"rad","animatable":true,
+            "min":0,"max":1,"step":0.01,"default":radians});
+        let status = json!({"active":"local","manifest":{"transition":{
+            "default":{"duration_ms":400,"delay_ms":0,"easing":"linear"},
+            "max_ms":5000,"easings":["linear"]
+        }}});
+        let draw = |events| {
+            let mut commands = vec![];
+            let input = e::RawInput {
+                events,
+                ..Default::default()
+            };
+            let output = ctx.run_ui(input, |ui| {
+                parameter(ui, &status, "tilt", &spec, Some("lock"), &mut commands);
+            });
+            (output, commands)
+        };
+        let (output, commands) = draw(vec![]);
+        assert_eq!(commands, Vec::<Value>::new());
+        let pos = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                e::Shape::Text(t) if t.galley.text().starts_with(label) => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(draw(press_at(pos)).1, Vec::<Value>::new());
+        let release = e::Event::PointerButton {
+            pos,
+            button: e::PointerButton::Primary,
+            pressed: false,
+            modifiers: e::Modifiers::NONE,
+        };
+        assert_eq!(draw(vec![release]).1, Vec::<Value>::new());
+        let (_, commands) = draw(vec![e::Event::Text("5001".into())]);
+        assert_eq!(
+            commands,
+            [json!({"op":"set","key":"tilt","phase":"lock",
+            "value":radians,(field):5000})]
+        );
+    }
+
+    #[test]
+    fn timing_uses_only_declared_easings_and_maximum() {
+        let transition = json!({"max_ms":5000,"easings":["linear"]});
+        assert_eq!(timing_options(&transition), (5000, vec!["linear"]));
+        let instant = json!({"max_ms":0,"easings":["smoothstep"]});
+        assert_eq!(timing_options(&instant), (0, vec!["smoothstep"]));
+    }
+
+    #[test]
+    fn integer_slider_accepts_decimal_json_and_clamps_after_stepping() {
+        check_slider(
+            &json!({"type":"integer","min":0.0,"max":10,"step":1}),
+            &json!(4),
+        );
+        check_slider(
+            &json!({"type":"integer","min":0,"max":10,"step":1}),
+            &json!(2.0),
+        );
+        check_slider(
+            &json!({"type":"integer","min":0,"max":10.0,"step":6.0}),
+            &json!(2),
+        );
+    }
+
+    fn check_slider(spec: &Value, value: &Value) {
+        let ctx = e::Context::default();
+        ctx.set_fonts(super::super::super::fonts::load().unwrap());
+        let mut pos = e::Pos2::ZERO;
+        let mut edit = None;
+        let mut frame = |events| {
+            let input = e::RawInput {
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| {
+                pos = ui.cursor().min + e::vec2(ui.spacing().slider_width - 2., 8.);
+                edit = edit_value(ui, spec, value);
+            });
+            (pos, edit.take())
+        };
+        let (pos, idle) = frame(vec![]);
+        assert_eq!(idle, None);
+        assert_eq!(frame(press_at(pos)).1, Some(json!(10)));
+    }
 }

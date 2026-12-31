@@ -1,17 +1,25 @@
 //! Live scene measurements. Keep one instance per renderer/context. Only
 //! bracket monitored draws, including the end call on draw failure.
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::time::{Duration, Instant};
 use std::{fs, io, thread};
 
 use serde_json::{Value, json};
-use smithay::backend::egl::EGLDevice;
 use smithay::backend::renderer::gles::{GlesRenderer, ffi};
 
 type Unavailable = &'static str;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Outcome {
+    revision: u64,
+    success: bool,
+}
+
 pub struct Metrics {
+    render_node: Option<PathBuf>,
+    software: Option<bool>,
+    outcome: Option<Outcome>,
     renderer: String,
     previous: Option<(u64, Instant)>,
     cadence_ns: Option<u128>,
@@ -27,37 +35,28 @@ fn cadence(previous: Option<(u64, Instant)>, frame: u64, now: Instant) -> Option
 
 impl Metrics {
     pub fn new(renderer: &mut GlesRenderer) -> io::Result<Self> {
-        let (info, bits) = renderer
-            .with_context(crate::studio_gl::device)
-            .map_err(io::Error::other)?;
+        let (info, bits) = crate::studio_gl::identity(renderer)?;
         let name = info["renderer"].as_str().unwrap_or_default();
-        let hardware = EGLDevice::device_for_display(renderer.egl_context().display())
-            .map_err(|_| "EGL device unknown")
-            .and_then(|device| {
-                if device.is_software()
-                    || ["llvmpipe", "softpipe", "swiftshader", "swrast"]
-                        .iter()
-                        .any(|s| name.to_ascii_lowercase().contains(s))
-                {
-                    Err("software renderer")
-                } else {
-                    Ok(device)
-                }
-            });
-        let timer = hardware.as_ref().map_err(|&why| why).and_then(|_| {
+        let software = info["software"].as_bool();
+        let render_node = info["render_node"].as_str().map(PathBuf::from);
+        let hardware = match software {
+            Some(false) => Ok(()),
+            Some(true) => Err("software renderer"),
+            None => Err("EGL device unknown"),
+        };
+        let timer = hardware.and_then(|()| {
             if (1..=64).contains(&bits) {
                 Ok(bits)
             } else {
                 Err("elapsed timer unavailable")
             }
         });
-        let load = hardware.and_then(|device| {
-            let path = device
-                .render_device_path()
-                .map_err(|_| "no EGL render node")?;
-            Sampler::new(&path)
-        });
+        let load = hardware
+            .and_then(|()| Sampler::new(render_node.as_deref().ok_or("no EGL render node")?));
         Ok(Self {
+            render_node,
+            software,
+            outcome: None,
             renderer: name.to_owned(),
             previous: None,
             cadence_ns: None,
@@ -82,26 +81,35 @@ impl Metrics {
         self.cadence_ns = cadence(self.previous, frame, started);
         self.previous = Some((frame, started));
         self.submit_ns = None;
+        self.outcome = None;
     }
 
-    pub fn end(&mut self, renderer: &mut GlesRenderer) {
+    pub fn end(&mut self, renderer: &mut GlesRenderer, revision: u64, success: bool) {
         self.submit_ns = self
             .previous
             .map(|(_, started)| started.elapsed().as_nanos());
-        self.gpu.end(renderer);
+        let outcome = Outcome { revision, success };
+        self.outcome = Some(outcome);
+        self.gpu.end(renderer, outcome);
     }
 
     pub fn status(&self) -> Value {
         let load = self.load.as_ref().map_err(|&why| why);
-        let percent = load.and_then(Sampler::reading);
+        let percent = load.and_then(|s| s.reading(Instant::now()));
         json!({
             "renderer": self.renderer,
+            "render_node": self.render_node,
+            "software": self.software,
+            "revision": self.outcome.map(|o| o.revision),
+            "success": self.outcome.map(|o| o.success),
             "frame": self.previous.map(|(frame, _)| frame),
             "submit_ns": self.submit_ns,
             "cadence_ns": self.cadence_ns,
             "cadence_source": "monitored draw starts",
-            "gpu_ns": self.gpu.sample.ok().map(|(_, ns)| ns),
-            "gpu_frame": self.gpu.sample.ok().map(|(frame, _)| frame),
+            "gpu_ns": self.gpu.sample.ok().map(|(_, _, ns)| ns),
+            "gpu_frame": self.gpu.sample.ok().map(|(frame, _, _)| frame),
+            "gpu_revision": self.gpu.sample.ok().map(|(_, o, _)| o.revision),
+            "gpu_success": self.gpu.sample.ok().map(|(_, o, _)| o.success),
             "gpu_reason": self.gpu.sample.err(),
             "gpu_source": "GL_EXT_disjoint_timer_query",
             "load_pct": percent.ok(),
@@ -118,10 +126,17 @@ struct Query {
     started: Instant,
 }
 
-type Sample = Result<(u64, u64), Unavailable>;
+type Sample = Result<(u64, Outcome, u64), Unavailable>;
 
 impl Query {
-    fn validate(&self, bits: i32, wall: u128, disjoint: bool, elapsed: u64) -> Sample {
+    fn validate(
+        &self,
+        outcome: Outcome,
+        bits: i32,
+        wall: u128,
+        disjoint: bool,
+        elapsed: u64,
+    ) -> Sample {
         if disjoint {
             Err("disjoint GPU clock")
         } else if wall >= 1_u128 << bits {
@@ -129,14 +144,14 @@ impl Query {
         } else if elapsed == 0 || u128::from(elapsed) > wall {
             Err("invalid elapsed time")
         } else {
-            Ok((self.frame, elapsed))
+            Ok((self.frame, outcome, elapsed))
         }
     }
 }
 
 struct Timer {
     bits: Result<i32, Unavailable>,
-    pending: Option<Query>,
+    pending: Option<(Query, Outcome)>,
     active: Option<Query>,
     sample: Sample,
 }
@@ -155,7 +170,7 @@ impl Timer {
         let Ok(bits) = self.bits else { return };
         if renderer
             .with_context(|gl| {
-                if let Some(query) = &self.pending {
+                if let Some((query, outcome)) = &self.pending {
                     // SAFETY: The query was ended in this context. Each getter
                     // writes one scalar. Fetch the result only after readiness.
                     unsafe {
@@ -188,6 +203,7 @@ impl Timer {
                             return;
                         }
                         self.sample = query.validate(
+                            *outcome,
                             bits,
                             query.started.elapsed().as_nanos(),
                             disjoint != 0,
@@ -224,7 +240,7 @@ impl Timer {
         }
     }
 
-    fn end(&mut self, renderer: &mut GlesRenderer) {
+    fn end(&mut self, renderer: &mut GlesRenderer, outcome: Outcome) {
         let Some(query) = self.active.take() else {
             return;
         };
@@ -238,7 +254,7 @@ impl Timer {
             true
         });
         if matches!(ended, Ok(true)) {
-            self.pending = Some(query);
+            self.pending = Some((query, outcome));
         } else {
             self.disable("timer end failed");
         }
@@ -257,12 +273,14 @@ fn parse_percent(value: &str) -> Reading {
         .ok_or("invalid device percentage")
 }
 
+type DeviceSample = (Instant, Reading);
+
 struct Sampler {
     source: String,
     request: SyncSender<Instant>,
-    response: Receiver<(Instant, Reading)>,
+    response: Receiver<DeviceSample>,
     last: Option<Instant>,
-    latest: Option<(Instant, Reading)>,
+    latest: Option<DeviceSample>,
 }
 
 impl Sampler {
@@ -272,8 +290,7 @@ impl Sampler {
             .join(name)
             .join("device/gpu_busy_percent");
         let source = format!("{} (whole device)", path.display());
-        let (request, requests) = mpsc::sync_channel(1);
-        let (responses, response) = mpsc::sync_channel(1);
+        let (sampler, requests, responses) = Self::channels(source);
         thread::Builder::new()
             .name("studio-load".into())
             .spawn(move || {
@@ -291,13 +308,20 @@ impl Sampler {
                 }
             })
             .map_err(|_| "load worker unavailable")?;
-        Ok(Self {
+        Ok(sampler)
+    }
+
+    fn channels(source: String) -> (Self, Receiver<Instant>, SyncSender<DeviceSample>) {
+        let (request, requests) = mpsc::sync_channel(1);
+        let (responses, response) = mpsc::sync_channel(1);
+        let sampler = Self {
             source,
             request,
             response,
             last: None,
             latest: None,
-        })
+        };
+        (sampler, requests, responses)
     }
 
     fn poll(&mut self, now: Instant) {
@@ -313,9 +337,9 @@ impl Sampler {
         }
     }
 
-    fn reading(&self) -> Reading {
+    fn reading(&self, now: Instant) -> Reading {
         let (at, value) = self.latest.ok_or("awaiting device sample")?;
-        if at.elapsed() > Duration::from_secs(2) {
+        if now.duration_since(at) > Duration::from_secs(2) {
             return Err("stale device sample");
         }
         value
@@ -330,6 +354,12 @@ mod tests {
     fn status_separates_delayed_gpu_and_current_cpu_samples() {
         let mut metrics = Metrics {
             renderer: "test".into(),
+            software: Some(false),
+            render_node: None,
+            outcome: Some(Outcome {
+                revision: 9,
+                success: false,
+            }),
             previous: Some((44, Instant::now())),
             cadence_ns: Some(100),
             submit_ns: Some(20),
@@ -337,12 +367,25 @@ mod tests {
                 bits: Ok(64),
                 active: None,
                 pending: None,
-                sample: Ok((41, 50)),
+                sample: Ok((
+                    41,
+                    Outcome {
+                        revision: 7,
+                        success: true,
+                    },
+                    50,
+                )),
             },
             load: Err("no EGL render node"),
         };
         let status = metrics.status();
         assert_eq!(status["frame"], 44);
+        assert_eq!(status["revision"], 9);
+        assert_eq!(status["success"], false);
+        assert_eq!(status["gpu_revision"], 7);
+        assert_eq!(status["gpu_success"], true);
+        assert_eq!(status["software"], false);
+        assert!(status.get("render_node").unwrap().is_null());
         assert_eq!(status["submit_ns"], 20);
         assert_eq!(status["gpu_frame"], 41);
         assert_eq!(status["gpu_ns"], 50);
@@ -351,41 +394,67 @@ mod tests {
         metrics.gpu.disable("timer read failed");
         assert!(metrics.status()["gpu_frame"].is_null());
         assert!(metrics.status()["gpu_ns"].is_null());
+        assert!(metrics.status()["gpu_revision"].is_null());
+        assert!(metrics.status()["gpu_success"].is_null());
+    }
+
+    #[test]
+    fn sampler_limits_requests_even_when_the_worker_is_ready() {
+        let (mut sampler, requests, responses) = Sampler::channels("test".into());
+        let start = Instant::now();
+        sampler.poll(start);
+        assert_eq!(requests.try_recv().unwrap(), start);
+        responses.try_send((start, Ok(75))).unwrap();
+        sampler.poll(start + Duration::from_millis(499));
+        assert!(requests.try_recv().is_err());
+        assert_eq!(sampler.reading(start + Duration::from_secs(2)), Ok(75));
+        assert_eq!(
+            sampler.reading(start + Duration::from_millis(2001)),
+            Err("stale device sample")
+        );
+        let next = start + Duration::from_millis(500);
+        sampler.poll(next);
+        assert_eq!(requests.try_recv().unwrap(), next);
+        responses.try_send((next, Err("read failed"))).unwrap();
+        sampler.poll(next);
+        assert_eq!(sampler.reading(next), Err("read failed"));
     }
 
     #[test]
     fn slow_device_cannot_queue_unbounded_reads_or_publish_stale_load() {
-        let (request, requests) = mpsc::sync_channel(1);
-        let (responses, response) = mpsc::sync_channel(1);
-        let mut sampler = Sampler {
-            source: "test".into(),
-            request,
-            response,
-            last: None,
-            latest: None,
-        };
-        let start = Instant::now().checked_sub(Duration::from_secs(4)).unwrap();
-        sampler.poll(start);
-        sampler.poll(start + Duration::from_secs(1));
+        let (mut sampler, requests, responses) = Sampler::channels("test".into());
+        let start = Instant::now();
+        for second in 0..4 {
+            sampler.poll(start + Duration::from_secs(second));
+        }
         assert_eq!(requests.try_recv().unwrap(), start);
         assert!(requests.try_recv().is_err());
         responses.try_send((start, Ok(75))).unwrap();
-        sampler.poll(Instant::now());
-        assert_eq!(sampler.reading(), Err("stale device sample"));
+        let now = start + Duration::from_secs(4);
+        assert_eq!(sampler.reading(now), Err("awaiting device sample"));
+        sampler.poll(now);
+        assert_eq!(sampler.reading(now), Err("stale device sample"));
     }
 
     #[test]
     fn delayed_result_keeps_its_frame_and_rejects_invalid_intervals() {
+        let outcome = Outcome {
+            revision: 12,
+            success: false,
+        };
         let query = Query {
             id: 1,
             frame: 41,
             started: Instant::now(),
         };
-        assert_eq!(query.validate(32, 100, false, 50), Ok((41, 50)));
-        assert!(query.validate(32, 100, true, 50).is_err());
-        assert!(query.validate(32, 1 << 32, false, 50).is_err());
-        assert!(query.validate(32, 100, false, u64::MAX).is_err());
-        assert!(query.validate(64, 100, false, 0).is_err());
+        assert_eq!(
+            query.validate(outcome, 32, 100, false, 50),
+            Ok((41, outcome, 50))
+        );
+        assert!(query.validate(outcome, 32, 100, true, 50).is_err());
+        assert!(query.validate(outcome, 32, 1 << 32, false, 50).is_err());
+        assert!(query.validate(outcome, 32, 100, false, u64::MAX).is_err());
+        assert!(query.validate(outcome, 64, 100, false, 0).is_err());
     }
 
     #[test]

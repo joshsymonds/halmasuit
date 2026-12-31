@@ -7,6 +7,8 @@ import subprocess
 import time
 from pathlib import Path
 
+from PIL import Image
+
 SHADER = """void mainImage(out vec4 color, in vec2 fragCoord) {
     color = vec4(fragCoord.xy / iResolution.xy, 0.25, 1.0);
 }
@@ -31,7 +33,11 @@ def ffmpeg(*args):
 
 
 def pixels(path):
-    data = ffmpeg("-i", path, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-")
+    if path.suffix == ".png":
+        with Image.open(path) as image:
+            data = image.convert("RGB").tobytes()
+    else:
+        data = ffmpeg("-i", path, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-")
     assert data and min(data) != max(data), f"empty or blank frame at {path}"
     return data
 

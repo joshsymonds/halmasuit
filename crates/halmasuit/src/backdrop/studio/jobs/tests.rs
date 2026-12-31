@@ -118,18 +118,51 @@ fn cancellation_preserves_previous_profile() -> io::Result<()> {
     Ok(())
 }
 
-#[test]
-fn replay_rejects_replaced_media_but_ignores_unused_assets() -> io::Result<()> {
-    let file = tempfile::NamedTempFile::new()?;
+fn tracked_stamp(snapshot: &mut Snapshot) -> io::Result<(&String, &mut MediaStamp)> {
+    snapshot
+        .media
+        .iter_mut()
+        .next()
+        .ok_or_else(|| io::Error::other("missing clip"))
+}
+
+fn tracked_clip(path: &std::path::Path) -> io::Result<Snapshot> {
     let draft = json!({"phases":[{"type":"video","source":"clip"}],"assets":{
-        "clip":{"type":"video","path":file.path()},
+        "clip":{"type":"video","path":path},
         "unused":{"type":"image","path":"missing.png"}
     }});
     let state = json!({"ms":0,"width":640,"height":360,"heads":1,"hz":60});
     let mut snapshot = Snapshot::new(&draft, &state, &json!({"op":"profile"}))?;
     snapshot.track_media()?;
     snapshot.replay(0, 0)?;
-    std::fs::write(file.path(), b"changed")?;
+    Ok(snapshot)
+}
+
+#[test]
+fn replay_rejects_replaced_media_but_ignores_unused_assets() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let clip = dir.path().join("clip");
+    std::fs::write(&clip, b"")?;
+    let mut snapshot = tracked_clip(&clip)?;
+    tempfile::NamedTempFile::new_in(dir.path())?.persist(&clip)?;
+
+    // Model replacement within a single filesystem tick so only the inode differs.
+    let (path, original) = tracked_stamp(&mut snapshot)?;
+    let replacement = stamp(path)?;
+    assert_eq!(original.device, replacement.device);
+    assert_ne!(original.inode, replacement.inode);
+    original.changed = replacement.changed;
+    assert!(snapshot.replay(0, 0).is_err());
+    Ok(())
+}
+
+#[test]
+fn replay_rejects_ctime_change_on_same_inode() -> io::Result<()> {
+    let clip = tempfile::NamedTempFile::new()?;
+    let mut snapshot = tracked_clip(clip.path())?;
+    // Age the recorded stamp without waiting for the filesystem clock.
+    let (_, original) = tracked_stamp(&mut snapshot)?;
+    original.changed.0 -= 1;
     assert!(snapshot.replay(0, 0).is_err());
     Ok(())
 }

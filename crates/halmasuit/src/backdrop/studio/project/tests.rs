@@ -137,10 +137,8 @@ fn save_as_rebases_missing_media_and_refuses_existing_files() -> io::Result<()> 
     let mut reopened = Project::open(Some(&dest))?;
     assert!(reload(&mut reopened.draft, &id).is_err());
     reopened.save(&dest)?;
-    assert_eq!(
-        fs::read_to_string(&dest)?,
-        serde_json::to_string_pretty(&raw)? + "\n"
-    );
+    let resaved: Value = serde_json::from_slice(&fs::read(&dest)?)?;
+    assert_eq!(resaved, raw);
     Ok(())
 }
 

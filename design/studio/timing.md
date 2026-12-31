@@ -2,14 +2,15 @@
 
 Keep one `Metrics` per GLES context for its lifetime. When monitoring is
 enabled, call `begin(renderer, frame)` immediately before the live scene
-draw across all heads and `end(renderer)` immediately afterward, even on
+draw across all heads and `end(renderer, revision, success)` immediately afterward, even on
 failure. Use monotonically increasing draw attempt IDs, including attempts
 while monitoring is off. Disable both calls together and hide the previous
 snapshot when off. A paused scene can leave the last query outstanding until
 another monitored draw. Context teardown releases the last query.
 
-Join status with layout, target Hz, draw outcome and rendered revision using
-the appropriate frame ID. A failed attempt can consume time. Never associate
+The live CPU result includes `frame`, `revision` and `success`. The delayed
+GPU result carries its own `gpu_frame`, `gpu_revision` and `gpu_success`.
+A red graph bar identifies a failed attempt. Hover for its identity. A failed attempt can consume time. Never associate
 its draft with retained pixels. Keep recorded values and synchronized
 offscreen profiles separate from these live measurements.
 
@@ -38,6 +39,30 @@ channels. The draw thread only tries to enqueue and collect samples. Values
 expire two seconds after request. Unsupported drivers, permission errors
 and invalid readings leave load unavailable. No first-card fallback,
 privileged service or frame-budget estimate is used.
+
+## Profile isolation
+
+Studio windows sharing the same private runtime directory suspend live
+scene submission and playback while a profile or sweep holds the profile
+lock. Status exposes this as `profiling`. User input and attached commands
+continue. The window skips continuous swaps and coordinates UI paints
+between measured samples. Other applications and independent runtime
+directories can still use the GPU. Check `render_node` and `software` on
+the live metrics and job device before comparing hardware results.
+
+## Repeated draws on AMD
+
+The Nix creator wrapper defaults `radeonsi_inline_uniforms=false` for both
+the window and offline tools. Set the same value for unpackaged runs on
+radeonsi. An explicit environment override takes precedence. The system
+compositor keeps its own driver defaults.
+
+In a retrospective comparison on Mesa 26.3.0, a repeated seek to 13.5 s
+at stage 2.25 on two 320 × 180 heads changed 95 RGB channels by one level.
+The fresh capture stayed unchanged. Disabling uniform inlining restored
+exact agreement on those draws. The installed test compares a second live
+draw with the first and with a fresh capture. Driver optimizations can
+affect timing too, so compare runs with matching settings.
 
 ## Monitoring overhead
 

@@ -118,6 +118,8 @@
           default = pkgs.mkShell {
             name = "halmasuit-dev";
             # Give interaction tests deterministic system fonts on headless builders.
+            HALMASUIT_STUDIO_FONT = "${pkgs.inter}/share/fonts/truetype/InterVariable.ttf";
+            HALMASUIT_STUDIO_MONO = "${pkgs.dejavu_fonts}/share/fonts/truetype/DejaVuSansMono.ttf";
             FONTCONFIG_FILE = pkgs.makeFontsConf { fontDirectories = [ pkgs.inter pkgs.dejavu_fonts ]; };
             packages = with pkgs; [
               # Rust toolchain from rust-toolchain.toml via rust-overlay —
@@ -235,14 +237,15 @@
           pkgs               = pkgsFor system;
           rustPlatform       = rustPlatformFor pkgs;
           rustSrcFor = import ./nix/rust-sources.nix { inherit pkgs; };
+          lockFor = src: {
+            inherit (src) lockFileContents;
+            allowBuiltinFetchGit = true; # pinned Smithay revision
+          };
           buildMember = name: args:
             let src = rustSrcFor { inherit name; };
             in rustPlatform.buildRustPackage (args // {
               inherit src;
-              cargoLock = {
-                inherit (src) lockFileContents;
-                allowBuiltinFetchGit = true; # pinned Smithay revision
-              };
+              cargoLock = lockFor src;
             });
         in
         {
@@ -360,18 +363,23 @@
           };
 
           # Keep desktop authoring dependencies out of the initramfs.
-          halmasuit-backdrop = self.packages.${system}.halmasuit.overrideAttrs (old: {
+          halmasuit-backdrop = self.packages.${system}.halmasuit.overrideAttrs (final: old: {
             pname = "halmasuit-backdrop";
             HALMASUIT_STUDIO_HEXRAIN = self.packages.${system}.hexrain-native;
             HALMASUIT_STUDIO_HEXRAIN_SCALED = self.packages.${system}.hexrain;
             HALMASUIT_STUDIO_BACKDROPS = ./backdrops;
             nativeBuildInputs = old.nativeBuildInputs ++ [ pkgs.makeWrapper ];
             postFixup = old.postFixup + ''
+              # Keep repeated live draws and fresh captures on the same
+              # radeonsi shader path. See design/studio/timing.md.
               wrapProgram "$out/bin/halmasuit" \
+                --set-default radeonsi_inline_uniforms false \
                 --prefix PATH : "${pkgs.lib.makeBinPath [ pkgs.ffmpeg_8-headless pkgs.fontconfig ]}" \
                 --prefix LD_LIBRARY_PATH : "${pkgs.lib.makeLibraryPath [ pkgs.wayland pkgs.libGL pkgs.libxkbcommon ]}"
             '';
             src = rustSrcFor { name = "halmasuit"; backdrop = true; };
+            # overrideAttrs runs after buildRustPackage has selected cargoDeps.
+            cargoDeps = rustPlatform.importCargoLock (lockFor final.src);
             cargoBuildFlags = old.cargoBuildFlags ++ [ "--bin" "halmasuit" "--features" "backdrop" ];
             meta = old.meta // { description = "Preview and author Halmasuit shader backdrops"; };
           });

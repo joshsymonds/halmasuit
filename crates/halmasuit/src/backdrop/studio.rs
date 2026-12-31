@@ -6,6 +6,7 @@ mod document;
 mod export;
 mod fonts;
 mod ipc;
+mod isolation;
 mod jobs;
 mod media;
 mod metrics;
@@ -19,7 +20,7 @@ mod window;
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -232,12 +233,13 @@ fn check_phase(phase: &str) -> io::Result<()> {
     }
 }
 
-fn load(path: &Path) -> io::Result<(Value, Edits)> {
-    let draft: Value = match fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes)?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            json!({"format":"halmasuit-studio-draft", "version":1})
-        }
+fn load(path: &Path) -> io::Result<(Value, Edits, Option<Vec<u8>>)> {
+    let (draft, original): (Value, _) = match fs::read(path) {
+        Ok(bytes) => (serde_json::from_slice(&bytes)?, Some(bytes)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (
+            json!({"format":"halmasuit-studio-draft", "version":1}),
+            None,
+        ),
         Err(error) => return Err(error),
     };
     if draft["format"] != "halmasuit-studio-draft" || draft["version"] != 1 {
@@ -247,20 +249,7 @@ fn load(path: &Path) -> io::Result<(Value, Edits)> {
         None => Edits::default(),
         Some(controls) => serde_json::from_value(controls["hexrain"].clone())?,
     };
-    Ok((draft, edits))
-}
-
-fn save(path: &Path, mut draft: Value, edits: &Edits) -> io::Result<()> {
-    draft["controls"]["hexrain"] = serde_json::to_value(edits)?;
-    let dir = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let mut file = tempfile::NamedTempFile::new_in(dir)?;
-    serde_json::to_writer_pretty(&mut file, &draft)?;
-    writeln!(file)?;
-    file.persist(path).map_err(|e| e.error)?;
-    Ok(())
+    Ok((draft, edits, original))
 }
 
 struct Arguments<'a> {
@@ -322,22 +311,26 @@ fn execute(args: &[String]) -> io::Result<Value> {
         )));
     }
     let manifest: Manifest = serde_json::from_str(MANIFEST)?;
-    let (draft, mut edits) = load(path)?;
+    let destination = matches!(words.first(), Some(&("set" | "reset")))
+        .then(|| project::destination(path))
+        .transpose()?;
+    let (mut draft, mut edits, original) = load(destination.as_deref().unwrap_or(path))?;
     manifest.validate(&edits)?;
     if render {
         // Isolated benchmarks keep their own clock. Resolve the project's
         // turn variant unless the caller explicitly chose another bundle.
-        let default_bundle = export::bundle(draft["nativeTurns"] != false);
+        let native = draft["nativeTurns"] != false;
+        let expected = (!flags.contains_key("--bundle")).then_some(native);
+        let default_bundle = export::bundle(native);
         if let Some(path) = default_bundle.to_str() {
             flags.entry("--bundle").or_insert(path);
         }
-        return bench::run(&manifest, &edits, &words, flags);
+        return bench::run(&manifest, &edits, &words, flags, expected);
     }
     let phase = flags.remove("--phase");
     if let Some(p) = phase {
         check_phase(p)?;
     }
-    let mut write = false;
     let key = match words.as_slice() {
         ["resolve"] => None,
         ["scene"] if phase.is_some() => None,
@@ -353,7 +346,6 @@ fn execute(args: &[String]) -> io::Result<Value> {
             } else {
                 edits.base.remove(*key);
             }
-            write = true;
             Some(*key)
         }
         ["set", key, raw] => {
@@ -363,7 +355,6 @@ fn execute(args: &[String]) -> io::Result<Value> {
             } else {
                 edits.base.insert((*key).to_owned(), value);
             }
-            write = true;
             Some(*key)
         }
         _ => return Err(invalid()),
@@ -375,8 +366,9 @@ fn execute(args: &[String]) -> io::Result<Value> {
     let values = manifest.resolve(&edits, phase);
     if let Some(key) = key {
         let c = manifest.control(key)?;
-        if write {
-            save(path, draft, &edits)?;
+        if let Some(path) = destination {
+            draft["controls"]["hexrain"] = serde_json::to_value(&edits)?;
+            project::persist(&path, &draft, original.as_deref())?;
         }
         let target = phase.and_then(|p| edits.phases.get(p)?.get(key));
         return Ok(
@@ -481,6 +473,30 @@ mod tests {
             assert!(cmd(line).is_err(), "{line}");
             assert_eq!(fs::read(&file)?, before);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn offline_edits_respect_gui_snapshots_and_shader_paths() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("draft.json");
+        let set = |path: &Path| {
+            execute(&[
+                "set".into(),
+                "frontSunCount".into(),
+                "6".into(),
+                "--draft".into(),
+                path.display().to_string(),
+            ])
+        };
+        assert!(set(&dir.path().join("new.glsl")).is_err());
+        let mut project = project::Project::open(None)?;
+        project.save(&path)?;
+        let (stale, _, original) = load(&path)?;
+        set(&path)?;
+        assert!(project::persist(&path, &stale, original.as_deref()).is_err());
+        assert!(project.save(&path).is_err());
+        assert_eq!(load(&path)?.1.base["frontSunCount"], 6);
         Ok(())
     }
 }

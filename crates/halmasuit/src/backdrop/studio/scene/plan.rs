@@ -105,6 +105,11 @@ pub(super) fn plan(phases: &Value, ms: f64, width: i32) -> io::Result<Vec<Layer>
             _ => return Err(io::Error::other(format!("unsupported effect {effect}"))),
         }
         if next.width > 0 && next.alpha > 0. {
+            // A wipe can round to the last pixel just before its end.
+            if next.width == width && effect == "wipe" {
+                layers.clear();
+                next = Layer::full(next.index);
+            }
             layers.push(next);
         }
     }
@@ -140,6 +145,7 @@ mod tests {
                 }
             ]
         );
+        assert_eq!(seek(8999.)?, [Layer::full(2)]);
         assert_eq!(seek(9500.)?, [Layer::full(2)]);
         assert_eq!(seek(6000.)?, mid);
         assert_eq!(seek(3000.)?, [Layer::full(0)]);

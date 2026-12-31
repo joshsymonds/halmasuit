@@ -1,5 +1,5 @@
 use super::{GOLD, TEAL, Value, combo, display, e, gold, json, number, op, string, vec2};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 
 #[derive(Default)]
 pub(super) struct Files {
@@ -8,8 +8,55 @@ pub(super) struct Files {
     path: String,
     export: String,
     confirm: bool,
-    buffers: HashMap<(String, String, String), String>,
-    file: Option<String>,
+    buffers: BTreeMap<SourceId, Buffer>,
+}
+
+// Opening a document resets Files. Saving under another name must preserve it.
+type SourceId = (String, String);
+
+fn builtin(id: &str) -> bool {
+    matches!(id, "hexrain" | "hanami" | "horizon")
+}
+
+fn source_id(s: &Value) -> Option<SourceId> {
+    let active = s["active"].as_str()?;
+    if !builtin(active) && s["draft"]["assets"][active]["type"] != "shader" {
+        return None;
+    }
+    let file = if active == "hexrain" {
+        s["file"].as_str()?
+    } else {
+        "main"
+    };
+    Some((active.to_owned(), file.to_owned()))
+}
+
+struct Buffer {
+    base: String,
+    path: Value,
+    text: String,
+}
+
+impl Buffer {
+    fn new(s: &Value, text: &str) -> Self {
+        Self {
+            base: text.to_owned(),
+            path: s["draft"]["assets"][string(&s["active"])]["path"].clone(),
+            text: text.to_owned(),
+        }
+    }
+
+    fn conflict(&self, s: &Value, text: &str) -> bool {
+        self.base != text || self.path != s["draft"]["assets"][string(&s["active"])]["path"]
+    }
+
+    fn command(&self, s: &Value) -> Value {
+        let mut cmd = json!({"op":"source","revision":s["revision"],"text":self.text});
+        if let Some(file) = s["file"].as_str().filter(|f| !f.is_empty()) {
+            cmd["file"] = json!(file);
+        }
+        cmd
+    }
 }
 
 impl Files {
@@ -30,15 +77,24 @@ impl Files {
                 self.kind = kind;
             }
             ui.add(e::TextEdit::singleline(&mut self.asset).hint_text("Local asset path"));
-            if s["draft"]["assets"][string(&s["active"])]["path"].is_string()
-                && ui.button("Relink active").clicked()
-            {
-                out.push(json!({"op":"relink","path":self.asset}));
-            }
             if gold(ui, "Import") {
                 out.push(json!({"op":"import","path":self.asset,"type":self.kind}));
             }
         });
+        let active = string(&s["active"]);
+        if let Some(assets) = s["draft"]["assets"].as_object() {
+            for (id, asset) in assets.iter().filter(|(id, _)| !builtin(id)) {
+                ui.push_id(id, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(format!("{id} · {} · {}", display(&asset["name"]), asset["path"].as_str().unwrap_or("No path")));
+                        let label = if id == active { "Relink active" } else { "Relink" };
+                        if ui.button(label).clicked() {
+                            out.push(json!({"op":"relink","id":id,"path":self.asset,"revision":s["revision"]}));
+                        }
+                    });
+                });
+            }
+        }
         ui.separator();
     }
     fn project(&mut self, ui: &mut e::Ui, s: &Value, out: &mut Vec<Value>) {
@@ -141,60 +197,57 @@ impl Files {
         if !s["diagnostic"].is_null() {
             ui.colored_label(GOLD, display(&s["diagnostic"]));
         }
-        let files: Vec<_> = s["files"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .collect();
-        let current = s["file"].as_str().unwrap_or_default();
-        let file = self
-            .file
-            .as_deref()
-            .filter(|f| files.contains(f))
-            .unwrap_or(current)
-            .to_owned();
-        if !files.is_empty()
-            && let Some(name) = combo(ui, "file", &file, &files)
-        {
-            out.push(json!({"op":"pass","file":name}));
-            self.file = Some(name);
-        }
-        let id = (display(&s["path"]), active.to_owned(), file.clone());
-        let text = s["sources"][&file]
-            .as_str()
-            .or_else(|| s["source_text"][&file].as_str())
-            .or_else(|| s["draft"]["assets"][active]["files"][&file].as_str())
-            .or_else(|| s["source_text"].as_str().filter(|_| file == current));
-        if text.is_none() && !self.buffers.contains_key(&id) {
-            ui.label("No source text available for this file.");
-            if ui.button("Reload").clicked() {
-                out.push(op("reload"));
-            }
+        let current = source_id(s).filter(|_| s["source_text"].is_string());
+        self.other_buffers(ui, s, current.as_ref());
+        let Some(id) = current else {
+            ui.label("No shader source selected.");
             return;
+        };
+        if active == "hexrain" {
+            let files: Vec<_> = s["files"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            if let Some(name) = combo(ui, "file", &id.1, &files) {
+                out.push(json!({"op":"pass","file":name,"revision":s["revision"]}));
+            }
         }
+        let text = string(&s["source_text"]);
         let mut buffer = self
             .buffers
             .remove(&id)
-            .unwrap_or_else(|| text.unwrap_or_default().to_owned());
+            .filter(|buf| buf.text != text)
+            .unwrap_or_else(|| Buffer::new(s, text));
         e::ScrollArea::both().max_height(420.).show(ui, |ui| {
             ui.add(
-                e::TextEdit::multiline(&mut buffer)
+                e::TextEdit::multiline(&mut buffer.text)
                     .id_salt(&id)
                     .code_editor()
                     .desired_width(f32::INFINITY)
                     .desired_rows(20),
             );
         });
-        let mut keep = text != Some(buffer.as_str());
+        let mut keep = buffer.text != text;
+        let conflict = keep && buffer.conflict(s, text);
+        if conflict {
+            ui.colored_label(
+                GOLD,
+                "Source changed since editing began. Compare before overwriting.",
+            );
+            ui.collapsing("Current draft source", |ui| {
+                ui.monospace(text);
+            });
+        }
         ui.horizontal_wrapped(|ui| {
-            if gold(ui, "Apply source") {
-                let mut cmd = json!({"op":"source","text":buffer});
-                if !file.is_empty() {
-                    cmd["file"] = json!(file);
-                }
-                // Retain the buffer until the next snapshot acknowledges it.
-                out.push(cmd);
+            let label = if conflict {
+                "Overwrite changed source"
+            } else {
+                "Apply source"
+            };
+            if gold(ui, label) {
+                out.push(buffer.command(s));
             }
             if keep {
                 if ui.button("Discard local text").clicked() {
@@ -208,11 +261,49 @@ impl Files {
             self.buffers.insert(id, buffer);
         }
     }
+
+    fn other_buffers(&mut self, ui: &mut e::Ui, s: &Value, current: Option<&SourceId>) {
+        let destination = current.filter(|id| !self.buffers.contains_key(*id));
+        let mut recovered = None;
+        self.buffers.retain(|id, buffer| {
+            if Some(id) == current {
+                return true;
+            }
+            let missing = !builtin(&id.0) && s["draft"]["assets"][&id.0]["type"] != "shader";
+            let mut keep = true;
+            ui.push_id(id, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!("Pending {} / {}", id.0, id.1));
+                    if missing {
+                        ui.colored_label(GOLD, "Asset removed");
+                        if destination.is_some()
+                            && recovered.is_none()
+                            && ui.button("Move text to active shader").clicked()
+                        {
+                            recovered = Some(std::mem::take(&mut buffer.text));
+                            keep = false;
+                        }
+                    }
+                    if ui.button("Copy text").clicked() {
+                        ui.ctx().copy_text(buffer.text.clone());
+                    }
+                    if ui.button("Discard local text").clicked() {
+                        keep = false;
+                    }
+                });
+            });
+            keep
+        });
+        if let (Some(id), Some(text)) = (destination, recovered) {
+            let mut buffer = Buffer::new(s, string(&s["source_text"]));
+            buffer.text = text;
+            self.buffers.insert(id.clone(), buffer);
+        }
+    }
 }
 
 pub(super) struct Bench {
-    samples: VecDeque<f32>,
-    frame: Option<u64>,
+    samples: VecDeque<Sample>,
     frames: u32,
     warmup: u32,
     key: String,
@@ -227,7 +318,6 @@ impl Default for Bench {
     fn default() -> Self {
         Self {
             samples: VecDeque::new(),
-            frame: None,
             frames: 360,
             warmup: 30,
             key: String::new(),
@@ -246,7 +336,87 @@ fn ms(ns: &Value) -> String {
         .map_or_else(|| "—".into(), |t| format!("{:.3}", t / 1e6))
 }
 
+struct Sample {
+    frame: u64,
+    revision: u64,
+    success: bool,
+    ns: f32,
+}
+
+impl Sample {
+    fn read(m: &Value, gpu: bool) -> Option<Self> {
+        let [frame, revision, success, time] = if gpu {
+            ["gpu_frame", "gpu_revision", "gpu_success", "gpu_ns"]
+        } else {
+            ["frame", "revision", "success", "submit_ns"]
+        };
+        let ns = number(&m[time], -1.);
+        if !ns.is_finite() || ns < 0. {
+            return None;
+        }
+        Some(Self {
+            frame: m[frame].as_u64()?,
+            revision: m[revision].as_u64()?,
+            success: m[success].as_bool()?,
+            ns,
+        })
+    }
+
+    fn attribution(&self) -> String {
+        let result = if self.success { "OK" } else { "failed" };
+        format!("#{} · r{} · {result}", self.frame, self.revision)
+    }
+
+    fn duration(&self) -> String {
+        format!("{:.3} ms", self.ns / 1e6)
+    }
+}
+
 impl Bench {
+    fn chart(&mut self, ui: &mut e::Ui, gpu: Option<Sample>) {
+        if let Some(sample) = gpu
+            && self
+                .samples
+                .back()
+                .is_none_or(|last| sample.frame > last.frame)
+        {
+            self.samples.push_back(sample);
+            if self.samples.len() > 96 {
+                self.samples.pop_front();
+            }
+        }
+        let (chart, painter) =
+            ui.allocate_painter(vec2(ui.available_width(), 46.), e::Sense::hover());
+        let peak = self.samples.iter().map(|s| s.ns).fold(1., f32::max);
+        let width = chart.rect.width() / 96.;
+        for (i, sample) in (1_u16..).zip(self.samples.iter().rev()) {
+            let x = f32::from(i).mul_add(-width, chart.rect.right());
+            painter.vline(
+                x,
+                (sample.ns / peak).mul_add(-chart.rect.height(), chart.rect.bottom())
+                    ..=chart.rect.bottom(),
+                (
+                    2.,
+                    if sample.success {
+                        GOLD
+                    } else {
+                        e::Color32::LIGHT_RED
+                    },
+                ),
+            );
+            if chart
+                .hover_pos()
+                .is_some_and(|p| (x..x + width).contains(&p.x))
+            {
+                chart.clone().on_hover_text(format!(
+                    "GPU {} · {}",
+                    sample.attribution(),
+                    sample.duration()
+                ));
+            }
+        }
+    }
+
     pub fn live(&mut self, ui: &mut e::Ui, s: &Value, out: &mut Vec<Value>) {
         let m = &s["metrics"];
         let mut enabled = s["monitor"] == true;
@@ -269,43 +439,25 @@ impl Bench {
             self.samples.clear();
             return;
         }
+        let gpu = Sample::read(m, true);
+        let cpu = Sample::read(m, false);
         ui.columns(2, |cols| {
-            for (col, (label, key, c)) in cols.iter_mut().zip([
-                ("GPU async", "gpu_ns", GOLD),
-                ("CPU submit", "submit_ns", TEAL),
+            for (col, (label, sample, c)) in cols.iter_mut().zip([
+                ("GPU async", gpu.as_ref(), GOLD),
+                ("CPU submit", cpu.as_ref(), TEAL),
             ]) {
                 col.small(label);
-                col.label(
-                    e::RichText::new(format!("{} ms", ms(&m[key])))
-                        .size(18.)
-                        .color(c),
-                );
+                if let Some(sample) = sample {
+                    col.label(e::RichText::new(sample.duration()).size(18.).color(c));
+                    col.small(sample.attribution());
+                } else {
+                    col.small("No sample");
+                }
             }
         });
-        if self.frame != s["frame"].as_u64() {
-            self.frame = s["frame"].as_u64();
-            self.samples.push_back(number(&m["gpu_ns"], -1.));
-            if self.samples.len() > 96 {
-                self.samples.pop_front();
-            }
-        }
-        let (chart, painter) =
-            ui.allocate_painter(vec2(ui.available_width(), 46.), e::Sense::hover());
-        let peak = self.samples.iter().copied().fold(1., f32::max);
-        for (i, n) in (1_u16..).zip(self.samples.iter().rev()) {
-            if *n < 0. {
-                continue;
-            }
-            let x = chart.rect.right() - f32::from(i) * chart.rect.width() / 96.;
-            painter.vline(
-                x,
-                (n / peak).mul_add(-chart.rect.height(), chart.rect.bottom())..=chart.rect.bottom(),
-                (2., GOLD),
-            );
-        }
+        self.chart(ui, gpu);
         ui.small(format!(
-            "GPU #{}   ·   Draw {} ms   ·   Swap {} ms",
-            display(&m["gpu_frame"]),
+            "Draw interval {} ms   ·   Swap {} ms",
             ms(&m["cadence_ns"]),
             ms(&m["swap_ns"])
         ));
@@ -439,5 +591,194 @@ impl Bench {
             out.push(json!({"op":"compare","before":self.before,"after":self.after}));
         }
         ui.label(display(&s["message"]));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn save_as_and_pass_changes_preserve_pending_text() {
+        let mut s = json!({"active":"hanami","file":"main","source_text":"old","revision":1});
+        let id = source_id(&s).unwrap();
+        let mut buf = Buffer::new(&s, "old");
+        buf.text = "local".into();
+        s["path"] = json!("saved.json");
+        s["file"] = json!("chrome_hexrain_light.frag");
+        assert_eq!(source_id(&s), Some(id));
+        assert!(!buf.conflict(&s, "old"));
+        s["active"] = json!("hexrain");
+        let light = source_id(&s);
+        s["file"] = json!("chrome_hexrain.frag");
+        assert_ne!(light, source_id(&s));
+        s["active"] = json!("hanami");
+        s["file"] = json!("main");
+        s["revision"] = json!(4);
+        assert!(buf.conflict(&s, "remote"));
+        assert_eq!(
+            buf.command(&s),
+            json!({"op":"source","revision":4,"file":"main","text":"local"})
+        );
+    }
+
+    fn click(output: &e::FullOutput, label: &str) -> Vec<e::Event> {
+        let pos = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                e::Shape::Text(t) if t.galley.text() == label => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap();
+        let button = |pressed| e::Event::PointerButton {
+            pos,
+            button: e::PointerButton::Primary,
+            pressed,
+            modifiers: e::Modifiers::NONE,
+        };
+        vec![e::Event::PointerMoved(pos), button(true), button(false)]
+    }
+
+    #[test]
+    fn concurrent_source_change_requires_explicit_overwrite_and_acknowledgement()
+    -> std::io::Result<()> {
+        use super::super::super::document::Document;
+        let temp = tempfile::tempdir()?;
+        let mut doc = Document::open(None)?;
+        doc.edit(3, &json!({"op":"assign","source":"hanami"}))?;
+        doc.edit(3, &json!({"op":"source","text":"old"}))?;
+        let status = |doc: &Document, revision: u64| {
+            let mut status = doc.inspect(3);
+            status["revision"] = json!(revision);
+            status
+        };
+        let ctx = e::Context::default();
+        ctx.set_fonts(super::super::super::fonts::load().unwrap());
+        let mut files = Files::default();
+        let s = status(&doc, 2);
+        let mut buf = Buffer::new(&s, "old");
+        buf.text = "local".into();
+        files.buffers.insert(source_id(&s).unwrap(), buf);
+        let path = temp.path().join("another.json");
+        doc.save(path.to_str())?;
+        let saved = status(&doc, 2);
+        assert!(files.buffers.contains_key(&source_id(&saved).unwrap()));
+        assert_eq!(
+            Document::open(Some(&path))?.inspect(3)["source_text"],
+            "old"
+        );
+        doc.edit(3, &json!({"op":"source","text":"remote"}))?;
+        let s = status(&doc, 3);
+        let draw = |files: &mut Files, status: &Value, events| {
+            let mut commands = vec![];
+            let output = ctx.run_ui(
+                e::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    files.source(ui, status, &mut commands);
+                },
+            );
+            (output, commands)
+        };
+        draw(&mut files, &s, vec![]);
+        let (output, commands) = draw(&mut files, &s, vec![]);
+        assert_eq!(commands, Vec::<Value>::new());
+        assert!(!output.shapes.iter().any(
+            |shape| matches!(&shape.shape,e::Shape::Text(t) if t.galley.text()=="Apply source")
+        ));
+        let (_, apply) = draw(&mut files, &s, click(&output, "Overwrite changed source"));
+        assert_eq!(
+            apply,
+            [json!({"op":"source","revision":3,"file":"main","text":"local"})]
+        );
+        assert!(files.pending());
+        doc.edit(3, &apply[0])?;
+        draw(&mut files, &status(&doc, 4), vec![]);
+        assert!(!files.pending());
+        assert!(doc.dirty());
+        doc.save(None)?;
+        assert_eq!(
+            Document::open(Some(&path))?.inspect(3)["source_text"],
+            "local"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn pathless_asset_can_be_relinked_and_missing_buffer_discarded() {
+        let ctx = e::Context::default();
+        ctx.set_fonts(super::super::super::fonts::load().unwrap());
+        let mut files = Files {
+            asset: "replacement.glsl".into(),
+            ..Files::default()
+        };
+        let s = json!({"active":"file-2","revision":8,"draft":{"assets":{
+            "file-2":{"type":"shader","name":"local"}, "hanami":{"type":"shader"}
+        }}});
+        let mut buf = Buffer::new(&s, "old");
+        buf.text = "pending".into();
+        files.buffers.insert(("file-1".into(), "main".into()), buf);
+        let mut draw = |events| {
+            let mut commands = vec![];
+            let output = ctx.run_ui(
+                e::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    files.import(ui, &s, &mut commands);
+                    files.source(ui, &s, &mut commands);
+                },
+            );
+            (output, commands)
+        };
+        draw(vec![]);
+        let (output, _) = draw(vec![]);
+        assert_eq!(
+            draw(click(&output, "Relink active")).1,
+            [json!({"op":"relink","id":"file-2","revision":8,"path":"replacement.glsl"})]
+        );
+        assert_eq!(
+            draw(click(&output, "Discard local text")).1,
+            Vec::<Value>::new()
+        );
+        assert!(!files.pending());
+    }
+
+    #[test]
+    fn failed_cpu_attempt_is_distinct_from_delayed_gpu_result() {
+        let m = json!({"frame":42,"revision":12,"submit_ns":500,"success":false,
+            "gpu_frame":40,"gpu_revision":11,"gpu_success":true,"gpu_ns":900});
+        assert_eq!(
+            Sample::read(&m, false).unwrap().attribution(),
+            "#42 · r12 · failed"
+        );
+        assert_eq!(
+            Sample::read(&m, true).unwrap().attribution(),
+            "#40 · r11 · OK"
+        );
+        assert!(Sample::read(&json!({"gpu_frame":40}), true).is_none());
+    }
+
+    #[test]
+    fn repeated_gpu_result_counts_once_even_across_rendered_frames() {
+        let mut bench = Bench::default();
+        let ctx = e::Context::default();
+        ctx.set_fonts(super::super::super::fonts::load().unwrap());
+        for frame in [8, 9, 10] {
+            let s = json!({"monitor":true,"frame":frame,"metrics":{
+                "frame":frame,"revision":4,"success":true,
+                "gpu_frame":7,"gpu_ns":200,"gpu_revision":3,"gpu_success":false
+            }});
+            let _ = ctx.run_ui(e::RawInput::default(), |ui| {
+                bench.live(ui, &s, &mut vec![]);
+            });
+        }
+        assert_eq!(bench.samples.len(), 1);
     }
 }

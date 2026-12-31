@@ -11,8 +11,20 @@ jq -e --arg sha "$sha" '
   ([$inputs[] | select(type == "string") | $nodes[.].locked |
     select(.owner == "joshsymonds" and .repo == "halmasuit")] | length == 1)
 ' flake.lock >/dev/null
-grep -Fq 'inputs.halmasuit.packages.' home-manager/hosts/gnomon.nix
-grep -Fq '.halmasuit-studio' home-manager/hosts/gnomon.nix
-grep -Fq 'inputs.halmasuit.nixosModules.continuity' hosts/gnomon/continuity.nix
-grep -Fq 'nativeTurns = true;' hosts/gnomon/continuity.nix
+# Lexical preflight only. Ignore comments and quoted examples, then require
+# one complete selection. The on-host closure check verifies the store path.
+consumer_source() {
+    jq -Rs '
+      "#[^\\n]*|/\\*.*?\\*/" as $comment |
+      "\"(?:\\\\.|[^\"\\\\])*\"|\u0027\u0027.*?\u0027\u0027" as $string |
+      gsub($comment + "|" + $string; " "; "m")
+    ' "$1"
+}
+consumer_source home-manager/hosts/gnomon.nix | jq -e '
+  "(x86_64-linux|\\$\\{pkgs[.]stdenv[.]hostPlatform[.]system\\})" as $system |
+  test("(^|[\\s\\[(])inputs[.]halmasuit[.]packages[.]" + $system + "[.]halmasuit-studio([\\s\\]);]|$)")
+' >/dev/null
+consumer_source hosts/gnomon/continuity.nix | jq -e '
+  contains("inputs.halmasuit.nixosModules.continuity") and contains("nativeTurns = true;")
+' >/dev/null
 printf 'Shared lock and consumer source checks passed for %s\n' "$sha"

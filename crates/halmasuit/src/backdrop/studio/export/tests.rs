@@ -132,8 +132,16 @@ fn only_compiled_passes_and_static_scene_enter_bundle() -> io::Result<()> {
     );
     assert_eq!(targets.as_object().unwrap().len(), 1);
     assert_eq!(fs::read_dir(&bundle)?.count(), 6);
+    draft["assets"]["hexrain"]["files"][PASSES[0]] = json!("// turnPitch\nvoid main(){}");
+    assert_eq!(diagnostics(&draft), Vec::<String>::new());
+    // Mode compatibility requires active uniforms from the worker GL context.
+    draft["nativeTurns"] = json!("false");
+    assert!(
+        diagnostics(&draft)
+            .join(" ")
+            .contains("nativeTurns must be boolean")
+    );
     draft["nativeTurns"] = json!(false);
-    assert!(diagnostics(&draft).join(" ").contains("nativeTurns=false"));
     draft["assets"]["hexrain"]["files"][PASSES[0]] = json!("float turnPitch; void main(){}");
     let reduced = temp.path().join("scaled");
     assert_eq!(write(&draft, &reduced)?["nativeTurns"], false);
@@ -163,4 +171,101 @@ fn reject_invalid_bindings_and_discrete_event_tracks() {
     draft["assets"]["local"]["manifest"]["controls"]["glow"]["type"] = json!("integer");
     draft["assets"]["local"]["manifest"]["controls"]["glow"]["default"] = json!(1);
     assert!(diagnostics(&draft).join(" ").contains("float"));
+}
+
+#[test]
+fn holds_inherit_the_previous_source_and_ignore_unused_effects() -> io::Result<()> {
+    let mut draft = shader();
+    for index in [1, 2, 4] {
+        draft["phases"][index]["type"] = json!("hold");
+        draft["phases"][index]["source"] = json!("unused");
+        draft["phases"][index]["effect"] = json!("wipe");
+    }
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path().join("output");
+    write(&draft, &dir)?;
+    let config: Value = serde_json::from_slice(&fs::read(dir.join("wallpaper.json"))?)?;
+    assert_eq!(
+        config["uniforms"]["uGlow"]["targets"][EVENTS[4]]["duration_ms"],
+        900
+    );
+    draft["phases"][0]["type"] = json!("hold");
+    assert!(diagnostics(&draft).join(" ").contains("boot: cannot hold"));
+    Ok(())
+}
+
+#[test]
+fn block_comments_can_contain_line_comment_markers() {
+    let mut draft = shader();
+    draft["assets"]["local"]["text"] =
+        json!("/* https://example.org */ uniform highp float iChannelGain;");
+    draft["assets"]["local"]["manifest"]["controls"]["glow"]["binding"] =
+        json!("uniform.iChannelGain");
+    assert_eq!(diagnostics(&draft), Vec::<String>::new());
+}
+
+#[test]
+fn cancelled_and_conflicting_exports_leave_no_staging_directory() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path().join("export");
+    let error = write_cancellable(&shader(), &dir, &AtomicBool::new(true)).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+    assert_eq!(fs::read_dir(temp.path())?.count(), 0);
+
+    fs::create_dir(&dir)?;
+    assert_eq!(
+        write(&shader(), &dir).unwrap_err().kind(),
+        io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(fs::read_dir(temp.path())?.count(), 1);
+    assert_eq!(fs::read_dir(&dir)?.count(), 0);
+    Ok(())
+}
+
+#[test]
+fn copy_stops_between_chunks() {
+    struct Stop<'a>(&'a AtomicBool);
+    impl io::Write for Stop<'_> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            assert!(!self.0.swap(true, Ordering::Relaxed));
+            assert!(bytes.len() < 1024 * 1024);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let flag = AtomicBool::new(false);
+    let source = vec![0; 1024 * 1024];
+    let error = copy_chunks(source.as_slice(), Stop(&flag), &flag).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+}
+
+#[test]
+fn held_video_keeps_playing_without_restarting_at_shared_events() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let mut draft = project("video", "opening");
+    for key in ["opening", "loop"] {
+        let path = temp.path().join(key);
+        fs::write(&path, key)?;
+        draft["assets"][key] = json!({"type":"video","path":path,"loop":true});
+    }
+    draft["phases"][2]["source"] = json!("loop");
+    for index in 3..7 {
+        draft["phases"][index]["type"] = json!("hold");
+    }
+    let dir = temp.path().join("export");
+    write(&draft, &dir)?;
+    let config: Value = serde_json::from_slice(&fs::read(dir.join("wallpaper.json"))?)?;
+    assert_eq!(
+        config["cues"],
+        json!({"halmasuit.visual.greeter":{"source":"clip-1.mp4","loop":true,"delay_ms":0}})
+    );
+
+    // A switch at Desktop would replay that switch at Unlock, violating hold.
+    draft["phases"][2]["source"] = json!("opening");
+    draft["phases"][3]["type"] = json!("video");
+    draft["phases"][3]["source"] = json!("loop");
+    assert!(diagnostics(&draft).join(" ").contains("Unlock"));
+    Ok(())
 }

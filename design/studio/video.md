@@ -43,14 +43,14 @@ cost grows with clip length. Probe output is capped at 8 MiB. Each child
 gets 15 seconds. Evicting a path or dropping the player signals cancellation
 and the worker kills and reaps any outstanding child.
 
-Four least-recently-used slots support concurrent clips. Each has one
+Seven slots cover one clip per storyboard phase, even during overlapping fades. Each has one
 worker, a one-job queue and two cached batches of up to 16 frames or
 32 MiB each. A single RGBA frame must fit that limit. Budget extra memory
 for in-flight output, conversion, FFmpeg and any images the caller retains.
 The live path prefetches an adjacent batch and coalesces intervening seeks
 by checking the latest request after completion. Fast scrubs, large frames
 and slow decoding can outrun this cache. Pause for an exact preview.
-Cycling through more than four simultaneous paths can cause eviction churn.
+A new path beyond the seven slots replaces the least recently used clip.
 
 The unit tests in `crates/halmasuit/src/backdrop/studio/media.rs` generate
 temporary FFV1 and H.264 clips with FFmpeg's test source. They cover loop

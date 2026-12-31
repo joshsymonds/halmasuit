@@ -1,0 +1,103 @@
+"""Interactions between the installed command, document, scene and worker."""
+
+import json
+import shutil
+import socket
+from pathlib import Path
+
+from fixtures import SHADER, ffmpeg
+
+
+def shared_editor(app, peer, shader):
+    """Run with two live windows. Switch the profiling window to a local shader."""
+    original = app.target
+    state = app.call()
+    app.call("console", line=f"seek 5 --revision {state['revision'] - 1}", reject=True)
+    assert app.call()["ms"] == state["ms"]
+    app.call("seek", ms=12950)
+    playing = app.call("play")
+    lock = app.until("automatic Lock cue", lambda s: s["phase"] == "lock")
+    assert lock["revision"] > playing["revision"]
+    app.call("set", key="frontSunCount", value=4, revision=playing["revision"], reject=True)
+    app.target = peer
+    app.call("profile", frames=65535)
+    app.until("profile isolation", lambda s: s["profiling"])
+    app.target = original
+    frozen = app.until("peer frozen", lambda s: s["profiling"])
+    assert app.call()["frame"] == frozen["frame"]
+    app.target = peer
+    # A late worker result cannot be replayed into a new project.
+    app.call("open", path=shader, discard=True)
+    done = app.until("interrupted old worker", lambda s: not s["busy"])
+    assert not done["job"]
+    app.call("replay", point=0, index=0, reject=True)
+    app.target = original
+    app.until("peer resumed", lambda s: s["frame"] > frozen["frame"])
+    app.call("seek", ms=8500)
+
+
+def revisions(app, shader):
+    malformed = app.root / "bad-pass.json"
+    malformed.write_text(json.dumps(dict(format="halmasuit-studio-draft", version=1,
+        assets={"hexrain": dict(type="shader", name="hexrain", files=[])})))
+    app.call("open", path=malformed, reject=True)
+    app.call("save", path=app.root / "bad-draft.glsl", reject=True)
+    large = app.root / "padded.glsl"
+    large.write_text(SHADER + "//" + "x" * (600 * 1024))
+    state = app.call("open", path=large, discard=True)
+    assert state["compact"] and "draft" not in state
+    moved = app.call("seek", ms=4000, revision=state["revision"])
+    assert moved["revision"] == state["revision"] + 1
+    assert app.call()["ms"] == 4000
+    app.call("open", path=shader)
+    app.rendered()
+    failed = app.call("source", text="void broken(")
+    assert failed["diagnostic"] and failed["rendered_revision"] < failed["revision"]
+    dest = app.root / "rejected"
+    app.call("export", path=dest, reject=True)
+    assert not dest.exists()
+    app.call("undo")
+    app.rendered()
+    app.job("profile", frames=2, warmup=1)
+    app.call("open", path=large)
+    app.call("replay", point=0, index=0, reject=True)
+
+
+def replace_media(app, image, video):
+    for kind, path in (("image", image), ("video", video)):
+        app.call("import", type=kind, path=path, phase="all")
+        app.call("seek", ms=500)
+        before = app.parity()
+        other = path.with_name("replacement" + path.suffix)
+        args = ["-frames:v", "1"] if kind == "image" else ["-c:v", "libx264"]
+        ffmpeg("-f", "lavfi", "-i", "color=orange:s=160x90:r=12:d=2", *args, other)
+        other.replace(path)
+        app.call("reload")
+        assert before != app.parity(), kind
+
+
+def overlap(app, clip):
+    for phase in ("boot", "luks", "greeter", "desktop", "lock"):
+        copy = app.root / f"{phase}.mp4"
+        shutil.copyfile(clip, copy)
+        app.call("import", phase=phase, path=copy, type="video")
+        app.call("assign", phase=phase, effect="crossfade", ms=24000)
+    app.call("seek", ms=13700)
+    assert len(set(app.rendered()["rendered_source"])) == 5
+    app.parity()
+
+
+def close_with_queued_edit(app):
+    # Queue both requests before waiting for either response.
+    path = Path(app.options["env"]["XDG_RUNTIME_DIR"]) / "halmasuit-studio" / app.target
+    with socket.socket(socket.AF_UNIX) as close, socket.socket(socket.AF_UNIX) as edit:
+        for conn, command in ((close, dict(op="close")), (edit, dict(op="source", text=SHADER + "// queued"))):
+            conn.settimeout(10)
+            conn.connect(str(path))
+            conn.sendall((json.dumps(command) + "\n").encode())
+        with close.makefile("rb") as reply:
+            assert not json.loads(reply.readline()).get("error")
+        with edit.makefile("rb") as reply:
+            line = reply.readline()
+            if line:
+                assert "closing" in json.loads(line)["error"]
