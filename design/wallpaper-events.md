@@ -144,7 +144,11 @@ services.halmasuit.wallpaper = {
 Each clip loops by default. A one-shot holds its last frame until the next
 switch. A newer matching event replaces a delayed switch. The same
 sandboxed decoder starts the selected clip from the beginning, with the
-last texture available while the new frame decodes. There is no crossfade.
+last texture available while the new frame decodes. Set
+`continue_if_current = true` on a cue to skip the restart if its source
+path and loop setting already match when the cue becomes due. This lets
+a greeter keep the intro playing on first entry and restore it after a
+different desktop clip. There is no crossfade.
 Use a shader or Hexrain when the wallpaper must animate before video
 decoding is available during boot.
 

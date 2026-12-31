@@ -266,6 +266,8 @@ let
           cues = builtins.mapAttrs (_: cue: {
             source = "${cue.source}";
             inherit (cue) loop delay_ms;
+          } // lib.optionalAttrs cue.continue_if_current {
+            continue_if_current = true;
           }) wp.cues;
         } // lib.optionalAttrs (wp.fallback != null) {
           fallback = "${wp.fallback}";
@@ -729,6 +731,11 @@ in
                 source = lib.mkOption { type = lib.types.path; description = "Video to start at this cue."; };
                 loop = lib.mkOption { type = lib.types.bool; default = true; description = "Replay this clip at EOF."; };
                 delay_ms = lib.mkOption { type = lib.types.ints.u32; default = 0; description = "Delay from the cue in milliseconds."; };
+                continue_if_current = lib.mkOption {
+                  type = lib.types.bool;
+                  default = false;
+                  description = "Keep playing when the selected source and loop setting are already active.";
+                };
               };
             });
             default = {};

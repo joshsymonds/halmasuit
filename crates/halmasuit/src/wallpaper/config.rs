@@ -80,6 +80,9 @@ pub enum WallpaperConfig {
 #[serde(deny_unknown_fields)]
 pub struct VideoCue {
     pub source: PathBuf,
+    /// Restore this clip only when its source or loop policy changed.
+    #[serde(default)]
+    pub continue_if_current: bool,
     #[serde(default)]
     pub delay_ms: u32,
     #[serde(default = "default_loop", rename = "loop")]

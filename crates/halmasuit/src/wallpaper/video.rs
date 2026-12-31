@@ -166,8 +166,9 @@ impl VideoBackend {
         let Some(relay) = &mut self.relay else { return };
         let cue = &self.cues[event];
         if let Some(file) = self.files.get(&cue.source) {
-            match relay.switch(&cue.source, file, cue.loop_playback) {
-                Ok(()) => {
+            match relay.switch(cue, file) {
+                Ok(false) => {}
+                Ok(true) => {
                     info!(event, source = %cue.source.display(), "video wallpaper: switched clip");
                 }
                 Err(IpcError::Io(nix::errno::Errno::EAGAIN)) => return,
