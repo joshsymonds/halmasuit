@@ -2481,6 +2481,10 @@ in
      # the import.
      systemd.user.services.halmasuit-niri = {
        description = "niri, nested in halmasuit";
+       # The session leader waits on this unit. A switch-time stop ends
+       # the login and loses its upstream display. Load changed helpers
+       # on the next login, even when upgrading from an unmarked unit.
+       restartIfChanged = false;
        # Inherit the login shell's PATH imported into the user manager.
        enableDefaultPath = false;
        bindsTo     = [ "graphical-session.target" ];
