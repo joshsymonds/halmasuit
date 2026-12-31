@@ -1,6 +1,7 @@
 //! One synchronized offscreen draw per sample, including all heads.
 //! No readback, JSON processing or shader compilation inside the timer.
 use std::collections::BTreeMap;
+use std::fs;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -363,12 +364,84 @@ pub(super) fn expand_sweep(
     Ok(values)
 }
 
+// Keep the same fixed input set as scene::sources::rain. Only shader
+// passes are editable. Never use arbitrary draft keys as filesystem paths.
+const PASSES: [&str; 5] = [
+    "chrome_hexrain.frag",
+    "chrome_hexrain_cells.frag",
+    "chrome_hexrain_light.frag",
+    "chrome_hexrain_scatter.frag",
+    "chrome_hexrain_desktop.frag",
+];
+
+fn overlay(base: &Path, files: &Value) -> io::Result<tempfile::TempDir> {
+    let passes = files
+        .as_object()
+        .ok_or_else(|| io::Error::other("expected Hexrain pass map"))?;
+    for (name, text) in passes {
+        if !PASSES.contains(&name.as_str()) || !text.is_string() {
+            return Err(io::Error::other(format!("invalid Hexrain pass {name}")));
+        }
+    }
+    let dir = tempfile::tempdir()?;
+    for name in PASSES {
+        let dest = dir.path().join(name);
+        if let Some(text) = files[name].as_str() {
+            fs::write(dest, text)?;
+        } else {
+            fs::copy(base.join(name), dest)?;
+        }
+    }
+    fs::copy(base.join("scene.json"), dir.path().join("scene.json"))?;
+    Ok(dir)
+}
+
+fn open_render(
+    draft: &Value,
+    bundle: Option<&str>,
+    layout: Layout,
+    result: &mut Value,
+) -> io::Result<Render> {
+    // An explicit export supplies its own sources and turn mode.
+    if let Some(path) = bundle {
+        result["bundle"] = json!(path);
+        return Render::new(Path::new(path), layout);
+    }
+    let native = draft.get("nativeTurns").map_or(Ok(true), |value| {
+        value
+            .as_bool()
+            .ok_or_else(|| io::Error::other("nativeTurns must be boolean"))
+    })?;
+    let base = super::export::bundle(native);
+    result["bundle"] = json!(base);
+    let edited;
+    let root = if let Some(files) = draft["assets"]["hexrain"].get("files") {
+        edited = overlay(&base, files)?;
+        result["editedPasses"] = json!(
+            PASSES
+                .into_iter()
+                .filter(|name| files.get(name).is_some())
+                .collect::<Vec<_>>()
+        );
+        edited.path()
+    } else {
+        &base
+    };
+    let render = Render::new(root, layout)?;
+    if native == render.scene.scaled_turns() {
+        return Err(io::Error::other(
+            "Hexrain bundle conflicts with draft nativeTurns",
+        ));
+    }
+    Ok(render)
+}
+
 pub(super) fn run(
     manifest: &Manifest,
     edits: &Edits,
     words: &[&str],
     mut flags: Flags<'_>,
-    expected_native: Option<bool>,
+    draft: &Value,
 ) -> io::Result<Value> {
     let invalid = || io::Error::other(HELP);
     let phase = match words {
@@ -408,9 +481,7 @@ pub(super) fn run(
         ["sweep", key, range] => Some((*key, sweep(manifest, key, range, &mut flags)?)),
         _ => None,
     };
-    let bundle = flags
-        .remove("--bundle")
-        .or(option_env!("HALMASUIT_STUDIO_HEXRAIN"));
+    let bundle = flags.remove("--bundle");
     if !flags.is_empty() {
         return Err(invalid());
     }
@@ -419,19 +490,12 @@ pub(super) fn run(
     if words[0] == "seek" {
         return Ok(result);
     }
-    let path = bundle
-        .ok_or_else(|| io::Error::other("provide --bundle DIR from nix build .#hexrain-native"))?;
     let _profile = if profiling {
         offline_lease(isolation::profile)?
     } else {
         None
     };
-    let mut render = Render::new(Path::new(path), opts.layout)?;
-    if expected_native == Some(render.scene.scaled_turns()) {
-        return Err(io::Error::other(
-            "Hexrain bundle conflicts with draft nativeTurns",
-        ));
-    }
+    let mut render = open_render(draft, bundle, opts.layout, &mut result)?;
     result["nativeTurns"] = json!(!render.scene.scaled_turns());
     let Layout {
         width,
@@ -439,7 +503,6 @@ pub(super) fn run(
         heads,
     } = opts.layout;
     result["device"] = render.device.clone();
-    result["bundle"] = json!(path);
     result["layout"] = json!({"width":width,"height":height,"heads":heads,"hz":opts.hz});
     if let ["capture", file] = words {
         render.draw(manifest, &first)?;
@@ -494,6 +557,25 @@ pub(super) fn compare(before: &Path, after: &Path) -> io::Result<Value> {
 mod tests {
     use super::*;
     use crate::backdrop::studio::MANIFEST;
+
+    #[test]
+    fn draft_passes_replace_only_selected_sources() -> io::Result<()> {
+        let stock = tempfile::tempdir()?;
+        for name in PASSES.into_iter().chain(["scene.json"]) {
+            fs::write(stock.path().join(name), name)?;
+        }
+        let files = json!({"chrome_hexrain.frag":"edited", "chrome_hexrain_light.frag":"light"});
+        let edited = overlay(stock.path(), &files)?;
+        for name in PASSES.into_iter().chain(["scene.json"]) {
+            assert_eq!(
+                fs::read_to_string(edited.path().join(name))?,
+                files[name].as_str().unwrap_or(name)
+            );
+            assert_eq!(fs::read_to_string(stock.path().join(name))?, name);
+        }
+        assert!(overlay(stock.path(), &json!({"scene.json":"invalid"})).is_err());
+        Ok(())
+    }
 
     #[test]
     fn nearest_rank_and_budget_count_use_valid_samples_and_original_indices() {
@@ -607,7 +689,7 @@ mod tests {
             let spec = serde_json::from_str(MANIFEST)?;
             let flags = Flags::from([("--bundle", ".")]);
             for words in [&["profile"][..], &["sweep", "frontSunCount", "0..2"]] {
-                let err = run(&spec, &Edits::default(), words, flags.clone(), None).unwrap_err();
+                let err = run(&spec, &Edits::default(), words, flags.clone(), &Value::Null).unwrap_err();
                 assert!(
                     err.to_string()
                         .contains("expected a private Studio directory"),
