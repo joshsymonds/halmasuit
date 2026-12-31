@@ -42,6 +42,7 @@ void main() {
 pub struct Scene {
     front: Vec<GlesTexture>,
     rendered: Vec<Value>,
+    asset_layers: Vec<bool>,
     values: Value,
     back: Vec<GlesTexture>,
     scratch: Option<GlesTexture>,
@@ -88,6 +89,7 @@ impl Scene {
         Ok(Self {
             front: Vec::new(),
             rendered: Vec::new(),
+            asset_layers: Vec::new(),
             values: Value::Object(serde_json::Map::new()),
             back: Vec::new(),
             scratch: None,
@@ -188,6 +190,14 @@ impl Scene {
             .map_err(io::Error::other)
     }
 
+    pub(super) fn rendered_ids(&self) -> impl Iterator<Item = &str> {
+        self.rendered
+            .iter()
+            .zip(&self.asset_layers)
+            .filter(|(_, asset)| **asset)
+            .filter_map(|(id, _)| id.as_str())
+    }
+
     pub(super) fn rendered_source(&self) -> Value {
         match self.rendered.as_slice() {
             [] => Value::Null,
@@ -249,6 +259,7 @@ impl Scene {
         self.sources
             .retain(|id, _| layers.iter().any(|l| phases[l.index]["source"] == *id));
         let mut rendered = Vec::with_capacity(layers.len());
+        let mut asset_layers = Vec::with_capacity(layers.len());
         let mut sample = Sample {
             values: Value::Object(serde_json::Map::new()),
             draft,
@@ -275,6 +286,7 @@ impl Scene {
                     layer.index,
                 )?)
             };
+            asset_layers.push(source.is_some());
             for (i, target) in self.back.iter_mut().enumerate() {
                 let x = i32::try_from(i).map_err(io::Error::other)? * size.0;
                 if layer.width <= x {
@@ -314,6 +326,7 @@ impl Scene {
             self.replay = false;
         }
         self.rendered = rendered;
+        self.asset_layers = asset_layers;
         self.values = sample.values;
         std::mem::swap(&mut self.front, &mut self.back);
         if self.back.len() != self.front.len()

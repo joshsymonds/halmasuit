@@ -99,6 +99,19 @@ fn combo(ui: &mut e::Ui, id: &str, current: &str, items: &[&str]) -> Option<Stri
 }
 
 impl Ui {
+    pub fn reset_document(&mut self) {
+        // Artwork belongs to the window. Reopening while hidden must not
+        // queue new uploads ahead of every deferred paint.
+        *self = Self {
+            art: self.art.take(),
+            ..Self::default()
+        };
+    }
+
+    pub fn source_applied(&mut self, status: &Value) {
+        self.files.applied(status);
+    }
+
     pub fn pending(&self) -> bool {
         self.files.pending()
     }

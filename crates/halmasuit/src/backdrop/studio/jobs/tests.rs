@@ -76,6 +76,7 @@ fn compare_runs_without_egl_and_reports_once() -> io::Result<()> {
     let cmd = json!({"op":"compare","before":before,"after":after});
     jobs.start(&Value::Null, &json!({"revision":5}), &cmd)?;
     assert!(jobs.busy());
+    assert!(!jobs.blocks_scene());
     assert!(jobs.start(&Value::Null, &Value::Null, &cmd).is_err());
     let report = finish(&mut jobs);
     assert_eq!(report["revision"], 5);

@@ -113,6 +113,15 @@ impl Jobs {
         self.current.is_some()
     }
 
+    pub(crate) fn blocks_scene(&self) -> bool {
+        self.current.as_ref().is_some_and(|run| {
+            matches!(
+                run.header["op"].as_str(),
+                Some("capture" | "profile" | "sweep")
+            )
+        })
+    }
+
     pub(crate) fn cancel(&mut self) {
         if let Some(run) = &mut self.current {
             if !run.header.is_null() {

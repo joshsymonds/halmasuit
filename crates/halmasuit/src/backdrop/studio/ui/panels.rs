@@ -22,7 +22,7 @@ fn builtin(id: &str) -> bool {
 }
 
 fn source_id(s: &Value) -> Option<SourceId> {
-    let active = s["active"].as_str()?;
+    let active = s.get("asset_id").unwrap_or(&s["active"]).as_str()?;
     if !builtin(active) && s["draft"]["assets"][active]["type"] != "shader" {
         return None;
     }
@@ -53,10 +53,6 @@ impl Buffer {
         }
     }
 
-    fn pending(&self, s: &Value, text: &str) -> bool {
-        self.text != text || &self.path != Self::source_path(s)
-    }
-
     fn conflict(&self, s: &Value, text: &str) -> bool {
         self.base != text || &self.path != Self::source_path(s)
     }
@@ -71,6 +67,12 @@ impl Buffer {
 }
 
 impl Files {
+    pub(super) fn applied(&mut self, status: &Value) {
+        if let Some(id) = source_id(status) {
+            self.buffers.remove(&id);
+        }
+    }
+
     pub fn pending(&self) -> bool {
         !self.buffers.is_empty()
     }
@@ -92,7 +94,7 @@ impl Files {
                 out.push(json!({"op":"import","path":self.asset,"type":self.kind}));
             }
         });
-        let active = string(&s["active"]);
+        let active = string(s.get("asset_id").unwrap_or(&s["active"]));
         if let Some(assets) = s["draft"]["assets"].as_object() {
             for (id, asset) in assets.iter().filter(|(id, _)| !builtin(id)) {
                 ui.push_id(id, |ui| {
@@ -233,11 +235,9 @@ impl Files {
             }
         }
         let text = string(&s["source_text"]);
-        let mut buffer = self
-            .buffers
-            .remove(&id)
-            .filter(|buf| buf.pending(s, text))
-            .unwrap_or_else(|| Buffer::new(s, text));
+        let pending = self.buffers.remove(&id);
+        let mut keep = pending.is_some();
+        let mut buffer = pending.unwrap_or_else(|| Buffer::new(s, text));
         e::ScrollArea::both().max_height(420.).show(ui, |ui| {
             ui.add(
                 e::TextEdit::multiline(&mut buffer.text)
@@ -247,7 +247,9 @@ impl Files {
                     .desired_rows(20),
             );
         });
-        let mut keep = buffer.pending(s, text);
+        // Even if a disk reload temporarily matches the editor, the next
+        // reload can replace it. Only acknowledge our own successful Apply.
+        keep |= buffer.text != text;
         let conflict = keep && buffer.conflict(s, text);
         if conflict {
             ui.colored_label(
@@ -265,8 +267,6 @@ impl Files {
                 "Apply source"
             };
             if gold(ui, label) {
-                // Only an explicit overwrite can retarget an edit after a relink.
-                buffer.path = Buffer::source_path(s).clone();
                 out.push(buffer.command(s));
             }
             if keep {
@@ -534,6 +534,19 @@ fn load(ui: &mut e::Ui, m: &Value) {
     });
 }
 
+fn renderer_label(metrics: &Value, device: &Value) -> String {
+    let mut label = display(&metrics["renderer"]);
+    if let Some(live) = metrics["render_node"].as_str() {
+        label = format!("{live} · {label}");
+        if let Some(offline) = device["render_node"].as_str()
+            && live != offline
+        {
+            return format!("Different GPU · live {label} · job {offline}");
+        }
+    }
+    label
+}
+
 impl Bench {
     pub fn live(&mut self, ui: &mut e::Ui, s: &Value, out: &mut Vec<Value>) {
         let m = &s["metrics"];
@@ -543,7 +556,7 @@ impl Bench {
                 out.push(json!({"op":"monitor","value":enabled}));
             }
         });
-        let renderer = display(&m["renderer"]);
+        let renderer = renderer_label(m, &s["job"]["device"]);
         ui.add(e::Label::new(RichText::new(&renderer).small().color(MUTED)).truncate())
             .on_hover_text(renderer);
         ui.label(
@@ -814,6 +827,7 @@ mod tests {
         );
         assert!(files.pending());
         doc.edit(3, &apply[0])?;
+        files.applied(&s);
         draw(&mut files, &status(&doc, 4), vec![]);
         assert!(!files.pending());
         assert!(doc.dirty());
@@ -823,6 +837,38 @@ mod tests {
             "local"
         );
         Ok(())
+    }
+
+    #[test]
+    fn matching_disk_reload_does_not_acknowledge_pending_source() {
+        let mut s = json!({"active":"hanami","file":"main","source_text":"old"});
+        let id = source_id(&s).unwrap();
+        let mut buffer = Buffer::new(&s, "old");
+        buffer.text = "local".into();
+        let mut files = Files::default();
+        files.buffers.insert(id.clone(), buffer);
+        let ctx = e::Context::default();
+        ctx.set_fonts(super::super::super::fonts::load().unwrap());
+        for text in ["remote", "local", "new remote"] {
+            s["source_text"] = json!(text);
+            let _ = ctx.run_ui(e::RawInput::default(), |ui| {
+                files.source(ui, &s, &mut vec![]);
+            });
+            assert_eq!(files.buffers[&id].text, "local");
+        }
+    }
+
+    #[test]
+    fn identical_renderer_models_can_still_be_different_devices() {
+        let device = |node| json!({"renderer":"model","render_node":node});
+        let live = device("/dev/dri/renderD128");
+        let job = device("/dev/dri/renderD129");
+        let label = renderer_label(&live, &job);
+        assert!(label.contains("renderD128") && label.contains("renderD129"));
+        assert_eq!(
+            renderer_label(&live, &live),
+            renderer_label(&live, &Value::Null)
+        );
     }
 
     #[test]
