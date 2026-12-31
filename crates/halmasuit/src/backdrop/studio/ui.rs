@@ -14,6 +14,8 @@ use chrome::{Art, EDGE, FIELD, Icon, Kind, LABEL, MUTED};
 mod panels;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod preview_tests;
 
 const GOLD: Color = Color::from_rgb(244, 198, 134);
 const TEAL: Color = Color::from_rgb(116, 217, 204);

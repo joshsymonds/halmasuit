@@ -5,7 +5,7 @@ use super::{
 };
 use crate::wallpaper::Phase;
 
-mod fields;
+pub(super) mod fields;
 mod graph;
 #[cfg(test)]
 mod tests;

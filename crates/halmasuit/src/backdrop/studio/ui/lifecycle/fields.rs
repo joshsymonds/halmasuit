@@ -87,7 +87,7 @@ fn duration(ui: &mut e::Ui, mut ms: u64) -> Option<u64> {
     .inner
 }
 
-pub(super) fn transition(ui: &mut e::Ui, s: &Value, row: usize, out: &mut Vec<Value>) {
+pub(in super::super) fn transition(ui: &mut e::Ui, s: &Value, row: usize, out: &mut Vec<Value>) {
     let p = &s["draft"]["phases"][row];
     let phase = PHASES[row];
     if !hexrain(p) {
