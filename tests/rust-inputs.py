@@ -3,9 +3,11 @@
 import argparse
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
+import tomllib
 
 
 PACKAGES = [
@@ -55,21 +57,34 @@ def check(root, vm):
     creators = studio | {"halmasuit-backdrop"}
     builds = creators | {"halmasuit", "halmasuit-debug"}
     compositor = {"login-flash", "visual-halmasuit-clear", "vt-cooperative-switch"}
-    # Exercise the creator manifest and its vendor lock independently.
-    edge = b'[dependencies.egui_glow]\nversion = "0.34"'
-    edit("crates/halmasuit/Cargo.toml", edge.replace(b"0.34", b"0.34.1"),
-         creators, set(), replace=edge)
+    # Exercise the creator manifest and vendor lock independently. Cargo
+    # unifies features on shared dependencies across the workspace. These
+    # pins enter through wayland-sys, wayland-backend and cc respectively.
+    lock = (root / "Cargo.lock").read_bytes()
+    packages = tomllib.loads(lock.decode())["package"]
+    for name in ("dlib", "scoped-tls", "jobserver", "egui_glow"):
+        package, = (pkg for pkg in packages if pkg["name"] == name)
+        checksum = package["checksum"].encode()
+        # Evaluation only. Flip a hex digit without fetching a fake pin.
+        alternate = (b"1" if checksum.startswith(b"0") else b"0") + checksum[1:]
+        edit("Cargo.lock", alternate, creators, set(), vendor=True, replace=checksum)
 
-    def glow_pin(version, checksum):
-        return (
-            f'name = "egui_glow"\nversion = "{version}"\n'
-            'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
-            f'checksum = "{checksum}"'
-        ).encode()
-
-    current = glow_pin("0.34.3", "62b652957fa7e1ab01e8fecbfbf4e35f6e43a53fa98af8a562b50d5403cd44b9")
-    alternate = glow_pin("0.34.2", "6caa4eca47cc2358e2c5ae60843a94118e338f87099c6af4170e6e968e8d77cb")
-    edit("Cargo.lock", alternate, creators, set(), vendor=True, replace=current)
+    # Change just the version requirement, even if the dependency was
+    # reordered or written as an inline table. Keep the locked pin valid.
+    manifest = "crates/halmasuit/Cargo.toml"
+    contents = (root / manifest).read_text()
+    expected = tomllib.loads(contents)
+    dep = expected["dependencies"]["egui_glow"]
+    requirement = dep["version"]
+    pin, = (pkg["version"] for pkg in packages if pkg["name"] == "egui_glow")
+    dep["version"] = f"={pin}" if requirement != f"={pin}" else f"^{pin}"
+    for match in re.finditer(r"""(["'])""" + re.escape(requirement) + r"\1", contents):
+        changed = contents[:match.start()] + json.dumps(dep["version"]) + contents[match.end():]
+        if tomllib.loads(changed) == expected:
+            edit(manifest, changed.encode(), creators, set(), replace=contents.encode())
+            break
+    else:
+        raise AssertionError("could not isolate the egui_glow requirement")
 
     comment = b"\n// cache probe\n"
     edit("crates/halmasuit/src/backdrop/template/main.glsl", comment, creators, set())

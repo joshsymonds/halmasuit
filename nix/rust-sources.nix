@@ -89,13 +89,30 @@ let
     !(projected.dev-dependencies or {} ? ${dep})
     && !(projected.build-dependencies or {} ? ${dep})
   ) creatorDeps;
-  locked = allLocked // lib.optionalAttrs project {
-    halmasuit = allLocked.halmasuit // {
-      dependencies = builtins.filter (edge:
-        !(builtins.elem allLocked.${edge}.name removed)
-      ) allLocked.halmasuit.dependencies;
-    };
+  # Cargo.lock merges features across workspace members. Compare cargo tree
+  # --workspace --all-features with and without the backdrop dependencies
+  # when updating these crates. Only cut the extra edges from these parents,
+  # never the child packages (e.g. libc is also required independently).
+  creatorEdges = {
+    "wayland-backend 0.3.17" = [ "scoped-tls" ];
+    "wayland-sys 0.31.11" = [ "dlib" "log" "once_cell" ];
+    "cc 1.9.0" = [ "jobserver" "libc" ];
+    "getrandom 0.4.3" = [ "wasm-bindgen" "js-sys" ];
   };
+  projectPackage = _: pkg:
+    let
+      extra =
+        if project && pkg.name == name && !(pkg ? source) then removed
+        else if (pkg.source or "") == "registry+https://github.com/rust-lang/crates.io-index"
+        then creatorEdges."${pkg.name} ${pkg.version}" or []
+        else [];
+    in
+    if extra == [] then pkg else pkg // {
+      dependencies = builtins.filter (edge:
+        !(builtins.elem allLocked.${edge}.name extra)
+      ) pkg.dependencies;
+    };
+  locked = if backdrop then allLocked else builtins.mapAttrs projectPackage allLocked;
   closure =
     assert lib.assertMsg (packages ? ${name} && builtins.elem name localNames)
       "rustSrcFor: ${name} must be a local package in Cargo.toml and Cargo.lock";
