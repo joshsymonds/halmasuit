@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use image::RgbaImage;
@@ -15,7 +16,7 @@ use smithay::utils::{Rectangle, Transform};
 
 use super::super::Layout;
 use super::timeline::Clip;
-use super::{Edits, HELP, Manifest};
+use super::{Edits, HELP, Manifest, isolation};
 use crate::studio_gl::{Timing, identity, measure, preview_renderer};
 use crate::wallpaper::hexrain::Hexrain;
 
@@ -233,6 +234,16 @@ pub(super) fn stats(mut samples: Vec<(u16, u128)>, hz: u16) -> Value {
         "max_ns":at(100),"slowest_index":slowest,"over_budget":over})
 }
 
+// No Studio window can share a runtime when XDG_RUNTIME_DIR is unset.
+// A configured runtime must pass the same checks as an attached job.
+fn offline_lease(
+    acquire: fn(&AtomicBool) -> io::Result<std::fs::File>,
+) -> io::Result<Option<std::fs::File>> {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .map(|_| acquire(&AtomicBool::new(false)))
+        .transpose()
+}
+
 fn profile(
     render: &mut Render,
     manifest: &Manifest,
@@ -251,7 +262,10 @@ fn profile(
             if let Some((key, value)) = change {
                 point.values[key] = value.clone();
             }
-            let timing = render.draw(manifest, &point)?;
+            let timing = {
+                let _sample = offline_lease(isolation::sample)?;
+                render.draw(manifest, &point)?
+            };
             if warmup {
                 continue;
             }
@@ -289,13 +303,25 @@ fn sweep(
     range: &str,
     flags: &mut Flags<'_>,
 ) -> io::Result<Vec<Value>> {
+    let (start, end) = range
+        .split_once("..")
+        .ok_or_else(|| io::Error::other("expected MIN..MAX"))?;
+    expand_sweep(manifest, key, start, end, flags.remove("--step"))
+}
+
+pub(super) fn expand_sweep(
+    manifest: &Manifest,
+    key: &str,
+    start: &str,
+    end: &str,
+    step: Option<&str>,
+) -> io::Result<Vec<Value>> {
     let c = manifest.control(key)?;
     let invalid = || {
         io::Error::other(
             "expected ascending numeric MIN..MAX and a positive step (at most 101 values)",
         )
     };
-    let (start, end) = range.split_once("..").ok_or_else(invalid)?;
     let number = |raw: &str| {
         c.parse(raw)?
             .as_f64()
@@ -303,11 +329,12 @@ fn sweep(
             .ok_or_else(invalid)
     };
     let (lo, hi) = (number(start)?, number(end)?);
-    let step = match flags.remove("--step") {
+    let step = match step {
         Some(step) => number(step)?,
         None => c.step.ok_or_else(invalid)?,
     };
     if lo > hi
+        || !step.is_finite()
         || step <= 0.
         || (c.kind == "integer" && step.fract() != 0.)
         || !c.valid(&json!(lo))
@@ -394,6 +421,11 @@ pub(super) fn run(
     }
     let path = bundle
         .ok_or_else(|| io::Error::other("provide --bundle DIR from nix build .#hexrain-native"))?;
+    let _profile = if profiling {
+        offline_lease(isolation::profile)?
+    } else {
+        None
+    };
     let mut render = Render::new(Path::new(path), opts.layout)?;
     if expected_native == Some(render.scene.scaled_turns()) {
         return Err(io::Error::other(
@@ -561,5 +593,41 @@ mod tests {
         ] {
             assert!(Options::parse(&mut Flags::from([(key, value)]), true, false).is_err());
         }
+    }
+
+    #[test]
+    fn offline_profiles_take_lease_before_renderer_setup() -> io::Result<()> {
+        const CHILD: &str = "HALMASUIT_TEST_OFFLINE_LEASE";
+        if std::env::var_os(CHILD).is_some() {
+            if std::env::var_os("XDG_RUNTIME_DIR").is_none() {
+                assert!(offline_lease(isolation::profile)?.is_none());
+                assert!(offline_lease(isolation::sample)?.is_none());
+                return Ok(());
+            }
+            let spec = serde_json::from_str(MANIFEST)?;
+            let flags = Flags::from([("--bundle", ".")]);
+            for words in [&["profile"][..], &["sweep", "frontSunCount", "0..2"]] {
+                let err = run(&spec, &Edits::default(), words, flags.clone(), None).unwrap_err();
+                assert!(
+                    err.to_string()
+                        .contains("expected a private Studio directory"),
+                    "{err}"
+                );
+            }
+            return Ok(());
+        }
+        // Run with a non-directory runtime and an absent render node in a child
+        // so no other tests see changed process-wide environment variables.
+        let dir = tempfile::tempdir()?;
+        let invalid = tempfile::NamedTempFile::new_in(dir.path())?;
+        let mut child = std::process::Command::new(std::env::current_exe()?);
+        child
+            .arg("offline_profiles_take_lease_before_renderer_setup")
+            .env(CHILD, "1")
+            .env("XDG_RUNTIME_DIR", invalid.path())
+            .env("HALMASUIT_PREVIEW_RENDER_NODE", dir.path().join("absent"));
+        assert!(child.status()?.success());
+        assert!(child.env_remove("XDG_RUNTIME_DIR").status()?.success());
+        Ok(())
     }
 }

@@ -2,6 +2,8 @@ use super::*;
 
 #[test]
 fn sweep_range_is_bounded_and_includes_decimal_endpoint() -> io::Result<()> {
+    let manifest = serde_json::from_str(super::super::MANIFEST)?;
+    let range = |cmd: &Value| range(&manifest, "speed", cmd);
     let values = range(&json!({"min":0.1,"max":0.3,"step":0.1}))?;
     assert_eq!(values, [json!(0.1), json!(0.2), json!(0.3)]);
     for step in [0., -1., 0.001] {
@@ -168,7 +170,6 @@ fn replay_rejects_ctime_change_on_same_inode() -> io::Result<()> {
     assert!(snapshot.replay(0, 0).is_err());
     Ok(())
 }
-
 #[test]
 fn dispatch_freezes_visible_input_before_worker_planning() -> io::Result<()> {
     let dir = tempfile::tempdir()?;
@@ -223,5 +224,51 @@ fn disk_shader_changes_only_invalidate_contributing_frames() -> io::Result<()> {
     assert!(held.verify().is_err());
     assert!(run.replay(0, 0).is_err());
     run.replay(0, 1)?;
+    Ok(())
+}
+
+#[test]
+fn attached_sweep_uses_manifest_units_defaults_and_bounds() -> io::Result<()> {
+    let status = json!({"active":"hexrain","width":640,"height":360,"heads":1,"hz":60,"ms":0});
+    let points = |cmd: &Value| Snapshot::new(&json!({}), &status, cmd).map(|s| s.values);
+    let command = |s: &str| {
+        super::super::commands::parse(&s.split_whitespace().map(str::to_owned).collect::<Vec<_>>())
+    };
+    assert_eq!(
+        points(&command("sweep tiltMax 4deg..8deg --step 2deg")?)?,
+        [
+            json!(4_f64.to_radians()),
+            json!(6_f64.to_radians()),
+            json!(8_f64.to_radians())
+        ]
+    );
+    assert_eq!(
+        points(&command("sweep frontSunCount 0..2")?)?,
+        [json!(0), json!(1), json!(2)]
+    );
+    for (key, max, step) in [
+        ("frontSunCount", 11, json!(20)),
+        ("frontSunCount", 1, json!(1.5)),
+        ("missing", 1, json!(1)),
+        ("speed", 1, Value::Null),
+    ] {
+        assert!(points(&json!({"op":"sweep","key":key,"min":0,"max":max,"step":step})).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn attached_sweep_uses_active_shader_step_and_unit() -> io::Result<()> {
+    let manifest = json!({"version":1,"transition":{"default":{"duration_ms":400,
+        "delay_ms":0,"easing":"linear"},"max_ms":5000,"easings":["linear"]},
+        "controls":{"lights":{"binding":"uniform.count","type":"integer","default":2,
+        "min":0,"max":10,"step":2,"unit":"px","animatable":true}}});
+    let draft = json!({"assets":{"local":{"type":"shader","text":"uniform int count;",
+        "manifest":manifest}},"controls":{}});
+    let status = json!({"active":"local","width":640,"height":360,"heads":1,"hz":60,"ms":0});
+    let cmd = json!({"op":"sweep","key":"lights","min":"2px","max":6});
+    let snapshot = Snapshot::new(&draft, &status, &cmd)?;
+    assert_eq!(snapshot.values, [json!(2), json!(4), json!(6)]);
+    assert_eq!(snapshot.point(1)?["controls"]["local"]["base"]["lights"], 4);
     Ok(())
 }

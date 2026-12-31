@@ -12,6 +12,11 @@ fn number(s: &str) -> io::Result<Value> {
     if n.is_number() { Ok(n) } else { Err(invalid()) }
 }
 
+// Preserve numeric wire values and defer unit conversion to the active manifest.
+fn sweep_value(raw: &str) -> Value {
+    number(raw).unwrap_or_else(|_| json!(raw))
+}
+
 pub fn parse(args: &[String]) -> io::Result<Value> {
     if let [raw] = args
         && raw.trim_start().starts_with('{')
@@ -47,7 +52,7 @@ pub fn parse(args: &[String]) -> io::Result<Value> {
         ["compare", a, b] => cmd = json!({"op":"compare","before":a,"after":b}),
         ["sweep", key, range] => {
             let (min, max) = range.split_once("..").ok_or_else(invalid)?;
-            cmd = json!({"op":"sweep","key":key,"min":number(min)?,"max":number(max)?});
+            cmd = json!({"op":"sweep","key":key,"min":sweep_value(min),"max":sweep_value(max)});
         }
         [_] => {}
         _ => return Err(invalid()),
@@ -55,6 +60,7 @@ pub fn parse(args: &[String]) -> io::Result<Value> {
     for (flag, v) in args.flags {
         let key = flag.trim_start_matches("--").replace('-', "_");
         cmd[&key] = match key.as_str() {
+            "step" if *op == "sweep" => sweep_value(v),
             "revision" | "duration_ms" | "delay_ms" | "step" | "ms" | "warmup" | "frames"
             | "heads" | "width" | "height" | "hz" | "point" | "index" => number(v)?,
             "phase" | "easing" | "source" | "type" | "effect" | "key" | "file" | "path" | "a"

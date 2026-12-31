@@ -194,43 +194,21 @@ fn string<'a>(value: &'a Value, key: &str) -> io::Result<&'a str> {
         .ok_or_else(|| io::Error::other(format!("expected {key}")))
 }
 
-fn range(cmd: &Value) -> io::Result<Vec<Value>> {
-    let invalid = || {
-        io::Error::other(
-            "expected ascending numeric sweep with positive step and at most 101 points",
-        )
+fn range(manifest: &super::Manifest, key: &str, cmd: &Value) -> io::Result<Vec<Value>> {
+    let token = |value: &Value| match value {
+        Value::Number(n) => Ok(n.to_string()),
+        Value::String(s) => Ok(s.clone()),
+        _ => Err(io::Error::other(
+            "expected a numeric sweep value with optional unit",
+        )),
     };
-    let number = |key: &str| {
-        cmd[key]
-            .as_f64()
-            .filter(|n| n.is_finite())
-            .ok_or_else(invalid)
-    };
-    let (lo, hi, step) = (number("min")?, number("max")?, number("step")?);
-    if lo > hi || step <= 0. {
-        return Err(invalid());
-    }
-    let mut values = Vec::new();
-    for i in 0..=101 {
-        let n = f64::from(i).mul_add(step, lo);
-        if n > hi && n - hi > step * 1e-9 {
-            break;
-        }
-        if i == 101 {
-            return Err(invalid());
-        }
-        // Preserve integral JSON values for discrete controls.
-        values.push(
-            n.min(hi)
-                .to_string()
-                .parse::<Value>()
-                .map_err(io::Error::other)?,
-        );
-        if n >= hi {
-            break;
-        }
-    }
-    Ok(values)
+    bench::expand_sweep(
+        manifest,
+        key,
+        &token(&cmd["min"])?,
+        &token(&cmd["max"])?,
+        cmd.get("step").map(token).transpose()?.as_deref(),
+    )
 }
 
 // Use the same open file for every decoder and every check. In particular,
@@ -375,7 +353,10 @@ impl Snapshot {
         };
         let frames = count("frames", 120, 1)?;
         let (key, values) = if cmd["op"] == "sweep" {
-            (Some(string(cmd, "key")?.to_owned()), range(cmd)?)
+            let key = string(cmd, "key")?;
+            let manifest =
+                serde_json::from_value(project::describe(draft, string(status, "active")?)?)?;
+            (Some(key.to_owned()), range(&manifest, key, cmd)?)
         } else {
             (None, vec![Value::Null])
         };
