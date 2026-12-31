@@ -17,13 +17,13 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "studio"))
 import regressions
-from fixtures import SHADER, child, desktop_command, display, media, pixels, wait
+from fixtures import SHADER, child, desktop_command, display, ffmpeg, media, pixels, wait
 
 
-def evaluate(module):
+def evaluate(module, *, alternate=""):
     return json.loads(subprocess.check_output(
         ["nix", "eval", "--impure", "--raw", "--file", Path(__file__).with_name("studio") / "export.nix"],
-        env=dict(os.environ, STUDIO_EXPORT=str(module)), timeout=90,
+        env=dict(os.environ, STUDIO_EXPORT=str(module), STUDIO_ALTERNATE_CLIP=str(alternate)), timeout=90,
     ))
 
 
@@ -479,6 +479,16 @@ def project(app, shader, image, video):
     assert Path(config["fallback"]).read_bytes() == image.read_bytes()
     assert Path(config["source"]).read_bytes() == video.read_bytes()
     assert not list(dest.rglob("*.glsl"))
+    # Greeter and Lock switch away, Desktop and Unlock switch back.
+    alternate = app.root / "alternate.mp4"
+    ffmpeg("-f", "lavfi", "-i", "color=blue:s=160x90:r=12:d=2", "-c:v", "libx264", alternate)
+    app.call("cue", phase="lock")
+    clip = app.call("import", path=alternate, type="video")["result"]
+    app.call("video", loop=False, fallback=fallback)
+    app.call("assign", phase="greeter", type="video", source=clip, effect="auto")
+    switches = app.root / "video-switches"
+    app.call("export", path=switches)
+    assert evaluate(switches / "default.nix", alternate=alternate)["source"] == config["source"]
     app.call("close", reject=True)
     app.call("save", path=app.root / "video.json")
 
