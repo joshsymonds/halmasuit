@@ -29,6 +29,11 @@ No server, package install or connection to Halmasuit is needed.
    Entry and resume share the Desktop event. The inspector flags a mismatch
    without changing the other transition. Visual settings apply across paths.
    In small windows close the floating editor with **Close** or Escape.
+6. Choose **Shutdown** to edit its backdrop. The **Shut down** and
+   **Power off** arrows each start with the native 1800 ms turn. In
+   **Simulator** on Main with Hexrain, compare 24.799 s and 24.800 s.
+   The shutdown still and wordmark give way to black through 25.500 s.
+   Seek back to 17 s and shut down from Locked to try the other route.
 
 ## Scope and checks
 

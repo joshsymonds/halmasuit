@@ -15,7 +15,8 @@ function paintIcons() {
 }
 
 let project = create()
-let editing = false, chromeVisible = true, selected = 'desktop'
+let editing = false, chromeVisible = true
+let selected = {id: 'desktop', isEdge: false}
 const past = [], future = []
 const path = () => active(project)
 const current = () => frame(path())
@@ -94,17 +95,22 @@ function promptCard(state, failures) {
       ${failures ? `<em>Attempt ${failures} failed · Try again</em>` : ''}
     </div>`
 }
+function inTurn(entry, ms) {
+  return ms - entry.at < duration(project, entry.type)
+}
 function preview() {
   const {state, entry, failures, session} = current()
-  const turning = path().cursor - entry.at < duration(project, entry.type)
+  const turning = inTurn(entry, path().cursor)
+  const closed = state === 'shutdown' && !turning && project.targets[state] === 'hexrain'
   const still = (turning && turns[entry.type]) || state
-  $('scene').style.backgroundImage = artwork(state, still)
+  $('scene').style.backgroundImage = closed ? 'none' : artwork(state, still)
+  $('scene').style.backgroundColor = closed ? 'black' : ''
   $('title').innerHTML = `${icon('cube')} Hexrain <span>/</span> ${states[state]}`
   const overlay = $('overlay')
   overlay.hidden = !chromeVisible
   const desktop = ['locked', 'desktop'].includes(state) ? windows(session) : ''
   const prompt = Journey.prompts.includes(state) ? promptCard(state, failures) : ''
-  const splash = ['boot', 'shutdown'].includes(state) ?
+  const splash = state === 'boot' || (state === 'shutdown' && turning) ?
     `<div class="splash"><img src="../artwork/wordmark.svg" alt="Halmasuit">
       <small>Simulation · ${state === 'boot' ? 'Starting' : 'Shutting down'}</small></div>` : ''
   overlay.innerHTML = desktop + (state === 'locked' ? '<div class="veil"></div>' : '') + prompt + splash
@@ -178,29 +184,30 @@ function graph() {
     <div class="bypass bottom">${arrow('shutdown', 'Shut down', '←')}</div>
   </div>`
   $('map').querySelectorAll('[data-select]').forEach(b => {
-    b.setAttribute('aria-pressed', b.dataset.select === selected)
+    const id = b.dataset.select
+    const isEdge = b.matches('.edge')
+    b.setAttribute('aria-pressed', id === selected.id && isEdge === selected.isEdge)
     b.onclick = () => {
-      selected = b.dataset.select
+      selected = {id, isEdge}
       if (matchMedia('(max-width: 850px)').matches) document.body.classList.add('inspect')
       render()
     }
   })
-  properties()
+  properties(selected)
 }
 
-function properties() {
-  const edge = edges[selected]
-  const [from, to] = edge ?? [null, selected]
+function properties({id, isEdge}) {
+  const [from, to] = isEdge ? edges[id] : [null, id]
   const issues = warnings(project)
-  const turn = project.turns[selected]
-  const heading = edge ? states[from] + ' → ' + states[to] : states[to]
+  const turn = isEdge ? project.turns[id] : null
+  const heading = isEdge ? states[from] + ' → ' + states[to] : states[to]
   $('properties').innerHTML = `
-    <small>${edge ? 'Transition' : 'State backdrop'}</small><h2>${heading}</h2>
-    <div class="sample" style='background-image:${artwork(to, turns[selected])}'></div>
-    ${edge ? `<label>Timing
+    <small>${isEdge ? 'Transition' : 'State backdrop'}</small><h2>${heading}</h2>
+    <div class="sample" style='background-image:${artwork(to, isEdge ? turns[id] : to)}'></div>
+    ${isEdge ? `<label>Timing
       <select id="mode"><option>Native turn</option><option>Linear ramp</option></select></label>
       <label>Duration (ms)<input type="number" min="0" max="60000" step="1" id="duration"
-        value="${duration(project, selected)}" ${turn === null ? 'disabled' : ''}></label>`
+        value="${duration(project, id)}" ${turn === null ? 'disabled' : ''}></label>`
     : `<label>Backdrop<select id="target"><option value="hexrain">Hexrain</option>
       <option value="solid">Solid · ink</option></select></label>`}
     ${issues.map(issue => `<p>${issue}</p>`).join('')}
@@ -209,14 +216,14 @@ function properties() {
       ${to === 'desktop' ? 'Sign in starts a desktop. Unlock resumes it. Both share one backdrop and must match timing for export.' :
         'Incoming transitions to this state share one runtime event. Only the visual settings change.'}
     </div>`
-  if (edge) {
+  if (isEdge) {
     $('mode').selectedIndex = Number(turn !== null)
     $('mode').onchange = () => change(() => {
-      project.turns[selected] = $('mode').selectedIndex ? duration(project, selected) : null
+      project.turns[id] = $('mode').selectedIndex ? duration(project, id) : null
     })
     $('duration').onchange = () => change(() => {
       if (!$('duration').checkValidity() || !$('duration').value) throw Error('Enter 0–60000 whole milliseconds.')
-      project.turns[selected] = $('duration').valueAsNumber
+      project.turns[id] = $('duration').valueAsNumber
     })
   } else {
     $('target').value = project.targets[to]
@@ -327,12 +334,14 @@ $('play').onclick = () => {
     const p = path()
     if (now - start >= p.end) return seek(p.end)
     const before = current()
+    const wasTurning = inTurn(before.entry, p.cursor)
     p.cursor = Math.max(p.cursor, Math.floor(now - start))
     const after = current()
     if (before.entry !== after.entry || before.failures !== after.failures) render()
     else {
-      if (!editing && p.cursor - after.entry.at >= duration(project, after.entry.type)) {
-        $('scene').style.backgroundImage = artwork(after.state)
+      if (!editing && wasTurning && !inTurn(after.entry, p.cursor)) {
+        preview()
+        paintIcons()
       }
       updateClock()
     }

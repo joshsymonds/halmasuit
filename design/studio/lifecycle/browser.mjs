@@ -63,6 +63,7 @@ export async function browser(run) {
   } finally {
     child.kill()
     await exited
-    await rm(scratch, {recursive: true})
+    // A Chromium subprocess can finish writing the profile after the parent exits.
+    await rm(scratch, {recursive: true, maxRetries: 3})
   }
 }

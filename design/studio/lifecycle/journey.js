@@ -57,7 +57,8 @@ globalThis.Journey = (() => {
 
   function duration(project, type) {
     if (type === 'retry' || type === 'disk') return project.turns[type] ?? 0
-    return project.turns[type] ?? (['shutdown', 'power'].includes(type) ? 1500 : 3000)
+    // Both routes close in Hexrain's CLOSE_DURATION unless explicitly retimed.
+    return project.turns[type] ?? (edges[type]?.[1] === 'shutdown' ? 1800 : 3000)
   }
 
   function record(project, type) {
