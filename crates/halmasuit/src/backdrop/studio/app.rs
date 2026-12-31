@@ -62,6 +62,7 @@ impl App {
             viewport: None,
             sampled: Value::Null,
             export_reply: None,
+            start_reply: None,
             profiling: false,
             rendered_ms: None,
             diagnostic: None,
@@ -143,6 +144,7 @@ struct App {
     viewport: Option<Viewport>,
     sampled: Value,
     export_reply: Option<Request>,
+    start_reply: Option<(Request, Value)>,
     profiling: bool,
     rendered_ms: Option<f64>,
     diagnostic: Option<String>,
@@ -189,6 +191,9 @@ fn checked_command(
 impl App {
     fn update_status(&mut self) {
         let state = self.clock.status();
+        if self.job["busy"] == true {
+            self.job["preparing"] = json!(self.jobs.preparing());
+        }
         let mut metrics = self.metrics.status();
         if !self.monitor {
             metrics = json!({"renderer":metrics["renderer"],"disabled":true,
@@ -330,11 +335,13 @@ impl App {
                     return Err(io::Error::other("save edits first or explicitly discard"));
                 }
                 if op == "close" {
+                    self.cancel_start_reply();
                     self.close = Close::Closing(Instant::now());
                     return Ok(Value::Null);
                 }
                 self.doc = Document::open(Some(Path::new(field(cmd, "path")?)))?;
                 self.ui.reset_document();
+                self.cancel_start_reply();
                 self.jobs.reset();
                 self.job = Value::Null;
                 self.close = Close::Open;
@@ -461,7 +468,17 @@ impl App {
             }
             self.draw_state = Draw::Pending;
         }
-        if let Some(report) = self.jobs.poll() {
+        let report = self.jobs.poll();
+        // Acknowledge attached captures and measurements only after
+        // input preparation. Keep the original revision/frame in the
+        // reply even if another client has since changed the document.
+        if !self.jobs.preparing()
+            && let Some((request, mut reply)) = self.start_reply.take()
+        {
+            reply["job"]["preparing"] = json!(false);
+            request.reply(reply);
+        }
+        if let Some(report) = report {
             self.job = report;
             if self.job["op"] == "export" {
                 self.finish_export();
@@ -502,6 +519,13 @@ impl App {
         }
         self.draw(completion);
     }
+    fn cancel_start_reply(&mut self) {
+        if let Some((request, mut reply)) = self.start_reply.take() {
+            self.jobs.cancel();
+            reply["error"] = json!("Studio document closed during input preparation");
+            request.reply(reply);
+        }
+    }
     fn finish_export(&mut self) {
         self.update_status();
         let mut reply = self.details.clone();
@@ -538,6 +562,7 @@ impl App {
                         )
                         .clicked()
                     {
+                        self.cancel_start_reply();
                         self.close = Close::Closing(Instant::now());
                     }
                 });
@@ -576,6 +601,7 @@ impl window::App for App {
             self.close = Close::Confirm;
             return false;
         }
+        self.cancel_start_reply();
         if self.viewport.is_some() {
             self.close = Close::Closing(Instant::now());
             return false;
@@ -609,6 +635,7 @@ impl window::App for App {
                 self.reload_error.clone(),
             );
         if let Some(req) = self.server.next() {
+            let busy = self.jobs.busy();
             let exporting = self.exporting();
             let writing = self.viewport.is_some();
             let revision = self.revision;
@@ -632,7 +659,9 @@ impl window::App for App {
                 Ok(value) => reply["result"] = value,
                 Err(e) => reply["error"] = json!(e.to_string()),
             }
-            if !writing && let Some(write) = self.viewport.as_mut() {
+            if !busy && reply["job"]["preparing"] == true {
+                self.start_reply = Some((req, reply));
+            } else if !writing && let Some(write) = self.viewport.as_mut() {
                 write.reply = Some((req, reply));
             } else {
                 req.reply(reply);

@@ -112,9 +112,17 @@ the measured draft into undo history and seeks the selected frame.
 Opening another document clears the replay and discards late results. Check
 rendered_revision, rendered_ms and diagnostic before comparing pixels.
 Use `--phase desktop` on a sweep to change the Desktop target while
-preserving its timing. Omitting the phase sweeps the base value. The
-worker keeps private copies of contributing files for the last measured
-run. Budget temporary storage for the selected clips and images.
+preserving its timing. Omitting the phase sweeps the base value. Studio
+prepares private copies of linked files in the background before preview
+or offline use. Preview, capture, export and measurement share those bytes.
+Use Reload to pick up external edits, including changes at the same path
+with identical timestamps. The last measured run retains its own references
+for replay. Budget temporary storage for these clips and images.
+
+While files are being prepared, status reports `job.preparing` on a busy
+job. Attached capture, profile and sweep commands wait through preparation
+before returning their start reply. Export waits for the final result.
+You can still inspect status or cancel from another client.
 
 ```sh
 halmasuit-studio attach "$T" sweep frontSunCount 4..8 --step 2 --frames 30 --warmup 4

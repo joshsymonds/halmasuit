@@ -105,6 +105,7 @@ fn cancellation_preserves_previous_profile() -> io::Result<()> {
     });
     let mut jobs = Jobs {
         current: Some(Running {
+            preparing: Arc::default(),
             header: json!({}),
             handle,
             cancel,
@@ -124,7 +125,7 @@ fn cancellation_preserves_previous_profile() -> io::Result<()> {
 fn tracked_stamp(snapshot: &mut Snapshot) -> io::Result<(&String, &mut MediaStamp)> {
     snapshot
         .media
-        .0
+        .files
         .iter_mut()
         .map(|(path, input)| (path, &mut input.original))
         .next()
@@ -326,5 +327,102 @@ fn custom_integer_checks_integrality_in_storage_units() -> io::Result<()> {
         3
     );
     assert!(project::edit(&mut draft, "local", &set("3deg")).is_err());
+    Ok(())
+}
+
+#[test]
+fn same_stamp_worker_uses_dispatched_bytes() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("displayed.png");
+    std::fs::write(&path, b"red")?;
+    let draft = json!({"phases":[{"type":"image","source":"image"}],
+        "assets":{"image":{"type":"image","path":path}}});
+    let status = json!({"width":32,"height":24,"heads":1,"hz":60,"ms":0,"frame":1});
+    let mut displayed = Inputs::default();
+    let live = displayed.pin(&path)?;
+    assert_eq!(std::fs::read(live)?, b"red");
+    let mut snapshot =
+        Snapshot::with_inputs(&draft, &status, &json!({"op":"capture"}), &mut displayed)?;
+    std::fs::write(&path, b"blu")?;
+    let (key, original) = tracked_stamp(&mut snapshot)?;
+    original.changed = stamp(key)?.changed;
+    snapshot.track_media(&AtomicBool::new(false))?;
+    assert_eq!(std::fs::read(snapshot.media.pin(&path)?)?, b"red");
+    Ok(())
+}
+
+#[test]
+fn same_stamp_export_uses_dispatched_fallback() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let clip = dir.path().join("clip.mp4");
+    let still = dir.path().join("fallback.png");
+    let dest = dir.path().join("export");
+    std::fs::write(&clip, b"clip")?;
+    let save = |color| {
+        image::RgbaImage::from_pixel(1, 1, image::Rgba(color))
+            .save(&still)
+            .map_err(io::Error::other)
+    };
+    save([255, 0, 0, 255])?;
+    let red = std::fs::read(&still)?;
+    let draft = json!({"phases":super::super::PHASES.map(|cue| json!({
+        "cue":cue,"type":"video","source":"clip","effect":"auto","ms":800})),
+        "assets":{"clip":{"type":"video","path":clip,"fallback":"still"},
+            "still":{"type":"image","path":still}}});
+    let mut inputs = Inputs::for_export(&draft, &mut Inputs::default())?;
+    inputs.freeze(&AtomicBool::new(false))?;
+    save([0, 0, 255, 255])?;
+    assert_eq!(red.len(), std::fs::read(&still)?.len());
+    let key = still.to_str().unwrap();
+    inputs.files.get_mut(key).unwrap().original.changed = stamp(key)?.changed;
+    export::write_pinned(&draft, &dest, &AtomicBool::new(false), &inputs)?;
+    assert_eq!(std::fs::read(dest.join("fallback.png"))?, red);
+    Ok(())
+}
+
+#[test]
+fn live_preparation_yields_and_shares_only_with_its_own_generation() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("input");
+    let key = path.to_str().unwrap();
+    std::fs::write(&path, b"red")?;
+    let mut live = Inputs::default();
+    live.use_live_loader();
+    let cell = live.reserve(key)?.frozen.clone();
+    // Hold the writer to force overlap without racing the filesystem.
+    let guard = cell.writer.lock().unwrap();
+    assert_eq!(
+        live.pin(&path).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    let draft = json!({"phases":[{"type":"image","source":"still"}],
+        "assets":{"still":{"type":"image","path":path}}});
+    let mut jobs = Jobs::default();
+    jobs.start_with_inputs(
+        &draft,
+        &json!({"revision":3}),
+        &json!({"op":"export","path":dir.path().join("out")}),
+        &mut live,
+    )?;
+    assert!(jobs.preparing());
+    jobs.cancel();
+    assert_eq!(finish(&mut jobs)["cancelled"], true);
+    assert!(!dir.path().join("out").exists());
+    assert!(cell.bytes.get().is_none());
+    drop(guard);
+
+    let mut held = Inputs::for_export(&draft, &mut live)?;
+    held.freeze(&AtomicBool::new(false))?;
+    assert_eq!(live.pin(&path)?, held.pin(&path)?);
+    assert_eq!(std::fs::read(live.pin(&path)?)?, b"red");
+
+    // A reload starts a fresh generation even for an identical path and
+    // stamp. Existing consumers retain the original copy until released.
+    std::fs::write(&path, b"blu")?;
+    held.files.get_mut(key).unwrap().original.changed = stamp(key)?.changed;
+    live = Inputs::default();
+    assert_eq!(std::fs::read(live.pin(&path)?)?, b"blu");
+    assert_eq!(std::fs::read(held.pin(&path)?)?, b"red");
+    assert_ne!(live.pin(&path)?, held.pin(&path)?);
     Ok(())
 }

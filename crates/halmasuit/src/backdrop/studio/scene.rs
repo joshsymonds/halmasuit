@@ -118,8 +118,8 @@ impl Scene {
         self.replay = false;
     }
 
-    pub(super) const fn inputs(&self) -> &Inputs {
-        &self.inputs
+    pub(super) const fn inputs(&mut self) -> &mut Inputs {
+        &mut self.inputs
     }
 
     pub(super) fn bind_inputs(&mut self, inputs: Inputs) {
@@ -251,6 +251,7 @@ impl Scene {
             self.inputs.verify()?;
         }
         if !exact {
+            self.inputs.use_live_loader();
             self.prime(draft, ms, &layers, false)?;
         }
         self.allocate(size.into(), heads.into())?;

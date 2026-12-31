@@ -97,7 +97,8 @@ pub(super) fn copy_chunks(
 
 #[cfg(test)]
 fn write_cancellable(draft: &Value, dir: &Path, cancel: &AtomicBool) -> io::Result<Value> {
-    let inputs = Inputs::for_export(draft, &Inputs::default())?;
+    let inputs = Inputs::for_export(draft, &mut Inputs::default())?;
+    inputs.freeze(cancel)?;
     write_pinned(draft, dir, cancel, &inputs)
 }
 

@@ -2,8 +2,8 @@
 //! state crosses the thread boundary. Keep only the last successful run.
 use std::io;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 
 use serde_json::{Value, json};
@@ -25,6 +25,7 @@ pub struct Jobs {
 }
 
 struct Running {
+    preparing: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
     // Null once the owning project closes. Keep the handle until poll joins it.
     header: Value,
@@ -34,7 +35,7 @@ struct Running {
 impl Jobs {
     #[cfg(test)]
     pub(crate) fn start(&mut self, draft: &Value, status: &Value, cmd: &Value) -> io::Result<()> {
-        self.start_with_inputs(draft, status, cmd, &Inputs::default())
+        self.start_with_inputs(draft, status, cmd, &mut Inputs::default())
     }
 
     pub(crate) fn start_with_inputs(
@@ -42,7 +43,7 @@ impl Jobs {
         draft: &Value,
         status: &Value,
         cmd: &Value,
-        inputs: &Inputs,
+        inputs: &mut Inputs,
     ) -> io::Result<()> {
         if self.busy() {
             return Err(io::Error::other("Studio worker busy"));
@@ -66,12 +67,16 @@ impl Jobs {
         let cmd = cmd.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = cancel.clone();
+        let preparing = Arc::new(AtomicBool::new(op != "compare"));
+        let pending = preparing.clone();
         let handle = thread::Builder::new()
             .name("studio-offline".into())
             .spawn(move || {
                 check(&flag)?;
                 if let Some((draft, inputs)) = exporting {
                     let path = Path::new(string(&cmd, "path")?);
+                    inputs.freeze(&flag)?;
+                    pending.store(false, Ordering::Release);
                     if draft["phases"][0]["type"] == "shader" {
                         let _lease = isolation::live()?
                             .ok_or_else(|| io::Error::other("profiling in progress"))?;
@@ -88,6 +93,7 @@ impl Jobs {
                     return Ok((diff, None));
                 };
                 snapshot.track_media(&flag)?;
+                pending.store(false, Ordering::Release);
                 let _lease = if cmd["op"] == "capture" {
                     isolation::capture()?
                 } else {
@@ -109,6 +115,7 @@ impl Jobs {
                 Ok((report, Some(snapshot)))
             })?;
         self.current = Some(Running {
+            preparing,
             cancel,
             header,
             handle,
@@ -118,6 +125,12 @@ impl Jobs {
 
     pub(crate) const fn busy(&self) -> bool {
         self.current.is_some()
+    }
+
+    pub(super) fn preparing(&self) -> bool {
+        self.current
+            .as_ref()
+            .is_some_and(|run| run.preparing.load(Ordering::Acquire) && !run.handle.is_finished())
     }
 
     pub(crate) fn blocks_scene(&self) -> bool {
@@ -256,8 +269,16 @@ fn stamp(path: &str) -> io::Result<MediaStamp> {
 #[derive(Clone)]
 struct Input {
     file: Arc<std::fs::File>,
-    frozen: Option<Arc<std::fs::File>>,
+    frozen: Arc<Frozen>,
     original: MediaStamp,
+}
+
+// The preview and a job can both need the same file while it is loading.
+// Only workers acquire the writer lock. Readers only see a completed copy.
+#[derive(Default)]
+struct Frozen {
+    writer: Mutex<()>,
+    bytes: OnceLock<std::fs::File>,
 }
 
 impl Input {
@@ -274,26 +295,45 @@ impl Input {
         }
         Ok(Self {
             file: Arc::new(file),
-            frozen: None,
+            frozen: Arc::default(),
             original: MediaStamp::from_metadata(&metadata),
         })
     }
 
-    fn descriptor(&self) -> std::path::PathBuf {
+    fn descriptor(file: &std::fs::File) -> std::path::PathBuf {
         use std::os::fd::AsRawFd;
-        let fd = self.frozen.as_ref().unwrap_or(&self.file).as_raw_fd();
+        let fd = file.as_raw_fd();
         // FFmpeg is a separate process, so /proc/self would name the child.
         format!("/proc/{}/fd/{fd}", std::process::id()).into()
     }
 
-    // A pinned descriptor survives renames, but a writable mapping can
-    // change its contents without another timestamp change. Measure and
-    // replay the very same private copy. Only the worker copies bytes.
-    fn freeze(&mut self, cancel: &AtomicBool) -> io::Result<()> {
-        if self.frozen.is_none() {
+    fn ready(&self) -> Option<std::path::PathBuf> {
+        self.frozen.bytes.get().map(Self::descriptor)
+    }
+
+    fn freeze(&self, path: &str, cancel: &AtomicBool) -> io::Result<()> {
+        while self.frozen.bytes.get().is_none() {
+            check(cancel)?;
+            let _writer = match self.frozen.writer.try_lock() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                }
+                Err(std::sync::TryLockError::Poisoned(_)) => {
+                    return Err(io::Error::other("input preparation panicked"));
+                }
+            };
+            if self.frozen.bytes.get().is_some() {
+                break;
+            }
+            self.verify(path)?;
             let copy = tempfile::tempfile()?;
-            export::copy_chunks(std::fs::File::open(self.descriptor())?, &copy, cancel)?;
-            self.frozen = Some(Arc::new(copy));
+            let source = std::fs::File::open(Self::descriptor(&self.file))?;
+            export::copy_chunks(source, &copy, cancel)?;
+            self.verify(path)?;
+            check(cancel)?;
+            self.frozen.bytes.set(copy).expect("single input writer");
         }
         Ok(())
     }
@@ -310,11 +350,41 @@ impl Input {
     }
 }
 
-#[derive(Clone, Default)]
-pub(super) struct Inputs(std::collections::BTreeMap<String, Input>);
+// At most one live copy in flight per scene. Dropping a generation
+// cancels its loader. A late completion can only fill the old cell.
+struct Loading {
+    path: String,
+    cancel: Arc<AtomicBool>,
+    handle: JoinHandle<io::Result<()>>,
+}
+
+#[derive(Default)]
+pub(super) struct Inputs {
+    files: std::collections::BTreeMap<String, Input>,
+    loading: Option<Loading>,
+    live: bool,
+}
+
+impl Drop for Inputs {
+    fn drop(&mut self) {
+        if let Some(loading) = &self.loading {
+            loading.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Clone for Inputs {
+    fn clone(&self) -> Self {
+        Self {
+            files: self.files.clone(),
+            loading: None,
+            live: false,
+        }
+    }
+}
 
 impl Inputs {
-    pub(super) fn for_export(draft: &Value, displayed: &Self) -> io::Result<Self> {
+    pub(super) fn for_export(draft: &Value, cache: &mut Self) -> io::Result<Self> {
         let mut inputs = Self::default();
         let assets = &draft["assets"];
         for phase in draft["phases"].as_array().into_iter().flatten() {
@@ -327,36 +397,92 @@ impl Inputs {
                 .flatten();
             for key in std::iter::once(id).chain(fallback) {
                 let path = string(&assets[key], "path")?;
-                if let Some(input) = displayed.0.get(path) {
-                    inputs.0.insert(path.to_owned(), input.clone());
-                } else {
-                    inputs.pin(Path::new(path))?;
-                }
+                inputs
+                    .files
+                    .insert(path.to_owned(), cache.reserve(path)?.clone());
             }
         }
         Ok(inputs)
     }
 
+    pub(super) fn freeze(&self, cancel: &AtomicBool) -> io::Result<()> {
+        self.verify()?;
+        for (path, input) in &self.files {
+            input.freeze(path, cancel)?;
+        }
+        self.verify()
+    }
+
     pub(super) fn reader(&self, path: &Path) -> io::Result<std::fs::File> {
-        let input = path
+        let frozen = path
             .to_str()
-            .and_then(|key| self.0.get(key))
+            .and_then(|key| self.files.get(key))
+            .and_then(Input::ready)
             .ok_or_else(|| io::Error::other("media unavailable at dispatch"))?;
-        std::fs::File::open(input.descriptor())
+        std::fs::File::open(frozen)
+    }
+
+    fn reserve(&mut self, key: &str) -> io::Result<&Input> {
+        if !self.files.contains_key(key) {
+            self.files.insert(key.to_owned(), Input::open(key)?);
+        }
+        Ok(&self.files[key])
+    }
+
+    // Called before live drawing. Never read file contents or wait for
+    // the loader here. WouldBlock retries the same presentation time.
+    fn prepare_live(&mut self, key: &str) -> io::Result<()> {
+        if self.reserve(key)?.frozen.bytes.get().is_some() {
+            return Ok(());
+        }
+        if let Some(loading) = &self.loading {
+            if !loading.handle.is_finished() {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            let loading = self.loading.take().unwrap();
+            let result = loading
+                .handle
+                .join()
+                .unwrap_or_else(|_| Err(io::Error::other("input loader panicked")));
+            if loading.path == key {
+                return result;
+            }
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        let input = self.files[key].clone();
+        let name = key.to_owned();
+        let handle = thread::Builder::new()
+            .name("studio-input".into())
+            .spawn(move || input.freeze(&name, &flag))?;
+        self.loading = Some(Loading {
+            path: key.to_owned(),
+            cancel,
+            handle,
+        });
+        Err(io::ErrorKind::WouldBlock.into())
+    }
+
+    pub(super) const fn use_live_loader(&mut self) {
+        self.live = true;
     }
 
     pub(super) fn pin(&mut self, path: &Path) -> io::Result<std::path::PathBuf> {
         let key = path
             .to_str()
             .ok_or_else(|| io::Error::other("non UTF-8 asset path"))?;
-        if !self.0.contains_key(key) {
-            self.0.insert(key.to_owned(), Input::open(key)?);
+        if self.live {
+            self.prepare_live(key)?;
+        } else {
+            // File-mode tools can prepare synchronously. Offline jobs
+            // already hold the completed copies at dispatch.
+            self.reserve(key)?.freeze(key, &AtomicBool::new(false))?;
         }
-        Ok(self.0[key].descriptor())
+        Ok(self.files[key].ready().expect("prepared input"))
     }
 
     pub(super) fn verify(&self) -> io::Result<()> {
-        for (path, input) in &self.0 {
+        for (path, input) in &self.files {
             input.verify(path)?;
         }
         Ok(())
@@ -366,11 +492,11 @@ impl Inputs {
         let mut used = Self::default();
         for path in paths {
             let input = self
-                .0
+                .files
                 .get(path)
                 .ok_or_else(|| io::Error::other(format!("unavailable at dispatch: {path}")))?;
             input.verify(path)?;
-            used.0.insert(path.clone(), input.clone());
+            used.files.insert(path.clone(), input.clone());
         }
         Ok(used)
     }
@@ -393,14 +519,14 @@ struct Snapshot {
 impl Snapshot {
     #[cfg(test)]
     fn new(draft: &Value, status: &Value, cmd: &Value) -> io::Result<Self> {
-        Self::with_inputs(draft, status, cmd, &Inputs::default())
+        Self::with_inputs(draft, status, cmd, &mut Inputs::default())
     }
 
     fn with_inputs(
         draft: &Value,
         status: &Value,
         cmd: &Value,
-        displayed: &Inputs,
+        displayed: &mut Inputs,
     ) -> io::Result<Self> {
         let dimension = |name: &str| {
             status[name]
@@ -443,17 +569,18 @@ impl Snapshot {
         ] {
             state[key] = status[key].clone();
         }
-        // Freeze candidates at dispatch, before the worker can be deferred.
-        // Only require readable files for layers that actually contribute.
-        let mut media = displayed.clone();
+        // Reserve descriptors at request time. The preparation phase
+        // only copies layers that contribute to the requested frames.
         for index in 0..super::PHASES.len() {
             for path in scene::input_paths(draft, index) {
-                let _ = media.pin(&path);
+                if let Some(key) = path.to_str() {
+                    let _ = displayed.reserve(key);
+                }
             }
         }
         Ok(Self {
             draft: draft.clone(),
-            media,
+            media: displayed.clone(),
             state,
             key,
             phase,
@@ -506,10 +633,7 @@ impl Snapshot {
 
     fn track_media(&mut self, cancel: &AtomicBool) -> io::Result<()> {
         self.media = self.media.subset(&self.paths(0..self.frames)?)?;
-        for input in self.media.0.values_mut() {
-            input.freeze(cancel)?;
-        }
-        self.verify_media()
+        self.media.freeze(cancel)
     }
 
     fn verify_media(&self) -> io::Result<()> {
@@ -641,6 +765,7 @@ mod scope_tests {
         let mut jobs = Jobs {
             last: Some(profile()?),
             current: Some(Running {
+                preparing: Arc::default(),
                 header: json!({}),
                 cancel: cancel.clone(),
                 handle: thread::spawn(move || {
@@ -677,7 +802,7 @@ mod scope_tests {
             "assets":{"missing":{"path":"missing.png"},"clip":{"path":file.path()}}});
         let mut capture = snapshot(&draft, 5000, &json!({"op":"capture"}))?;
         capture.track_media(&AtomicBool::new(false))?;
-        assert!(capture.media.0.is_empty());
+        assert!(capture.media.files.is_empty());
         let mut boot = snapshot(
             &json!({"phases":[{"type":"shader","source":"hexrain"},
                 {"type":"hold"},{"type":"hold"},{"type":"hold"},{"type":"hold"},{"type":"hold"},

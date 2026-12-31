@@ -8,7 +8,12 @@ changes a system configuration, activates a generation or starts a service.
 Export runs on a snapshot. The attached export command waits for the result
 while the editor keeps accepting changes. Check the report’s `revision` to
 identify the exported source. Cancel interrupts media copies between chunks.
-Studio publishes the directory only after validating and staging all files.
+Before staging any file, Studio prepares private copies of all selected
+media, including video fallbacks. It reuses the bytes held by the preview.
+If the original path, inode or change time no longer matches, reload the
+media before exporting. An in-place edit that leaves those fields unchanged
+cannot alter a prepared copy. Studio publishes the directory only after
+validating and staging all files.
 
 Review the returned `module`, `configuration` and `initrdAssets` before
 sharing the directory. `default.nix` sets only
