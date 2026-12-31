@@ -708,7 +708,7 @@ impl Snapshot {
         check(flag)?;
         let history = self.history()?;
         scene.wait_for_video(&self.draft, self.start, self.layout, flag, history)?;
-        scene.draw(&self.draft, self.start, self.layout, true, history)?;
+        scene.render(&self.draft, self.start, self.layout, true, history)?;
         check(flag)?;
         let temp = tempfile::Builder::new()
             .suffix(".png")

@@ -450,14 +450,18 @@ impl App {
             );
         }
         let dims = [self.layout.width, self.layout.height, self.layout.heads].map(u32::from);
-        let result = self
-            .scene
-            .draw(self.doc.draft(), self.clock.ms, dims, false);
+        let result = self.scene.render(
+            self.doc.draft(),
+            self.clock.ms,
+            dims,
+            false,
+            self.clock.history(),
+        );
         if self.monitor {
             self.metrics
                 .end(self.scene.renderer(), self.revision, result.is_ok());
         }
-        // Scene::draw already published the new front textures on success.
+        // Scene::render already published the new front textures on success.
         // Completion diagnostics must never relabel them as the old frame.
         completion.scene(self.scene.renderer(), lease);
         self.draw_state = Draw::Idle;

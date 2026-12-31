@@ -7,7 +7,7 @@ mod sources;
 #[cfg(test)]
 mod tests;
 
-use super::{jobs::Inputs, journey, story::history::History};
+use super::{jobs::Inputs, story::history::History};
 pub(super) use sources::{input_paths, rain_overlay, validate_shader};
 
 use std::collections::HashMap;
@@ -70,12 +70,11 @@ pub(super) fn contributing(
     draft: &Value,
     ms: f64,
     width: i32,
+    history: &History,
 ) -> io::Result<impl Iterator<Item = usize>> {
-    Ok(
-        plan(&draft["phases"], &journey::history(draft)?, ms, width)?
-            .into_iter()
-            .map(|layer| layer.index),
-    )
+    Ok(plan(&draft["phases"], history, ms, width)?
+        .into_iter()
+        .map(|layer| layer.index))
 }
 
 fn checked_layout(layout: [u32; 3]) -> io::Result<Layout> {
@@ -152,12 +151,13 @@ impl Scene {
         ms: f64,
         layout: [u32; 3],
         cancel: &std::sync::atomic::AtomicBool,
+        history: &History,
     ) -> io::Result<()> {
         let canvas = layout[0]
             .checked_mul(layout[2])
             .and_then(|w| i32::try_from(w).ok())
             .ok_or_else(|| io::Error::other("invalid canvas"))?;
-        let layers = plan(&draft["phases"], &journey::history(draft)?, ms, canvas)?;
+        let layers = plan(&draft["phases"], history, ms, canvas)?;
         self.main.retain_runs(&layers);
         loop {
             super::jobs::check(cancel)?;
@@ -193,21 +193,21 @@ impl Scene {
         self.main.values.clone()
     }
 
-    pub(crate) fn draw(
+    #[cfg(test)]
+    fn draw(&mut self, draft: &Value, ms: f64, layout: [u32; 3], exact: bool) -> io::Result<()> {
+        self.render(draft, ms, layout, exact, &super::journey::history(draft)?)
+    }
+
+    pub(super) fn render(
         &mut self,
         draft: &Value,
         ms: f64,
         layout: [u32; 3],
         exact: bool,
+        history: &History,
     ) -> io::Result<()> {
-        self.main.draw_history(
-            &mut self.gpu,
-            draft,
-            &journey::history(draft)?,
-            ms,
-            layout,
-            exact,
-        )
+        self.main
+            .draw_history(&mut self.gpu, draft, history, ms, layout, exact)
     }
 
     pub(crate) fn capture(&mut self, path: &Path) -> io::Result<()> {

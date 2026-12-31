@@ -100,7 +100,11 @@ fn name(action: &str) -> &str {
 fn row(ui: &mut e::Ui, event: &Value, index: usize, active: bool, out: &mut Vec<Value>) {
     let action = string(&event["action"]);
     let at = event["ms"].as_f64().unwrap_or_default();
-    let stamp = if at.fract() == 0. { time(at) } else { format!("{at} ms") };
+    let stamp = if at.fract() == 0. {
+        time(at)
+    } else {
+        format!("{at} ms")
+    };
     let label = format!("{stamp}   {}", name(action));
     let color = if action == "retry" {
         super::ERROR

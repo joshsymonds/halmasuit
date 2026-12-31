@@ -1,5 +1,5 @@
 //! Scene owns the renderer, so studio_gl::measure's borrowed-renderer
-//! callback cannot call Scene::draw. Keep both barriers on this worker.
+//! callback cannot call Scene::render. Keep both barriers on this worker.
 use super::{History, Scene, Timing, Value, io};
 use crate::studio_gl::{identity, preview_renderer, timing};
 use smithay::backend::renderer::gles::ffi;
@@ -68,7 +68,7 @@ impl Offline {
             })
             .map_err(io::Error::other)?;
         let submit_start = Instant::now();
-        let draw = self.scene.draw(draft, ms, layout, true, history);
+        let draw = self.scene.render(draft, ms, layout, true, history);
         let submit_ns = submit_start.elapsed().as_nanos();
         // SAFETY: Same scene context and single query. Always close the
         // query, including on a failed exact seek or shader compilation.

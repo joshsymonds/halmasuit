@@ -1141,7 +1141,8 @@ fn retimed_blend_begins_at_new_boundary() -> io::Result<()> {
     let phases =
         json!([{"type":"solid"},{"type":"solid","start_ms":4000,"effect":"crossfade","ms":800}]);
     let draft = json!({"phases":phases});
-    let visible = |ms| super::scene::contributing(&draft, ms, 800);
+    let history = journey::history(&draft)?;
+    let visible = |ms| super::scene::contributing(&draft, ms, 800, &history);
     assert!(visible(3999.)?.eq([0]));
     assert!(visible(4400.)?.eq([0, 1]));
     assert!(visible(4800.)?.eq([1]));
