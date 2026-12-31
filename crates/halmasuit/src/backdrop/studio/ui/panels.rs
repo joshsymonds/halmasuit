@@ -1,4 +1,7 @@
-use super::{GOLD, TEAL, Value, combo, display, e, gold, json, number, op, string, vec2};
+use super::inspector::{LINE, MUTED, heading};
+use super::{
+    Color, GOLD, RichText, TEAL, Value, combo, display, e, gold, json, number, op, string, vec2,
+};
 use std::collections::{BTreeMap, VecDeque};
 
 #[derive(Default)]
@@ -304,6 +307,7 @@ impl Files {
 
 pub(super) struct Bench {
     samples: VecDeque<Sample>,
+    submissions: VecDeque<Sample>,
     frames: u32,
     warmup: u32,
     key: String,
@@ -318,6 +322,7 @@ impl Default for Bench {
     fn default() -> Self {
         Self {
             samples: VecDeque::new(),
+            submissions: VecDeque::new(),
             frames: 360,
             warmup: 30,
             key: String::new(),
@@ -330,7 +335,7 @@ impl Default for Bench {
     }
 }
 
-fn ms(ns: &Value) -> String {
+pub(super) fn ms(ns: &Value) -> String {
     ns.as_f64()
         .filter(|t| *t >= 0.)
         .map_or_else(|| "—".into(), |t| format!("{:.3}", t / 1e6))
@@ -372,107 +377,190 @@ impl Sample {
     }
 }
 
-impl Bench {
-    fn chart(&mut self, ui: &mut e::Ui, gpu: Option<Sample>) {
-        if let Some(sample) = gpu
-            && self
-                .samples
-                .back()
-                .is_none_or(|last| sample.frame > last.frame)
-        {
-            self.samples.push_back(sample);
-            if self.samples.len() > 96 {
-                self.samples.pop_front();
-            }
+fn metric(ui: &mut e::Ui, label: &str, sample: Option<&Sample>, color: Color) {
+    ui.spacing_mut().item_spacing.y = 1.;
+    ui.spacing_mut().interact_size.y = 15.;
+    ui.horizontal(|ui| {
+        let (_, dot) = ui.allocate_space(vec2(7., 7.));
+        ui.painter().circle_filled(dot.center(), 3.5, color);
+        ui.label(
+            RichText::new(label)
+                .size(12.5)
+                .color(Color::from_rgb(190, 198, 210)),
+        );
+    });
+    let value = sample.map_or_else(|| "—".into(), |s| format!("{:.3}", s.ns / 1e6));
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.;
+        ui.label(RichText::new(value).size(26.));
+        if sample.is_some() {
+            ui.label(RichText::new("ms").size(12.).color(MUTED));
         }
-        let (chart, painter) =
-            ui.allocate_painter(vec2(ui.available_width(), 46.), e::Sense::hover());
-        let peak = self.samples.iter().map(|s| s.ns).fold(1., f32::max);
-        let width = chart.rect.width() / 96.;
-        for (i, sample) in (1_u16..).zip(self.samples.iter().rev()) {
-            let x = f32::from(i).mul_add(-width, chart.rect.right());
-            painter.vline(
-                x,
-                (sample.ns / peak).mul_add(-chart.rect.height(), chart.rect.bottom())
-                    ..=chart.rect.bottom(),
-                (
-                    2.,
-                    if sample.success {
-                        GOLD
-                    } else {
-                        e::Color32::LIGHT_RED
-                    },
-                ),
-            );
-            if chart
-                .hover_pos()
-                .is_some_and(|p| (x..x + width).contains(&p.x))
-            {
-                chart.clone().on_hover_text(format!(
-                    "GPU {} · {}",
-                    sample.attribution(),
-                    sample.duration()
-                ));
-            }
+    });
+    let status = sample.map_or_else(|| "No sample".into(), Sample::attribution);
+    let tint = if sample.is_some_and(|s| !s.success) {
+        Color::LIGHT_RED
+    } else {
+        MUTED
+    };
+    ui.add(e::Label::new(RichText::new(&status).small().color(tint)).truncate())
+        .on_hover_text(status);
+}
+
+const HISTORY: u16 = 96;
+
+fn record(samples: &mut VecDeque<Sample>, current: Option<Sample>) {
+    if let Some(sample) = current
+        && samples.back().is_none_or(|last| sample.frame > last.frame)
+    {
+        samples.push_back(sample);
+        if samples.len() > usize::from(HISTORY) {
+            samples.pop_front();
         }
     }
+}
 
+fn chart(ui: &mut e::Ui, samples: &VecDeque<Sample>, label: &str, color: Color) {
+    let (response, painter) =
+        ui.allocate_painter(vec2(ui.available_width(), 44.), e::Sense::hover());
+    let rect = response.rect;
+    for y in [rect.top(), rect.center().y, rect.bottom()] {
+        painter.hline(rect.x_range(), y, (1., LINE));
+    }
+    let peak = samples.iter().map(|s| s.ns).fold(1., f32::max);
+    let width = rect.width() / f32::from(HISTORY);
+    let mut area = e::Mesh::default();
+    let mut line = Vec::with_capacity(samples.len());
+    for (i, sample) in (0_u16..).zip(samples.iter().rev()) {
+        let x = (f32::from(i) + 0.5).mul_add(-width, rect.right());
+        let y = (sample.ns / peak).mul_add(6. - rect.height(), rect.bottom() - 2.);
+        let pos = e::pos2(x, y);
+        line.push(pos);
+        area.colored_vertex(pos, color.linear_multiply(0.20));
+        area.colored_vertex(e::pos2(x, rect.bottom()), Color::TRANSPARENT);
+        let idx = u32::from(i) * 2;
+        if i > 0 {
+            area.add_triangle(idx - 2, idx - 1, idx);
+            area.add_triangle(idx, idx - 1, idx + 1);
+        }
+        let hover = response
+            .hover_pos()
+            .is_some_and(|p| (p.x - x).abs() <= width * 0.5);
+        if hover {
+            painter.vline(x, rect.y_range(), (1., MUTED));
+            response.clone().on_hover_text(format!(
+                "{label} {} · {}",
+                sample.attribution(),
+                sample.duration()
+            ));
+        }
+        if hover || i == 0 || !sample.success {
+            painter.circle_filled(
+                pos,
+                2.5,
+                if sample.success {
+                    color
+                } else {
+                    Color::LIGHT_RED
+                },
+            );
+        }
+    }
+    if line.len() > 1 {
+        painter.add(area);
+        painter.add(e::Shape::line(line, (1.4, color)));
+    }
+}
+
+fn load(ui: &mut e::Ui, m: &Value) {
+    let pct = m["load_pct"]
+        .as_u64()
+        .and_then(|v| u8::try_from(v).ok())
+        .filter(|&v| v <= 100);
+    if let Some(value) = pct {
+        let (_, track) = ui.allocate_space(vec2(ui.available_width(), 4.));
+        ui.painter()
+            .rect_filled(track, 2., Color::from_rgb(50, 62, 76));
+        let mut fill = track;
+        fill.set_width(track.width() * f32::from(value) / 100.);
+        ui.painter().rect_filled(fill, 2., TEAL);
+    }
+    ui.scope(|ui| {
+        ui.spacing_mut().interact_size.y = 16.;
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("GPU load · whole device")
+                    .small()
+                    .color(MUTED),
+            );
+            ui.with_layout(e::Layout::right_to_left(e::Align::Center), |ui| {
+                ui.small(pct.map_or_else(|| "Unavailable".into(), |v| format!("{v}%")));
+            });
+        })
+        .response
+        .on_hover_text(display(if pct.is_some() {
+            &m["load_source"]
+        } else {
+            &m["load_reason"]
+        }));
+    });
+}
+
+impl Bench {
     pub fn live(&mut self, ui: &mut e::Ui, s: &Value, out: &mut Vec<Value>) {
         let m = &s["metrics"];
         let mut enabled = s["monitor"] == true;
-        ui.horizontal_wrapped(|ui| {
-            ui.heading("Performance");
+        heading(ui, "Performance", |ui| {
             if ui.checkbox(&mut enabled, "Live").changed() {
                 out.push(json!({"op":"monitor","value":enabled}));
             }
         });
-        ui.small(display(&m["renderer"]));
-        ui.small(format!(
-            "{} {}  ·  {} × {}  ·  {} Hz",
-            display(&s["heads"]),
-            if s["heads"] == 1 { "head" } else { "heads" },
-            display(&s["width"]),
-            display(&s["height"]),
-            display(&s["hz"])
-        ));
+        let renderer = display(&m["renderer"]);
+        ui.add(e::Label::new(RichText::new(&renderer).small().color(MUTED)).truncate())
+            .on_hover_text(renderer);
+        ui.label(
+            RichText::new(format!(
+                "{} {}  ·  {} × {}  ·  {} Hz",
+                display(&s["heads"]),
+                if s["heads"] == 1 { "head" } else { "heads" },
+                display(&s["width"]),
+                display(&s["height"]),
+                display(&s["hz"])
+            ))
+            .small()
+            .color(MUTED),
+        );
         if !enabled {
             self.samples.clear();
+            self.submissions.clear();
             return;
         }
         let gpu = Sample::read(m, true);
         let cpu = Sample::read(m, false);
-        ui.columns(2, |cols| {
-            for (col, (label, sample, c)) in cols.iter_mut().zip([
-                ("GPU async", gpu.as_ref(), GOLD),
-                ("CPU submit", cpu.as_ref(), TEAL),
-            ]) {
-                col.small(label);
-                if let Some(sample) = sample {
-                    col.label(e::RichText::new(sample.duration()).size(18.).color(c));
-                    col.small(sample.attribution());
-                } else {
-                    col.small("No sample");
-                }
-            }
+        ui.add_space(9.);
+        ui.columns_const(|[left, right]| {
+            metric(left, "GPU async", gpu.as_ref(), GOLD);
+            metric(right, "CPU submit", cpu.as_ref(), TEAL);
         });
-        self.chart(ui, gpu);
-        ui.small(format!(
-            "Draw interval {} ms   ·   Swap {} ms",
-            ms(&m["cadence_ns"]),
-            ms(&m["swap_ns"])
-        ));
-        if let Some(reason) = m["gpu_reason"].as_str() {
-            ui.small(reason);
-        }
-        if m["load_pct"].is_number() {
-            ui.label(format!("GPU load {}%   ·   whole device", m["load_pct"]))
-                .on_hover_text(display(&m["load_source"]));
+        let has_gpu = gpu.is_some();
+        record(&mut self.samples, gpu);
+        record(&mut self.submissions, cpu);
+        ui.add_space(5.);
+        if has_gpu {
+            chart(ui, &self.samples, "GPU async", GOLD);
         } else {
-            ui.small(format!(
-                "GPU load unavailable   {}",
-                display(&m["load_reason"])
-            ));
+            chart(ui, &self.submissions, "CPU submit", TEAL);
+            if let Some(reason) = m["gpu_reason"].as_str() {
+                ui.label(
+                    RichText::new(format!("GPU · {reason}"))
+                        .small()
+                        .color(MUTED),
+                );
+            }
         }
+        ui.add_space(3.);
+        load(ui, m);
+        ui.separator();
     }
 
     pub fn show(&mut self, ui: &mut e::Ui, s: &Value, out: &mut Vec<Value>) {
