@@ -7,67 +7,12 @@ import os
 import selectors
 import shutil
 import socket
-import struct
-import termios
 import time
 from pathlib import Path
 
 from PIL import Image
 
 from fixtures import MARKERS, SHADER, ffmpeg, marked_clip
-
-
-def watch_recovery(event, paused):
-    deadline = time.monotonic() + 15
-    dropped = 0
-    while True:
-        assert time.monotonic() < deadline, "watch did not reach paused frame"
-        item = event(deadline)
-        if item["op"] == "gap":
-            assert item["dropped"] > 0
-            dropped += item["dropped"]
-        elif item["op"] == "frame" and item["revision"] == paused["revision"]:
-            assert item["frame"] == paused["frame"]
-            assert item["rendered_ms"] == paused["rendered_ms"]
-            return dropped
-
-
-def slow_watch(app):
-    """Leave the server's peer unread until a full history has passed."""
-    runtime = Path(app.options["env"]["XDG_RUNTIME_DIR"])
-    app.call("seek", ms=0)
-    with socket.socket(socket.AF_UNIX) as conn:
-        conn.settimeout(10)
-        conn.connect(str(runtime / "halmasuit-studio" / app.target))
-        conn.sendall(b'{"op":"watch"}\n')
-        playing = app.call("play")
-        queued = 0
-        last_growth = playing["frame"]
-
-        def stalled(state):
-            nonlocal queued, last_growth
-            available, = struct.unpack("i", fcntl.ioctl(conn, termios.FIONREAD, bytes(4)))
-            if available != queued:
-                queued = available
-                last_growth = state["frame"]
-            # ipc.rs retains 32 events. Allow for a pending partial write
-            # and a draw that has not reached publish() yet.
-            return queued and state["playing"] and state["frame"] - last_growth >= 40
-
-        advanced = app.until("watch queue stalled across 40 draws", stalled, 35)
-        assert advanced["ms"] > playing["ms"]
-        paused = app.call("pause")
-        assert paused["frame"] >= advanced["frame"] and not paused["playing"]
-        with conn.makefile("rb") as stream:
-            def event(deadline):
-                conn.settimeout(max(0, deadline - time.monotonic()))
-                line = stream.readline()
-                assert line, "slow watch disconnected"
-                return json.loads(line)
-
-            dropped = watch_recovery(event, paused)
-        assert dropped > 0, f"slow watch never reported dropped events ({queued} bytes queued)"
-        print("watch recovered after dropping", dropped, flush=True)
 
 
 def slow_viewport(app, *, closing=None):

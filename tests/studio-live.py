@@ -7,12 +7,13 @@ All clients run outside the dev shell with a fresh HOME and XDG_RUNTIME_DIR.
 import argparse
 import json
 import os
-import selectors
 import struct
 import subprocess
 import sys
 import tempfile
 import time
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "studio"))
@@ -185,26 +186,35 @@ class Studio:
 
 def subscription(app):
     app.call("layout", width=160, height=90, heads=1, hz=60)
-    with child(app.binary, "attach", app.target, "watch", stdout=subprocess.PIPE, pipesize=4096,
-               **app.options) as watcher, selectors.DefaultSelector() as events:
-        events.register(watcher.stdout, selectors.EVENT_READ)
-        pending = bytearray()
+    # Drain even while a synchronous CLI command is in flight. The IPC
+    # partial-write test forces a gap under controlled backpressure.
+    latest = deque(maxlen=1)
 
-        def drain():
-            chunk = os.read(watcher.stdout.fileno(), 4096)
-            assert chunk, "watch disconnected"
-            pending.extend(chunk)
+    def drain(stream):
+        for line in stream:
+            item = json.loads(line)
+            if item["op"] == "gap":
+                assert item["dropped"] > 0
+            elif item["op"] == "frame":
+                latest.append(item)
 
-        def event(deadline):
-            while b"\n" not in pending:
-                assert events.select(max(0, deadline - time.monotonic())), "watch timed out"
-                drain()
-            line, _, tail = pending.partition(b"\n")
-            pending[:] = tail
-            return json.loads(line)
+    # Stop the child before joining its reader, including on assertion failure.
+    with ThreadPoolExecutor(max_workers=1) as pool, child(
+        app.binary, "attach", app.target, "watch", stdout=subprocess.PIPE, **app.options
+    ) as watcher:
+        reader = pool.submit(drain, watcher.stdout)
 
-        deadline = time.monotonic() + 15
-        event(deadline)
+        def watched(revision):
+            def ready():
+                if reader.done():
+                    reader.result()
+                    raise AssertionError("watch disconnected")
+                frame = latest[-1] if latest else None
+                return frame if frame and frame["revision"] >= revision else None
+
+            return wait(f"watch frame for revision {revision}", ready, 15)
+
+        watched(0)
         before = app.rendered()
         key = "frontSunCount"
         assert before["manifest"]["controls"][key]["type"] == "integer"
@@ -213,30 +223,25 @@ def subscription(app):
         edited = app.call("set", key=key, value=7, revision=before["revision"])
         revision = edited["revision"]
         assert revision > before["revision"]
-        while event(deadline).get("revision", -1) < revision:
-            assert time.monotonic() < deadline
+        assert watched(revision)["revision"] == revision
         app.call("set", key=key, value=2, revision=before["revision"], reject=True)
         current = app.rendered()
         assert current["values"][key] == 7 and current["frame"] > before["frame"]
         assert current["dirty"] and current["revision"] == revision
         app.call("console", line="undo")
         assert app.rendered()["values"][key] == 3
-        # Keep exercising the installed CLI through playback and pause.
-        # Its pipe cannot tell us whether the server's socket is full.
         app.call("seek", ms=0)
         playing = app.call("play")
 
         def advanced_enough(state):
-            if events.select(0):
-                drain()
-            return state["playing"] and state["frame"] >= playing["frame"] + 250
+            return state["playing"] and state["frame"] > playing["frame"] and state["ms"] > playing["ms"]
 
         advanced = app.until("playback with CLI watch", advanced_enough, 35)
-        assert advanced["ms"] > playing["ms"]
         paused = app.call("pause")
         assert paused["frame"] >= advanced["frame"] and not paused["playing"]
-        regressions.watch_recovery(event, paused)
-    regressions.slow_watch(app)
+        frame = watched(paused["revision"])
+        for field in ("revision", "frame", "rendered_ms"):
+            assert frame[field] == paused[field], field
     app.call("redo")
     assert app.rendered()["values"][key] == 7
 
