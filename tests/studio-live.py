@@ -644,6 +644,7 @@ def exercise(app, shader, image, video):
         project(app, shader, image, video)
         regressions.revisions(app, shader)
         regressions.overlap(app, video)
+        regressions.shared_clip(app)
         regressions.replace_media(app, image, video)
         app.call("close", discard=True)
         assert window.wait(timeout=10) == 0

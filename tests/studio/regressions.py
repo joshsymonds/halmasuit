@@ -73,7 +73,15 @@ def replace_media(app, image, video):
         ffmpeg("-f", "lavfi", "-i", "color=orange:s=160x90:r=12:d=2", *args, other)
         other.replace(path)
         app.call("reload")
-        assert before != app.parity(), kind
+        orange = app.parity()
+        assert before != orange, kind
+
+    # A fresh asset ID at the same path must also see replacement pixels.
+    other = video.with_name("reimport.mp4")
+    ffmpeg("-f", "lavfi", "-i", "color=blue:s=160x90:r=12:d=2", "-c:v", "libx264", other)
+    other.replace(video)
+    app.call("import", type="video", path=video, phase="all")
+    assert orange != app.parity(), "reimported video"
 
 
 def overlap(app, clip):
@@ -85,6 +93,21 @@ def overlap(app, clip):
     app.call("seek", ms=13700)
     assert len(set(app.rendered()["rendered_source"])) == 5
     app.parity()
+
+
+def shared_clip(app):
+    # At 14 s the first five clips need frames 168, 132, 108, 72 and 12.
+    # Each is in a different decoder batch despite the identical path.
+    path = app.root / "shared.mp4"
+    ffmpeg("-f", "lavfi", "-i", "testsrc2=s=160x90:r=12:d=21", "-c:v", "libx264", "-g", "12", path)
+    app.call("seek", ms=0)
+    for phase in ("boot", "luks", "greeter", "desktop", "lock", "unlock", "shutdown"):
+        app.call("import", phase=phase, path=path, type="video")
+        app.call("assign", phase=phase, effect="crossfade", ms=24000)
+    for ms, layers in ((14000, 5), (20000, 7), (14000, 5)):
+        app.call("seek", ms=ms)
+        assert len(set(app.rendered()["rendered_source"])) == layers
+        app.parity()
 
 
 def close_with_queued_edit(app):
