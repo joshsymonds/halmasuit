@@ -45,14 +45,11 @@ fn path(asset: &Value) -> io::Result<&Path> {
         .ok_or_else(|| io::Error::other("relink missing Studio asset"))
 }
 
-const RAIN_FILES: [&str; 6] = [
-    "chrome_hexrain_cells.frag",
-    "chrome_hexrain_light.frag",
-    "chrome_hexrain.frag",
-    "chrome_hexrain_scatter.frag",
-    "chrome_hexrain_desktop.frag",
-    "scene.json",
-];
+fn rain_files() -> impl Iterator<Item = &'static str> {
+    super::super::project::PASSES
+        .into_iter()
+        .chain(["scene.json"])
+}
 
 pub(in super::super) fn input_paths(draft: &Value, index: usize) -> Vec<PathBuf> {
     let phase = &draft["phases"][index];
@@ -63,8 +60,7 @@ pub(in super::super) fn input_paths(draft: &Value, index: usize) -> Vec<PathBuf>
     match (phase["type"].as_str(), id) {
         (Some("shader"), "hexrain") => {
             let root = super::super::export::bundle(draft["nativeTurns"].as_bool().unwrap_or(true));
-            RAIN_FILES
-                .into_iter()
+            rain_files()
                 .filter(|name| !asset["files"][*name].is_string())
                 .map(|name| root.join(name))
                 .collect()
@@ -87,15 +83,13 @@ pub(in super::super) fn input_paths(draft: &Value, index: usize) -> Vec<PathBuf>
     }
 }
 
-fn rain(
-    renderer: &mut GlesRenderer,
+pub(in super::super) fn rain_overlay(
+    dir: &Path,
     files: &Value,
-    native: bool,
     inputs: &mut Inputs,
-) -> io::Result<Hexrain> {
-    let dir = super::super::export::bundle(native);
+) -> io::Result<tempfile::TempDir> {
     let edited = tempfile::tempdir()?;
-    for name in RAIN_FILES {
+    for name in rain_files() {
         let dest = edited.path().join(name);
         if let Some(text) = files[name].as_str() {
             fs::write(dest, text)?;
@@ -103,6 +97,17 @@ fn rain(
             std::os::unix::fs::symlink(inputs.pin(&dir.join(name))?, dest)?;
         }
     }
+    Ok(edited)
+}
+
+fn rain(
+    renderer: &mut GlesRenderer,
+    files: &Value,
+    native: bool,
+    inputs: &mut Inputs,
+) -> io::Result<Hexrain> {
+    let dir = super::super::export::bundle(native);
+    let edited = rain_overlay(&dir, files, inputs)?;
     let scene = Hexrain::new(renderer, edited.path(), HashMap::new())?;
     if scene.scaled_turns() == native {
         return Err(io::Error::other(

@@ -317,15 +317,7 @@ fn execute(args: &[String]) -> io::Result<Value> {
     let (mut draft, mut edits, original) = load(destination.as_deref().unwrap_or(path))?;
     manifest.validate(&edits)?;
     if render {
-        // Isolated benchmarks keep their own clock. Resolve the project's
-        // turn variant unless the caller explicitly chose another bundle.
-        let native = draft["nativeTurns"] != false;
-        let expected = (!flags.contains_key("--bundle")).then_some(native);
-        let default_bundle = export::bundle(native);
-        if let Some(path) = default_bundle.to_str() {
-            flags.entry("--bundle").or_insert(path);
-        }
-        return bench::run(&manifest, &edits, &words, flags, expected);
+        return bench::run(&manifest, &edits, &words, flags, &draft);
     }
     let phase = flags.remove("--phase");
     if let Some(p) = phase {
@@ -395,6 +387,26 @@ pub(super) fn run() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_render_rejects_invalid_pass_text_before_egl() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("draft.json");
+        let draft = json!({"format":"halmasuit-studio-draft","version":1,
+            "assets":{"hexrain":{"files":{"chrome_hexrain.frag":42}}}});
+        fs::write(&path, draft.to_string())?;
+        for command in ["capture out.png", "profile", "sweep frontSunCount 0..3"] {
+            let mut args: Vec<_> = command.split_whitespace().map(String::from).collect();
+            args.extend(["--draft".into(), path.display().to_string()]);
+            assert!(
+                execute(&args)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("chrome_hexrain.frag")
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn defaults_match_the_shipped_scene() -> io::Result<()> {

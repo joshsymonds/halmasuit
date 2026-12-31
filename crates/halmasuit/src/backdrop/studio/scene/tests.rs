@@ -31,8 +31,12 @@ fn front_frame_keeps_its_sources_and_samples_until_replaced() -> io::Result<()> 
     scene.draw(&draft, 3500., layout, true)?;
     assert_eq!(scene.rendered_source(), json!(["sky", "solid"]));
     assert_eq!(scene.sampled(), json!({"sky":{"level":0.5}}));
+    draft["assets"]["ground"] = draft["assets"]["sky"].clone();
+    draft["controls"]["ground"] = draft["controls"]["sky"].clone();
+    draft["phases"][0]["source"] = json!("ground");
     draft["phases"][1]["a"] = json!("invalid");
-    assert!(scene.draw(&draft, 3750., layout, true).is_err());
+    let error = scene.draw(&draft, 3750., layout, true).unwrap_err();
+    assert_eq!(error.to_string(), "expected #RRGGBB");
     assert_eq!(scene.rendered_source(), json!(["sky", "solid"]));
     assert_eq!(scene.sampled(), json!({"sky":{"level":0.5}}));
     scene.draw(&shader_draft(), 4000., layout, true)?;
@@ -82,24 +86,32 @@ fn invalidate_reopens_replaced_images_and_clips() -> io::Result<()> {
         let path = dir.path().join(name);
         let draft =
             json!({"phases":[{"type":kind,"source":"local"}],"assets":{"local":{"path":path}}});
-        for (color, channel) in [("red", 0), ("blue", 2)] {
-            let pattern = format!("color={color}:size=32x24:rate=1:duration=1");
-            assert!(
-                Command::new("ffmpeg")
-                    .args([
-                        "-v", "error", "-y", "-f", "lavfi", "-i", &pattern, "-threads", "1"
-                    ])
-                    .arg(&path)
-                    .status()?
-                    .success()
-            );
+        for (color, rgb) in [("red", [255, 0, 0]), ("blue", [0, 0, 255])] {
+            if kind == "image" {
+                image::RgbImage::from_pixel(32, 24, image::Rgb(rgb))
+                    .save(&path)
+                    .map_err(io::Error::other)?;
+            } else {
+                let pattern = format!("color={color}:size=32x24:rate=1:duration=1");
+                assert!(
+                    Command::new("ffmpeg")
+                        .args([
+                            "-v", "error", "-y", "-f", "lavfi", "-i", &pattern, "-threads", "1"
+                        ])
+                        .arg(&path)
+                        .status()?
+                        .success()
+                );
+            }
             scene.invalidate_media();
             scene.draw(&draft, 0., [32, 24, 1], true)?;
             scene.capture(&capture)?;
-            let pixels = image::open(&capture)
-                .map_err(io::Error::other)?
-                .into_rgba8();
-            assert!(pixels.get_pixel(10, 10)[channel] > 240, "{kind} {color}");
+            let pixels = image::open(&capture).map_err(io::Error::other)?.into_rgb8();
+            let actual = pixels.get_pixel(10, 10).0;
+            for (got, expected) in actual.into_iter().zip(rgb) {
+                // Allow for the video codec's RGB/YUV round trip.
+                assert!(got.abs_diff(expected) < 15, "{kind} {color}: {actual:?}");
+            }
         }
     }
     Ok(())

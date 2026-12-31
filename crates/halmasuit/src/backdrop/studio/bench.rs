@@ -363,12 +363,56 @@ pub(super) fn expand_sweep(
     Ok(values)
 }
 
+use super::{
+    jobs::Inputs,
+    project::{PASSES, hexrain_files},
+    scene::rain_overlay,
+};
+
+fn open_render(
+    draft: &Value,
+    bundle: Option<&str>,
+    layout: Layout,
+    result: &mut Value,
+) -> io::Result<Render> {
+    // An explicit export supplies its own sources and turn mode.
+    if let Some(path) = bundle {
+        result["bundle"] = json!(path);
+        return Render::new(Path::new(path), layout);
+    }
+    let native = super::export::native(draft)?;
+    let files = hexrain_files(&draft["assets"]["hexrain"])?;
+    let mut inputs = Inputs::default();
+    let base = super::export::bundle(native);
+    result["bundle"] = json!(base);
+    let edited;
+    let root = if files.is_null() {
+        &base
+    } else {
+        edited = rain_overlay(&base, files, &mut inputs)?;
+        result["editedPasses"] = json!(
+            PASSES
+                .into_iter()
+                .filter(|name| files.get(name).is_some())
+                .collect::<Vec<_>>()
+        );
+        edited.path()
+    };
+    let render = Render::new(root, layout)?;
+    if native == render.scene.scaled_turns() {
+        return Err(io::Error::other(
+            "Hexrain bundle conflicts with draft nativeTurns",
+        ));
+    }
+    Ok(render)
+}
+
 pub(super) fn run(
     manifest: &Manifest,
     edits: &Edits,
     words: &[&str],
     mut flags: Flags<'_>,
-    expected_native: Option<bool>,
+    draft: &Value,
 ) -> io::Result<Value> {
     let invalid = || io::Error::other(HELP);
     let phase = match words {
@@ -408,9 +452,7 @@ pub(super) fn run(
         ["sweep", key, range] => Some((*key, sweep(manifest, key, range, &mut flags)?)),
         _ => None,
     };
-    let bundle = flags
-        .remove("--bundle")
-        .or(option_env!("HALMASUIT_STUDIO_HEXRAIN"));
+    let bundle = flags.remove("--bundle");
     if !flags.is_empty() {
         return Err(invalid());
     }
@@ -419,19 +461,12 @@ pub(super) fn run(
     if words[0] == "seek" {
         return Ok(result);
     }
-    let path = bundle
-        .ok_or_else(|| io::Error::other("provide --bundle DIR from nix build .#hexrain-native"))?;
     let _profile = if profiling {
         offline_lease(isolation::profile)?
     } else {
         None
     };
-    let mut render = Render::new(Path::new(path), opts.layout)?;
-    if expected_native == Some(render.scene.scaled_turns()) {
-        return Err(io::Error::other(
-            "Hexrain bundle conflicts with draft nativeTurns",
-        ));
-    }
+    let mut render = open_render(draft, bundle, opts.layout, &mut result)?;
     result["nativeTurns"] = json!(!render.scene.scaled_turns());
     let Layout {
         width,
@@ -439,7 +474,6 @@ pub(super) fn run(
         heads,
     } = opts.layout;
     result["device"] = render.device.clone();
-    result["bundle"] = json!(path);
     result["layout"] = json!({"width":width,"height":height,"heads":heads,"hz":opts.hz});
     if let ["capture", file] = words {
         render.draw(manifest, &first)?;
@@ -494,6 +528,27 @@ pub(super) fn compare(before: &Path, after: &Path) -> io::Result<Value> {
 mod tests {
     use super::*;
     use crate::backdrop::studio::MANIFEST;
+
+    #[test]
+    fn draft_passes_replace_only_selected_sources() -> io::Result<()> {
+        use std::fs;
+        let stock = tempfile::tempdir()?;
+        for name in PASSES.into_iter().chain(["scene.json"]) {
+            fs::write(stock.path().join(name), name)?;
+        }
+        let files = json!({"chrome_hexrain.frag":"edited", "chrome_hexrain_light.frag":"light"});
+        let mut inputs = Inputs::default();
+        let edited = rain_overlay(stock.path(), &files, &mut inputs)?;
+        for name in PASSES.into_iter().chain(["scene.json"]) {
+            assert_eq!(
+                fs::read_to_string(edited.path().join(name))?,
+                files[name].as_str().unwrap_or(name)
+            );
+            assert_eq!(fs::read_to_string(stock.path().join(name))?, name);
+        }
+        assert!(hexrain_files(&json!({"files":{"scene.json":"invalid"}})).is_err());
+        Ok(())
+    }
 
     #[test]
     fn nearest_rank_and_budget_count_use_valid_samples_and_original_indices() {
@@ -572,7 +627,7 @@ mod tests {
                 &edits,
                 &["seek", "login"],
                 Flags::from([("--frame", frame)]),
-                None,
+                &Value::Null,
             )
         };
         assert_eq!(seek("73")?["first"], expected.describe());
@@ -607,7 +662,8 @@ mod tests {
             let spec = serde_json::from_str(MANIFEST)?;
             let flags = Flags::from([("--bundle", ".")]);
             for words in [&["profile"][..], &["sweep", "frontSunCount", "0..2"]] {
-                let err = run(&spec, &Edits::default(), words, flags.clone(), None).unwrap_err();
+                let err =
+                    run(&spec, &Edits::default(), words, flags.clone(), &Value::Null).unwrap_err();
                 assert!(
                     err.to_string()
                         .contains("expected a private Studio directory"),

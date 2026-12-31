@@ -205,13 +205,7 @@ fn video(draft: &mut Value, id: &str, cmd: &Value) -> io::Result<()> {
     Ok(())
 }
 
-const PASSES: [&str; 5] = [
-    "chrome_hexrain.frag",
-    "chrome_hexrain_cells.frag",
-    "chrome_hexrain_light.frag",
-    "chrome_hexrain_scatter.frag",
-    "chrome_hexrain_desktop.frag",
-];
+use super::project::PASSES;
 
 fn source_path(draft: &Value, id: &str, file: &str) -> Option<PathBuf> {
     match id {
@@ -560,21 +554,11 @@ mod tests {
         doc.edit(1, &json!({"op":"source","text":"manual"}))?;
         update(&mut doc, "fourth")?;
         let controls = dir.path().join("controls.json");
-        let example = include_str!("../../../../../design/studio/custom.md");
-        let block = |lang: &str| {
-            example
-                .split_once(&format!("```{lang}\n"))
-                .unwrap()
-                .1
-                .split_once("```")
-                .unwrap()
-                .0
-        };
-        let shader = block("glsl");
         fs::write(&controls, "broken")?;
+        let shader = project::custom_example("glsl");
         assert!(update(&mut doc, shader).is_err());
         assert_eq!(doc.back.len(), 4);
-        fs::write(&controls, block("json"))?;
+        fs::write(&controls, project::custom_example("json"))?;
         assert!(doc.changed_on_disk(1)?);
         assert_eq!(doc.inspect(1)["source_text"], shader);
         let final_draft = doc.draft().clone();

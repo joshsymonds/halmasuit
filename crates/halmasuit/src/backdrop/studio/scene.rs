@@ -7,7 +7,7 @@ mod sources;
 mod tests;
 
 use super::jobs::Inputs;
-pub(super) use sources::{input_paths, validate_shader};
+pub(super) use sources::{input_paths, rain_overlay, validate_shader};
 
 use std::collections::HashMap;
 use std::io;
