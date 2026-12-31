@@ -242,6 +242,7 @@ fn fractional_event_commits_preserve_ties_and_seek_boundaries() -> std::io::Resu
     let mut window = Window::new(320.);
     window.status["events"] = doc.inspect(0)["events"].clone();
     window.click("Events", &[]);
+    window.click("14000.75 ms   Retry", &[json!({"op":"seek","ms":14000.75})]);
     window.click("Retime", &[]);
     for field in ["14000.75", "1000.25"] {
         window.click(field, &[]);
