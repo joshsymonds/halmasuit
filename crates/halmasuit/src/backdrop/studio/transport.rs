@@ -78,7 +78,7 @@ impl Clock {
             });
         }
     }
-    fn prefix(&self) -> &[story::history::Event] {
+    pub fn prefix(&self) -> &[story::history::Event] {
         self.history.through(self.ms).expect("valid transport time")
     }
     pub fn index(&self) -> usize {
@@ -369,5 +369,27 @@ fn retry_preview_stops_in_the_same_prompt() -> io::Result<()> {
     clock.tick(Duration::from_secs(5));
     assert!(!clock.playing && clock.ms > 4000.);
     assert_eq!(clock.index(), 1);
+    Ok(())
+}
+
+#[test]
+fn held_source_follows_the_actual_path_on_logout() -> io::Result<()> {
+    use super::document::Document;
+    let mut doc = Document::simulator(None)?;
+    for (row, source) in [(0, "hanami"), (1, "hexrain"), (3, "horizon")] {
+        doc.edit(row, &json!({"op":"assign","source":source}))?;
+    }
+    doc.edit(2, &json!({"op":"assign","type":"hold"}))?;
+    doc.edit(0, &json!({"op":"new_scenario"}))?;
+    for (ms, action) in [(1500, "show_greeter"), (2000, "login"), (3100, "logout")] {
+        doc.edit(0, &json!({"op":"record","action":action,"ms":ms}))?;
+    }
+    let mut clock = Clock::default();
+    clock.sync(doc.draft());
+    for (ms, expected) in [(3100., "horizon"), (1500., "hanami")] {
+        clock.seek(ms);
+        doc.follow(&clock);
+        assert_eq!(doc.inspect(clock.index())["active"], expected);
+    }
     Ok(())
 }

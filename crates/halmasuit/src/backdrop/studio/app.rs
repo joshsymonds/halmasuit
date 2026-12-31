@@ -39,6 +39,7 @@ impl App {
         let mut clock = Clock::default();
         clock.sync(doc.draft());
         clock.seek(journey::cursor(doc.draft()));
+        doc.follow(&clock);
         doc.watch_active(clock.index());
         let details = doc.inspect(clock.index());
         Ok(Self {
@@ -227,6 +228,7 @@ impl App {
     }
     fn refresh(&mut self) {
         self.clock.sync(self.doc.draft());
+        self.doc.follow(&self.clock);
         self.doc.watch_active(self.clock.index());
         let next = self.doc.inspect(self.clock.index());
         if self.details["active"] != next["active"]
@@ -375,7 +377,7 @@ impl App {
             "monitor" => self.monitor = serde_json::from_value(cmd["value"].clone())?,
             "restart" | "toggle_chrome" | "play" | "pause" | "reverse" | "seek" | "cue"
             | "loop" | "step" | "speed" | "audition" => {
-                let index = self.clock.index();
+                let index = self.clock.prefix().len();
                 self.clock.apply(cmd, self.hz)?;
                 if !matches!(op, "toggle_chrome" | "speed" | "loop") {
                     self.ui.follow();
@@ -409,7 +411,7 @@ impl App {
         Ok(result)
     }
     fn transport_changed(&mut self, previous: usize) {
-        if previous == self.clock.index() {
+        if previous == self.clock.prefix().len() {
             self.revision += 1;
             self.draw_state = Draw::Pending;
         } else {
@@ -528,9 +530,9 @@ impl App {
             && !self.jobs.blocks_scene()
             && let Some(elapsed) = self.draw_state.playback_elapsed(&mut self.delayed, elapsed)
         {
-            let i = self.clock.index();
+            let i = self.clock.prefix().len();
             self.clock.tick(elapsed);
-            if self.clock.index() != i {
+            if self.clock.prefix().len() != i {
                 self.changed();
             }
             self.draw_state = Draw::Pending;

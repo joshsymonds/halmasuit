@@ -16,6 +16,7 @@ pub struct Document {
     pub path: Option<PathBuf>,
     saved: Value,
     reserved_imports: HashSet<u64>,
+    held_row: Option<usize>,
     back: Vec<Vec<Change>>,
     forward: Vec<Vec<Change>>,
     watch: Option<ShaderWatch>,
@@ -371,6 +372,7 @@ impl Document {
     pub fn open(path: Option<&Path>) -> io::Result<Self> {
         let project = Project::open(path)?;
         Ok(Self {
+            held_row: None,
             reserved_imports: import_numbers(&project.draft).collect(),
             saved: project.draft.clone(),
             project,
@@ -394,6 +396,17 @@ impl Document {
         }
         Ok(doc)
     }
+    // A hold after Logout can inherit a different source than the same
+    // row after Boot. The inspector and file watcher follow the visit.
+    pub fn follow(&mut self, clock: &super::transport::Clock) {
+        self.held_row = clock
+            .prefix()
+            .iter()
+            .rev()
+            .map(super::story::history::Event::row)
+            .find(|&i| self.draft()["phases"][i]["type"] != "hold");
+    }
+
     pub const fn draft(&self) -> &Value {
         &self.project.draft
     }
@@ -437,9 +450,12 @@ impl Document {
         let op = field(cmd, "op")?;
         // Empty IDs are forbidden by project validation. A color label
         // can be a valid asset ID, so never use it as a lookup key.
-        let id = asset_id(effective_phase(self.draft(), index))
-            .unwrap_or_default()
-            .to_owned();
+        let id = asset_id(effective_phase(
+            self.draft(),
+            self.held_row.unwrap_or(index),
+        ))
+        .unwrap_or_default()
+        .to_owned();
         if matches!(op, "undo" | "redo") {
             let (from, to) = if op == "undo" {
                 (&mut self.back, &mut self.forward)
@@ -540,7 +556,7 @@ impl Document {
     }
     // Establish the baseline before returning an import or cue reply.
     pub fn watch_active(&mut self, i: usize) {
-        let Some(id) = asset_id(effective_phase(self.draft(), i)) else {
+        let Some(id) = asset_id(effective_phase(self.draft(), self.held_row.unwrap_or(i))) else {
             self.watch = None;
             return;
         };
@@ -596,7 +612,8 @@ impl Document {
     }
     pub fn inspect(&self, i: usize) -> Value {
         let draft = self.draft();
-        let asset = asset_id(effective_phase(draft, i));
+        let source_row = self.held_row.unwrap_or(i);
+        let asset = asset_id(effective_phase(draft, source_row));
         let id = asset.unwrap_or_default();
         let manifest = project::describe(draft, id).unwrap_or_default();
         let values = serde_json::from_value::<Manifest>(manifest.clone())
@@ -613,7 +630,7 @@ impl Document {
         } else {
             ([].as_slice(), "")
         };
-        let mut details = json!({"draft":draft,"active":active(draft, i),"asset_id":asset,"path":self.path,"dirty":self.dirty(),"manifest":manifest,"values":values,
+        let mut details = json!({"draft":draft,"active":active(draft, source_row),"asset_id":asset,"path":self.path,"dirty":self.dirty(),"manifest":manifest,"values":values,
             "files":files,"file":file,
             "transitions":super::story::transitions(draft),
             "export_errors":super::export::diagnostics(draft)});
