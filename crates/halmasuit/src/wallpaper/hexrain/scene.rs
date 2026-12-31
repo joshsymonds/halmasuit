@@ -78,7 +78,7 @@ impl Scene {
         Self::parse(&serde_json::from_slice(&fs::read(dir.join("scene.json"))?)?)
     }
 
-    fn parse(root: &Value) -> io::Result<Self> {
+    pub(super) fn parse(root: &Value) -> io::Result<Self> {
         let shader = &root["shader"];
         let speed = match root.get("harness") {
             Some(harness) if !harness.is_object() => {

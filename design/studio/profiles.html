@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Frame profiles · Halmasuit Studio</title>
+<style>
+:root{color-scheme:dark;--gold:#f4c686;--teal:#74d9cc;--text:#fcf5e9;--mute:#a3afbe;--line:#2b3340;font:14px Inter,system-ui;color:var(--text);background:#090c13}
+*{box-sizing:border-box}
+body{max-width:1100px;padding:0 22px;margin:auto}
+header,nav,.row{display:flex;gap:12px;flex-wrap:wrap;align-items:center}
+header{border-bottom:1px solid var(--line);padding:20px 0}
+a{color:var(--gold);text-decoration:none}
+h1{font-size:26px;margin:30px 0 10px;font-weight:550}
+h2{font-size:16px;margin:0;font-weight:500}
+p,small{color:var(--mute);line-height:1.6}
+small{font-size:12px}
+.fill{flex:1}
+button,select{cursor:pointer;border:1px solid #384458;border-radius:7px;padding:9px 12px;background:#121720;color:inherit;font:inherit}
+button:hover{border-color:var(--gold)}
+#open{background:var(--gold);color:#241b0e;font-weight:600;border:0}
+section{background:#121720;border:1px solid var(--line);border-radius:14px;margin:18px 0;padding:20px}
+#metrics{display:grid;grid-template-columns:repeat(5,1fr);margin:25px 0;gap:16px}
+strong{font-variant-numeric:tabular-nums;font-size:22px;display:block;font-weight:550}
+#plot{position:relative;background:#0a101a;border-radius:7px;overflow:hidden}
+canvas{display:block;width:100%;height:250px;cursor:crosshair;touch-action:pan-y}
+input[type=range]{width:100%;accent-color:var(--gold);margin:10px 0}
+#frame{color:var(--teal);font-variant-numeric:tabular-nums}
+code{display:block;overflow-wrap:anywhere;margin:16px 0 0;color:var(--gold);font-size:13px}
+[hidden]{display:none!important}
+#error{color:#ffada4}
+@media(max-width:670px){body{padding:0 10px}header,.row,nav{gap:8px}section{padding:13px}#metrics{grid-template-columns:repeat(3,1fr)}strong{font-size:18px}canvas{height:185px}button,select{font-size:12px;padding:9px}}
+</style>
+<header><a href="./">← Halmasuit Studio</a><div class="fill"></div><button id="open">Open profile</button>
+<input id="file" type="file" accept=".json" hidden></header>
+<h1>Frame profiles</h1>
+<p>Inspect a native run locally. Each sample includes all heads. The dashed line marks one refresh interval.</p>
+<nav id="examples" hidden><small>Recorded examples</small><button id="turn">Login turn</button><button id="suns">Front suns sweep</button></nav>
+<p id="error" role="alert"></p>
+<section id="report" hidden>
+<div class="row"><h2 id="title"></h2><div class="fill"></div>
+<select id="series" aria-label="Sweep value"></select>
+<select id="channel" aria-label="Duration"><option value="gpu">GPU</option><option value="wall">Draw + sync</option><option value="submit">CPU submission</option></select></div>
+<p id="device"></p>
+<div id="metrics"></div>
+<div id="plot"><canvas aria-label="Frame timing chart"></canvas></div>
+<input id="index" aria-label="Frame number" type="range" min="0" step="1">
+<div class="row"><span id="frame"></span><div class="fill"></div><button id="peak">Slowest frame</button></div>
+<code id="replay"></code>
+<p id="hint"></p>
+</section>
+<section>
+<h2>Record a profile</h2>
+<code>halmasuit studio profile --phase login --frames 360 --samples &gt; login.json</code>
+<p>Open the JSON above. Use <b>--samples</b> to include the interactive timeline. GPU timing requires a valid hardware timer. These measurements exclude display presentation and desktop startup.</p>
+</section>
+<script type="module">
+const $ = id => document.getElementById(id)
+const canvas = document.querySelector('canvas')
+const ms = ns => Number.isFinite(ns) ? (ns / 1e6).toFixed(3) : '—'
+let data, rows, series, metric
+function load(d) {
+  const list = d.sweep || [d.profile]
+  if (d.format !== 'halmasuit-studio-measurement' || d.version !== 1 ||
+      !Array.isArray(list) || !list.length || list.length > 101 ||
+      !Number.isFinite(d.measurement?.budget_ns) || !d.layout || !d.device ||
+      !list.every(r => r?.wall && r.submit && (!r.samples ||
+        (Array.isArray(r.samples) && r.samples.length === d.measurement.frames &&
+        r.samples.every(s => Number.isFinite(s?.wall_ns) && Number.isFinite(s.point?.stage) && Number.isFinite(s.point.progress)))))) {
+    throw Error('Choose a Studio profile or sweep JSON file.')
+  }
+  data = d
+  rows = list
+  $('series').hidden = !d.sweep
+  $('series').replaceChildren(...list.map((r,i) => new Option(d.control + ' = ' + r.value, i)))
+  $('title').textContent = 'Hexrain  /  ' + d.phase + '  ·  ' + d.measurement.frames + ' frames'
+  const l = d.layout
+  $('device').textContent = [d.device.renderer, l.heads + ' × ' + l.width + '×' + l.height, l.hz + ' Hz', ms(d.measurement.budget_ns) + ' ms budget'].join('  ·  ')
+  $('report').hidden = false
+  $('error').textContent = ''
+  select()
+}
+function select() {
+  series = rows[$('series').selectedIndex]
+  $('channel').options[0].disabled = !series.gpu
+  if (!series.gpu) $('channel').value = 'wall'
+  metric = $('channel').value
+  const stats = series[metric]
+  $('metrics').replaceChildren()
+  for (const [key,label] of [['p50_ns','Median'],['p95_ns','P95'],['p99_ns','P99'],['max_ns','Peak'],['over_budget','Over budget']]) {
+    const card = document.createElement('div'), n = document.createElement('strong'), t = document.createElement('small')
+    t.textContent = label
+    n.textContent = key === 'over_budget' ? stats[key] + ' / ' + stats.count : ms(stats[key]) + ' ms'
+    card.append(t,n)
+    $('metrics').append(card)
+  }
+  for (const id of ['plot','index','frame','peak','replay']) $(id).hidden = !series.samples
+  $('hint').textContent = !series.samples ? 'Summary only. Record with --samples to inspect individual frames.' :
+    data.sweep ? 'For replay, use a copy of the draft with the selected sweep value held constant.' :
+    'Replay with the same shader bundle and draft. Frame numbers start at zero.'
+  $('index').max = data.measurement.frames - 1
+  $('peak').click()
+}
+function draw() {
+  if (!series?.samples) return
+  const i = $('index').valueAsNumber, pts = series.samples, frame = pts[i], p = frame.point
+  const key = metric + '_ns', top = Math.max(series[metric].max_ns,data.measurement.budget_ns)*1.17
+  const ratio = devicePixelRatio, w = canvas.clientWidth, h = canvas.clientHeight
+  canvas.width = w * ratio
+  canvas.height = h * ratio
+  const ctx = canvas.getContext('2d')
+  ctx.scale(ratio,ratio)
+  const x = j => (j + .5) * w / pts.length, y = v => h - h * v / top
+  function line(color,x1,y1,x2,y2) {
+    ctx.beginPath(); ctx.strokeStyle = color; ctx.moveTo(x1,y1); ctx.lineTo(x2,y2); ctx.stroke()
+  }
+  for (let j=1; j<5; j++) line('#1c2635',0,h*j/5,w,h*j/5)
+  ctx.lineWidth = Math.max(1,w/pts.length*.8)
+  pts.forEach((s,j) => {
+    if (Number.isFinite(s[key])) line(s[key] > data.measurement.budget_ns ? '#f4c686' : '#74d9cc', x(j),h,x(j),y(s[key]))
+  })
+  ctx.lineWidth = 1
+  ctx.setLineDash([6,4])
+  const budget = y(data.measurement.budget_ns)
+  line('#fdf5e9',0,budget,w,budget)
+  ctx.setLineDash([])
+  line('#fff',x(i),0,x(i),h)
+  $('frame').textContent = 'Frame ' + i + '  ·  ' + ms(frame[key]) + ' ms  ·  Stage ' + p.stage.toFixed(3) + '  ·  ' + ms(p.clock_ns) + ' ms on shader clock'
+  const l = data.layout, m = data.measurement
+  const args = [data.phase,l.heads,l.width,l.height,l.hz,m.frames,m.progress ?? 'auto',m.fixed_ms ?? 0]
+  $('replay').textContent = args.every(v => /^[a-z0-9.]+$/.test(String(v))) ?
+    'halmasuit studio capture frame.png --phase ' + data.phase + ' --frame ' + i + ' --frames ' + m.frames +
+    ' --progress ' + (m.progress ?? 'auto') + ' --heads ' + l.heads + ' --size ' + l.width + 'x' + l.height +
+    ' --hz ' + l.hz + (m.fixed_ms == null ? '' : ' --ms ' + m.fixed_ms) : ''
+}
+$('peak').onclick = () => { $('index').value = series[metric].slowest_index; draw() }
+$('index').oninput = draw
+$('series').onchange = $('channel').onchange = select
+canvas.onpointerdown = canvas.onpointermove = e => {
+  if (!e.buttons) return
+  $('index').value = Math.floor(e.offsetX/canvas.clientWidth*series.samples.length)
+  draw()
+}
+window.onresize = draw
+$('open').onclick = () => $('file').click()
+$('file').onchange = async e => {
+  const file = e.target.files[0]
+  e.target.value = ''
+  if (!file) return
+  try {
+    if (file.size > 32000000) throw Error('Choose a profile below 32 MB.')
+    load(JSON.parse(await file.text()))
+  } catch (err) { $('error').textContent = err.message }
+}
+if (location.search === '?examples') {
+  $('examples').hidden = false
+  for (const id of ['turn','suns']) $(id).onclick = async () => {
+    try { load(await fetch(id + '.json').then(r => r.json())) }
+    catch (err) { $('error').textContent = err.message }
+  }
+  $('turn').click()
+}
+</script>
+</html>

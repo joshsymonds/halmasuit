@@ -1,4 +1,7 @@
 //! Edit a portable Studio draft without a graphics context or a running seat.
+mod bench;
+mod timeline;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
@@ -18,6 +21,18 @@ halmasuit studio set KEY VALUE [--phase PHASE [--duration-ms N] [--delay-ms N] [
 halmasuit studio reset KEY [--phase PHASE]
 halmasuit studio resolve [--phase PHASE]
 halmasuit studio scene --phase PHASE
+halmasuit studio seek PHASE [--progress 0..1]
+halmasuit studio capture FILE.png [OPTIONS]
+halmasuit studio profile [OPTIONS]
+halmasuit studio sweep KEY MIN..MAX [--step N] [OPTIONS]
+halmasuit studio compare BEFORE.png AFTER.png
+
+Render options: --phase desktop --progress 0..1|auto --ms N --bundle DIR
+                --heads 1 --size 1280x720 --hz 120
+Profile/sweep:  --frames 120 --warmup 8 --samples
+Seek/capture:   --frame INDEX --frames COUNT to replay a zero-based sample
+Use --phase login for the greeter-to-desktop turn. --progress auto samples
+a whole transition. Set --ms for an exact shader clock. --samples adds raw timings.
 
 Use --draft PATH to select a file (default halmasuit-studio.json).
 Only set and reset write the draft. Bare numbers use storage units.
@@ -44,6 +59,7 @@ struct Control {
     binding: String,
     default: Value,
     min: Option<f64>,
+    step: Option<f64>,
     max: Option<f64>,
     unit: Option<String>,
     animatable: bool,
@@ -229,7 +245,12 @@ fn save(path: &Path, mut draft: Value, edits: &Edits) -> io::Result<()> {
     Ok(())
 }
 
-fn execute(args: &[String]) -> io::Result<Value> {
+struct Arguments<'a> {
+    words: Vec<&'a str>,
+    flags: BTreeMap<&'a str, &'a str>,
+}
+
+fn parse_args(args: &[String]) -> io::Result<Arguments<'_>> {
     let invalid = || io::Error::other(HELP);
     let mut words = Vec::new();
     let mut flags = BTreeMap::new();
@@ -238,7 +259,9 @@ fn execute(args: &[String]) -> io::Result<Value> {
         if arg == "--json" {
             continue;
         }
-        if arg.starts_with("--") {
+        if arg == "--samples" {
+            flags.insert(arg, "true");
+        } else if arg.starts_with("--") {
             if flags
                 .insert(arg, iter.next().ok_or_else(invalid)?)
                 .is_some()
@@ -249,17 +272,42 @@ fn execute(args: &[String]) -> io::Result<Value> {
             words.push(arg);
         }
     }
+    Ok(Arguments { words, flags })
+}
+
+fn execute(args: &[String]) -> io::Result<Value> {
+    let invalid = || io::Error::other(HELP);
+    let Arguments { words, mut flags } = parse_args(args)?;
     if words == ["describe", "hexrain"] && flags.is_empty() {
         return Ok(serde_json::from_str(MANIFEST)?);
     }
-    let path = Path::new(flags.remove("--draft").unwrap_or("halmasuit-studio.json"));
-    let phase = flags.remove("--phase");
-    if let Some(p) = phase {
-        check_phase(p)?;
+    let draft_path = flags.remove("--draft");
+    let path = Path::new(draft_path.unwrap_or("halmasuit-studio.json"));
+    if let ["compare", before, after] = words.as_slice()
+        && flags.is_empty()
+    {
+        return bench::compare(Path::new(before), Path::new(after));
+    }
+    let render = matches!(
+        words.first(),
+        Some(&("seek" | "profile" | "capture" | "sweep"))
+    );
+    if draft_path.is_some() && render && !path.try_exists()? {
+        return Err(io::Error::other(format!(
+            "draft not found: {}",
+            path.display()
+        )));
     }
     let manifest: Manifest = serde_json::from_str(MANIFEST)?;
     let (draft, mut edits) = load(path)?;
     manifest.validate(&edits)?;
+    if render {
+        return bench::run(&manifest, &edits, &words, flags);
+    }
+    let phase = flags.remove("--phase");
+    if let Some(p) = phase {
+        check_phase(p)?;
+    }
     let mut write = false;
     let key = match words.as_slice() {
         ["resolve"] => None,

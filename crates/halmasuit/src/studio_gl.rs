@@ -24,11 +24,9 @@ pub fn preview_renderer() -> io::Result<GlesRenderer> {
 }
 
 pub struct Timing {
-    #[cfg(feature = "preview")]
     pub submit_ns: u128,
     pub wall_ns: u128,
     pub gl_elapsed_ns: Option<u64>,
-    #[cfg(feature = "preview")]
     pub disjoint: bool,
 }
 
@@ -96,7 +94,6 @@ pub fn measure<T>(
 
     let start = Instant::now();
     let result = draw(renderer);
-    #[cfg(feature = "preview")]
     let submit_ns = start.elapsed().as_nanos();
     // SAFETY: Close and release the single query even on draw error.
     let (wall_ns, gl_ns, error) = renderer
@@ -123,11 +120,9 @@ pub fn measure<T>(
     Ok((
         output,
         Timing {
-            #[cfg(feature = "preview")]
             submit_ns,
             wall_ns,
             gl_elapsed_ns: valid.then_some(gl_ns),
-            #[cfg(feature = "preview")]
             disjoint: disjoint != 0,
         },
     ))

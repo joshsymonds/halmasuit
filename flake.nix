@@ -350,6 +350,7 @@
           # Keep desktop authoring dependencies out of the initramfs.
           halmasuit-backdrop = self.packages.${system}.halmasuit.overrideAttrs (old: {
             pname = "halmasuit-backdrop";
+            HALMASUIT_STUDIO_HEXRAIN = self.packages.${system}.hexrain-native;
             src = rustSrcFor { name = "halmasuit"; backdrop = true; };
             cargoBuildFlags = old.cargoBuildFlags ++ [ "--bin" "halmasuit" "--features" "backdrop" ];
             meta = old.meta // { description = "Preview and author Halmasuit shader backdrops"; };

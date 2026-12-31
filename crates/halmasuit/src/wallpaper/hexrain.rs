@@ -97,7 +97,14 @@ impl Hexrain {
         })
     }
 
-    #[cfg(feature = "preview")]
+    #[cfg(feature = "backdrop")]
+    pub(crate) fn preview_scene(&mut self, values: &serde_json::Value) -> io::Result<()> {
+        self.scene = scene::Scene::parse(values)?;
+        self.prepared = None;
+        Ok(())
+    }
+
+    #[cfg(any(feature = "preview", feature = "backdrop"))]
     pub(crate) fn preview_stage(&mut self, stage: f32) -> io::Result<()> {
         if !(0.0..=3.0).contains(&stage) {
             return Err(io::Error::other("expected Hexrain stage between 0 and 3"));
