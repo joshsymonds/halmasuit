@@ -8,7 +8,21 @@ use serde_json::{Value, json};
 use super::{Control, Edits, Manifest, PHASES};
 
 pub const START: [f64; 7] = [0., 3000., 5000., 8000., 13000., 16000., 19500.];
-const TURN_MS: f64 = 3000.;
+
+fn renderer_value(value: f64) -> io::Result<f32> {
+    let value: f32 = serde_json::from_value(json!(value))?;
+    if !value.is_finite() {
+        return Err(io::Error::other("storyboard value outside renderer range"));
+    }
+    Ok(value)
+}
+
+// Match hexrain::Motion::turn_to, including rounding to a Duration.
+fn turn_ms(from: f64, to: f64, shutdown: bool) -> io::Result<f64> {
+    let distance = (renderer_value(to)? - renderer_value(from)?).abs();
+    let seconds = distance * if shutdown { 1.5 } else { 3. };
+    Ok(Duration::from_secs_f32(seconds).as_secs_f64() * 1000.)
+}
 
 pub fn phase(ms: f64) -> usize {
     START
@@ -27,7 +41,7 @@ struct Ramp {
 enum Interpolation {
     Linear,
     Smooth,
-    Uniform { from: f32, to: f32 },
+    Renderer { from: f32, to: f32 },
 }
 
 impl Ramp {
@@ -40,12 +54,18 @@ impl Ramp {
         let weight = match self.interpolation {
             Interpolation::Smooth => t * t * 2.0_f64.mul_add(-t, 3.),
             Interpolation::Linear => t,
-            Interpolation::Uniform { from, to } => {
+            Interpolation::Renderer { from, to } => {
                 // Match wallpaper::track::Ramp before passing the in-flight
                 // value to the next cue. Rounding only at upload can flip step().
                 let seconds = |ms| Duration::from_secs_f64(ms / 1000.).as_secs_f32();
                 let fraction = seconds(elapsed) / seconds(self.duration);
-                return f64::from((to - from).mul_add(fraction, from));
+                let delta = to - from;
+                return f64::from(if delta.is_finite() {
+                    delta.mul_add(fraction, from)
+                } else {
+                    // Opposite finite endpoints can overflow on subtraction.
+                    from.mul_add(1. - fraction, to * fraction)
+                });
             }
         };
         (self.to - self.from).mul_add(weight, self.from)
@@ -86,10 +106,13 @@ impl Track {
             if cue == "boot" && control.binding == "track.stage" && start > 0. {
                 track.ramps.push(Ramp {
                     start: 0.,
-                    duration: TURN_MS * (1. - base).abs(),
+                    duration: turn_ms(base, 1., false)?,
                     from: base,
                     to: 1.,
-                    interpolation: Interpolation::Linear,
+                    interpolation: Interpolation::Renderer {
+                        from: renderer_value(base)?,
+                        to: 1.,
+                    },
                 });
             }
             // A newer cue replaces a still pending retarget. Until the delay
@@ -107,9 +130,8 @@ impl Track {
             } else {
                 let preset = control.phase_defaults.as_ref().and_then(|map| map.get(cue));
                 let to = preset.map_or(Ok(base), &read)?;
-                let turn = if cue == "shutdown" { 1500. } else { TURN_MS };
                 let duration = if control.binding == "track.stage" {
-                    turn * (to - from).abs()
+                    turn_ms(from, to, cue == "shutdown")?
                 } else {
                     0.
                 };
@@ -120,10 +142,12 @@ impl Track {
             }
             let interpolation = if smooth {
                 Interpolation::Smooth
-            } else if control.kind == "float" && control.binding.starts_with("uniform.") {
-                Interpolation::Uniform {
-                    from: serde_json::from_value(json!(from))?,
-                    to: serde_json::from_value(json!(to))?,
+            } else if control.binding == "track.stage"
+                || (control.kind == "float" && control.binding.starts_with("uniform."))
+            {
+                Interpolation::Renderer {
+                    from: renderer_value(from)?,
+                    to: renderer_value(to)?,
                 }
             } else {
                 Interpolation::Linear
@@ -301,6 +325,37 @@ mod tests {
     }
 
     #[test]
+    fn scaled_lock_turn_stays_fractional_at_two_seconds() -> io::Result<()> {
+        let manifest = serde_json::from_str(MANIFEST)?;
+        let edits = serde_json::from_value(json!({"base":{},"phases":{
+            "lock":{"stage":linear(0.,3000,0)}
+        }}))?;
+        let frame = sample(&manifest, &edits, 15000.)?;
+        let stage: f32 = serde_json::from_value(frame["stage"].clone())?;
+        assert_eq!(stage.to_bits(), 1_f32.next_down().to_bits());
+        Ok(())
+    }
+
+    #[test]
+    fn opposite_large_uniforms_cross_zero_without_overflow() -> io::Result<()> {
+        let mut manifest: Manifest = serde_json::from_str(MANIFEST)?;
+        manifest.controls = serde_json::from_value(json!({
+            "u":{"type":"float","binding":"uniform.u","default":-2e38,
+                 "min":-2e38,"max":2e38,"step":1e36,"animatable":true}
+        }))?;
+        let edits = serde_json::from_value(json!({"base":{},"phases":{
+            "boot":{"u":linear(2e38,1000,0)},
+            "luks":{"u":linear(-2e38,1000,0)}
+        }}))?;
+        for (ms, expected) in [(250., -1e38_f32), (500., 0.), (3500., 0.), (3250., 1e38)] {
+            let frame = sample(&manifest, &edits, ms)?;
+            let actual: f32 = serde_json::from_value(frame["u"].clone())?;
+            assert_eq!(actual.to_bits(), expected.to_bits(), "at {ms} ms");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn shared_clock_replays_turns_after_shutdown() -> io::Result<()> {
         let manifest = serde_json::from_str(MANIFEST)?;
         let edits = Edits::default();
@@ -333,9 +388,9 @@ mod tests {
             "boot":{"stage":linear(2.,1000,1000)}
         }}))?;
         for (ms, stage) in [
-            (500., 1. / 6.),
-            (1000., 1. / 3.),
-            (1500., 7. / 6.),
+            (500., f64::from(0.5_f32 / 3.)),
+            (1000., f64::from(1_f32 / 3.)),
+            (1500., f64::from((2. - 1_f32 / 3.).mul_add(0.5, 1. / 3.))),
             (2000., 2.),
         ] {
             close(&sample(&manifest, &edits, ms)?["stage"], stage);
