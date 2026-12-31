@@ -107,11 +107,10 @@ struct Track {
 
 impl Track {
     fn at(&self, ms: f64) -> f64 {
-        self.ramps
-            .iter()
-            .rev()
-            .find(|r| r.start <= ms)
-            .map_or(self.base, |r| r.at(ms))
+        // Replay discards starts past the next cue, so starts are ordered.
+        // Include all ties so the last retarget at this instant wins.
+        let end = self.ramps.partition_point(|r| r.start <= ms);
+        self.ramps[..end].last().map_or(self.base, |r| r.at(ms))
     }
 
     fn replay(
@@ -368,6 +367,7 @@ fn sample_replay(manifest: &Manifest, edits: &Edits, replay: Replay<'_>) -> io::
 mod tests {
     use super::super::MANIFEST;
     use super::*;
+    use history::Action;
 
     pub(super) fn linear(value: f64, duration: u32, delay: u32) -> Value {
         json!({"value":value,"duration_ms":duration,"delay_ms":delay,"easing":"linear"})
@@ -378,6 +378,54 @@ mod tests {
             (value.as_f64().unwrap() - expected).abs() < 1e-10,
             "{value} != {expected}"
         );
+    }
+
+    #[test]
+    fn history_clock_accumulates_a_thousand_speed_changes() -> io::Result<()> {
+        let manifest = serde_json::from_str(MANIFEST)?;
+        let edits = serde_json::from_value(json!({
+            "base":{"speed":0.25},
+            "phases":{"desktop":{"speed":linear(1.,0,0)}}
+        }))?;
+        let mut history = History::new();
+        history.record(1000., Action::ShowGreeter)?;
+        history.record(2000., Action::Login)?;
+        for second in 3..=1001 {
+            let action = if second % 2 == 0 {
+                Action::Unlock
+            } else {
+                Action::Lock
+            };
+            history.record(f64::from(second) * 1000., action)?;
+        }
+        let frame = history.sample(&manifest, &edits, 1_002_000.)?;
+        // Two initial seconds at base, then 500 seconds at each speed.
+        close(&frame["speed"], 502_f64.mul_add(0.25, 500.) / 1002.);
+        Ok(())
+    }
+
+    #[test]
+    fn history_clocks_interrupt_then_retarget_at_the_same_instant() -> io::Result<()> {
+        let manifest = serde_json::from_str(MANIFEST)?;
+        let edits = serde_json::from_value(json!({
+            "base":{"speed":0.25,"sunDriftSpeed":1.},
+            "phases":{
+                "desktop":{"speed":linear(1.25,2000,0)},
+                "lock":{"speed":linear(0.5,0,0),"sunDriftSpeed":linear(2.,0,0)},
+                "unlock":{"speed":linear(1.5,1000,0),"sunDriftSpeed":linear(2.,0,0)}
+            }
+        }))?;
+        let mut history = History::new();
+        history.record(1000., Action::ShowGreeter)?;
+        history.record(2000., Action::Login)?;
+        history.record(3000., Action::Lock)?;
+        history.record(3000., Action::Unlock)?;
+        // Scene seconds by interval: 0.5 before login, 0.5 on the interrupted
+        // ramp, then 1 from the unlock ramp starting at the lock's 0.5.
+        let frame = history.sample(&manifest, &edits, 4000.)?;
+        close(&frame["speed"], 2. / 4.);
+        close(&frame["sunDriftSpeed"], 3. / 2.);
+        Ok(())
     }
 
     #[test]
