@@ -482,6 +482,19 @@ pub(super) fn bundle(native: bool) -> PathBuf {
     std::env::var_os("HALMASUIT_STUDIO_HEXRAIN").map_or_else(|| root.join("result"), PathBuf::from)
 }
 
+fn earliest_imported_prompt(draft: &Value) -> Option<f64> {
+    let Some(paths) = draft["journeys"]["paths"].as_array() else {
+        return Some(super::story::Schedule::read(&draft["phases"]).start(1));
+    };
+    // History::mark_imported validates the prefix in storyboard order.
+    // A fork retaining only Boot has no imported prompt.
+    paths
+        .iter()
+        .filter(|path| path["legacy_count"].as_u64().unwrap_or(0) >= 2)
+        .filter_map(|path| path["events"][1]["ms"].as_f64())
+        .reduce(f64::min)
+}
+
 fn hexrain(draft: &Value) -> io::Result<Plan> {
     let manifest: Manifest = serde_json::from_str(MANIFEST)?;
     let edits = edits(draft, "hexrain", &manifest)?;
@@ -507,7 +520,7 @@ fn hexrain(draft: &Value) -> io::Result<Plan> {
     let native_end_ms = super::story::turn_ms(initial, 1., false)?;
     // LuksPromptShown is an event, not a visual Phase. Without an explicit
     // target Motion::cue leaves Boot running, while Studio turns back to 1.
-    if !super::journey::inherits(draft)
+    if let Some(prompt_ms) = earliest_imported_prompt(draft)
         && let Some(boot) = edits.phases.get("boot").and_then(|p| p.get("stage"))
         && !edits
             .phases
@@ -515,7 +528,7 @@ fn hexrain(draft: &Value) -> io::Result<Plan> {
             .is_some_and(|p| p.contains_key("stage"))
         && (boot.value.as_f64() != Some(1.)
             || (f64::from(boot.delay_ms) < native_end_ms
-                && f64::from(boot.delay_ms + boot.duration_ms) > super::story::DEFAULT.start(1)))
+                && f64::from(boot.delay_ms + boot.duration_ms) > prompt_ms))
     {
         return Err(io::Error::other(
             "Edited Boot stage may continue through LUKS. Set an explicit LUKS stage target or restore native Boot.",

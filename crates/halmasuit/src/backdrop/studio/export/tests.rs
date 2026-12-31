@@ -485,3 +485,31 @@ fn delayed_boot_can_leave_a_settled_native_turn_at_luks() -> io::Result<()> {
     assert!(diagnostics(&draft).join(" ").contains("LUKS"));
     Ok(())
 }
+
+#[test]
+fn edited_boot_must_finish_by_every_imported_luks_prompt() -> io::Result<()> {
+    use super::super::journey;
+
+    let mut draft = project("shader", "hexrain");
+    for pass in PASSES {
+        draft["assets"]["hexrain"]["files"][pass] = json!("void main(){}");
+    }
+    let stage = json!({"value":1,"duration_ms":2000,"delay_ms":0,"easing":"linear"});
+    draft["controls"]["hexrain"] = json!({"base":{},"phases":{"boot":{"stage":stage}}});
+    let mut storyboard = draft.clone();
+    storyboard["phases"][1]["start_ms"] = json!(1000);
+    assert!(diagnostics(&storyboard).join(" ").contains("LUKS"));
+    journey::edit(
+        &mut draft,
+        &json!({"op":"retime_event","index":1,"ms":2000}),
+    )?;
+    assert_eq!(diagnostics(&draft), Vec::<String>::new());
+    journey::edit(
+        &mut draft,
+        &json!({"op":"retime_event","index":1,"ms":1000}),
+    )?;
+    assert!(diagnostics(&draft).join(" ").contains("LUKS"));
+    journey::edit(&mut draft, &json!({"op":"new_scenario"}))?;
+    assert!(diagnostics(&draft).join(" ").contains("LUKS"));
+    Ok(())
+}
