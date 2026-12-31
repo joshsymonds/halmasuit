@@ -5,6 +5,14 @@ use std::{io, time::Duration};
 
 const END: f64 = 24_000.;
 
+// Keep the frame offset exact across steps at the same refresh rate.
+// Adding rounded frame durations can leave a cut one ULP out of reach.
+struct Steps {
+    origin_ms: f64,
+    hz: u16,
+    frames: i32,
+}
+
 pub(super) struct Clock {
     pub ms: f64,
     pub playing: bool,
@@ -12,6 +20,7 @@ pub(super) struct Clock {
     speed: f64,
     looping: bool,
     until: Option<f64>,
+    steps: Option<Steps>,
 }
 impl Default for Clock {
     fn default() -> Self {
@@ -22,6 +31,7 @@ impl Default for Clock {
             speed: 1.,
             looping: true,
             until: None,
+            steps: None,
         }
     }
 }
@@ -35,6 +45,7 @@ impl Clock {
     }
     pub const fn seek(&mut self, ms: f64) {
         self.ms = ms;
+        self.steps = None;
         self.playing = false;
         self.until = None;
     }
@@ -42,6 +53,7 @@ impl Clock {
         if !self.playing {
             return;
         }
+        self.steps = None;
         let rate = if self.reverse {
             -self.speed
         } else {
@@ -79,18 +91,28 @@ impl Clock {
             }
             "audition" => {
                 let i = self.index();
-                self.ms = story::START[i];
+                self.seek(story::START[i]);
                 self.until = Some(story::START.get(i + 1).copied().unwrap_or(END));
                 self.reverse = false;
                 self.playing = true;
             }
             "step" => {
                 let frames: i32 = serde_json::from_value(cmd["frames"].clone())?;
-                self.seek(
-                    f64::from(frames)
-                        .mul_add(1000. / f64::from(hz), self.ms)
-                        .clamp(0., END),
-                );
+                if hz == 0 {
+                    return Err(invalid());
+                }
+                let mut steps = self.steps.take().filter(|s| s.hz == hz).unwrap_or(Steps {
+                    origin_ms: self.ms,
+                    hz,
+                    frames: 0,
+                });
+                // Even at u16::MAX Hz, an overflowing step is far past either end.
+                steps.frames = steps.frames.saturating_add(frames);
+                let ms = steps.origin_ms + f64::from(steps.frames) * 1000. / f64::from(hz);
+                self.seek(ms.clamp(0., END));
+                if ms > 0. && ms < END {
+                    self.steps = Some(steps);
+                }
             }
             "seek" => self.seek(
                 cmd["ms"]
@@ -113,7 +135,81 @@ impl Clock {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{MANIFEST, Manifest, scene};
     use super::*;
+
+    fn arrivals(start: f64, hz: u16, frames: i32, end: f64) -> io::Result<[Clock; 3]> {
+        let mut direct = Clock::default();
+        direct.seek(end);
+        let mut batch = Clock::default();
+        batch.seek(start);
+        batch.apply(&json!({"op":"step","frames":frames}), hz)?;
+        let mut repeated = Clock::default();
+        repeated.seek(start);
+        for _ in 0..frames.unsigned_abs() {
+            repeated.apply(&json!({"op":"step","frames":frames.signum()}), hz)?;
+        }
+        Ok([direct, batch, repeated])
+    }
+
+    #[test]
+    fn stepping_to_cut_selects_greeter_for_edits_and_rendering() -> io::Result<()> {
+        let phases = json!([
+            {"type":"hold"},
+            {"type":"solid","a":"#ff0000"},
+            {"type":"solid","a":"#0000ff","effect":"cut"}
+        ]);
+        for clock in arrivals(4975., 120, 3, 5000.)? {
+            assert_eq!(clock.status()["phase"], "greeter");
+            assert!(scene::contributing(&phases, clock.ms, 800)?.eq([2]));
+            assert_eq!(clock.ms.to_bits(), 5000_f64.to_bits());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stepping_to_integer_completion_applies_target() -> io::Result<()> {
+        let mut manifest: Manifest = serde_json::from_str(MANIFEST)?;
+        manifest.controls.clear();
+        manifest.controls.insert(
+            "count".into(),
+            serde_json::from_value(json!({
+                "type":"integer","binding":"uniform.uCount","default":1,"animatable":true
+            }))?,
+        );
+        let edits = serde_json::from_value(json!({"base":{},"phases":{"boot":{
+            "count":{"value":2,"duration_ms":1000,"delay_ms":0,"easing":"linear"}
+        }}}))?;
+        assert_eq!(story::sample(&manifest, &edits, 999.999)?["count"], 1);
+        let clocks = arrivals(0., 60, 60, 1000.)?;
+        for clock in &clocks {
+            assert_eq!(story::sample(&manifest, &edits, clock.ms)?["count"], 2);
+        }
+        for clock in clocks {
+            assert_eq!(clock.ms.to_bits(), 1000_f64.to_bits());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn steps_rebase_after_rate_changes_clamping_and_playback() -> io::Result<()> {
+        let mut clock = Clock::default();
+        let forward = json!({"op":"step","frames":1});
+        clock.seek(4975.25);
+        clock.apply(&forward, 120)?;
+        clock.apply(&forward, 60)?;
+        assert_eq!(clock.ms.to_bits(), 5000.25_f64.to_bits());
+        clock.apply(&json!({"op":"step","frames":i32::MAX}), 60)?;
+        assert_eq!(clock.ms.to_bits(), END.to_bits());
+        clock.apply(&json!({"op":"step","frames":-3}), 60)?;
+        assert_eq!(clock.ms.to_bits(), 23950_f64.to_bits());
+        clock.apply(&json!({"op":"play"}), 60)?;
+        clock.tick(Duration::from_millis(10));
+        clock.apply(&json!({"op":"step","frames":-3}), 60)?;
+        assert_eq!(clock.ms.to_bits(), 23910_f64.to_bits());
+        Ok(())
+    }
+
     #[test]
     fn parity_and_boundaries() -> io::Result<()> {
         let mut c = Clock::default();
