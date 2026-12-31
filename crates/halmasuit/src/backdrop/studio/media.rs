@@ -1,9 +1,9 @@
 //! Studio-local, timestamped video playback.
 
 use std::{
-    io::{self, Read},
+    io::{self, BufRead, BufReader, Read},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{ChildStdout, Command, Stdio},
     sync::{Arc, Weak, mpsc},
     thread,
     time::{Duration, Instant},
@@ -11,6 +11,7 @@ use std::{
 
 use image::RgbaImage;
 
+const STORYBOARD_MS: f64 = 24_000.;
 const BATCH_BYTES: usize = 32 * 1024 * 1024;
 
 type Frame = Arc<RgbaImage>;
@@ -18,14 +19,20 @@ type Frame = Arc<RgbaImage>;
 /// One instance per immutable set of video sources.
 #[derive(Default)]
 pub struct Media {
+    poll_exact: bool,
     // A paused redraw retries from layer one. Each uninterrupted run
     // needs its own pending seek and batches, even for the same file.
     clips: [Option<Clip>; super::PHASES.len()],
 }
 
 impl Media {
+    /// Override either caller mode with cancellable, nonblocking exact seeks.
+    pub const fn set_poll_exact(&mut self, enabled: bool) {
+        self.poll_exact = enabled;
+    }
+
     /// Sample clip time in milliseconds, keyed by the first cue of the run.
-    /// Live callers retry on `WouldBlock`. Exact callers wait for decoding.
+    /// Live and polling callers retry on `WouldBlock`. Otherwise exact waits.
     pub fn frame(
         &mut self,
         origin: usize,
@@ -45,11 +52,26 @@ impl Media {
         if clip.path != path {
             clip.reset(path);
         }
-        clip.frame(ms, repeat, exact)
+        let mode = if self.poll_exact {
+            Mode::Poll
+        } else if exact {
+            Mode::Blocking
+        } else {
+            Mode::Live
+        };
+        clip.frame(ms, repeat, mode)
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Live,
+    Poll,
+    Blocking,
+}
+
 struct Clip {
+    requested_ms: f64,
     path: PathBuf,
     index: Option<Arc<Index>>,
     batches: Vec<Batch>,
@@ -66,6 +88,7 @@ enum Output {
 }
 
 struct Job {
+    full_probe: bool,
     path: PathBuf,
     decode: Option<(Arc<Index>, usize)>,
     lifetime: Weak<()>,
@@ -91,7 +114,7 @@ impl Clip {
                         Some((index, start)) => index
                             .decode(&job.path, start, &job.lifetime)
                             .map(Output::Batch),
-                        None => Index::probe(&job.path, &job.lifetime)
+                        None => Index::probe(&job.path, &job.lifetime, job.full_probe)
                             .map(Arc::new)
                             .map(Output::Index),
                     };
@@ -99,6 +122,7 @@ impl Clip {
                 }
             })?;
         Ok(Self {
+            requested_ms: 0.,
             path: path.to_owned(),
             index: None,
             batches: Vec::new(),
@@ -121,16 +145,17 @@ impl Clip {
         self.pending = None;
     }
 
-    fn request(&mut self, start: usize, exact: bool) -> io::Result<()> {
+    fn request(&mut self, start: usize, ms: f64, blocking: bool) -> io::Result<()> {
         if self.pending.is_none() {
             let (reply, rx) = mpsc::channel();
             let job = Job {
+                full_probe: ms > STORYBOARD_MS,
                 path: self.path.clone(),
                 lifetime: Arc::downgrade(&self.lifetime),
                 decode: self.index.clone().map(|index| (index, start)),
                 reply,
             };
-            if exact {
+            if blocking {
                 self.worker
                     .send(job)
                     .map_err(|_| io::ErrorKind::BrokenPipe)?;
@@ -140,14 +165,15 @@ impl Clip {
                     mpsc::TrySendError::Disconnected(_) => io::ErrorKind::BrokenPipe,
                 })?;
             }
+            self.requested_ms = ms;
             self.pending = Some(rx);
         }
         Ok(())
     }
 
-    fn receive(&mut self, exact: bool) -> io::Result<()> {
+    fn receive(&mut self, blocking: bool) -> io::Result<()> {
         let rx = self.pending.as_ref().unwrap();
-        let result = if exact {
+        let result = if blocking {
             rx.recv().map_err(|_| io::ErrorKind::BrokenPipe)?
         } else {
             rx.try_recv().map_err(|err| match err {
@@ -166,9 +192,19 @@ impl Clip {
         Ok(())
     }
 
-    fn frame(&mut self, ms: f64, repeat: bool, exact: bool) -> io::Result<Frame> {
+    fn frame(&mut self, ms: f64, repeat: bool, mode: Mode) -> io::Result<Frame> {
+        let blocking = mode == Mode::Blocking;
+        let mut lead = 0.;
         loop {
             if let Some(index) = &self.index {
+                // An out-of-storyboard exact caller still gets the original
+                // full timeline semantics, including real loop duration.
+                if index.truncated && ms > STORYBOARD_MS {
+                    self.index = None;
+                    self.batches.clear();
+                    self.pending = None;
+                    continue;
+                }
                 let pos = index.position(ms, repeat);
                 let start = pos / index.batch * index.batch;
 
@@ -184,26 +220,40 @@ impl Clip {
                     } else {
                         Some(start + index.batch).filter(|&n| n < index.times.len())
                     };
-                    if !exact
+                    if mode == Mode::Live
                         && let Some(n) = next
                         && !self.batches.iter().any(|b| b.start == n)
                     {
-                        let _ = self.request(n, false);
+                        let _ = self.request(n, ms, false);
                     }
                     return Ok(frame);
                 }
-                self.request(start, exact)?;
+                // When a whole batch slips past during a decode, aiming at
+                // "now" can miss forever. Predict one decode ahead on a live
+                // miss only. A stationary retry immediately loses the lead.
+                let target = index.position((ms + lead).clamp(0., ms.max(STORYBOARD_MS)), repeat);
+                let predicted = target / index.batch * index.batch;
+                let seek = if self.batches.iter().any(|b| b.start == predicted) {
+                    start
+                } else {
+                    predicted
+                };
+                self.request(seek, ms, blocking)?;
+                if mode == Mode::Live {
+                    lead = ms - self.requested_ms;
+                }
             } else {
-                self.request(0, exact)?;
+                self.request(0, ms, blocking)?;
             }
             // A completed seek may be obsolete. Always resolve the caller's
             // timestamp against the cache again before returning any pixels.
-            self.receive(exact)?;
+            self.receive(blocking)?;
         }
     }
 }
 
 struct Index {
+    truncated: bool,
     width: u32,
     height: u32,
     bytes: usize,
@@ -221,7 +271,7 @@ fn invalid() -> io::Error {
 }
 
 impl Index {
-    fn probe(path: &Path, lifetime: &Weak<()>) -> io::Result<Self> {
+    fn probe(path: &Path, lifetime: &Weak<()>, full: bool) -> io::Result<Self> {
         let mut probe = Command::new("ffprobe");
         probe
             .args([
@@ -234,39 +284,67 @@ impl Index {
                 "-select_streams",
                 "v:0",
                 "-show_entries",
-                "frame=best_effort_timestamp_time,duration_time:stream=width,height,duration",
+                "frame=best_effort_timestamp_time,duration_time,width,height:stream=duration",
                 "-of",
                 "compact=p=1:nk=1",
                 "-i",
             ])
             .arg(path.canonicalize()?);
-        let data = run(&mut probe, 8 * 1024 * 1024, lifetime)?;
+        run(&mut probe, lifetime, |stdout| {
+            Self::read_index(stdout, full)
+        })
+    }
+
+    fn read_index(stdout: ChildStdout, full: bool) -> io::Result<(Self, bool)> {
         let mut times = Vec::new();
         let mut size = None;
         let mut last_duration = None;
         let mut duration = None;
-        for line in std::str::from_utf8(&data).map_err(|_| invalid())?.lines() {
-            let mut fields = line.split('|');
+        let mut truncated = false;
+        // Decode in presentation order. Packet cutoffs can omit reordered
+        // frames or count an audio lead-in against the storyboard horizon.
+        let mut input = BufReader::new(stdout.take(8 * 1024 * 1024 + 1));
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if input.read_line(&mut line)? == 0 {
+                break;
+            }
+            if input.get_ref().limit() == 0 {
+                return Err(invalid());
+            }
+            let mut fields = line.trim_end().split('|');
             match fields.next() {
                 Some("frame") => {
-                    times.push(
-                        fields
-                            .next()
-                            .and_then(|s| s.parse::<f64>().ok())
-                            .ok_or_else(invalid)?,
-                    );
+                    let pts = fields
+                        .next()
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .ok_or_else(invalid)?;
+                    times.push(pts);
                     last_duration = fields.next().and_then(|s| s.parse::<f64>().ok());
-                }
-                Some("stream") => {
                     let mut dimension = || {
                         fields
                             .next()
                             .and_then(|s| s.parse::<u32>().ok())
                             .ok_or_else(invalid)
                     };
-                    size = Some((dimension()?, dimension()?));
-                    duration = fields.next().and_then(|s| s.parse::<f64>().ok());
+                    let dimensions = (dimension()?, dimension()?);
+                    if size
+                        .replace(dimensions)
+                        .is_some_and(|old| old != dimensions)
+                    {
+                        return Err(invalid());
+                    }
+                    if !full && ((pts - times[0]) * 1e6).round() > STORYBOARD_MS * 1000. {
+                        // One lookahead proves no wrap is possible, even for
+                        // sparse clips with unknown stream/frame duration.
+                        duration = Some(pts - times[0]);
+                        times.pop();
+                        truncated = true;
+                        break;
+                    }
                 }
+                Some("stream") => duration = fields.next().and_then(|s| s.parse::<f64>().ok()),
                 _ => {}
             }
         }
@@ -296,15 +374,19 @@ impl Index {
                     .filter(|&t| t > last)
             })
             .ok_or_else(invalid)?;
-        Ok(Self {
-            width,
-            height,
-            bytes,
-            batch: (BATCH_BYTES / bytes).min(16),
-            times,
-            origin: (first * 1e6).round(),
-            duration,
-        })
+        Ok((
+            Self {
+                truncated,
+                width,
+                height,
+                bytes,
+                batch: (BATCH_BYTES / bytes).min(16),
+                times,
+                origin: (first * 1e6).round(),
+                duration,
+            },
+            truncated,
+        ))
     }
 
     fn position(&self, ms: f64, repeat: bool) -> usize {
@@ -354,7 +436,13 @@ impl Index {
                 "rawvideo",
                 "pipe:1",
             ]);
-        let data = run(&mut ffmpeg, count * self.bytes, lifetime)?;
+        let data = run(&mut ffmpeg, lifetime, |stdout| {
+            let mut data = Vec::with_capacity(count * self.bytes + 1);
+            stdout
+                .take(u64::try_from(count * self.bytes).unwrap() + 1)
+                .read_to_end(&mut data)?;
+            Ok((data, false))
+        })?;
         if data.len() != count * self.bytes {
             return Err(invalid());
         }
@@ -370,9 +458,13 @@ impl Index {
     }
 }
 
-// Drain concurrently so a full pipe cannot defeat the deadline. Closing the
-// pipe at limit + 1 also bounds malformed probe output.
-fn run(command: &mut Command, limit: usize, lifetime: &Weak<()>) -> io::Result<Vec<u8>> {
+// Drain concurrently so a full pipe cannot defeat cancellation or timeout.
+// A true flag signals that the reader deliberately stopped before EOF.
+fn run<T: Send>(
+    command: &mut Command,
+    lifetime: &Weak<()>,
+    read: impl FnOnce(ChildStdout) -> io::Result<(T, bool)> + Send,
+) -> io::Result<T> {
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -380,42 +472,40 @@ fn run(command: &mut Command, limit: usize, lifetime: &Weak<()>) -> io::Result<V
         .spawn()?;
     let stdout = child.stdout.take().unwrap();
     thread::scope(|scope| {
-        let reader = scope.spawn(move || {
-            let mut data = Vec::new();
-            stdout
-                .take(u64::try_from(limit).unwrap() + 1)
-                .read_to_end(&mut data)?;
-            Ok::<_, io::Error>(data)
-        });
+        let reader = scope.spawn(move || read(stdout));
         let start = Instant::now();
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) if status.success() => break,
-                Ok(Some(status)) => {
-                    return Err(io::Error::other(format!(
-                        "video command exited with {status}"
-                    )));
-                }
-                Ok(None)
-                    if lifetime.strong_count() != 0
-                        && start.elapsed() < Duration::from_secs(15) =>
-                {
-                    thread::sleep(Duration::from_millis(2));
-                }
-                other => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(other
-                        .err()
-                        .unwrap_or_else(|| io::ErrorKind::TimedOut.into()));
+        let wait = || {
+            if lifetime.strong_count() == 0 || start.elapsed() >= Duration::from_secs(15) {
+                return Err(io::Error::from(io::ErrorKind::TimedOut));
+            }
+            thread::sleep(Duration::from_millis(2));
+            Ok(())
+        };
+        let result = (|| {
+            while !reader.is_finished() {
+                wait()?;
+            }
+            let (output, truncated) = reader.join().unwrap()?;
+            if !truncated {
+                loop {
+                    if let Some(status) = child.try_wait()? {
+                        if status.success() {
+                            break;
+                        }
+                        return Err(io::Error::other(format!(
+                            "video command exited with {status}"
+                        )));
+                    }
+                    wait()?;
                 }
             }
-        }
-        let data = reader.join().unwrap()?;
-        if data.len() > limit {
-            return Err(invalid());
-        }
-        Ok(data)
+            Ok(output)
+        })();
+        // On a normal exit try_wait already reaped it. Otherwise this covers
+        // cancellation, malformed output and intentional early probe cutoff.
+        let _ = child.kill();
+        let _ = child.wait();
+        result
     })
 }
 
@@ -434,6 +524,105 @@ mod tests {
                 .success()
         );
         path
+    }
+
+    #[test]
+    fn probe_stops_after_inclusive_storyboard_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(
+            dir.path(),
+            "long.mkv",
+            "testsrc=size=32x24:rate=4:duration=60",
+        );
+        let lifetime = Arc::new(());
+        let index = Index::probe(&path, &Arc::downgrade(&lifetime), false).unwrap();
+        assert!(
+            index.times.len() <= 98,
+            "indexed {} frames",
+            index.times.len()
+        );
+        assert_eq!(index.position(24_000., true), 96);
+        let reference = sequential(&path, 32, 240);
+        let mut media = Media::default();
+        assert_eq!(
+            media.frame(0, &path, 24_000., true, true).unwrap().as_raw(),
+            &reference[96]
+        );
+        assert_eq!(
+            media.frame(0, &path, 61_000., true, true).unwrap().as_raw(),
+            &reference[4]
+        );
+    }
+
+    #[test]
+    fn switching_path_discards_pending_and_cached_pixels() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = fixture(dir.path(), "a.mkv", "testsrc=size=32x24:rate=20:duration=3");
+        let b = fixture(
+            dir.path(),
+            "b.mkv",
+            "testsrc2=size=32x24:rate=20:duration=3",
+        );
+        let first = sequential(&a, 32, 60);
+        let second = sequential(&b, 32, 60);
+        assert_ne!(first[20], second[20]);
+        let mut media = Media::default();
+        assert_eq!(
+            media.frame(0, &a, 1000., false, true).unwrap().as_raw(),
+            &first[20]
+        );
+        // Start a prefetch, switch away and back before consuming it.
+        media.frame(0, &a, 1000., false, false).unwrap();
+        assert_eq!(
+            media.frame(0, &b, 1000., false, false).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            media.frame(0, &a, 2000., false, true).unwrap().as_raw(),
+            &first[40]
+        );
+        assert_eq!(
+            media.frame(0, &b, 1000., false, true).unwrap().as_raw(),
+            &second[20]
+        );
+    }
+
+    #[test]
+    fn polling_exact_never_serves_a_superseded_seek() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(
+            dir.path(),
+            "poll.mkv",
+            "testsrc=size=32x24:rate=20:duration=3",
+        );
+        let reference = sequential(&path, 32, 60);
+        let mut media = Media::default();
+        media.set_poll_exact(true);
+        for ms in [0., 1000.] {
+            assert_eq!(
+                media.frame(0, &path, ms, true, true).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+        }
+        let start = Instant::now();
+        loop {
+            match media.frame(0, &path, 2000., true, false) {
+                Ok(frame) => {
+                    assert_eq!(frame.as_raw(), &reference[40]);
+                    break;
+                }
+                Err(e) => {
+                    assert_eq!(e.kind(), io::ErrorKind::WouldBlock);
+                    assert!(start.elapsed() < Duration::from_secs(5));
+                    thread::sleep(Duration::from_millis(2));
+                }
+            }
+        }
+        media.set_poll_exact(false);
+        assert_eq!(
+            media.frame(0, &path, 0., true, true).unwrap().as_raw(),
+            &reference[0]
+        );
     }
 
     #[test]
@@ -580,10 +769,18 @@ mod tests {
             "testsrc=size=32x24:rate=10:duration=21",
         );
         let expected = sequential(&clip, 32, 210);
-        let paths = super::super::PHASES.map(|name| {
-            let path = dir.path().join(format!("{name}.mkv"));
-            std::fs::copy(&clip, &path).unwrap();
-            path
+        let paths = std::array::from_fn::<_, { super::super::PHASES.len() }, _>(|marker| {
+            let name = super::super::PHASES[marker];
+            let path = fixture(
+                dir.path(),
+                &format!("{name}.mkv"),
+                &format!(
+                    "testsrc=size=32x24:rate=10:duration=21,drawbox=x={marker}:y=0:w=2:h=24:color=magenta:t=fill"
+                ),
+            );
+            let pixels = sequential(&path, 32, 210);
+            assert_ne!(pixels[140], expected[140]);
+            (path, pixels)
         });
         let mut live = Media::default();
         // Reuse the same player when switching to independent runs of one file.
@@ -597,9 +794,13 @@ mod tests {
             let layers: Vec<_> = paths[..count]
                 .iter()
                 .zip([0, 3000, 5000, 8000, 13000, 16000, 19500])
-                .map(|(path, start)| {
+                .map(|((path, pixels), start)| {
                     let time = ms - start;
-                    let path = if shared { &clip } else { path };
+                    let (path, expected) = if shared {
+                        (&clip, &expected)
+                    } else {
+                        (path, pixels)
+                    };
                     let index = usize::try_from(time / 100).unwrap();
                     (path, f64::from(time), &expected[index])
                 })
@@ -621,6 +822,41 @@ mod tests {
                 break;
             }
         }
+    }
+
+    #[test]
+    fn live_clock_can_advance_a_batch_per_decode() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(
+            dir.path(),
+            "fast.mkv",
+            "testsrc=size=32x24:rate=20:duration=6",
+        );
+        let reference = sequential(&path, 32, 120);
+        let mut clip = Clip::new(&path).unwrap();
+        let mut index = Index::probe(&path, &Arc::downgrade(&clip.lifetime), false).unwrap();
+        // Same batch capacity as 3840×2160 RGBA at the 32 MiB cap.
+        index.batch = 1;
+        clip.index = Some(Arc::new(index));
+        // Deterministic slow decoder. Advance by a full batch before
+        // delivering each reply, without relying on machine speed.
+        let (sender, jobs) = mpsc::sync_channel(1);
+        clip.worker = sender;
+        let mut hits = 0;
+        for tick in 0_u32..6 {
+            match clip.frame(f64::from(tick) * 50., false, Mode::Live) {
+                Ok(frame) => {
+                    hits += 1;
+                    assert_eq!(frame.as_raw(), &reference[usize::try_from(tick).unwrap()]);
+                }
+                Err(e) => assert_eq!(e.kind(), io::ErrorKind::WouldBlock),
+            }
+            let job = jobs.try_recv().unwrap();
+            let (index, start) = job.decode.unwrap();
+            let batch = index.decode(&path, start, &job.lifetime).unwrap();
+            job.reply.send(Ok(Output::Batch(batch))).unwrap();
+        }
+        assert!(hits >= 3, "only {hits} live hits");
     }
 
     #[test]
