@@ -33,7 +33,7 @@ frame_audit = ["dep:png"]
 # Developer CLI only. Neither installed compositor enables it.
 preview = ["frame_audit"]
 # Public creator tools. Independent of frame auditing and the seat.
-backdrop = ["dep:smithay-client-toolkit"]
+backdrop = ["dep:smithay-client-toolkit", "dep:tempfile"]
 
 [dependencies]
 wayland-scanner.workspace = true
@@ -135,6 +135,7 @@ wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 # graph.
 serde = { workspace = true }
 serde_json.workspace = true
+tempfile = { workspace = true, optional = true }
 # frame_audit-only. `optional = true` keeps them out of the default
 # (production) dependency graph entirely; `frame_audit` turns them on.
 # zbus is a production dep (no longer feature-gated): halmasuit

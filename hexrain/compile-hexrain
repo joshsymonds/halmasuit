@@ -16,6 +16,7 @@ esac
 src=$(dirname "$0")
 out=$2
 mkdir -p "$out"
+cp "$src/controls.json" "$out/"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 compile() {

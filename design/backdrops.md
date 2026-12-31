@@ -1,5 +1,7 @@
 # Make a Halmasuit backdrop
 
+For Hexrain, see [editing shader controls and phase targets](studio/README.md).
+
 You can design a backdrop in a regular Wayland window. The creator tools
 run as your desktop user. They need no greeter, login, disk unlock or
 change to your system configuration. Start with shaders you trust. Both

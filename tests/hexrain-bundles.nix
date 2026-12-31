@@ -2,6 +2,10 @@
 # but has a per-surface canvas and a fixed scatter pitch.
 { pkgs, packages }:
 pkgs.runCommand "hexrain-bundles" { nativeBuildInputs = [ pkgs.jq ]; } ''
+  for bundle in ${packages.hexrain} ${packages.hexrain-native} ${packages.hexrain-android} ${packages.hexrain-qt}; do
+    cmp "${../hexrain/controls.json}" "$bundle/controls.json"
+  done
+
   for pass in chrome_hexrain{,_light,_cells,_scatter,_desktop}.frag; do
     test -s "${packages.hexrain-qt}/$pass.qsb"
     for bundle in ${packages.hexrain} ${packages.hexrain-native} ${packages.hexrain-android}; do

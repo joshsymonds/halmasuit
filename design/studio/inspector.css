@@ -1,0 +1,47 @@
+#parametersButton {border:1px solid #f4c6863b;background:#f4c6860b;color:var(--gold);min-height:32px}
+#parametersButton:hover {background:#f4c68619}
+#parameters {width:min(860px,96vw);padding:0;overflow:hidden}
+#parameters[open] {display:flex;flex-direction:column;height:min(790px,94dvh)}
+#parameters .heading,#parameters .tools,#parameters .foot {padding:14px 20px;flex:none}
+#parameters h2 {font-size:19px}
+#parameters h2 span {color:var(--mute);font-weight:450}
+#parameters .tools {padding-top:0;gap:8px}
+#parameters .foot {color:var(--mute);font-size:12px}
+#parameters :is(input:not([type=range]),select) {background:#0b1019;border:1px solid #303948;border-radius:7px;height:34px;padding:0 9px;font-size:13px;min-width:0;appearance:auto}
+#parameters .tools input {width:230px}
+#parameters .columns {display:grid;grid-template-columns:188px 1fr;min-height:0;flex:1;border-block:1px solid var(--line)}
+#parameters nav {display:flex;flex-direction:column;gap:4px;background:#0e131c;padding:12px;overflow:auto}
+#parameters nav button {justify-content:start;color:#b4becd;flex-shrink:0}
+#parameters .selected,#parameters nav button.selected {color:var(--gold);background:#f4c68612;border-color:#f4c68655}
+#fields {overflow:auto;overscroll-behavior:contain;padding:0 24px;scrollbar-color:#424858 transparent}
+.param {padding:15px 0 19px}
+.param + .param {border-top:1px solid var(--line)}
+.param strong {font-size:14px;font-weight:560}
+.param code,.param .description,.param .edit span,.param label {color:var(--mute);font-size:12px}
+.param .description {line-height:1.5;margin:0 0 13px}
+.param .row {gap:12px}
+.param .revert {height:27px;font-size:12px;color:var(--teal)}
+.param .revert:disabled {color:var(--mute);opacity:1}
+.param.modified strong {color:var(--teal)}
+.param .numeric {width:114px;text-align:right;font:13px var(--mono);flex:none}
+.param .edit span {min-width:29px}
+.param .edit input:first-child {flex:1}
+.param .timing {margin-top:14px;padding:12px;background:#74d9cc09;border-radius:8px}
+.param label {flex:1;min-width:0}
+.param .timing :is(input,select) {width:100%;margin-top:6px}
+@media(max-width:660px) {
+  #parameters .columns {display:flex;flex-direction:column}
+  #parameters nav {flex-direction:row;flex:none;padding:8px}
+  #parameters nav button {height:30px}
+  #parameters .heading,#parameters .tools,#parameters .foot {padding:10px 12px}
+  #parameters .tools {padding-top:0;gap:4px}
+  #parameters .tools input {flex:1;width:0}
+  #parameters .tools .spacer {display:none}
+  #parameters .tools select {max-width:114px}
+  #fields {padding:0 13px}
+  .param .row {gap:6px}
+  .param code {overflow:hidden;text-overflow:ellipsis}
+  .param .numeric {width:95px}
+  .param .timing {padding:7px}
+  .param strong {flex:none}
+}

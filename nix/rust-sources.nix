@@ -120,7 +120,11 @@ let
   files = lib.fileset.toSource {
     inherit root;
     fileset = lib.fileset.difference
-      (lib.fileset.unions ([ ../.cargo ../rust-toolchain.toml ] ++ map (pkg: pkg.dir) local))
+      (lib.fileset.unions (
+        [ ../.cargo ../rust-toolchain.toml ]
+        ++ lib.optionals backdrop [ ../hexrain/controls.json ../hexrain/scenes/wallpaper.json ]
+        ++ map (pkg: pkg.dir) local
+      ))
       (lib.fileset.unions (map lib.fileset.maybeMissing excluded));
   };
 in

@@ -4611,7 +4611,10 @@ impl WallpaperTimer {
 )]
 fn main() -> io::Result<()> {
     // A creator command never adopts bootstrap descriptors or starts the server.
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("backdrop")) {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "backdrop" || arg == "studio")
+    {
         #[cfg(feature = "backdrop")]
         {
             if let Err(error) = backdrop::run() {

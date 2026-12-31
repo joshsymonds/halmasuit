@@ -50,6 +50,7 @@ def check(root, vm):
     compositor = {"login-flash", "visual-halmasuit-clear", "vt-cooperative-switch"}
     comment = b"\n// cache probe\n"
     edit("crates/halmasuit/src/backdrop/template/main.glsl", comment, {"halmasuit-backdrop"}, set())
+    edit("hexrain/controls.json", b"\n", {"halmasuit-backdrop"}, set())
     edit("crates/halmasuit/src/studio_gl.rs", comment, {"halmasuit-backdrop"}, set())
     edit("tests/fixtures/wallpaper-shader.glsl", comment, set(), {"vt-cooperative-switch"})
     edit("crates/halmasuit/tests/lifecycle.rs", comment, set(), set())

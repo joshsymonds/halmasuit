@@ -2,6 +2,7 @@
 mod controls;
 mod panel;
 mod render;
+mod studio;
 mod window;
 
 use std::ffi::OsString;
@@ -182,6 +183,12 @@ pub fn run() -> io::Result<()> {
         ));
     }
     crate::audit_renderer()?;
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "studio")
+    {
+        return studio::run();
+    }
     // Smithay sends shader compiler diagnostics through tracing.
     tracing_subscriber::fmt()
         .without_time()
