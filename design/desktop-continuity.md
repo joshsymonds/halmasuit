@@ -263,3 +263,28 @@ word takes the regular NVIDIA packet setup.
 Check `HS-DP event=boot_vsc` for the actual decision. Only `keep=1`
 exercises this hypothesis. A successful flip still requires optical
 verification.
+
+### Checking the boot picture against login
+
+Run `just lab-timeline-check RUN --expect greeter-cadence --handoff --no-write`
+for these normal-speed images. They omit the intrusive CRC sampler, so
+the separate `production` profile cannot verify its active-head requirement.
+The cadence check requires the same compositor to prepare, start and
+finish any observed firmware dissolve before launching the first greeter.
+`overlay_minus_dissolve_end_us` is the signed gap to the first overlay
+commit. A negative value means the overlay arrived while the picture
+was still present, including during diagnostic holds.
+
+| Gnomon run (UTC) | Overlay minus end | Order | VSC preserved |
+| --- | ---: | --- | --- |
+| 20261230T232909Z | −5.840 s | fail | uninstrumented |
+| 20261230T233616Z | −7.937 s | fail | uninstrumented |
+| 20261230T235355Z | +3.159 s | pass | no |
+| 20261231T000022Z | +3.226 s | pass | yes |
+
+On 4fe7508 the retained DP-3 flip completed at 6.491 s and DP-2 at
+6.608 s. The logo dissolved from 6.611 to 8.621 s, the greeter launched
+at 10.535 s and its first overlay arrived at 11.846 s. The driver
+recorded no primary retrain on any of the four boots, including both
+filmed blackouts. Neither the flip timestamps nor the VSC decision
+can establish uninterrupted panel light on the unfilmed runs.

@@ -1539,6 +1539,34 @@ class HandoffTest(unittest.TestCase):
         sampled = build(with_journal(files, [*lines, crc_sample("card0", "42", 700_000, ROOTFS_UNIT)]))
         self.assertEqual(timeline.greeter_cadence(sampled), ["lab-crc ran during the timing experiment"])
 
+    def test_cadence_rejects_early_greeter_even_if_overlay_arrives_late(self):
+        def cue(name, stamp, pid=41):
+            fields = {"message": "firmware dissolve " + name}
+            return journal_line(json.dumps({"target": "halmasuit::drm", "fields": fields}),
+                                unit=HALMASUIT_UNIT, mono=stamp, pid=pid)
+
+        def spawn(stamp):
+            return halmasuit_line({"event": "greeter_spawned", "pid": 50}, mono=stamp, pid=41)
+
+        def failures(*extra):
+            rows = [
+                cue("ready", 10), cue("started", 20),
+                halmasuit_line(CLIENT_PAYLOAD, mono=60, pid=41),
+                *extra,
+            ]
+            report = timeline.greeter_cadence(build(with_journal(complete_files(), rows)))
+            return [message for message in report if "dissolve" in message]
+
+        done = cue("finished", 40)
+        self.assertEqual(failures(done, spawn(50)), [])
+        for early in (15, 30, 40):
+            self.assertTrue(failures(done, spawn(early), spawn(55)))
+        self.assertTrue(failures(spawn(50)))
+        self.assertTrue(failures(done))
+        self.assertTrue(failures(cue("finished", 40, pid=42), spawn(50)))
+        self.assertTrue(failures(done, done, spawn(50)))
+        self.assertTrue(failures(cue("timed out before greeter", 40), spawn(50)))
+
     def test_driver_and_camera_clocks_use_trusted_sources(self):
         driver = "nvidia-modeset: HS-DP event=mode_begin head=2 width=2560"
         pulse = json.dumps({"target": "halmasuit::drm", "fields": {

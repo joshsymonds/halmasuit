@@ -87,8 +87,9 @@ greeter-window checksum, or checksum after the first frame.
 
 Profile `greeter-cadence` keeps production's DRM takeover and greeter checks,
 requires the NVIDIA CRC sampler to be absent and looks for completed flip
-intervals on each bound output while the greeter is visible. It cannot
-establish pixel changes or input latency.
+intervals on each bound output while the greeter is visible. A firmware
+dissolve must finish in the same renderer before the first greeter launch.
+These markers cannot establish panel illumination or input latency.
 
 Profile `attended-login` checks a run in which a person logs in at the greeter
 through halmasuit. It reads only halmasuit events. The checks, one message each
@@ -200,6 +201,7 @@ DISSOLVE_TRACES = {
     "firmware dissolve ready": "ready",
     "firmware dissolve started": "started",
     "firmware dissolve finished": "finished",
+    "firmware dissolve timed out before greeter": "timeout",
     "firmware dissolve skipped: modeset required": "skipped_modeset",
     "firmware dissolve unavailable, showing wallpaper directly": "unavailable",
 }
@@ -1074,8 +1076,27 @@ def greeter_windows(timeline: Timeline) -> dict[str, list[dict[str, Any]]]:
     return windows
 
 
+def boot_reveal_failures(timeline: Timeline) -> list[str]:
+    # Some boots skip the firmware picture entirely. Once it is prepared,
+    # a missing end, timeout or restart cannot establish clean ordering.
+    cues = [e for e in timeline["events"] if e["kind"] == "handoff"
+            and e["source"] == HALMASUIT_UNIT
+            and DISSOLVE_TRACES.get(e["detail"]) in ("ready", "started", "finished", "timeout")]
+    if not cues:
+        return []
+    if [DISSOLVE_TRACES[e["detail"]] for e in cues] != ["ready", "started", "finished"]:
+        return ["incomplete or ambiguous firmware dissolve"]
+    spawn = next((e for e in timed_halmasuit(timeline) if e["detail"] == "greeter_spawned"), None)
+    if not spawn or not spawn["pid"] or any(e["pid"] != spawn["pid"] or e["mono_us"] is None for e in cues):
+        return ["cannot pair firmware dissolve with greeter launch in the same renderer"]
+    if cues[-1]["mono_us"] >= spawn["mono_us"]:
+        return ["greeter launched before firmware dissolve completion was established"]
+    return []
+
+
 def greeter_cadence(timeline: Timeline) -> list[str]:
     failures, _ = greeter_takeover(timeline)
+    failures += boot_reveal_failures(timeline)
     if timeline["sampler_starts"] or any(e["kind"] == "crc" for e in timeline["events"]):
         failures.append("lab-crc ran during the timing experiment")
     windows = greeter_windows(timeline)
@@ -1280,6 +1301,11 @@ def handoff_report(timeline: Timeline, entries: list[JournalEntry]) -> list[str]
                          f"measured_s={seconds:.3f} max_gap_ms={gap / 1000:.2f}")
     starts = [e["mono_us"] for e in markers if e["detail"] == "firmware dissolve started"]
     ends = [e["mono_us"] for e in markers if e["detail"] == "firmware dissolve finished"]
+    if len(ends) == 1:
+        spawn = when("greeter_spawned")
+        overlay = when("client_first_frame", role="overlay")
+        lines.append(f"greeter_spawned_us={us(spawn)} "
+                     f"overlay_minus_dissolve_end_us={us(overlay - ends[0] if overlay is not None else None)}")
     for launch in timeline["sampler_starts"]:
         lines.append(f"CRC sampler start_us={launch['mono_us']} unit={launch['unit']} stage={launch.get('stage', 'unknown')}")
     for event in timeline["events"]:
