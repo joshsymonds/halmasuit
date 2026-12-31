@@ -286,6 +286,12 @@ pub(super) struct Sample<'a> {
     pub inputs: &'a mut Inputs,
 }
 
+// The same asset can play at different local times in overlapping runs.
+// Repeated cues within one run still share one decoder and one texture.
+pub(super) fn video_origin(phases: &Value, index: usize) -> Option<usize> {
+    (phases[index]["type"] == "video").then(|| super::plan::clip_origin(phases, index))
+}
+
 pub(super) fn video(
     media: &mut Media,
     inputs: &mut Inputs,
@@ -294,7 +300,8 @@ pub(super) fn video(
     ms: f64,
     exact: bool,
 ) -> io::Result<Arc<RgbaImage>> {
-    let origin = super::plan::clip_origin(&draft["phases"], index);
+    let origin = video_origin(&draft["phases"], index)
+        .ok_or_else(|| io::Error::other("expected video phase"))?;
     let id = draft["phases"][index]["source"]
         .as_str()
         .ok_or_else(|| io::Error::other("missing video"))?;
