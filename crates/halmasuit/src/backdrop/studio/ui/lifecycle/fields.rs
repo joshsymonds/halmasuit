@@ -161,7 +161,7 @@ pub(in super::super) fn transition(ui: &mut e::Ui, s: &Value, row: usize, out: &
             ui.label(RichText::new("A stage ramp replaces the native close to black.").color(GOLD));
         }
     } else if row == 1 {
-        ui.small("A prompt ramp is preview-only and prevents native export.");
+        ui.small("An explicit linear ramp binds to the optional disk prompt.");
     } else if inherited {
         ui.label("Resume follows the Sign in ramp until you set its own duration.");
     } else if row == 6 {
