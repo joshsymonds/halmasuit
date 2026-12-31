@@ -17,7 +17,7 @@ fn replay_uses_original_source_layout_clock_and_nondefault_sweep_value() -> io::
     let mut draft = json!({"nativeTurns":false,"assets":{"local":{"text":"unsaved"}},
         "controls":{"hexrain":{"base":{},"phases":{}}}});
     let mut status = json!({"revision":17,"ms":8500,"width":640,"height":360,
-        "heads":2,"hz":120,"active":"hexrain"});
+        "heads":2,"hz":120,"active":"hexrain","asset_id":"hexrain"});
     let cmd = json!({"op":"sweep","key":"frontSunCount","min":4,"max":6,
         "step":1,"frames":4,"warmup":0});
     let snapshot = Snapshot::new(&draft, &status, &cmd)?;
@@ -245,7 +245,7 @@ fn disk_shader_changes_only_invalidate_contributing_frames() -> io::Result<()> {
 
 #[test]
 fn attached_sweep_uses_manifest_units_defaults_and_bounds() -> io::Result<()> {
-    let status = json!({"active":"hexrain","width":640,"height":360,"heads":1,"hz":60,"ms":0});
+    let status = json!({"active":"hexrain","asset_id":"hexrain","width":640,"height":360,"heads":1,"hz":60,"ms":0});
     let points = |cmd: &Value| Snapshot::new(&json!({}), &status, cmd).map(|s| s.values);
     let command = |s: &str| {
         super::super::commands::parse(&s.split_whitespace().map(str::to_owned).collect::<Vec<_>>())
@@ -281,7 +281,7 @@ fn attached_sweep_uses_active_shader_step_and_unit() -> io::Result<()> {
         "min":0,"max":10,"step":2,"unit":"px","animatable":true}}});
     let draft = json!({"assets":{"local":{"type":"shader","text":"uniform int count;",
         "manifest":manifest}},"controls":{}});
-    let status = json!({"active":"local","width":640,"height":360,"heads":1,"hz":60,"ms":0});
+    let status = json!({"active":"local","asset_id":"local","width":640,"height":360,"heads":1,"hz":60,"ms":0});
     let cmd = json!({"op":"sweep","key":"lights","min":"2px","max":6});
     let snapshot = Snapshot::new(&draft, &status, &cmd)?;
     assert_eq!(snapshot.values, [json!(2), json!(4), json!(6)]);
@@ -294,6 +294,9 @@ fn attached_sweep_uses_active_shader_step_and_unit() -> io::Result<()> {
         "key":"lights","value":9,"duration_ms":0}),
     )?;
     let mut status = status;
+    status["asset_id"] = Value::Null;
+    assert!(Snapshot::new(&draft, &status, &cmd).is_err());
+    status["asset_id"] = json!("local");
     status["ms"] = json!(10000);
     let mut cmd = cmd;
     cmd["phase"] = json!("desktop");

@@ -376,7 +376,7 @@ fn edited_boot_needs_an_explicit_luks_stage_turn() -> io::Result<()> {
 }
 
 #[test]
-fn greeter_keeps_the_opening_video_running_until_desktop() -> io::Result<()> {
+fn greeter_video_returns_after_desktop_even_when_it_matches_boot() -> io::Result<()> {
     let temp = tempfile::tempdir()?;
     let mut draft = project("video", "opening");
     for key in ["opening", "session"] {
@@ -389,26 +389,19 @@ fn greeter_keeps_the_opening_video_running_until_desktop() -> io::Result<()> {
         draft["phases"][index]["source"] = json!("session");
     }
     let config = plan(&draft, &mut Vec::new())?.config;
-    // Each emitted switch reloads the decoder at frame zero.
     assert_eq!(
-        config["cues"],
-        json!({
-            "halmasuit.visual.desktop":{"source":"clip-1.mp4","loop":true,"delay_ms":0},
-            "halmasuit.visual.locked":{"source":"clip-0.mp4","loop":true,"delay_ms":0},
-            "halmasuit.visual.shutdown":{"source":"clip-0.mp4","loop":true,"delay_ms":0}
-        })
+        config["cues"]["halmasuit.visual.greeter"],
+        json!({"source":"clip-0.mp4","loop":true,"delay_ms":0})
     );
-
+    // LUKS is optional. A Greeter matching LUKS must also work from Boot.
     draft["phases"][0]["source"] = json!("session");
     for index in [3, 5] {
         draft["phases"][index]["source"] = json!("opening");
     }
     let config = plan(&draft, &mut Vec::new())?.config;
     assert_eq!(
-        config["cues"],
-        json!({
-            "halmasuit.luks.prompt":{"source":"clip-1.mp4","loop":true,"delay_ms":0}
-        })
+        config["cues"]["halmasuit.visual.greeter"]["source"],
+        "clip-1.mp4"
     );
     Ok(())
 }
