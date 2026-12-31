@@ -14,6 +14,7 @@ pub(super) struct Motion {
     track: Track,
     targets: HashMap<String, Target>,
     target: Phase,
+    closing: Option<Duration>,
     timeout: Option<Duration>,
     last_activity: Duration,
 }
@@ -26,6 +27,7 @@ impl Default for Motion {
             track,
             targets: HashMap::new(),
             target: Phase::Boot,
+            closing: None,
             timeout: None,
             last_activity: Duration::ZERO,
         }
@@ -119,12 +121,17 @@ impl Motion {
             Phase::Boot => 1.,
             Phase::Greeter | Phase::Locked => 2.,
             Phase::Desktop => 3.,
-            Phase::Shutdown => 0.,
+            Phase::Shutdown => {
+                // Freeze the palette and any interrupted turn. The cell pass
+                // closes each tile directly from its current orientation.
+                self.track
+                    .retarget(at, self.position(at), Duration::ZERO, Duration::ZERO);
+                self.closing = Some(at);
+                return;
+            }
         };
         // Keep the same turn speed even if login overtakes the greeter.
-        // Power-off gets a shorter window and never waits for animation.
-        let seconds_per_turn = if target == Phase::Shutdown { 1.5 } else { 3.0 };
-        let duration = Duration::from_secs_f32((to - self.position(at)).abs() * seconds_per_turn);
+        let duration = Duration::from_secs_f32((to - self.position(at)).abs() * 3.0);
         self.track.retarget(at, to, Duration::ZERO, duration);
     }
 
@@ -151,8 +158,18 @@ impl Motion {
         (boundary(frame), Some(boundary(frame + 1)))
     }
 
+    pub(super) fn closure(&self, at: Duration) -> f32 {
+        self.closing.map_or(0., |start| {
+            (at.saturating_sub(start).as_secs_f32() / super::CLOSE_DURATION.as_secs_f32()).min(1.)
+        })
+    }
+
     pub(super) fn position(&self, at: Duration) -> f32 {
-        self.track.sample(at)
+        if self.closure(at) >= 1. {
+            0.
+        } else {
+            self.track.sample(at)
+        }
     }
 }
 
@@ -309,7 +326,22 @@ mod tests {
     }
 
     #[test]
-    fn shutdown_runs_back_through_wall_and_boot_and_stays_black() {
+    fn shutdown_preserves_an_interrupted_turn_and_rejects_late_cues() {
+        let ms = Duration::from_millis;
+        let mut m = Motion::default();
+        m.retarget(ms(3000), Phase::Desktop);
+        let start = m.position(ms(7150));
+        m.retarget(ms(7150), Phase::Shutdown);
+        assert_eq!(m.closure(ms(7150)), 0.);
+        assert_eq!(m.position(ms(8050)), start);
+        assert_eq!(m.closure(ms(8050)), 0.5);
+        assert!(!m.retarget(ms(8100), Phase::Greeter));
+        assert_eq!(m.closure(ms(8950)), 1.);
+        assert_eq!(m.position(ms(8950)), 0.);
+    }
+
+    #[test]
+    fn shutdown_holds_the_source_palette_then_stays_black() {
         let ms = Duration::from_millis;
         let mut m = Motion::default();
         m.retarget(ms(0), Phase::Desktop);
@@ -318,8 +350,9 @@ mod tests {
         m.retarget(ms(9600), Phase::Locked);
         for (at, expected) in [
             (9500, 3.),
-            (11000, 2.),
-            (12500, 1.),
+            (10400, 3.),
+            (11299, 3.),
+            (11300, 0.),
             (14000, 0.),
             (15000, 0.),
         ] {

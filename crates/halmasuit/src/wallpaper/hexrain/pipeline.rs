@@ -232,6 +232,9 @@ impl Pipeline {
         update: bool,
     ) -> io::Result<()> {
         let stage = frame.values["hsStage"][0];
+        let closing = frame.values["hsClose"][0];
+        let reversing = stage >= 3. && closing > 0.;
+        let moving = reversing || (stage.fract() != 0. && closing < 0.16);
         let scatter = self.objects.programs[SCATTER] != 0;
         let sizes = [
             frame.cells,
@@ -259,13 +262,13 @@ impl Pipeline {
                 gl.ActiveTexture(unit);
                 gl.BindTexture(gl::TEXTURE_2D, texture);
             }
-            if (update || resized) && (pass != SCATTER || (scatter && stage.fract() != 0.)) {
+            if (update || resized) && (pass != SCATTER || (scatter && moving)) {
                 self.pass(gl, pass, texture, sizes[i], &frame.values)?;
             }
         }
         self.sizes = Some(sizes);
         let size = target.size();
-        let color = if self.objects.programs[DESKTOP] != 0 && stage >= 3.0 {
+        let color = if self.objects.programs[DESKTOP] != 0 && stage >= 3.0 && closing == 0. {
             DESKTOP
         } else {
             COLOR

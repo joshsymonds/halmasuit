@@ -165,13 +165,15 @@ impl Render {
         if self.previous["stage"] != point.values["stage"] {
             self.previous["stage"] = point.values["stage"].clone();
         }
+        if let Some(progress) = point.values.get("shutdown_progress") {
+            self.previous["shutdown_progress"] = progress.clone();
+        }
         if self.previous != point.values {
             self.scene.preview_scene(&manifest.scene(&point.values)?)?;
             self.previous = point.values.clone();
         }
         // Even identical clock samples must redraw the passes, never reuse a cached image.
-        self.scene
-            .preview_stage(serde_json::from_value(point.values["stage"].clone())?)?;
+        self.scene.preview_motion(&point.values)?;
         let w = i32::from(self.layout.width);
         let size = (w, i32::from(self.layout.height));
         let canvas = (w * i32::from(self.layout.heads), size.1).into();

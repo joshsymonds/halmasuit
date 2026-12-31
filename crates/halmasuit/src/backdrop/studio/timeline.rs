@@ -69,12 +69,11 @@ impl Clip {
         let from = manifest.resolve(edits, index.checked_sub(1).map(|i| PHASES[i]));
         let to = manifest.resolve(edits, Some(phase));
         let ramps = edits.phases.get(phase).cloned().unwrap_or_default();
-        let distance = (stage(&to)? - stage(&from)?).abs();
-        let turn = if phase == "shutdown" { 1500. } else { 3000. };
+
         let default_ms = if ramps.contains_key("stage") {
             0.
         } else {
-            turn * distance
+            super::story::turn_ms(stage(&from)?, stage(&to)?, phase == "shutdown")?
         };
         let duration_ms = ramps
             .values()
@@ -99,8 +98,16 @@ impl Clip {
     ) -> io::Result<(Value, Duration)> {
         let elapsed = self.duration_ms * progress;
         let mut values = self.to.clone();
+        let closing = self.phase == "shutdown" && !self.ramps.contains_key("stage");
+        if closing {
+            let progress = fraction(elapsed, 0, self.turn_ms);
+            values["shutdown_progress"] = json!(progress);
+            if progress < 1. {
+                values["stage"] = json!(stage(&self.from)?);
+            }
+        }
         if progress < 1. {
-            if !self.ramps.contains_key("stage") {
+            if !closing && !self.ramps.contains_key("stage") {
                 values["stage"] = blend(
                     &self.from["stage"],
                     &self.to["stage"],

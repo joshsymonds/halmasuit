@@ -7,7 +7,7 @@ The end of initrd boot selects graphite. Mapping the greeter also selects
 graphite if that signal was missed. Enter, a hidden prompt and a rejected
 passphrase have no effect on the animation. Opening the session
 starts the turn to Satin while the desktop prepares its first frame.
-Shutdown reverses the sequence and holds black. Each cue retargets
+Logout returns to the graphite greeter. Shutdown closes directly to black. Each cue retargets
 the current motion. None delays input, login or power-off. All heads
 share the animation clock and the same virtual canvas.
 The DMS panel elevation is disabled in Halmasuit.
@@ -29,8 +29,13 @@ canvas. Distance schedules the moment each tile turns edge-on, with up to
 30 ms of jitter. Individual turns take 0.72 to 0.99 seconds. On long canvases
 the variation shrinks so the far side turns before the nearest corner. Gold catches
 the bevels and shines through the gaps as they open. Other stages retain
-their scattered timing and 0.90 to 1.74 second turns. Shutdown plays the
-same motion in reverse at twice the speed, so the gold wave travels inward.
+their scattered timing and 0.90 to 1.74 second turns.
+
+Desktop shutdown plays the sign-in turn backward in 1.8 seconds. Each tile
+keeps its axis and relative timing. The same reflections and shafts of light
+are visible as it turns, with black in place of graphite. From other phases,
+including interrupted turns, tiles use the same schedule to close from their
+current angles. An explicit shutdown stage track overrides this motion.
 
 `lib.mkHexrain` compiles the [Hexrain sources](../../hexrain/) in this
 checkout. Run `just hexrain-bundle` to build the default bundle.

@@ -394,13 +394,15 @@ impl Sample<'_> {
             let values = story::sample_at(m, &edits, self.ms, schedule)?;
             match &mut c.source {
                 Source::Rain(r, previous) => {
-                    let stage = serde_json::from_value(values["stage"].clone())?;
                     previous["stage"] = values["stage"].clone();
+                    if let Some(progress) = values.get("shutdown_progress") {
+                        previous["shutdown_progress"] = progress.clone();
+                    }
                     if *previous != values {
                         r.preview_scene(&m.scene(&values)?)?;
                         previous.clone_from(&values);
                     }
-                    r.preview_stage(stage)?;
+                    r.preview_motion(&values)?;
                 }
                 Source::Shader(s) => s.preview_values(&uniforms(m, &values)?),
                 _ => {}

@@ -50,8 +50,11 @@ fn renderer_value(value: f64) -> io::Result<f32> {
 
 // Match hexrain::Motion::turn_to, including rounding to a Duration.
 pub(super) fn turn_ms(from: f64, to: f64, shutdown: bool) -> io::Result<f64> {
+    if shutdown {
+        return Ok(crate::wallpaper::hexrain::CLOSE_DURATION.as_secs_f64() * 1000.);
+    }
     let distance = (renderer_value(to)? - renderer_value(from)?).abs();
-    let seconds = distance * if shutdown { 1.5 } else { 3. };
+    let seconds = distance * 3.;
     Ok(Duration::from_secs_f32(seconds).as_secs_f64() * 1000.)
 }
 
@@ -64,6 +67,7 @@ struct Ramp {
 }
 
 enum Interpolation {
+    Close,
     Linear,
     Smooth,
     Renderer { from: f32, to: f32 },
@@ -77,6 +81,7 @@ impl Ramp {
         let elapsed = ms - self.start;
         let t = elapsed / self.duration;
         let weight = match self.interpolation {
+            Interpolation::Close => return self.from,
             Interpolation::Smooth => t * t * 2.0_f64.mul_add(-t, 3.),
             Interpolation::Linear => t,
             Interpolation::Renderer { from, to } => {
@@ -160,18 +165,21 @@ impl Track {
             if track.ramps.is_empty() && (to - base).abs() == 0. {
                 continue;
             }
-            let interpolation = if smooth {
-                Interpolation::Smooth
-            } else if control.binding == "track.stage"
-                || (control.kind == "float" && control.binding.starts_with("uniform."))
-            {
-                Interpolation::Renderer {
-                    from: renderer_value(from)?,
-                    to: renderer_value(to)?,
-                }
-            } else {
-                Interpolation::Linear
-            };
+            let interpolation =
+                if cue == "shutdown" && control.binding == "track.stage" && target.is_none() {
+                    Interpolation::Close
+                } else if smooth {
+                    Interpolation::Smooth
+                } else if control.binding == "track.stage"
+                    || (control.kind == "float" && control.binding.starts_with("uniform."))
+                {
+                    Interpolation::Renderer {
+                        from: renderer_value(from)?,
+                        to: renderer_value(to)?,
+                    }
+                } else {
+                    Interpolation::Linear
+                };
             track.ramps.push(Ramp {
                 start,
                 duration,
@@ -280,6 +288,11 @@ pub fn sample_at(
             continue;
         }
         let track = Track::replay(key, control, edits, ms, schedule, number)?;
+        if let Some(ramp) = track.ramps.last()
+            && matches!(ramp.interpolation, Interpolation::Close)
+        {
+            values["shutdown_progress"] = json!(((ms - ramp.start) / ramp.duration).clamp(0., 1.));
+        }
         if control.kind == "integer" && !hexrain {
             // GLSL integers step only at completion. Hexrain light counts
             // instead weight the final light continuously.
@@ -411,6 +424,38 @@ mod tests {
     }
 
     #[test]
+    fn shutdown_matches_the_isolated_clip_and_preserves_interrupted_unlock() -> io::Result<()> {
+        let manifest = serde_json::from_str(MANIFEST)?;
+        let edits = Edits::default();
+        let clip = super::super::timeline::Clip::new(&manifest, &edits, "shutdown")?;
+        let (point, time) = clip.point(0.5, None, 0.)?;
+        assert_eq!(time, Duration::from_millis(20400));
+        let frame = sample(&manifest, &edits, 20400.)?;
+        for key in ["stage", "shutdown_progress"] {
+            assert_eq!(frame[key], point[key]);
+        }
+        let mut early = DEFAULT;
+        early.0[6] = 17500;
+        let frame = sample_at(&manifest, &edits, 18400., early)?;
+        close(&frame["stage"], 2.5);
+        close(&frame["shutdown_progress"], 0.5);
+        close(&sample_at(&manifest, &edits, 19300., early)?["stage"], 0.);
+        Ok(())
+    }
+
+    #[test]
+    fn authored_shutdown_stage_overrides_the_native_close() -> io::Result<()> {
+        let manifest = serde_json::from_str(MANIFEST)?;
+        let edits = serde_json::from_value(json!({"base":{},"phases":{
+            "shutdown":{"stage":linear(1.,1000,0)}
+        }}))?;
+        let frame = sample(&manifest, &edits, 20000.)?;
+        close(&frame["stage"], 2.);
+        assert!(frame.get("shutdown_progress").is_none());
+        Ok(())
+    }
+
+    #[test]
     fn shared_clock_replays_turns_after_shutdown() -> io::Result<()> {
         let manifest = serde_json::from_str(MANIFEST)?;
         let edits = Edits::default();
@@ -419,12 +464,13 @@ mod tests {
             assert_eq!(DEFAULT.phase(start - 0.1), i.saturating_sub(1));
         }
         let times = [
-            0., 1500., 3000., 5000., 6500., 8000., 11000., 13000., 16000., 19500., 21750., 24000.,
+            0., 1500., 3000., 5000., 6500., 8000., 11000., 13000., 16000., 19500., 20400., 21300.,
+            21750., 24000.,
         ];
         let mut frames = Vec::new();
         for (ms, stage) in times
             .into_iter()
-            .zip([0., 0.5, 1., 1., 1.5, 2., 3., 3., 2., 3., 1.5, 0.])
+            .zip([0., 0.5, 1., 1., 1.5, 2., 3., 3., 2., 3., 3., 0., 0., 0.])
         {
             let frame = sample(&manifest, &edits, ms)?;
             close(&frame["stage"], stage);

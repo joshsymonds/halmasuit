@@ -28,6 +28,7 @@ layout(std140, binding = 0) uniform buf {
     float qt_Opacity;
 #ifdef HS_CANVAS
     float scatterPitch;
+    float hsClose;
 #endif
 #ifdef HS_SCALED
     float turnPitch;
@@ -118,6 +119,18 @@ layout(binding = 2) uniform sampler2D lightTex;
 layout(binding = 3) uniform sampler2D scatterTex;
 #endif
 #endif
+
+#if defined(HS_CANVAS) && !defined(HS_DESKTOP)
+#define HS_CLOSE ubuf.hsClose
+#else
+#define HS_CLOSE 0.0
+#endif
+
+// A settled desktop can replay the entire sign-in lighting pass. Keep
+// the actual source material for shutdown from any other starting pose.
+bool reverseSignIn() {
+    return HS_STAGE >= 3.0 && HS_CLOSE > 0.0;
+}
 
 const float PI3 = 1.04719755;        // π / 3
 const float TWO_PI = 6.28318531;
@@ -662,7 +675,7 @@ vec3 columnLight(vec2 px, vec3 ro, vec3 rd, float surface,float dx,float dy,floa
 
 #endif
 // Shade a scale hit.
-vec3 shadeScale(Hit hit, vec3 ro, vec3 rd, float i, float pitchX, float pitchY,
+vec3 shadeMaterial(Hit hit, vec3 ro, vec3 rd, float i, float pitchX, float pitchY,
                 float apothem, float halfT) {
     vec4 d03, d45;
     cellDeltas(hit.cell, d03, d45);
@@ -670,7 +683,7 @@ vec3 shadeScale(Hit hit, vec3 ro, vec3 rd, float i, float pitchX, float pitchY,
     // order into a ~20% slower pass.
     vec4 q = cellTexel(hit.cell, 8.0);      // orientation (scale-local → world)
     vec4 pose = cellTexel(hit.cell, 9.0);   // height, flip angle, flip axis
-    bool turning = fract(HS_STAGE) > 0.0;
+    bool turning = fract(HS_STAGE) > 0.0 || HS_CLOSE > 0.0;
     vec3 world = ro + rd * hit.t;
     vec4 lightA = lightAt(world.xy, 0.0);   // underglow, front reach
     vec4 lightB = lightAt(world.xy, 1.0);   // front colour, front darkness
@@ -831,7 +844,7 @@ vec3 shadeScale(Hit hit, vec3 ro, vec3 rd, float i, float pitchX, float pitchY,
     }
     // The ray hit chooses the material. Do not tint the projected
     // lattice cell: a neighbouring tile may be crossing this pixel.
-    if (HS_STAGE < 3.0) {
+    if (HS_STAGE < 3.0 || reverseSignIn()) {
         float opening = max(0.0, sin(pose.y));
         vec3 ice = risingSun(underglow,lightB.rgb);
         vec3 glint=vec3(0);
@@ -863,7 +876,7 @@ vec3 shadeScale(Hit hit, vec3 ro, vec3 rd, float i, float pitchX, float pitchY,
             vec3 resting = HS_STAGE < 1.0 ? vec3(0.0) :
                 (HS_STAGE < 2.0 ? vec3(0.015, 0.03, 0.065) : color);
             if (pose.y > 1.57)
-                resting = HS_STAGE < 1.0 ? vec3(0.) : vec3(0.04 + 0.05 * lip);
+                resting = HS_STAGE < 1.0 || reverseSignIn() ? vec3(0.) : vec3(0.04 + 0.05 * lip);
             float bevel = 1.0 - smoothstep(0.0, 1.35, halfT - abs(hit.p.z));
             float roll = 0.5 + 0.5 * dot(normal, normalize(vec3(-0.3,-0.8,0.52)));
             vec3 metal = mix(vec3(0.019,0.027,0.048),vec3(0.17,0.24,0.35),roll * roll);
@@ -880,6 +893,7 @@ vec3 shadeScale(Hit hit, vec3 ro, vec3 rd, float i, float pitchX, float pitchY,
             return mix(resting, metal + reflection, opening);
         }
         if (hit.side < 0.0) {
+            if (reverseSignIn()) return vec3(0.0);
             if (HS_STAGE < 1.0) return opening*(ice*0.025 + glint*rim*0.50);
             float key = max(0.0, dot(normal, normalize(vec3(-0.45, -0.84, 0.32))));
             float raised = clamp(0.5 + pose.x / max(2.0 * ubuf.heightRange, 0.001), 0.0, 1.0);
@@ -907,6 +921,27 @@ vec3 shadeScale(Hit hit, vec3 ro, vec3 rd, float i, float pitchX, float pitchY,
     return color;
 }
 
+const vec3 closeBlue = vec3(0.18, 0.48, 1.0);
+
+// Apply the close to the actual ray hit, including partially covered
+// neighbours. Reuse the current material until the bevel takes over.
+vec3 shadeScale(Hit hit, vec3 ro, vec3 rd, float i, float pitchX, float pitchY,
+                float apothem, float halfT) {
+    float turn = HS_CLOSE > 0.0 && !reverseSignIn() ? cellTexel(hit.cell, 5.0).w : 0.0;
+    if (turn >= 0.64) return vec3(0.0);
+    vec3 surface = vec3(0.0);
+    if (turn < 0.50)
+        surface = shadeMaterial(hit, ro, rd, i, pitchX, pitchY, apothem, halfT);
+    if (turn <= 0.0) return surface;
+    // Light only the exposed side. Outlining the cap leaves a hollow
+    // hexagon as the face goes dark.
+    surface *= 1.0 - smoothstep(0.18, 0.50, turn);
+    if (hit.face < 0.5) return surface;
+    float bevel = 1.0 - smoothstep(0.0, 2.4, halfT - abs(hit.p.z));
+    float gleam = smoothstep(0.21, 0.47, turn) * (1.0 - smoothstep(0.47, 0.64, turn));
+    return surface + closeBlue * (0.12 + 0.58 * bevel) * gleam;
+}
+
 // Reach of neighbour k into this cell (cell pass): k = 0..3 in r03, 4, 5
 // in the zw of d45's texel.
 float reachAt(vec4 r03, vec4 d45, int k) {
@@ -924,14 +959,22 @@ vec3 gapGlow(vec2 px, vec2 cell, vec2 local, vec3 ro, vec3 rd, float pitchY, flo
     vec4 d03, d45;
     cellDeltas(cell, d03, d45);
     float opening = edgeOpening(cell, d03, d45, local, halfT);
-    if (HS_STAGE < 3.0) {
+    if (HS_CLOSE > 0.0 && !reverseSignIn()) {
+        float turn = cellTexel(cell, 5.0).w;
+        if (turn > 0.0) {
+            float gleam = smoothstep(0.16, 0.48, turn) * (1.0 - smoothstep(0.48, 0.80, turn));
+            return underlayer(ro, rd, opening) * (1.0 - smoothstep(0.0, 0.25, turn))
+                 + closeBlue * 0.055 * gleam;
+        }
+    }
+    if (HS_STAGE < 3.0 || reverseSignIn()) {
         float angle = cellTexel(cell, 9.0).y;
         float spill = max(0.0, sin(angle));
         vec3 light = underlayer(ro, rd, max(spill, opening));
         vec3 ice = vec3(0.27, 0.73, 1.0);
         float lum = dot(light, vec3(0.25, 0.60, 0.15));
         vec3 base = HS_STAGE < 2.0 ? ice * (0.14 + lum) : light;
-        vec3 back = HS_STAGE < 1.0 ? vec3(0.0) : vec3(min(lum, 0.30));
+        vec3 back = HS_STAGE < 1.0 || reverseSignIn() ? vec3(0.0) : vec3(min(lum, 0.30));
         // Keep the backlight visible on the dark side of the field without
         // washing out tiles already resting on their new face.
         vec3 radiance = mix(base, back, smoothstep(0.0, 3.14159265, angle));
@@ -960,7 +1003,7 @@ vec3 scaleField(vec2 px, float i, float pitchX, float pitchY) {
     vec3 ro = vec3(ubuf.iResolution.xy * 0.5, camDist);
     vec3 rd = normalize(vec3(px, 0.0) - ro);
 #ifdef HS_SCATTER
-    if (fract(HS_STAGE) == 0.0) return vec3(0.0);
+    if (fract(HS_STAGE) == 0.0 && !reverseSignIn()) return vec3(0.0);
     vec3 bloom = haloLight(px, ro, rd, pitchX, pitchY, apothem);
     if (!needsSurface(px, ro)) return bloom;
 #endif
@@ -998,7 +1041,7 @@ vec3 scaleField(vec2 px, float i, float pitchX, float pitchY) {
 #else
     vec3 fog=vec3(0.0);
 #ifndef HS_DESKTOP
-    if (fract(HS_STAGE) != 0.0) {
+    if (reverseSignIn() || (fract(HS_STAGE) != 0.0 && HS_CLOSE < 0.16)) {
 #ifdef HS_ANDROID
         vec2 uv = (px - ubuf.windowGeom.xy) / (ceil(ubuf.windowGeom.zw * 0.25) * 4.0);
 #elif defined(HS_CANVAS)
@@ -1010,6 +1053,7 @@ vec3 scaleField(vec2 px, float i, float pitchX, float pitchY) {
         vec2 uv = (px - ubuf.windowGeom.xy) / (ceil(ubuf.windowGeom.zw * 0.5) * 2.0);
 #endif
         fog = texture(scatterTex, uv).rgb;
+        if (!reverseSignIn()) fog *= 1.0 - smoothstep(0.0, 0.16, HS_CLOSE);
     }
 #endif
     if (hit.t > 1e29)
@@ -1048,6 +1092,10 @@ void main() {
 }
 #else
 void main() {
+    if (HS_CLOSE >= 1.0) {
+        fragColor = vec4(0.0, 0.0, 0.0, 1.0);
+        return;
+    }
 #ifdef HS_CANVAS
 #ifdef HS_SCALED
     // Map the smaller target back onto this exact viewport, including
@@ -1170,10 +1218,14 @@ void main() {
     vec3 finalColor = mix(finalColor2D, color3D, ubuf.modeAmount);
     // The desktop's flat accent layer must not cover the holes or
     // shine through the back of a turning tile.
-    if (HS_STAGE < 3.0) {
+    if (HS_STAGE < 3.0 || reverseSignIn()) {
         float angle = cellTexel(cellIdx, 9.0).y;
         float accent = HS_STAGE >= 2.0 ? 1.0 - smoothstep(0.0, 0.6, angle) : 0.0;
         finalColor = mix(color3D, finalColor, accent);
+    }
+    if (HS_CLOSE > 0.0 && !reverseSignIn()) {
+        float turn = cellTexel(cellIdx, 5.0).w;
+        finalColor = mix(finalColor, color3D, smoothstep(0.0, 0.15, turn));
     }
     float a = mix(alpha2D, 1.0, ubuf.modeAmount);
 

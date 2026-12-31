@@ -683,7 +683,7 @@ mod tests {
         let mut edits = status["draft"]["controls"]["hexrain"].clone();
         assert_eq!(
             native_turn_ms(&status, &edits, "shutdown", &json!(0)),
-            Some(4500)
+            Some(1800)
         );
         // Desktop starts at stage 2 and is halfway to 3 when Lock interrupts.
         edits["phases"]["desktop"]["stage"] = json!({

@@ -22,6 +22,8 @@ use smithay::utils::{Logical, Rectangle, Size, Transform};
 use super::backend::{Retained, WallpaperBackend};
 use crate::drm::SceneElement;
 
+pub const CLOSE_DURATION: Duration = Duration::from_millis(1800);
+
 type Uniforms = HashMap<String, Vec<f32>>;
 
 struct Prepared {
@@ -50,6 +52,7 @@ pub struct Hexrain {
     epoch: Option<Instant>,
     motion: motion::Motion,
     stage: f32,
+    closure: f32,
     time: Duration,
     prepared: Option<Prepared>,
     // Retain separate textures even for identically-sized outputs. Frame
@@ -93,6 +96,7 @@ impl Hexrain {
             motion,
             // Offline stills and benchmarks default to the ordinary desktop.
             stage: 3.,
+            closure: 0.,
             time: Duration::ZERO,
             prepared: None,
             targets: HashMap::new(),
@@ -123,10 +127,20 @@ impl Hexrain {
             return Err(io::Error::other("expected Hexrain stage between 0 and 3"));
         }
         self.stage = stage;
+        self.closure = 0.;
         // Stage changes invalidate the draws, but the shared grid and
         // uniform storage remain reusable throughout a profile sweep.
         if let Some(prepared) = &mut self.prepared {
             prepared.buffers.clear();
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "backdrop")]
+    pub(crate) fn preview_motion(&mut self, values: &serde_json::Value) -> io::Result<()> {
+        self.preview_stage(serde_json::from_value(values["stage"].clone())?)?;
+        if let Some(progress) = values.get("shutdown_progress") {
+            self.closure = serde_json::from_value(progress.clone())?;
         }
         Ok(())
     }
@@ -140,7 +154,11 @@ impl Hexrain {
     ) -> io::Result<SceneElement> {
         let size = viewport.size;
         let extent = extent_of(viewport);
-        let (pixels, pitch) = color_target(size, self.stage, self.pipeline.scaled_turns);
+        let (pixels, pitch) = color_target(
+            size,
+            self.stage,
+            self.pipeline.scaled_turns && self.closure == 0.,
+        );
         let prepared = match &mut self.prepared {
             Some(p) if p.canvas == canvas => {
                 if p.at != at {
@@ -165,6 +183,10 @@ impl Hexrain {
             }
         };
         let frame = &mut prepared.frame;
+        frame
+            .values
+            .get_mut("hsClose")
+            .expect("scene supplies hsClose")[0] = self.closure;
         frame
             .values
             .get_mut("hsStage")
@@ -255,6 +277,7 @@ impl WallpaperBackend for Hexrain {
         let (time, next) = self.motion.sample(epoch.elapsed());
         self.time = time;
         self.stage = self.motion.position(time);
+        self.closure = self.motion.closure(time);
         next.map(|deadline| epoch + deadline)
     }
 

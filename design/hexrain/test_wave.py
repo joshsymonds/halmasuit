@@ -128,6 +128,36 @@ def check(bundle, *, scaled):
                 assert min(angles) == 1, angles
             previous = angles
         print(f"{w}x{h} unlock wave passed")
+        # Capture the actual graphite-to-Satin path at the same lattice
+        # positions. Reversing must preserve each tile's delay and weight.
+        sign_in = []
+        for step in range(101):
+            program["ubuf.hsStage"].value = 2 + step / 100
+            vao.transform(output, mode=moderngl.POINTS)
+            sign_in.append(array("f", output.read()))
+            assert gl.error == "GL_NO_ERROR"
+        for stage in (1, 2, 3, 2.45):
+            program["ubuf.hsStage"].value = stage
+            for step in range(101):
+                program["ubuf.hsClose"].value = step / 100
+                vao.transform(output, mode=moderngl.POINTS)
+                angles = array("f", output.read())
+                assert gl.error == "GL_NO_ERROR"
+                if step == 0:
+                    initial = angles
+                    previous = [0.] * len(points)
+                travel = [abs(a - b) for a, b in zip(angles, initial)]
+                assert all(a <= b + 1e-6 <= 1.00001 for a, b in zip(previous, travel)), travel
+                progress = [d / max(a, 1 - a) for d, a in zip(travel, initial)]
+                expected = sign_in[100 - step]
+                assert all(abs(a - b) < 2e-6 for a, b in zip(progress, expected)), (
+                    stage, step, progress, expected
+                )
+                if step == 100:
+                    assert min(travel) >= (0.499 if stage == 2.45 else 0.999), travel
+                previous = travel
+        program["ubuf.hsClose"].value = 0
+        print(f"{w}x{h} reverse sign-in shutdown passed")
 
 
 if __name__ == "__main__":

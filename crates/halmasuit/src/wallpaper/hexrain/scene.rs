@@ -125,6 +125,7 @@ impl Scene {
         // The host has no DMS panel. Keep the underlying terrain continuous.
         values.insert("barZoneEnabled".into(), vec![0.]);
         values.insert("hsStage".into(), vec![3.]);
+        values.insert("hsClose".into(), vec![0.]);
         values.insert("cellSize".into(), vec![fround(cell_size)]);
         values.insert("qt_Opacity".into(), vec![1.]);
         values.insert(

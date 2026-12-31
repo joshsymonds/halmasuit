@@ -14,7 +14,8 @@ layout(location = 0) out vec4 fragColor;
 // shifted half a pitch).
 //
 //   j 0..5    edge bucket j:  rgb = 2D-layer stream activations A/B/C on
-//                             that edge (wind-weighted), a = cell height (px)
+//                             that edge (wind-weighted), a = depth (px)
+//                             except j 5 during shutdown (local progress)
 //   j 6, 7    xy (and zw of j 6): height of neighbour k minus this
 //             scale's (px, signed), k = 0..3 / 4..5; zw of j 7: reach of
 //             neighbours 4, 5 (as j 10)
@@ -35,6 +36,9 @@ layout(std140, binding = 0) uniform buf {
     float qt_Opacity;
 #ifdef HS_SCALED
     float turnPitch;
+#endif
+#ifdef HS_CANVAS
+    float hsClose;
 #endif
     float hsStage;  // 0 black, 1 boot, 2 wall, 3 desktop
     float iTime;
@@ -117,18 +121,18 @@ vec2 scaleTilt(vec2 center) {
 
 // One smooth turn, anywhere in the three-second window. The depth seed
 // makes a given tile feel the same weight through successive turns.
-float cellFlipPhase(vec2 center) {
-    if(ubuf.hsStage>=3.0)return 0.0;
+float stageFlipPhase(vec2 center, float stage) {
+    if(stage>=3.0)return 0.0;
     float thickness=hash(center*0.023+vec2(83.0,29.0));
     float span=mix(0.30,0.58,thickness);
     float i=max(1.0,ubuf.cellSize);
     float row=floor(center.y/(1.7320508*i)+0.5);
     vec2 key=vec2(floor(center.x/(2.0*i)-0.5*mod(row,2.0)+0.5),row)
-        +floor(ubuf.hsStage)*vec2(111.0,59.0);
+        +floor(stage)*vec2(111.0,59.0);
 #ifdef HS_CANVAS
     float seed = hash(key + vec2(11.5,37.2));
     float start = (1.0 - span) * seed;
-    if (floor(ubuf.hsStage) == 1.0) {
+    if (floor(stage) == 1.0) {
         // The field centre is 146.5 px down a centred 240 px panel.
         // One origin for the entire canvas, including tiled outputs.
         vec2 origin = ubuf.iResolution.xy * 0.5 + vec2(0.0, 26.5);
@@ -153,9 +157,28 @@ float cellFlipPhase(vec2 center) {
 #else
     float start=(1.0-span)*hash(key+vec2(11.5,37.2));
 #endif
-    float t=clamp((fract(ubuf.hsStage)-start)/span,0.0,1.0);
+    float t=clamp((fract(stage)-start)/span,0.0,1.0);
     float p=smoothstep(0.0,1.0,t);
-    return floor(ubuf.hsStage)==1.0 ? p : 1.0-p;
+    return floor(stage)==1.0 ? p : 1.0-p;
+}
+
+#ifdef HS_CANVAS
+// Retrace the graphite-to-Satin turn, including the stage-specific seed.
+float closePhase(vec2 center) {
+    return stageFlipPhase(center, 3.0 - ubuf.hsClose);
+}
+#endif
+
+float cellFlipPhase(vec2 center) {
+    float pose = stageFlipPhase(center, ubuf.hsStage);
+#ifdef HS_CANVAS
+    if (ubuf.hsClose > 0.0) {
+        // Graphite faces the opposite way to ice and Satin. An interrupted
+        // tile starts at its actual angle and closes over the visible face.
+        return mix(pose, pose < 0.5 ? 1.0 : 0.0, closePhase(center));
+    }
+#endif
+    return pose;
 }
 
 vec4 axisAngle(vec3 axis, float angle) {
@@ -334,6 +357,12 @@ void main() {
 
     if (j < 5.5) {
         fragColor = edgeStreams(cellCenter, j, i);
+#ifdef HS_CANVAS
+        // Only texel zero supplies depth. Reuse the spare alpha of
+        // texel five for the local turn without growing the cell grid.
+        if (j > 4.5 && ubuf.hsClose > 0.0 && ubuf.hsStage < 3.0)
+            fragColor.w = closePhase(cellCenter);
+#endif
         return;
     }
     if (j > 9.5) {
