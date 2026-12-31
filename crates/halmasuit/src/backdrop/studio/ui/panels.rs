@@ -91,7 +91,10 @@ impl Files {
             }
             ui.add(e::TextEdit::singleline(&mut self.asset).hint_text("Local asset path"));
             if gold(ui, "Import") {
-                out.push(json!({"op":"import","path":self.asset,"type":self.kind}));
+                out.push(json!({
+                    "op":"import","path":self.asset,"type":self.kind,
+                    "phase":s["phase"],"revision":s["revision"]
+                }));
             }
         });
         let active = string(s.get("asset_id").unwrap_or(&s["active"]));
@@ -274,7 +277,7 @@ impl Files {
                     keep = false;
                 }
             } else if ui.button("Reload from disk").clicked() {
-                out.push(op("reload"));
+                out.push(json!({"op":"reload","revision":s["revision"]}));
             }
         });
         if keep {

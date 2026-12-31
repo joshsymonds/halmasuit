@@ -23,24 +23,50 @@ CONTINUITY = """{ inputs, pkgs, ... }: {
 
 
 def rehearse(root):
-    home = root / "home-manager/hosts/gnomon.nix"
-    continuity = root / "hosts/gnomon/continuity.nix"
-    home.parent.mkdir(parents=True)
-    continuity.parent.mkdir(parents=True)
+    for fixture in ("pin-fixture.nix", "pin-consumers.nix"):
+        (root / fixture).write_text(CHECK.with_name(fixture).read_text())
     inputs = {"halmasuit": "halmasuit"}
     locked = dict(type="github", owner="joshsymonds", repo="halmasuit", rev=SHA)
     nodes = {"root": {"inputs": inputs}, "halmasuit": {"locked": locked}}
     failures = []
 
-    def check(name, *, studio=HOME, compositor=CONTINUITY, sha=SHA, accept=False):
-        home.write_text(studio)
-        continuity.write_text(compositor)
+    def lock(name, sha=SHA, *, accept=False):
         (root / "flake.lock").write_text(json.dumps({"root": "root", "nodes": nodes}))
         result = subprocess.run([CHECK, sha], cwd=root, capture_output=True, text=True)
         if result.returncode != (0 if accept else 1):
             failures.append(f"{name} returned {result.returncode} {result.stderr}")
 
+    def check(name, *, studio=HOME, compositor=CONTINUITY, override="{}", accept=False,
+              must_reject=False):
+        (root / "home.nix").write_text(studio)
+        (root / "continuity.nix").write_text(compositor)
+        (root / "override.nix").write_text("{ pkgs, ... }: " + override)
+        result = subprocess.run(
+            ["nix", "eval", "--json", "--file", "pin-fixture.nix"],
+            cwd=root, capture_output=True, text=True,
+        )
+        if result.returncode:
+            if accept or must_reject or result.returncode != 1:
+                failures.append(f"{name} returned {result.returncode} {result.stderr}")
+        elif not accept and json.loads(result.stdout) is not False:
+            failures.append(f"{name} accepted an invalid configuration")
+        elif accept and json.loads(result.stdout) != {
+            "compositor": "/expected/compositor", "studio": "/expected/studio"
+        }:
+            failures.append(f"{name} returned unexpected paths")
+
+    lock("shared lock", accept=True)
     check("shared pin", accept=True)
+    check("local alias", accept=True, studio=(
+        "{ inputs, ... }: let editor = " + STUDIO + "; in { home.packages = [ editor ]; }"))
+    check("different module overrides compositor", override="{ package = pkgs.halmasuit; }",
+          must_reject=True)
+    check("different module disables initrd", override="{ fromInitrd.enable = false; }",
+          must_reject=True)
+    check("wrong Studio", studio=HOME.replace(STUDIO, "pkgs.halmasuit-studio"),
+          must_reject=True)
+    check("scaled Hexrain", compositor=CONTINUITY.replace("nativeTurns = true;", ""),
+          must_reject=True)
     check("host system", accept=True,
           studio=HOME.replace("x86_64-linux", "${pkgs.stdenv.hostPlatform.system}"))
     check("spaced pin", accept=True,
@@ -61,14 +87,13 @@ def rehearse(root):
     ]:
         check(selection, studio=HOME.replace(STUDIO, selection))
     check("commented home", studio="# " + HOME)
-    check("quoted example", studio=f'example = "{STUDIO}";')
+    check("quoted example", studio=HOME.replace(STUDIO, f'pkgs.halmasuit-studio "{STUDIO}"'))
     check("unused studio", studio=HOME.replace("home.packages", "example"))
     for selection in ["\n# " + MODULE + "\n", MODULE + "-extra", "other." + MODULE]:
         check(selection, compositor=CONTINUITY.replace(MODULE, selection))
     check("unused module", compositor=CONTINUITY.replace("imports", "example"))
-    check("foreign module and stale native flag", compositor=(
-        "imports = [ other.inputs.halmasuit.nixosModules.continuity ]; "
-        "nativeTurns = false; old_nativeTurns = true;"))
+    check("foreign module and stale native flag", compositor=CONTINUITY.replace(
+        MODULE, "other." + MODULE).replace("nativeTurns = true;", "nativeTurns = false;"))
     check("stale native flag", compositor=CONTINUITY.replace(
         "nativeTurns = true;", "nativeTurns = false; old_nativeTurns = true;"))
     check("commented native", compositor=CONTINUITY.replace("nativeTurns", "# nativeTurns"))
@@ -85,10 +110,10 @@ def rehearse(root):
         "services.halmasuit = { package = pkgs.halmasuit; };",
     ]:
         check(override, compositor=CONTINUITY.replace("imports =", override + " imports ="))
-    check("stale revision", sha="0" * 40)
+    lock("stale revision", sha="0" * 40)
     inputs["studio"] = "studio"
     nodes["studio"] = nodes["halmasuit"]
-    check("split pin")
+    lock("split pin")
     if failures:
         raise SystemExit("\n".join(failures))
     print("Shared pin and consumer fixtures passed")

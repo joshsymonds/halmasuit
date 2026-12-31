@@ -11,30 +11,6 @@ jq -e --arg sha "$sha" '
   ([$inputs[] | select(type == "string") | $nodes[.].locked |
     select(.owner == "joshsymonds" and .repo == "halmasuit")] | length == 1)
 ' flake.lock >/dev/null
-# Lexical preflight only. Ignore comments and quoted examples, then require
-# one complete selection. The on-host closure check verifies the store path.
-consumer_source() {
-    # Normalize selection dots without joining separate identifiers.
-    jq -Rs '
-      "#[^\\n]*|/\\*.*?\\*/" as $comment |
-      "\"(?:\\\\.|[^\"\\\\])*\"|\u0027\u0027.*?\u0027\u0027" as $string |
-      gsub($comment + "|" + $string; " "; "m") |
-      gsub("\\s*[.]\\s*"; ".")
-    ' "$1"
-}
-consumer_source home-manager/hosts/gnomon.nix | jq -e '
-  "(x86_64-linux|\\$\\{\\s*pkgs[.]stdenv[.]hostPlatform[.]system\\s*\\})" as $system |
-  ("inputs[.]halmasuit[.]packages[.]" + $system + "[.]halmasuit-studio") as $studio |
-  test("(^|[;{])\\s*home[.]packages\\s*=\\s*(with\\s+pkgs\\s*;\\s*)?\\[([^]]*\\s)?" +
-       $studio + "(?=\\s|\\])")
-' >/dev/null
-consumer_source hosts/gnomon/continuity.nix | jq -e '
-  "(^|[;{])\\s*" as $binding |
-  test($binding + "imports\\s*=\\s*\\[([^]]*\\s)?inputs[.]halmasuit[.]nixosModules[.]continuity(?=\\s|\\])") and
-  test("(^|[=\\s(])inputs[.]halmasuit[.]lib[.]mkHexrain\\s*\\{\\s*" +
-       "([^{}]*;\\s*)?nativeTurns\\s*=\\s*true\\s*;") and
-  # continuity sets fromInitrd.enable and defaults the compositor to the
-  # shared input. A local package override breaks that inference.
-  (test($binding + "(services[.]halmasuit[.])?(package|fromInitrd([.]enable)?)\\s*=") | not)
-' >/dev/null
-printf 'Shared lock and consumer source checks passed for %s\n' "$sha"
+# Resolve consumer options in pin-consumers.nix on the target. A source
+# match cannot distinguish a local alias from a package overridden elsewhere.
+printf 'Shared lock check passed for %s\n' "$sha"

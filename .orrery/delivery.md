@@ -28,8 +28,9 @@ Record the accepted Halmasuit SHA as `HS` and the new nix-config SHA as
    `github:joshsymonds/halmasuit/<full HS>`, preserving follows. Run
    `nix flake lock` and review the exact lock diff. Resolve unrelated churn
    before proceeding. Run the accepted checkout's `tests/studio/pin-check "$HS"`
-   from nix-config. This is a source check only. The disposable positive,
-   stale and duplicate fixtures run with `tests/studio/pin-test`.
+   from nix-config. This checks the lock only. Use `tests/studio/pin-test`
+   for disposable lock and consumer fixtures. The effective consumer
+   checks below are mandatory on Gnomon.
 4. Stage just the reviewed configuration paths. Sign with `git commit -S`,
    verify the signature and diff, record CFG, push normally and read back
    the remote ref before pulling on Gnomon. Reconcile any intervening
@@ -67,15 +68,32 @@ the recorded login. Record the leader's start time and the running Niri
 executable via `/proc/<MainPID>/exe`. Confirm the same login, processes,
 user service invocations and responsive desktop survive the switch.
 
-Build locally and compare against the active closure. Save the previous
-system path and generation as rollback anchors.
+In a Bash shell over SSH, set `HS` to the verified full Halmasuit SHA. Stop on
+any failure. Compare the merged compositor and Home Manager packages with
+the two expected outputs from that input. Check initrd ownership and
+native Hexrain in the same evaluation. A package can be in the closure
+even when another module overrides the service. Save the previous system
+path and generation as rollback anchors.
 
 ```sh
+set -euo pipefail
+export HS="${HS:?set the verified Halmasuit SHA}"
+pins=$(nix eval --impure --json --expr '
+  let
+    flake = builtins.getFlake (toString ./.);
+    input = flake.inputs.halmasuit;
+  in
+  assert input.rev == builtins.getEnv "HS";
+  import (input.outPath + "/tests/studio/pin-consumers.nix") {
+    inherit input;
+    config = flake.nixosConfigurations.gnomon.config;
+    user = "joshsymonds";
+  }')
+compositor=$(jq -er .compositor <<<"$pins")
+studio=$(jq -er .studio <<<"$pins")
 base=.#nixosConfigurations.gnomon.config
 old=$(readlink -f /run/current-system)
 next=$(nix build --no-link --print-out-paths "$base.system.build.toplevel")
-compositor=$(nix eval --raw "$base.services.halmasuit.package.outPath")
-studio=$(nix eval --impure --raw --expr   '(builtins.getFlake (toString ./.)).inputs.halmasuit.packages.x86_64-linux.halmasuit-studio.outPath')
 nix store diff-closures "$old" "$next"
 nix-store -qR "$next" | grep -Fx "$compositor"
 nix-store -qR "$next" | grep -Fx "$studio"
@@ -91,8 +109,8 @@ actually win. Review diff exit 1 as changes. Stop on read errors.
 unit=halmasuit-niri.service
 systemctl --user cat "$unit" graphical-session.target dms.service
 systemctl --user list-dependencies --reverse "$unit"
-diff -ru --no-dereference "$old/etc/systemd/user/" "$next/etc/systemd/user/"
-diff -u "$old/etc/systemd/user/$unit" "$next/etc/systemd/user/$unit"
+diff -ru --no-dereference "$old/etc/systemd/user/" "$next/etc/systemd/user/" || test "$?" -eq 1
+diff -u "$old/etc/systemd/user/$unit" "$next/etc/systemd/user/$unit" || test "$?" -eq 1
 ```
 
 Follow changed links and compare contents, including drop-ins, dependency
