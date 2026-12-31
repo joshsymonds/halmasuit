@@ -224,7 +224,14 @@ pub(super) fn persist(path: &Path, draft: &Value, original: Option<&[u8]>) -> io
     // The directory remains stable across atomic replacement. Both Studio
     // writers hold its advisory lock from the snapshot check through rename.
     let directory = fs::File::open(base)?;
-    directory.lock()?;
+    // Saving runs on the window thread. Let the caller retry a busy directory.
+    directory.try_lock().map_err(|error| match error {
+        fs::TryLockError::WouldBlock => io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "draft directory is busy, retry saving",
+        ),
+        fs::TryLockError::Error(error) => error,
+    })?;
     if let Some(original) = original {
         if fs::read(path)? != original {
             return Err(io::Error::other(
@@ -240,20 +247,35 @@ pub(super) fn persist(path: &Path, draft: &Value, original: Option<&[u8]>) -> io
 
 fn load_shader(asset: &mut Value, path: &Path) -> io::Result<()> {
     let text = fs::read_to_string(path)?;
-    let manifest: Value = match fs::read(path.with_file_name("controls.json")) {
+    // main.glsl owns the directory manifest by convention. A sibling with
+    // no custom uniforms can stand alone. Never detach an existing manifest
+    // on reload just because the new source lost its declarations.
+    let standalone = asset["manifest"].is_null()
+        && path.file_name().is_some_and(|name| name != "main.glsl")
+        && path.with_file_name("main.glsl").is_file()
+        && declarations(&text).is_empty();
+    let manifest = if standalone {
+        Value::Null
+    } else {
+        shader_manifest(path, &asset["manifest"])?
+    };
+    asset["text"] = json!(text);
+    asset["manifest"] = manifest;
+    Ok(())
+}
+
+fn shader_manifest(path: &Path, embedded: &Value) -> io::Result<Value> {
+    match fs::read(path.with_file_name("controls.json")) {
         Ok(bytes) => {
             let value: Value = serde_json::from_slice(&bytes)?;
             if !value.is_object() {
                 return Err(io::Error::other("expected a controls.json object"));
             }
-            value
+            Ok(value)
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Value::Null,
-        Err(e) => return Err(e),
-    };
-    asset["text"] = json!(text);
-    asset["manifest"] = manifest;
-    Ok(())
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(embedded.clone()),
+        Err(e) => Err(e),
+    }
 }
 
 pub fn import(draft: &mut Value, path: &Path, kind: &str) -> io::Result<String> {
