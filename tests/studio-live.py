@@ -17,6 +17,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "studio"))
+import journeys
+from legacy import legacy_project
 import regressions
 from fixtures import SHADER, check_content, child, desktop_command, display, ffmpeg, media, pixels, wait
 
@@ -87,14 +89,15 @@ class Studio:
         assert len(ids) == len(rows)
         return ids
 
-    def start(self, process, previous):
+    def start(self, process, previous, *, pause=True):
         def new_window():
             assert process.poll() is None, "Studio exited before registration"
             return self.targets() - previous
 
         target, = wait("window registration", new_window)
         self.target = target
-        self.call("pause")
+        if pause:
+            self.call("pause")
         return target
 
     def call(self, op="status", *, reject=False, **kwargs):
@@ -674,7 +677,12 @@ def exercise(app, shader, image, video):
         app.cli("attach", target, "set", "frontSunCount", "6", rejected=True)
         assert not (app.root / "halmasuit-studio.json").exists()
     with child(*app.desktop, **app.options) as window:
-        first = app.start(window, set())
+        first = app.start(window, set(), pause=False)
+        journeys.exercise(app, evaluate)
+        legacy = legacy_project(app.root)
+        opened = app.call("open", path=legacy, discard=True)
+        assert opened["end_ms"] == 24000 and "journeys" not in opened["draft"]
+        app.call("pause")
         app.call("cue", phase="desktop")
         subscription(app)
         timeline(app)
@@ -682,7 +690,7 @@ def exercise(app, shader, image, video):
         profiling(app)
         regressions.slow_viewport(app)
         app.call("save", path=app.root / "first.json")
-        with child(app.binary, "open", **app.options) as other:
+        with child(app.binary, "open", legacy, **app.options) as other:
             second = app.start(other, {first})
             assert app.targets() == {first, second}
             app.cli("attach", '{"op":"status"}', rejected=True)
