@@ -131,7 +131,7 @@ pub(in super::super) fn transition(ui: &mut e::Ui, s: &Value, row: usize, out: &
         if ui
             .selectable_label(
                 authored.is_some(),
-                if authored.is_some() {
+                if authored.is_some() || inherited {
                     "Stage ramp"
                 } else {
                     "Linear ramp"

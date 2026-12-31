@@ -78,6 +78,7 @@ fn visible_preview_uses_its_own_texture_even_on_switch() {
 #[test]
 fn simultaneous_step_does_not_retarget_a_record_click() {
     let ctx = Context::default();
+    ctx.set_fonts(super::super::fonts::load().unwrap());
     let s = snapshot(&Document::simulator(None).unwrap());
     for editing in [false, true] {
         let mut ui = Ui {
@@ -116,6 +117,7 @@ fn simultaneous_step_does_not_retarget_a_record_click() {
 #[test]
 fn explicit_prompt_ramp_is_editable_and_resettable() {
     let ctx = Context::default();
+    ctx.set_fonts(super::super::fonts::load().unwrap());
     let mut doc = Document::simulator(None).unwrap();
     doc.edit(
         1,
@@ -136,6 +138,7 @@ fn explicit_prompt_ramp_is_editable_and_resettable() {
         );
         (out, commands)
     };
+    draw(vec![]);
     let (out, _) = draw(vec![]);
     text_center(&out, "Easing");
     let (_, commands) = draw(click_at(text_center(&out, "Remove override")));
@@ -145,6 +148,7 @@ fn explicit_prompt_ramp_is_editable_and_resettable() {
 impl Ui {
     pub(in super::super) fn open_lifecycle(&mut self, s: &Value) {
         let ctx = Context::default();
+        ctx.set_fonts(super::super::fonts::load().unwrap());
         let mut draw = |events| {
             ctx.run_ui(
                 e::RawInput {
@@ -155,6 +159,7 @@ impl Ui {
                 |root| assert!(self.show(root, &[], s).is_empty()),
             )
         };
+        draw(vec![]);
         let idle = draw(vec![]);
         draw(click_at(text_center(&idle, "Lifecycle")));
     }

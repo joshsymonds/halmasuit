@@ -151,15 +151,37 @@ mod tests {
 
 #[test]
 fn legacy_resume_loops_the_independent_unlock_track() -> io::Result<()> {
-    let doc = super::document::Document::open(None)?;
-    let clip = Clip::new(
-        doc.draft(),
-        Selection {
-            from: Some(4),
-            row: 5,
-            imported_resume: true,
-        },
-    )?;
-    assert!(clip.history.events().last().unwrap().legacy());
+    use serde_json::json;
+    let mut doc = super::document::Document::open(None)?;
+    doc.edit(3, &json!({"op":"set","phase":"desktop","key":"stage","value":2.5,"duration_ms":700,"easing":"linear"}))?;
+    doc.edit(4, &json!({"op":"record","action":"unlock","ms":15000}))?;
+    let manifest = serde_json::from_str(super::MANIFEST)?;
+    let edits = serde_json::from_value(doc.draft()["controls"]["hexrain"].clone())?;
+    for (name, imported) in [("Main", true), ("Fork 1", false)] {
+        doc.edit(5, &json!({"op":"scenario","name":name}))?;
+        let details = doc.inspect(5);
+        assert_eq!(details["imported_resume"], imported);
+        let clip = Clip::new(
+            doc.draft(),
+            Selection {
+                from: Some(4),
+                row: 5,
+                imported_resume: details["imported_resume"].as_bool().unwrap(),
+            },
+        )?;
+        let unlock = clip.history.events().last().unwrap();
+        assert_eq!(unlock.legacy(), imported);
+        let sample = |elapsed| clip.history.sample(&manifest, &edits, unlock.ms + elapsed);
+        let midpoint = sample(1000.)?["stage"].as_f64().unwrap();
+        if imported {
+            assert!((2.2..2.4).contains(&midpoint));
+        } else {
+            assert_eq!(midpoint.to_bits(), 2.5_f64.to_bits());
+        }
+        assert_eq!(
+            sample(4000.)?["stage"].as_f64(),
+            details["values"]["stage"].as_f64()
+        );
+    }
     Ok(())
 }
