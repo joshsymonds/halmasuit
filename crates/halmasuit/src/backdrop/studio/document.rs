@@ -446,6 +446,28 @@ impl Document {
         self.forward.clear();
         true
     }
+    fn import(&self, next: &mut Value, index: usize, cmd: &Value) -> io::Result<Value> {
+        let kind = field(cmd, "type")?;
+        // Buffers outlive undo. Reserve IDs across branches, but leave
+        // gaps below sparse IDs from the draft available for imports.
+        let serial = (1..=u64::MAX)
+            .find(|n| !self.reserved_imports.contains(n))
+            .ok_or_else(|| io::Error::other("asset IDs exhausted"))?;
+        let new = format!("file-{serial}");
+        let temporary = project::import(next, Path::new(field(cmd, "path")?), kind)?;
+        if temporary != new {
+            let assets = next["assets"].as_object_mut().expect("validated assets");
+            let asset = assets.remove(&temporary).expect("imported asset");
+            assets.insert(new.clone(), asset);
+        }
+        assign(
+            next,
+            index,
+            &json!({"type":kind,"source":new,"phase":cmd["phase"]}),
+        )?;
+        Ok(json!(new))
+    }
+
     pub fn edit(&mut self, index: usize, cmd: &Value) -> io::Result<Value> {
         let op = field(cmd, "op")?;
         // Empty IDs are forbidden by project validation. A color label
@@ -504,27 +526,7 @@ impl Document {
             }
             "retime" | "chrome" => preview(&mut next, cmd)?,
             "assign" => assign(&mut next, index, cmd)?,
-            "import" => {
-                let kind = field(cmd, "type")?;
-                // Buffers outlive undo. Reserve IDs across branches, but leave
-                // gaps below sparse IDs from the draft available for imports.
-                let serial = (1..=u64::MAX)
-                    .find(|n| !self.reserved_imports.contains(n))
-                    .ok_or_else(|| io::Error::other("asset IDs exhausted"))?;
-                let new = format!("file-{serial}");
-                let temporary = project::import(&mut next, Path::new(field(cmd, "path")?), kind)?;
-                if temporary != new {
-                    let assets = next["assets"].as_object_mut().expect("validated assets");
-                    let asset = assets.remove(&temporary).expect("imported asset");
-                    assets.insert(new.clone(), asset);
-                }
-                assign(
-                    &mut next,
-                    index,
-                    &json!({"type":kind,"source":new,"phase":cmd["phase"]}),
-                )?;
-                result = json!(new);
-            }
+            "import" => result = self.import(&mut next, index, cmd)?,
             "relink" => {
                 let target = cmd["id"].as_str().unwrap_or(&id);
                 if next["assets"][target].is_null() {

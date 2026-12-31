@@ -231,7 +231,12 @@ python3 -B tests/studio/presentation.py "$bin" /path/to/sway-unwrapped/bin/sway
 ```
 
 The test starts a private 1252 × 1432 headless Sway output and captures
-only that output in memory. It waits for paused Boot at 1.5 s and Desktop
+only that output in memory. A virtual pointer on this private display
+selects the Sign in arrow. Pixels in the Lifecycle inspector must move
+while Main stays paused at 8.5 s with identical viewport bytes, draft,
+revision and sample time. Play in Simulator must then start playback.
+
+The test opens a legacy draft and waits for paused Boot at 1.5 s and Desktop
 at 8.5 s. At each cue the inspector and preview must both show varied
 colors, and consecutive preview samples must match. At least 25% of the
 sampled preview pixels must change by 16 or more in an RGB channel between
