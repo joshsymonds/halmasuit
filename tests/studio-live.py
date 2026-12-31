@@ -658,6 +658,7 @@ def exercise(app, shader, image, video):
         timeline(app)
         monitoring(app)
         profiling(app)
+        regressions.slow_viewport(app)
         app.call("save", path=app.root / "first.json")
         with child(app.binary, "open", **app.options) as other:
             second = app.start(other, {first})

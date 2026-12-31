@@ -2,11 +2,46 @@
 
 import fcntl
 import json
+import os
+import selectors
 import shutil
 import socket
 from pathlib import Path
 
 from fixtures import MARKERS, SHADER, ffmpeg, marked_clip
+
+
+def slow_viewport(app):
+    """Keep a PNG in flight while the attached editor changes frames."""
+    previous = app.rendered()
+    runtime = Path(app.options["env"]["XDG_RUNTIME_DIR"])
+    fifo = app.root / "viewport.png"
+    os.mkfifo(fifo)
+    with socket.socket(socket.AF_UNIX) as conn, selectors.DefaultSelector() as events:
+        conn.settimeout(10)
+        conn.connect(str(runtime / "halmasuit-studio" / app.target))
+        with os.fdopen(os.open(fifo, os.O_RDONLY | os.O_NONBLOCK), "rb", buffering=0) as pixels:
+            capacity = fcntl.fcntl(pixels, fcntl.F_SETPIPE_SZ, 4096)
+            events.register(pixels, selectors.EVENT_READ)
+            conn.sendall((json.dumps(dict(op="viewport", path=str(fifo))) + "\n").encode())
+            assert events.select(10), "viewport write did not start"
+            # A full pipe holds the writer. Playhead commands and the
+            # profile lease must remain available until we drain it.
+            changed = app.call("step", frames=1)
+            assert changed["frame"] > previous["frame"]
+            app.job("profile", frames=1, warmup=0)
+            total = 0
+            while True:
+                assert events.select(10), "viewport writer stalled"
+                chunk = pixels.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+            assert total > capacity, "PNG did not fill the fixture pipe"
+        with conn.makefile("rb") as response:
+            reply = json.loads(response.readline())
+        for key in ("frame", "rendered_ms", "rendered_layout", "rendered_revision"):
+            assert reply["result"][key] == reply[key] == previous[key], key
 
 
 def shared_editor(app, peer, shader):
