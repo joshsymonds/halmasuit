@@ -1,3 +1,118 @@
+# Studio on Gnomon
+
+Use only under the current Orrery shipping grant. This is a single-host Nix
+delivery. The separate public preview procedure below is out of scope.
+Record the accepted Halmasuit SHA as `HS` and the new nix-config SHA as
+`CFG`. Never deploy a moving branch or introduce a separate Studio input.
+
+## Publish the accepted source
+
+1. On Vermissian use dedicated clean worktrees of `joshsymonds/halmasuit`
+   and `joshsymonds/nix-config`. Check remotes, signatures, branch tips,
+   hooks and unrelated changes. Fetch first. Verify the Candidate with
+   `git verify-commit "$HS"` and `git merge-base --is-ancestor origin/main "$HS"`.
+   If the tip diverged, return to integration and review. Preserve both
+   histories. Check the accepted revision's actual quality and VM evidence,
+   including login-flash. The live app checks are in `tests/studio/run`.
+2. Push `git push origin "$HS:refs/heads/main"` with normal hooks. Confirm
+   the remote ref by `git ls-remote origin refs/heads/main` and inspect
+   the exact SHA's CI run (.github/workflows/ci.yml). Verify the revision
+   is fetchable via `nix flake metadata "github:joshsymonds/halmasuit/$HS"`.
+   No release tag, website, AUR or firmware operation belongs here.
+3. Read nix-config's current AGENTS.md. Start at its current remote default
+   branch tip. In home-manager/hosts/gnomon.nix add one home.packages item,
+   `inputs.halmasuit.packages.${pkgs.stdenv.hostPlatform.system}.halmasuit-studio`.
+   hosts/gnomon/continuity.nix already uses this input for the compositor,
+   hosted clients and Hexrain. Keep nativeTurns true and dual 120 Hz.
+   Set the existing flake.nix halmasuit URL to
+   `github:joshsymonds/halmasuit/<full HS>`, preserving follows. Run
+   `nix flake lock` and review the exact lock diff. Resolve unrelated churn
+   before proceeding. Run the accepted checkout's `tests/studio/pin-check "$HS"`
+   from nix-config. This is a source check only. The disposable positive,
+   stale and duplicate fixtures run with `tests/studio/pin-test`.
+4. Stage just the reviewed configuration paths. Sign with `git commit -S`,
+   verify the signature and diff, record CFG, push normally and read back
+   the remote ref before pulling on Gnomon. Reconcile any intervening
+   upstream commits without a force push.
+
+## Plan and activate on Gnomon only
+
+Start an SSH shell with `ssh joshsymonds@gnomon`. **All** commands in
+this section, including evaluations and Home Manager work, run there.
+Check hostname, clean tree, tracking branch and absence of unrelated local
+commits before `cd ~/nix-config && git pull --ff-only`. Verify HEAD equals
+CFG, inspect the lock against HS and read AGENTS.md again.
+
+Record these readings before and after activation. Identify the existing
+Wayland login by ID, user and leader with loginctl, and its nested compositor
+PID. Capture only process metadata, never the owner's screen or environment.
+
+```sh
+readlink -f /run/current-system /run/booted-system /nix/var/nix/profiles/system
+sudo nix-env -p /nix/var/nix/profiles/system --list-generations
+bootctl status
+loginctl list-sessions
+systemctl show halmasuit -p MainPID -p ActiveState -p ExecMainStartTimestamp
+pid=$(systemctl show halmasuit -p MainPID --value)
+sudo readlink "/proc/$pid/exe"
+pgrep -a -u "$USER" -x niri
+systemctl --failed
+```
+
+Build locally and compare against the active closure. Save the previous
+system path and generation as rollback anchors.
+
+```sh
+base=.#nixosConfigurations.gnomon.config
+old=$(readlink -f /run/current-system)
+next=$(nix build --no-link --print-out-paths "$base.system.build.toplevel")
+compositor=$(nix eval --raw "$base.services.halmasuit.package.outPath")
+studio=$(nix eval --impure --raw --expr   '(builtins.getFlake (toString ./.)).inputs.halmasuit.packages.x86_64-linux.halmasuit-studio.outPath')
+nix store diff-closures "$old" "$next"
+nix-store -qR "$next" | grep -Fx "$compositor"
+nix-store -qR "$next" | grep -Fx "$studio"
+sudo "$next/bin/switch-to-configuration" dry-activate
+```
+
+Inspect planned stops/restarts, generated service paths, initrd assets
+and competing Home Manager actions. The compositor package update is
+intended. Hold for unrelated changes or any risk of losing the existing
+session, seat or graphics stack. Confirm `restartIfChanged = false` in
+nix/module.nix is still effective. Keep an independent SSH connection.
+Only after reconciling the plan use Gnomon's update command or equivalent
+`sudo nixos-rebuild switch --flake .#gnomon` at exactly CFG. Never restart
+halmasuit, log out the user, or reboot to prove the new version.
+
+## Verify and recover
+
+- Match /run/current-system and the configured profile generation to next,
+  the service executable to the planned store path, and the boot loader's
+  default entry and initrd to that generation (`bootctl list` and the entry
+  for the selected generation). Report /run/booted-system, the still-running
+  initrd renderer PID, start time and /proc executable separately. The old
+  process normally survives until a future boot. Check both heads at 120 Hz,
+  active session leader and Niri identity, Home Manager status and journal.
+- In the user's normal environment check `type -a halmasuit halmasuit-studio`,
+  compare the resolved Studio command and desktop entry with the built
+  package, and check the icon. As the ordinary user launch Studio from the
+  desktop entry in a private Wayland test session or an authorized desktop.
+  Use `halmasuit-studio list` and explicitly select the new target. Exercise
+  status, seek, capture, profile and close as in design/studio/README.md.
+  Confirm hardware identity, pixels and job results. Rehearse the authored
+  export with `tests/studio/run` from HS using the installed command. It uses
+  disposable projects and a test module. Leave the owner's wallpaper intact.
+- Record both verified SHAs, old/new generations and store paths, observed
+  running versus boot-default identity, surviving session and evidence in
+  Orrery. If interrupted, inspect both remote refs, local HEADs, current
+  system/profile, boot entries, user profile and service state before any
+  retry. A failed activation can still change the boot default or user files.
+  Preserve logs, old generations and SSH access. Stop on mismatches and
+  notify the Director through Orrery. Review the saved generation's
+  dry-activate plan and any Home Manager recovery separately with the owner
+  before rollback. Do not repeat pushes or switch blindly.
+
+---
+
 # Halmasuit technical previews
 
 The public source and signed prerelease live in `joshsymonds/halmasuit`.

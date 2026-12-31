@@ -14,6 +14,8 @@ use smithay::backend::renderer::gles::{
 use super::{Uniforms, scene::Frame};
 
 mod program;
+#[cfg(feature = "backdrop")]
+pub(in crate::wallpaper) use program::preview_uniforms;
 mod state;
 
 const COLOR: usize = 2;

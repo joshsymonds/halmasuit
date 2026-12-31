@@ -1,0 +1,408 @@
+//! Live scene measurements. Keep one instance per renderer/context. Only
+//! bracket monitored draws, including the end call on draw failure.
+use std::path::Path;
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::time::{Duration, Instant};
+use std::{fs, io, thread};
+
+use serde_json::{Value, json};
+use smithay::backend::egl::EGLDevice;
+use smithay::backend::renderer::gles::{GlesRenderer, ffi};
+
+type Unavailable = &'static str;
+
+pub struct Metrics {
+    renderer: String,
+    previous: Option<(u64, Instant)>,
+    cadence_ns: Option<u128>,
+    submit_ns: Option<u128>,
+    gpu: Timer,
+    load: Load,
+}
+
+fn cadence(previous: Option<(u64, Instant)>, frame: u64, now: Instant) -> Option<u128> {
+    let (last, started) = previous?;
+    (last.checked_add(1) == Some(frame)).then(|| now.duration_since(started).as_nanos())
+}
+
+impl Metrics {
+    pub fn new(renderer: &mut GlesRenderer) -> io::Result<Self> {
+        let (info, bits) = renderer
+            .with_context(crate::studio_gl::device)
+            .map_err(io::Error::other)?;
+        let name = info["renderer"].as_str().unwrap_or_default();
+        let hardware = EGLDevice::device_for_display(renderer.egl_context().display())
+            .map_err(|_| "EGL device unknown")
+            .and_then(|device| {
+                if device.is_software()
+                    || ["llvmpipe", "softpipe", "swiftshader", "swrast"]
+                        .iter()
+                        .any(|s| name.to_ascii_lowercase().contains(s))
+                {
+                    Err("software renderer")
+                } else {
+                    Ok(device)
+                }
+            });
+        let timer = hardware.as_ref().map_err(|&why| why).and_then(|_| {
+            if (1..=64).contains(&bits) {
+                Ok(bits)
+            } else {
+                Err("elapsed timer unavailable")
+            }
+        });
+        let load = hardware.and_then(|device| {
+            let path = device
+                .render_device_path()
+                .map_err(|_| "no EGL render node")?;
+            Sampler::new(&path)
+        });
+        Ok(Self {
+            renderer: name.to_owned(),
+            previous: None,
+            cadence_ns: None,
+            submit_ns: None,
+            gpu: Timer {
+                bits: timer,
+                pending: None,
+                active: None,
+                sample: Err(timer.err().unwrap_or("no sample yet")),
+            },
+            load,
+        })
+    }
+
+    pub fn begin(&mut self, renderer: &mut GlesRenderer, frame: u64) {
+        let now = Instant::now();
+        if let Ok(load) = &mut self.load {
+            load.poll(now);
+        }
+        self.gpu.begin(renderer, frame);
+        let started = Instant::now();
+        self.cadence_ns = cadence(self.previous, frame, started);
+        self.previous = Some((frame, started));
+        self.submit_ns = None;
+    }
+
+    pub fn end(&mut self, renderer: &mut GlesRenderer) {
+        self.submit_ns = self
+            .previous
+            .map(|(_, started)| started.elapsed().as_nanos());
+        self.gpu.end(renderer);
+    }
+
+    pub fn status(&self) -> Value {
+        let load = self.load.as_ref().map_err(|&why| why);
+        let percent = load.and_then(Sampler::reading);
+        json!({
+            "renderer": self.renderer,
+            "frame": self.previous.map(|(frame, _)| frame),
+            "submit_ns": self.submit_ns,
+            "cadence_ns": self.cadence_ns,
+            "cadence_source": "monitored draw starts",
+            "gpu_ns": self.gpu.sample.ok().map(|(_, ns)| ns),
+            "gpu_frame": self.gpu.sample.ok().map(|(frame, _)| frame),
+            "gpu_reason": self.gpu.sample.err(),
+            "gpu_source": "GL_EXT_disjoint_timer_query",
+            "load_pct": percent.ok(),
+            "load_source": load.ok().map(|s| &s.source),
+            "load_scope": "whole device",
+            "load_reason": percent.err(),
+        })
+    }
+}
+
+struct Query {
+    id: u32,
+    frame: u64,
+    started: Instant,
+}
+
+type Sample = Result<(u64, u64), Unavailable>;
+
+impl Query {
+    fn validate(&self, bits: i32, wall: u128, disjoint: bool, elapsed: u64) -> Sample {
+        if disjoint {
+            Err("disjoint GPU clock")
+        } else if wall >= 1_u128 << bits {
+            Err("possible timer wrap")
+        } else if elapsed == 0 || u128::from(elapsed) > wall {
+            Err("invalid elapsed time")
+        } else {
+            Ok((self.frame, elapsed))
+        }
+    }
+}
+
+struct Timer {
+    bits: Result<i32, Unavailable>,
+    pending: Option<Query>,
+    active: Option<Query>,
+    sample: Sample,
+}
+
+#[expect(
+    unsafe_code,
+    reason = "EXT elapsed query in the owning current GLES context"
+)]
+impl Timer {
+    const fn disable(&mut self, why: Unavailable) {
+        self.bits = Err(why);
+        self.sample = Err(why);
+    }
+
+    fn begin(&mut self, renderer: &mut GlesRenderer, frame: u64) {
+        let Ok(bits) = self.bits else { return };
+        if renderer
+            .with_context(|gl| {
+                if let Some(query) = &self.pending {
+                    // SAFETY: The query was ended in this context. Each getter
+                    // writes one scalar. Fetch the result only after readiness.
+                    unsafe {
+                        let mut ready = 0;
+                        gl.GetQueryObjectuivEXT(
+                            query.id,
+                            ffi::QUERY_RESULT_AVAILABLE_EXT,
+                            &raw mut ready,
+                        );
+                        if gl.GetError() != ffi::NO_ERROR {
+                            gl.DeleteQueriesEXT(1, &raw const query.id);
+                            self.disable("query availability failed");
+                            return;
+                        }
+                        if ready == 0 {
+                            self.sample = Err("GPU result pending");
+                            return;
+                        }
+                        let mut elapsed = 0;
+                        let mut disjoint = 0;
+                        gl.GetQueryObjectui64vEXT(
+                            query.id,
+                            ffi::QUERY_RESULT_EXT,
+                            &raw mut elapsed,
+                        );
+                        gl.GetIntegerv(ffi::GPU_DISJOINT_EXT, &raw mut disjoint);
+                        gl.DeleteQueriesEXT(1, &raw const query.id);
+                        if gl.GetError() != ffi::NO_ERROR {
+                            self.disable("timer read failed");
+                            return;
+                        }
+                        self.sample = query.validate(
+                            bits,
+                            query.started.elapsed().as_nanos(),
+                            disjoint != 0,
+                            elapsed,
+                        );
+                    }
+                    self.pending = None;
+                }
+                // SAFETY: Extension and counter width checked at initialization.
+                // Clear prior disjoint events before starting this interval.
+                unsafe {
+                    let mut prior = 0;
+                    let mut id = 0;
+                    gl.GetIntegerv(ffi::GPU_DISJOINT_EXT, &raw mut prior);
+                    gl.GenQueriesEXT(1, &raw mut id);
+                    if id == 0 || gl.GetError() != ffi::NO_ERROR {
+                        gl.DeleteQueriesEXT(1, &raw const id);
+                        self.disable("timer allocation failed");
+                        return;
+                    }
+                    let started = Instant::now();
+                    gl.BeginQueryEXT(ffi::TIME_ELAPSED_EXT, id);
+                    if gl.GetError() != ffi::NO_ERROR {
+                        gl.DeleteQueriesEXT(1, &raw const id);
+                        self.disable("timer start failed");
+                        return;
+                    }
+                    self.active = Some(Query { id, frame, started });
+                }
+            })
+            .is_err()
+        {
+            self.disable("timer context unavailable");
+        }
+    }
+
+    fn end(&mut self, renderer: &mut GlesRenderer) {
+        let Some(query) = self.active.take() else {
+            return;
+        };
+        // SAFETY: Matched to successful BeginQueryEXT on this renderer.
+        let ended = renderer.with_context(|gl| unsafe {
+            gl.EndQueryEXT(ffi::TIME_ELAPSED_EXT);
+            if gl.GetError() != ffi::NO_ERROR {
+                gl.DeleteQueriesEXT(1, &raw const query.id);
+                return false;
+            }
+            true
+        });
+        if matches!(ended, Ok(true)) {
+            self.pending = Some(query);
+        } else {
+            self.disable("timer end failed");
+        }
+    }
+}
+
+type Load = Result<Sampler, Unavailable>;
+type Reading = Result<u8, Unavailable>;
+
+fn parse_percent(value: &str) -> Reading {
+    value
+        .trim()
+        .parse::<u8>()
+        .ok()
+        .filter(|&n| n <= 100)
+        .ok_or("invalid device percentage")
+}
+
+struct Sampler {
+    source: String,
+    request: SyncSender<Instant>,
+    response: Receiver<(Instant, Reading)>,
+    last: Option<Instant>,
+    latest: Option<(Instant, Reading)>,
+}
+
+impl Sampler {
+    fn new(node: &Path) -> Load {
+        let name = node.file_name().ok_or("invalid EGL render node")?;
+        let path = Path::new("/sys/class/drm")
+            .join(name)
+            .join("device/gpu_busy_percent");
+        let source = format!("{} (whole device)", path.display());
+        let (request, requests) = mpsc::sync_channel(1);
+        let (responses, response) = mpsc::sync_channel(1);
+        thread::Builder::new()
+            .name("studio-load".into())
+            .spawn(move || {
+                while let Ok(at) = requests.recv() {
+                    let value = fs::read_to_string(&path)
+                        .map_err(|e| match e.kind() {
+                            io::ErrorKind::NotFound => "device has no gpu_busy_percent",
+                            io::ErrorKind::PermissionDenied => "device counter permission denied",
+                            _ => "device counter read failed",
+                        })
+                        .and_then(|s| parse_percent(&s));
+                    if responses.send((at, value)).is_err() {
+                        break;
+                    }
+                }
+            })
+            .map_err(|_| "load worker unavailable")?;
+        Ok(Self {
+            source,
+            request,
+            response,
+            last: None,
+            latest: None,
+        })
+    }
+
+    fn poll(&mut self, now: Instant) {
+        if let Ok(sample) = self.response.try_recv() {
+            self.latest = Some(sample);
+        }
+        if self
+            .last
+            .is_none_or(|at| now.duration_since(at) >= Duration::from_millis(500))
+            && self.request.try_send(now).is_ok()
+        {
+            self.last = Some(now);
+        }
+    }
+
+    fn reading(&self) -> Reading {
+        let (at, value) = self.latest.ok_or("awaiting device sample")?;
+        if at.elapsed() > Duration::from_secs(2) {
+            return Err("stale device sample");
+        }
+        value
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_separates_delayed_gpu_and_current_cpu_samples() {
+        let mut metrics = Metrics {
+            renderer: "test".into(),
+            previous: Some((44, Instant::now())),
+            cadence_ns: Some(100),
+            submit_ns: Some(20),
+            gpu: Timer {
+                bits: Ok(64),
+                active: None,
+                pending: None,
+                sample: Ok((41, 50)),
+            },
+            load: Err("no EGL render node"),
+        };
+        let status = metrics.status();
+        assert_eq!(status["frame"], 44);
+        assert_eq!(status["submit_ns"], 20);
+        assert_eq!(status["gpu_frame"], 41);
+        assert_eq!(status["gpu_ns"], 50);
+        assert!(status["load_pct"].is_null());
+        assert_eq!(status["load_reason"], "no EGL render node");
+        metrics.gpu.disable("timer read failed");
+        assert!(metrics.status()["gpu_frame"].is_null());
+        assert!(metrics.status()["gpu_ns"].is_null());
+    }
+
+    #[test]
+    fn slow_device_cannot_queue_unbounded_reads_or_publish_stale_load() {
+        let (request, requests) = mpsc::sync_channel(1);
+        let (responses, response) = mpsc::sync_channel(1);
+        let mut sampler = Sampler {
+            source: "test".into(),
+            request,
+            response,
+            last: None,
+            latest: None,
+        };
+        let start = Instant::now().checked_sub(Duration::from_secs(4)).unwrap();
+        sampler.poll(start);
+        sampler.poll(start + Duration::from_secs(1));
+        assert_eq!(requests.try_recv().unwrap(), start);
+        assert!(requests.try_recv().is_err());
+        responses.try_send((start, Ok(75))).unwrap();
+        sampler.poll(Instant::now());
+        assert_eq!(sampler.reading(), Err("stale device sample"));
+    }
+
+    #[test]
+    fn delayed_result_keeps_its_frame_and_rejects_invalid_intervals() {
+        let query = Query {
+            id: 1,
+            frame: 41,
+            started: Instant::now(),
+        };
+        assert_eq!(query.validate(32, 100, false, 50), Ok((41, 50)));
+        assert!(query.validate(32, 100, true, 50).is_err());
+        assert!(query.validate(32, 1 << 32, false, 50).is_err());
+        assert!(query.validate(32, 100, false, u64::MAX).is_err());
+        assert!(query.validate(64, 100, false, 0).is_err());
+    }
+
+    #[test]
+    fn device_percent_requires_a_real_reading() {
+        assert_eq!(parse_percent("0\n"), Ok(0));
+        assert_eq!(parse_percent("100\n"), Ok(100));
+        for invalid in ["101", "-1", "", "10%", "1 2"] {
+            assert!(parse_percent(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn gaps_break_cadence() {
+        let start = Instant::now();
+        let next = start + Duration::from_millis(16);
+        assert_eq!(cadence(Some((4, start)), 5, next), Some(16_000_000));
+        assert_eq!(cadence(Some((4, start)), 6, next), None);
+        assert_eq!(cadence(None, 5, next), None);
+    }
+}

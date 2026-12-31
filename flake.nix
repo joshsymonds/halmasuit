@@ -117,6 +117,8 @@
         {
           default = pkgs.mkShell {
             name = "halmasuit-dev";
+            # Give interaction tests deterministic system fonts on headless builders.
+            FONTCONFIG_FILE = pkgs.makeFontsConf { fontDirectories = [ pkgs.inter pkgs.dejavu_fonts ]; };
             packages = with pkgs; [
               # Rust toolchain from rust-toolchain.toml via rust-overlay —
               # the same derivation the packages below build with.
@@ -132,6 +134,7 @@
               # Build / dev tooling.
               just
               nixfmt
+              fontconfig
 
               # NixOS VM test substrate (used by `just test-vm` once the test crate lands).
               qemu_kvm
@@ -204,6 +207,8 @@
             nativeBuildInputs = [ pkgs.llvmPackages.libclang pkgs.pkg-config ];
 
             shellHook = ''
+              # glutin enables wayland-sys dlopen across the all-features graph.
+              export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath [ pkgs.wayland pkgs.libGL pkgs.libxkbcommon ]}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
               export CARGO_HOME="$PWD/.cargo-home"
               export PATH="$CARGO_HOME/bin:$PATH"
               # libclang + bindgen wiring for the pam-sys parity test
@@ -217,6 +222,13 @@
             '';
           };
         });
+
+      apps = forEachSystem (system: {
+        halmasuit-studio = {
+          type = "app";
+          program = nixpkgs.lib.getExe self.packages.${system}.halmasuit-studio;
+        };
+      });
 
       packages = forEachSystem (system:
         let
@@ -351,10 +363,24 @@
           halmasuit-backdrop = self.packages.${system}.halmasuit.overrideAttrs (old: {
             pname = "halmasuit-backdrop";
             HALMASUIT_STUDIO_HEXRAIN = self.packages.${system}.hexrain-native;
+            HALMASUIT_STUDIO_HEXRAIN_SCALED = self.packages.${system}.hexrain;
+            HALMASUIT_STUDIO_BACKDROPS = ./backdrops;
+            nativeBuildInputs = old.nativeBuildInputs ++ [ pkgs.makeWrapper ];
+            postFixup = old.postFixup + ''
+              wrapProgram "$out/bin/halmasuit" \
+                --prefix PATH : "${pkgs.lib.makeBinPath [ pkgs.ffmpeg_8-headless pkgs.fontconfig ]}" \
+                --prefix LD_LIBRARY_PATH : "${pkgs.lib.makeLibraryPath [ pkgs.wayland pkgs.libGL pkgs.libxkbcommon ]}"
+            '';
             src = rustSrcFor { name = "halmasuit"; backdrop = true; };
             cargoBuildFlags = old.cargoBuildFlags ++ [ "--bin" "halmasuit" "--features" "backdrop" ];
             meta = old.meta // { description = "Preview and author Halmasuit shader backdrops"; };
           });
+
+          halmasuit-studio = import ./nix/studio.nix {
+            inherit pkgs;
+            creator = self.packages.${system}.halmasuit-backdrop;
+            hexrain = self.packages.${system}.hexrain-native;
+          };
 
           # halmasuit-debug — halmasuit built with the `frame_audit`
           # Cargo feature: per-frame GPU readback + `analyze()` +

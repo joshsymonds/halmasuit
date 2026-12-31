@@ -1,0 +1,534 @@
+//! Export only a wallpaper representable by the current production module.
+//! Project strings are data. Neither Nix syntax nor filenames come from users.
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use serde_json::{Value, json};
+
+use super::{Edits, MANIFEST, Manifest, PHASES};
+
+#[cfg(test)]
+mod tests;
+
+const EVENTS: [&str; 7] = [
+    "halmasuit.visual.boot",
+    "halmasuit.luks.prompt",
+    "halmasuit.visual.greeter",
+    "halmasuit.visual.desktop",
+    "halmasuit.visual.locked",
+    "halmasuit.visual.desktop",
+    "halmasuit.visual.shutdown",
+];
+
+// Paths in the portable JSON are relative to the generated module. Coerce
+// each selected file separately so siblings never enter the store.
+const MODULE: &str = r#"{ lib, ... }:
+let
+  wp = builtins.fromJSON (builtins.readFile ./wallpaper.json);
+  resolve = spec: spec // { source = ./. + ("/" + spec.source); };
+in {
+  services.halmasuit.wallpaper = resolve wp // lib.optionalAttrs (wp.type == "video") (
+    { cues = builtins.mapAttrs (_: resolve) wp.cues; }
+    // lib.optionalAttrs (wp ? fallback) { fallback = ./. + ("/" + wp.fallback); }
+  );
+}
+"#;
+
+enum File {
+    Text(String),
+    Copy(PathBuf),
+}
+
+#[derive(Default)]
+struct Plan {
+    config: Value,
+    files: BTreeMap<String, File>,
+}
+
+pub fn diagnostics(draft: &Value) -> Vec<String> {
+    let mut errors = Vec::new();
+    if let Err(error) = plan(draft, &mut errors) {
+        errors.push(error.to_string());
+    }
+    errors
+}
+
+pub fn write(draft: &Value, dir: &Path) -> io::Result<Value> {
+    let mut errors = Vec::new();
+    let plan = plan(draft, &mut errors)?;
+    if !errors.is_empty() {
+        return Err(io::Error::other(errors.join("; ")));
+    }
+    // Never merge with a previous export or follow destination symlinks.
+    let parent = dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let output = tempfile::tempdir_in(parent)?;
+    for (name, file) in &plan.files {
+        let path = output.path().join(name);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut dest = fs::File::create_new(path)?;
+        match file {
+            File::Text(text) => io::Write::write_all(&mut dest, text.as_bytes())?,
+            File::Copy(source) => {
+                io::copy(&mut fs::File::open(source)?, &mut dest)?;
+            }
+        }
+    }
+    fs::write(
+        output.path().join("wallpaper.json"),
+        serde_json::to_vec_pretty(&plan.config)?,
+    )?;
+    fs::write(output.path().join("default.nix"), MODULE)?;
+    let report = json!({
+        "backend":"halmasuit",
+        "module":dir.join("default.nix"),
+        "configuration":dir.join("wallpaper.json"),
+        "type":plan.config["type"],
+        "initrdAssets":plan.files.keys().collect::<Vec<_>>(),
+        "nativeTurns":(plan.config["type"]=="hexrain").then(||native(draft)).transpose()?
+    });
+    fs::create_dir(dir)?;
+    fs::rename(output.path(), dir)?;
+    Ok(report)
+}
+
+fn plan(draft: &Value, errors: &mut Vec<String>) -> io::Result<Plan> {
+    let Some(rows) = draft.get("phases") else {
+        return hexrain(draft);
+    };
+    let rows = rows
+        .as_array()
+        .filter(|r| r.len() == PHASES.len())
+        .ok_or_else(|| io::Error::other("expected seven Studio phases"))?;
+    let kind = rows[0]["type"].as_str().unwrap_or_default();
+    let id = rows[0]["source"].as_str().unwrap_or_default();
+    for (row, phase) in rows.iter().zip(PHASES) {
+        if !row["cue"]
+            .as_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case(phase))
+        {
+            errors.push(format!("expected {phase} in storyboard order"));
+        }
+        if row["type"] != kind || (kind != "video" && row["source"] != id) {
+            errors.push(format!("{phase}: mixed backdrops require different sources; select one wallpaper or video cues"));
+        }
+        if !matches!(row["effect"].as_str(), Some("auto" | "cut")) {
+            errors.push(format!(
+                "{phase}: unsupported effect {} (only auto or cut)",
+                row["effect"]
+            ));
+        }
+    }
+    if !errors.is_empty() {
+        return Ok(Plan::default());
+    }
+    match (kind, id) {
+        ("shader", "hexrain") => hexrain(draft),
+        ("shader", _) => shader(draft, id),
+        ("image" | "video", _) => media(draft, rows, kind, id),
+        _ => Err(io::Error::other(format!(
+            "unsupported wallpaper type {kind}"
+        ))),
+    }
+}
+
+fn edits(draft: &Value, id: &str, manifest: &Manifest) -> io::Result<Edits> {
+    let edits = draft["controls"]
+        .get(id)
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()?
+        .unwrap_or_default();
+    manifest.validate(&edits)?;
+    Ok(edits)
+}
+
+fn insert_target(targets: &mut Value, event: &str, target: Value, key: &str) -> io::Result<()> {
+    if let Some(other) = targets.get(event)
+        && other != &target
+    {
+        return Err(io::Error::other(format!(
+            "Desktop and Unlock share {event}; match {key} values, duration and delay"
+        )));
+    }
+    targets[event] = target;
+    Ok(())
+}
+
+fn track(manifest: &Manifest, edits: &Edits, key: &str, stage: bool) -> io::Result<Value> {
+    let control = manifest.control(key)?;
+    let initial = edits.base.get(key).unwrap_or(&control.default);
+    let mut targets = json!({});
+    for (phase, event) in PHASES.into_iter().zip(EVENTS) {
+        let ramp = edits.phases.get(phase).and_then(|p| p.get(key));
+        let target = if let Some(r) = ramp {
+            if r.easing != "linear" {
+                return Err(io::Error::other(format!(
+                    "{phase}.{key}: {} easing unsupported; choose linear",
+                    r.easing
+                )));
+            }
+            json!({"value":r.value,"delay_ms":r.delay_ms,"duration_ms":r.duration_ms})
+        } else if stage {
+            // The native stage turns at a constant speed from the live
+            // angle. Do not replace it with a fixed-duration storyboard.
+            Value::Null
+        } else {
+            let value = control
+                .phase_defaults
+                .as_ref()
+                .and_then(|p| p.get(phase))
+                .unwrap_or(initial);
+            json!({"value":value,"delay_ms":0,"duration_ms":0})
+        };
+        insert_target(&mut targets, event, target, key)?;
+    }
+    targets
+        .as_object_mut()
+        .expect("target map")
+        .retain(|_, v| !v.is_null());
+    Ok(json!({"kind":"event_track","initial":initial,"targets":targets}))
+}
+
+fn custom(draft: &Value, id: &str, source: &str) -> io::Result<Value> {
+    let raw = &draft["assets"][id]["manifest"];
+    if raw.is_null() {
+        if let Some(data) = draft["controls"].get(id) {
+            let e: Edits = serde_json::from_value(data.clone())?;
+            if !e.base.is_empty() || e.phases.values().any(|p| !p.is_empty()) {
+                return Err(io::Error::other("shader edits require a controls manifest"));
+            }
+        }
+        return Ok(json!({}));
+    }
+    let manifest: Manifest = serde_json::from_value(raw.clone())?;
+    let edits = edits(draft, id, &manifest)?;
+    let mut uniforms = json!({});
+    for (key, c) in &manifest.controls {
+        let name = c
+            .binding
+            .strip_prefix("uniform.")
+            .ok_or_else(|| io::Error::other(format!("{key}: expected uniform.NAME")))?;
+        let ty = match c.kind.as_str() {
+            "integer" => "int",
+            "float" => "float",
+            "color" => "vec3",
+            _ => return Err(io::Error::other(format!("{key}: unsupported control type"))),
+        };
+        if name.is_empty()
+            || !name
+                .bytes()
+                .enumerate()
+                .all(|(i, b)| b.is_ascii_alphabetic() || b == b'_' || (i > 0 && b.is_ascii_digit()))
+            || uniforms.get(name).is_some()
+            || matches!(
+                name,
+                "iTime"
+                    | "iResolution"
+                    | "iFrame"
+                    | "iMouse"
+                    | "iTimeDelta"
+                    | "halmasuitOrigin"
+                    | "_type"
+            )
+            || !declared(source, ty, name)
+        {
+            return Err(io::Error::other(format!(
+                "{key}: expected unique uniform {ty} {name}"
+            )));
+        }
+        if !c.valid(&c.default)
+            || c.phase_defaults.as_ref().is_some_and(|p| {
+                p.iter()
+                    .any(|(k, v)| !PHASES.contains(&k.as_str()) || !c.valid(v))
+            })
+        {
+            return Err(io::Error::other(format!("{key}: invalid manifest default")));
+        }
+        let animated =
+            c.phase_defaults.is_some() || edits.phases.values().any(|p| p.contains_key(key));
+        uniforms[name] = if animated {
+            if ty != "float" {
+                return Err(io::Error::other(format!(
+                    "{key}: only float uniforms support event tracks"
+                )));
+            }
+            track(&manifest, &edits, key, false)?
+        } else {
+            let value = edits.base.get(key).unwrap_or(&c.default);
+            let data = match ty {
+                "vec3" => {
+                    let hex = value
+                        .as_str()
+                        .ok_or_else(|| io::Error::other("expected color"))?;
+                    let channels = [1, 3, 5].map(|i| {
+                        f64::from(u8::from_str_radix(&hex[i..i + 2], 16).expect("validated color"))
+                            / 255.
+                    });
+                    json!(channels)
+                }
+                "int" => json!(
+                    value
+                        .as_f64()
+                        .ok_or_else(|| io::Error::other("expected integer"))?
+                        .to_string()
+                        .parse::<i32>()
+                        .map_err(io::Error::other)?
+                ),
+                _ => value.clone(),
+            };
+            json!({"kind":"static","value":{"type":ty,"value":data}})
+        };
+    }
+    Ok(uniforms)
+}
+
+fn declared(source: &str, ty: &str, name: &str) -> bool {
+    let lines = source
+        .lines()
+        .map(|s| s.split("//").next().unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut code = String::new();
+    let mut rest = lines.as_str();
+    while let Some((before, comment)) = rest.split_once("/*") {
+        code.push_str(before);
+        code.push(' ');
+        let Some((_, after)) = comment.split_once("*/") else {
+            return false;
+        };
+        rest = after;
+    }
+    code.push_str(rest);
+    code.split(';').any(|statement| {
+        let mut words = statement.split_whitespace().rev();
+        if words.next() != Some(name) || words.next() != Some(ty) {
+            return false;
+        }
+        match words.next() {
+            Some("lowp" | "mediump" | "highp") => words.next() == Some("uniform"),
+            word => word == Some("uniform"),
+        }
+    })
+}
+
+fn shader(draft: &Value, id: &str) -> io::Result<Plan> {
+    let asset = &draft["assets"][id];
+    let preset = matches!(id, "hanami" | "horizon");
+    if !preset && asset["type"] != "shader" {
+        return Err(io::Error::other(format!("missing shader asset {id}")));
+    }
+    let root = std::env::var_os("HALMASUIT_STUDIO_BACKDROPS")
+        .map(PathBuf::from)
+        .or_else(|| option_env!("HALMASUIT_STUDIO_BACKDROPS").map(PathBuf::from))
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../backdrops"));
+    let source = if let Some(text) = asset["text"].as_str() {
+        text.to_owned()
+    } else if preset {
+        fs::read_to_string(root.join(id).join("main.glsl"))?
+    } else {
+        return Err(io::Error::other(format!("missing shader text for {id}")));
+    };
+    if source.trim().is_empty() {
+        return Err(io::Error::other("empty shader"));
+    }
+    let uniforms = if preset {
+        if draft["controls"].get(id).is_some_and(|e| {
+            ["phases", "base"]
+                .iter()
+                .any(|k| e[k].as_object().is_some_and(|o| !o.is_empty()))
+        }) {
+            return Err(io::Error::other(
+                "preset shader requires its original event tracks",
+            ));
+        }
+        let config: Value =
+            serde_json::from_slice(&fs::read(root.join(id).join("wallpaper.json"))?)?;
+        config["uniforms"].clone()
+    } else {
+        custom(draft, id, &source)?
+    };
+    Ok(Plan {
+        config: json!({"type":"shader","source":"main.glsl","uniforms":uniforms}),
+        files: BTreeMap::from([("main.glsl".into(), File::Text(source))]),
+    })
+}
+
+const PASSES: [&str; 5] = [
+    "chrome_hexrain.frag",
+    "chrome_hexrain_cells.frag",
+    "chrome_hexrain_light.frag",
+    "chrome_hexrain_scatter.frag",
+    "chrome_hexrain_desktop.frag",
+];
+
+fn native(draft: &Value) -> io::Result<bool> {
+    draft.get("nativeTurns").map_or(Ok(true), |v| {
+        v.as_bool()
+            .ok_or_else(|| io::Error::other("nativeTurns must be boolean"))
+    })
+}
+
+pub(super) fn bundle(native: bool) -> PathBuf {
+    let (var, built, result) = if native {
+        (
+            "HALMASUIT_STUDIO_HEXRAIN",
+            option_env!("HALMASUIT_STUDIO_HEXRAIN"),
+            "result-native",
+        )
+    } else {
+        (
+            "HALMASUIT_STUDIO_HEXRAIN_SCALED",
+            option_env!("HALMASUIT_STUDIO_HEXRAIN_SCALED"),
+            "result-scaled",
+        )
+    };
+    if let Some(path) = std::env::var_os(var) {
+        return path.into();
+    }
+    if let Some(path) = built {
+        return path.into();
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let path = root.join(result);
+    if path.is_dir() {
+        return path;
+    }
+    // A source checkout may point the generic variable at either bundle.
+    // The color pass below must still match the requested render mode.
+    std::env::var_os("HALMASUIT_STUDIO_HEXRAIN").map_or_else(|| root.join("result"), PathBuf::from)
+}
+
+fn hexrain(draft: &Value) -> io::Result<Plan> {
+    let manifest: Manifest = serde_json::from_str(MANIFEST)?;
+    let edits = edits(draft, "hexrain", &manifest)?;
+    for (phase, targets) in &edits.phases {
+        if let Some(key) = targets.keys().find(|k| *k != "stage") {
+            return Err(io::Error::other(format!(
+                "{phase}.{key}: Hexrain supports phase edits only on stage"
+            )));
+        }
+    }
+    let stage = track(&manifest, &edits, "stage", true)?;
+    let scene = manifest.scene(&manifest.resolve(&edits, None))?;
+    let mut plan = Plan {
+        config: json!({"type":"hexrain","source":"hexrain","uniforms":{"stage":stage}}),
+        ..Plan::default()
+    };
+    plan.files.insert(
+        "hexrain/scene.json".into(),
+        File::Text(serde_json::to_string_pretty(&scene)?),
+    );
+    let native = native(draft)?;
+    let dir = bundle(native);
+    let edited = &draft["assets"]["hexrain"]["files"];
+    if !edited.is_null()
+        && !edited
+            .as_object()
+            .is_some_and(|m| m.keys().all(|k| PASSES.contains(&k.as_str())))
+    {
+        return Err(io::Error::other("expected only compiled Hexrain passes"));
+    }
+    for name in PASSES {
+        let source = if let Some(text) = edited.get(name) {
+            text.as_str()
+                .ok_or_else(|| io::Error::other("expected pass text"))?
+                .to_owned()
+        } else {
+            fs::read_to_string(dir.join(name)).map_err(|e| {
+                io::Error::other(format!(
+                    "missing Hexrain pass {name} in {}: {e}",
+                    dir.display()
+                ))
+            })?
+        };
+        if source.trim().is_empty() || (name == PASSES[0] && source.contains("turnPitch") == native)
+        {
+            return Err(io::Error::other(format!(
+                "check {name} and the selected Hexrain bundle for nativeTurns={native}"
+            )));
+        }
+        plan.files
+            .insert(format!("hexrain/{name}"), File::Text(source));
+    }
+    Ok(plan)
+}
+
+fn media_path<'a>(draft: &'a Value, id: &str, kind: &str) -> io::Result<&'a Path> {
+    let asset = &draft["assets"][id];
+    asset["path"]
+        .as_str()
+        .map(Path::new)
+        .filter(|p| asset["type"] == kind && p.is_absolute() && p.is_file())
+        .ok_or_else(|| io::Error::other(format!("missing {kind} asset {id}")))
+}
+
+fn media(draft: &Value, rows: &[Value], kind: &str, id: &str) -> io::Result<Plan> {
+    if kind == "image" {
+        let file = media_path(draft, id, kind)?;
+        return Ok(Plan {
+            config: json!({"type":"image","source":"image.png"}),
+            files: BTreeMap::from([("image.png".into(), File::Copy(file.into()))]),
+        });
+    }
+    let mut plan = Plan::default();
+    let mut names = BTreeMap::new();
+    let mut cues = json!({});
+    let mut previous = None;
+    let first = &draft["assets"][id];
+    for (row, event) in rows.iter().zip(EVENTS) {
+        let key = row["source"]
+            .as_str()
+            .ok_or_else(|| io::Error::other("missing video id"))?;
+        let asset = &draft["assets"][key];
+        if asset["fallback"] != first["fallback"] {
+            return Err(io::Error::other(
+                "video clips share a single fallback image",
+            ));
+        }
+        let path = media_path(draft, key, kind)?;
+        let index = names.len();
+        let name = names
+            .entry(key)
+            .or_insert_with(|| format!("clip-{index}.mp4"));
+        plan.files.insert(name.clone(), File::Copy(path.into()));
+        let repeat = super::project::clip_loop(asset)?;
+        let clip = json!({"source":name,"loop":repeat});
+        if previous.is_none() {
+            plan.config = clip.clone();
+        } else {
+            let target = if previous.as_ref() == Some(&clip) {
+                Value::Null
+            } else {
+                json!({"source":name,"loop":repeat,"delay_ms":0})
+            };
+            insert_target(&mut cues, event, target, "clip switch")?;
+        }
+        previous = Some(clip);
+    }
+    if rows[3]["source"] != rows[5]["source"] {
+        return Err(io::Error::other("Desktop and Unlock share a video event"));
+    }
+    cues.as_object_mut()
+        .expect("cue map")
+        .retain(|_, v| !v.is_null());
+    plan.config["type"] = json!("video");
+    plan.config["cues"] = cues;
+    if !first["fallback"].is_null() {
+        let key = first["fallback"]
+            .as_str()
+            .ok_or_else(|| io::Error::other("expected fallback image id"))?;
+        plan.files.insert(
+            "fallback.png".into(),
+            File::Copy(media_path(draft, key, "image")?.into()),
+        );
+        plan.config["fallback"] = json!("fallback.png");
+    }
+    Ok(plan)
+}

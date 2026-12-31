@@ -1,0 +1,116 @@
+# Native Halmasuit Studio
+
+Studio is a Wayland client for editing trusted local backdrops. Boot, LUKS,
+login and lock are storyboard events in this window. Nothing talks to PAM,
+the seat or a running Halmasuit service. Export writes a new directory.
+
+## Run
+
+```sh
+nix run .#halmasuit-studio
+nix shell .#halmasuit-studio
+halmasuit-studio open
+halmasuit-studio open ./draft.json
+halmasuit-studio open ./main.glsl
+```
+
+Each open creates a separate editor. Installing the Studio package exports
+only `halmasuit-studio` and the Halmasuit Studio desktop launcher. The
+separate creator package still exposes `halmasuit studio open` and
+`halmasuit backdrop preview`. Leave the system's `halmasuit` command in
+its own package. To opt in using an existing flake input, add this to a
+Home Manager module receiving inputs and pkgs.
+
+```nix
+{ inputs, pkgs, ... }: {
+  home.packages = [
+    inputs.halmasuit.packages.${pkgs.stdenv.hostPlatform.system}.halmasuit-studio
+  ];
+}
+```
+
+Use the timeline, cue labels or arrow keys to navigate. Space toggles
+playback, J/K/L reverse, pause and play. F toggles fullscreen and Escape
+returns. Slash focuses the console. Seek accepts seconds or a cue name.
+The 24 s storyboard is independent of the 12.5 s backdrop preview and
+the offline CLI's isolated turn benchmarks. A hold keeps the previous
+source. **Preview** auditions the current cue. Choose layout, profiles
+and comparisons via the Performance link.
+
+In Config import a local PNG, video or GLSL file. Use the inspector for
+typed base settings and phase targets. Apply Source text to the shared
+draft before measuring or saving. A failed build keeps the previous
+rendered frame. The edited revision and the rendered revision can differ.
+Save a draft as JSON to preserve unsaved shader edits and media references.
+Direct edits and atomic replacements of the active local shader trigger
+reload. Undo can recover the previous text. If the project itself changed
+on disk, use a fresh path or explicitly discard and reopen.
+
+See the [control manifest example](custom.md), [video timing](video.md),
+[measurement notes](timing.md), [backend mapping](export.md) and
+[portable layout reference](native-layout.md).
+
+## Attach
+
+List returns a JSON array. Use the window's displayed ID even when there
+is only one. Attached commands never use a default file or window.
+Use absolute paths for files on the editor's host. Example commands
+below use a shell variable T set to the desired ID.
+
+```sh
+halmasuit-studio list
+halmasuit-studio attach "$T" status
+halmasuit-studio attach "$T" pause
+halmasuit-studio attach "$T" layout --heads 2 --width 640 --height 360 --hz 120
+halmasuit-studio attach "$T" seek 13.5
+halmasuit-studio attach "$T" set frontSunCount 6 --phase lock --duration-ms 800
+halmasuit-studio attach "$T" viewport "$PWD/before.png"
+halmasuit-studio attach "$T" capture "$PWD/exact.png"
+halmasuit-studio attach "$T" watch
+```
+
+Watch runs until interrupted or disconnected. A slow consumer can receive
+a gap with the dropped count. Use status for a fresh snapshot. Commands
+use a private Unix socket below XDG_RUNTIME_DIR. A queued edit can finish
+after the caller disconnects. Recheck state before retrying. The protocol
+accepts a JSON command object or console arguments. For optimistic edits
+include the last revision as an integer in JSON or pass `--revision N`.
+Times in JSON are milliseconds. For example the command
+`'{"op":"seek","ms":13500}'` pauses mid-turn.
+
+Viewport reads the live scene once, excluding UI. Capture, profile, sweep
+and compare run asynchronously. Wait for busy to clear and check job.error
+before reading results. The scene clock suspends during offscreen work.
+The editor remains editable. Use cancel between samples. A replay loads
+the measured draft into undo history and seeks the selected frame. Check
+rendered_revision, rendered_ms and diagnostic before comparing pixels.
+
+```sh
+halmasuit-studio attach "$T" sweep frontSunCount 4..8 --step 2 --frames 30 --warmup 4
+halmasuit-studio attach "$T" status | jq '.job.points'
+halmasuit-studio attach "$T" replay --point 1 --index 0
+halmasuit-studio attach "$T" undo
+```
+
+## Development and verification
+
+Build the creator with `nix develop --command cargo build -p halmasuit --features backdrop --bin halmasuit`.
+For an unpackaged run set HALMASUIT_STUDIO_HEXRAIN and
+HALMASUIT_STUDIO_HEXRAIN_SCALED to the outputs of `nix build --no-link
+--print-out-paths .#hexrain-native` and the analogous `.#hexrain`.
+Set HALMASUIT_STUDIO_BACKDROPS to the checkout's backdrops directory.
+Use HALMASUIT_PREVIEW_RENDER_NODE to select the offscreen device when
+needed. The installed launcher selects Inter and DejaVu Sans Mono.
+HALMASUIT_STUDIO_FONT and HALMASUIT_STUDIO_MONO override the font files.
+Cargo builds use fc-match as a fallback. Offline commands need no fonts.
+
+```sh
+bin=$(nix build --print-out-paths --no-link .#halmasuit-studio)/bin/halmasuit-studio
+tests/studio/run "$bin" --phase-b
+tests/studio/run "$bin" --software
+```
+
+The harness creates private Wayland windows and temporary media.
+Use --phase-b to reuse the VM suite’s H.264 clip and fallback PNG. Read
+the actual renderer and timer validity before interpreting timings.
+Headless VM screenshots do not establish GPU rendering or hardware time.

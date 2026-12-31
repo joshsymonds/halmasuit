@@ -1,0 +1,109 @@
+"""Local deterministic media and a private Wayland display for installed Studio."""
+
+import contextlib
+import os
+import shutil
+import subprocess
+import time
+from pathlib import Path
+
+SHADER = """void mainImage(out vec4 color, in vec2 fragCoord) {
+    color = vec4(fragCoord.xy / iResolution.xy, 0.25, 1.0);
+}
+"""
+
+
+def wait(description, probe, timeout=20):
+    end = time.monotonic() + timeout
+    while True:
+        result = probe()
+        if result:
+            return result
+        if time.monotonic() >= end:
+            raise TimeoutError(description)
+        time.sleep(0.05)
+
+
+def ffmpeg(*args):
+    return subprocess.check_output(
+        ["ffmpeg", "-nostdin", "-v", "error", "-y", *args], timeout=15
+    )
+
+
+def pixels(path):
+    data = ffmpeg("-i", path, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-")
+    assert data and min(data) != max(data), f"empty or blank frame at {path}"
+    return data
+
+
+def media(root, phase_b):
+    shader = root / "plain.glsl"
+    shader.write_text(SHADER)
+    image = root / "fallback.png"
+    clip = root / "motion.mp4"
+    if phase_b:
+        sources = subprocess.check_output([
+            "nix", "build", "--no-link", "--print-out-paths", "--impure", "--expr",
+            """let pkgs = import (builtins.getFlake (toString ./.)).inputs.nixpkgs {};
+                   inputs = import ./tests/phase-b-inputs.nix { inherit pkgs; };
+               in [ inputs.videoFixture inputs.fallbackFixture ]""",
+        ], timeout=180, text=True).splitlines()
+        assert len(sources) == 2
+        for path in sources:
+            shutil.copyfile(path, image if path.endswith(".png") else clip)
+        assert image.is_file() and clip.is_file()
+        return shader, image, clip
+    ffmpeg("-f", "lavfi", "-i", "color=purple:s=160x90", "-frames:v", "1", image)
+    ffmpeg("-f", "lavfi", "-i", "testsrc2=s=160x90:r=12:d=2", "-c:v", "libx264",
+           "-pix_fmt", "yuv420p", "-g", "6", clip)
+    return shader, image, clip
+
+
+@contextlib.contextmanager
+def child(*args, **kwargs):
+    process = subprocess.Popen(args, **kwargs)
+    try:
+        yield process
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+
+
+@contextlib.contextmanager
+def display(root, software, private_display):
+    runtime = root / "run"
+    runtime.mkdir(mode=0o700)
+    env = {k: os.environ[k] for k in ("LANG", "USER", "XDG_DATA_DIRS") if k in os.environ}
+    env.update(HOME=str(root), XDG_RUNTIME_DIR=str(runtime), WAYLAND_DISPLAY="studio-test",
+               WINIT_UNIX_BACKEND="wayland", PATH="/usr/bin:/bin:/run/current-system/sw/bin")
+    if private_display:
+        # An explicitly supplied, disposable GLES compositor. Do not inherit
+        # the caller's runtime directory or enumerate any existing windows.
+        display_path = Path(private_display)
+        if not display_path.is_absolute() or not display_path.is_socket():
+            raise ValueError("expected the absolute socket path of a private compositor")
+        env["WAYLAND_DISPLAY"] = str(display_path)
+        if node := os.environ.get("HALMASUIT_PREVIEW_RENDER_NODE"):
+            env["HALMASUIT_PREVIEW_RENDER_NODE"] = node
+        yield env
+        return
+    if software:
+        env["LIBGL_ALWAYS_SOFTWARE"] = "1"
+    weston = shutil.which("weston")
+    if not weston:
+        raise FileNotFoundError("weston")
+    with child(weston, "--backend=headless", "--renderer=pixman", "--no-config",
+               "--idle-time=0", "--width=1440", "--height=900", "--socket=studio-test",
+               env=env, cwd=root) as server:
+        def ready():
+            if server.poll() is not None:
+                raise RuntimeError("Weston exited during startup")
+            return (runtime / "studio-test").is_socket()
+
+        wait("private Wayland socket", ready)
+        yield env

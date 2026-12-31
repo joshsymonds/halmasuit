@@ -1,3 +1,5 @@
+[Open the native Wayland editor, attach a CLI or install with Nix](native.md).
+
 # Hexrain controls in Studio
 
 The [control manifest](../../hexrain/controls.json) ships beside Hexrain's shader passes.

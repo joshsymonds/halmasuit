@@ -33,7 +33,11 @@ frame_audit = ["dep:png"]
 # Developer CLI only. Neither installed compositor enables it.
 preview = ["frame_audit"]
 # Public creator tools. Independent of frame auditing and the seat.
-backdrop = ["dep:smithay-client-toolkit", "dep:tempfile"]
+backdrop = [
+    "dep:smithay-client-toolkit", "dep:tempfile", "dep:anyhow",
+    "dep:egui", "dep:egui-winit", "dep:egui_glow", "dep:glow",
+    "dep:glutin", "dep:glutin-winit", "dep:winit", "dep:raw-window-handle",
+]
 
 [dependencies]
 wayland-scanner.workspace = true
@@ -157,3 +161,49 @@ libc.workspace = true
 [dev-dependencies]
 nix        = { workspace = true, features = ["signal", "user", "ioctl", "process", "socket"] }
 tempfile.workspace   = true
+
+# Wayland creator window. None of these enter the seat or broker builds.
+[dependencies.egui]
+default-features = false
+version = "0.34"
+optional = true
+
+[dependencies.egui-winit]
+version = "0.34"
+default-features = false
+features = ["wayland"]
+optional = true
+
+[dependencies.egui_glow]
+version = "0.34"
+optional = true
+
+[dependencies.glow]
+version = "0.17"
+optional = true
+
+[dependencies.glutin]
+version = "0.32"
+default-features = false
+features = ["egl", "wayland"]
+optional = true
+
+[dependencies.glutin-winit]
+version = "0.5"
+default-features = false
+features = ["egl", "wayland"]
+optional = true
+
+[dependencies.winit]
+version = "0.30"
+default-features = false
+features = ["wayland", "wayland-dlopen", "rwh_06"]
+optional = true
+
+[dependencies.raw-window-handle]
+version = "0.6"
+optional = true
+
+[dependencies.anyhow]
+version = "1"
+optional = true

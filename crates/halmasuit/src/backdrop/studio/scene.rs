@@ -1,0 +1,358 @@
+//! The live viewport and exact offline draws publish complete frames atomically.
+//! Keep two sets of heads and one reusable scratch texture for blended shaders.
+//! Only capture maps the finished frame back into CPU memory.
+mod plan;
+mod sources;
+
+use std::collections::HashMap;
+use std::io;
+use std::path::Path;
+use std::time::Duration;
+
+use image::RgbaImage;
+use serde_json::Value;
+use smithay::backend::allocator::Fourcc;
+use smithay::backend::renderer::damage::OutputDamageTracker;
+use smithay::backend::renderer::gles::{
+    GlesPixelProgram, GlesRenderer, GlesTexture, Uniform, UniformName, UniformType, UniformValue,
+};
+use smithay::backend::renderer::{Bind, Color32F, ExportMem, Frame, Offscreen, Renderer, Texture};
+use smithay::utils::{Buffer, Logical, Rectangle, Size, Transform};
+
+use super::{super::Layout, media::Media};
+use plan::{Layer, plan};
+use sources::{Cached, Sample, Source, color};
+
+const FORMAT: Fourcc = Fourcc::Abgr8888;
+const GRADIENT: &str = r"
+precision highp float;
+uniform vec3 first;
+uniform vec3 last;
+uniform float alpha;
+varying vec2 v_coords;
+void main() {
+    gl_FragColor = vec4(mix(first,last,v_coords.y),1.0)*alpha;
+}";
+
+pub struct Scene {
+    front: Vec<GlesTexture>,
+    back: Vec<GlesTexture>,
+    scratch: Option<GlesTexture>,
+    sources: HashMap<String, Option<Cached>>,
+    gradient: GlesPixelProgram,
+    media: Media,
+    renderer: GlesRenderer,
+}
+
+impl Scene {
+    pub(crate) fn new(mut renderer: GlesRenderer) -> io::Result<Self> {
+        let gradient = renderer
+            .compile_custom_pixel_shader(
+                GRADIENT,
+                &[
+                    UniformName::new("first", UniformType::_3f),
+                    UniformName::new("last", UniformType::_3f),
+                ],
+            )
+            .map_err(io::Error::other)?;
+        Ok(Self {
+            front: Vec::new(),
+            back: Vec::new(),
+            scratch: None,
+            sources: HashMap::new(),
+            gradient,
+            media: Media::default(),
+            renderer,
+        })
+    }
+
+    pub(crate) const fn renderer(&mut self) -> &mut GlesRenderer {
+        &mut self.renderer
+    }
+
+    pub(crate) fn textures(&self) -> Vec<u32> {
+        self.front.iter().map(GlesTexture::tex_id).collect()
+    }
+
+    fn allocate(&mut self, size: Size<i32, Buffer>, heads: usize) -> io::Result<()> {
+        if self.back.len() != heads || self.back.first().is_none_or(|t| t.size() != size) {
+            self.back.clear();
+            self.scratch = None;
+            for c in self.sources.values_mut().flatten() {
+                if let Source::Rain(r, _) = &mut c.source {
+                    r.preview_resize();
+                }
+            }
+            for _ in 0..heads {
+                self.back.push(
+                    self.renderer
+                        .create_buffer(FORMAT, size)
+                        .map_err(io::Error::other)?,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn draw(
+        &mut self,
+        draft: &Value,
+        ms: f64,
+        layout: [u32; 3],
+        exact: bool,
+    ) -> io::Result<()> {
+        let [wide, high, count] = layout.map(u16::try_from);
+        let Layout {
+            width,
+            height,
+            heads,
+        } = Layout::new(
+            (
+                wide.map_err(io::Error::other)?,
+                high.map_err(io::Error::other)?,
+            ),
+            count.map_err(io::Error::other)?,
+        )?;
+        let at = Duration::try_from_secs_f64(ms / 1000.).map_err(io::Error::other)?;
+        let frame =
+            i32::try_from((at.as_micros() * 60 + 500_000) / 1_000_000).map_err(io::Error::other)?;
+        let size = (i32::from(width), i32::from(height));
+        let canvas = Size::from((size.0 * i32::from(heads), size.1));
+        let phases = &draft["phases"];
+        let layers = plan(phases, ms, canvas.w)?;
+        self.allocate(size.into(), heads.into())?;
+        self.sources
+            .retain(|id, _| layers.iter().any(|l| phases[l.index]["source"] == *id));
+        let mut sample = Sample {
+            draft,
+            ms,
+            exact,
+            media: &mut self.media,
+        };
+        for layer in layers {
+            let phase = &phases[layer.index];
+            let mut source = if phase.is_null()
+                || matches!(phase["type"].as_str(), Some("solid" | "gradient"))
+            {
+                None
+            } else {
+                let id = phase["source"]
+                    .as_str()
+                    .ok_or_else(|| io::Error::other("missing phase source"))?;
+                Some(sample.prepare(
+                    &mut self.renderer,
+                    self.sources.entry(id.into()).or_default(),
+                    layer.index,
+                )?)
+            };
+            for (i, target) in self.back.iter_mut().enumerate() {
+                let x = i32::try_from(i).map_err(io::Error::other)? * size.0;
+                if layer.width <= x {
+                    continue;
+                }
+                let view = Rectangle::new((x, 0).into(), size.into());
+                let pass = Pass {
+                    view,
+                    canvas,
+                    layer,
+                    phase,
+                    gradient: &self.gradient,
+                };
+                let element = match source.as_deref_mut() {
+                    Some(Source::Rain(r, _)) => r.frame(&mut self.renderer, view, canvas, at)?,
+                    Some(Source::Shader(s)) => s.frame(
+                        view,
+                        canvas,
+                        at,
+                        if frame == 0 { 0. } else { 1. / 60. },
+                        frame,
+                    ),
+                    Some(Source::Picture(t) | Source::Video(_, t)) => {
+                        pass.paint(&mut self.renderer, target, Some((t, pass.crop(t))))?;
+                        continue;
+                    }
+                    None => {
+                        pass.paint(&mut self.renderer, target, None)?;
+                        continue;
+                    }
+                };
+                pass.composite(&mut self.renderer, target, &mut self.scratch, element)?;
+            }
+        }
+        std::mem::swap(&mut self.front, &mut self.back);
+        if self.back.len() != self.front.len()
+            || self.back.first().is_some_and(|t| t.size() != size.into())
+        {
+            self.back.clear();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn capture(&mut self, path: &Path) -> io::Result<()> {
+        let size = self
+            .front
+            .first()
+            .ok_or_else(|| io::Error::other("draw before capture"))?
+            .size();
+        let w = u32::try_from(size.w).map_err(io::Error::other)?;
+        let h = u32::try_from(size.h).map_err(io::Error::other)?;
+        let n = u32::try_from(self.front.len()).map_err(io::Error::other)?;
+        let stride = usize::try_from(w * 4).map_err(io::Error::other)?;
+        let mut image = RgbaImage::new(w * n, h);
+        for (i, t) in self.front.iter_mut().enumerate() {
+            let fb = self.renderer.bind(t).map_err(io::Error::other)?;
+            let mapping = self
+                .renderer
+                .copy_framebuffer(&fb, Rectangle::from_size(size), FORMAT)
+                .map_err(io::Error::other)?;
+            drop(fb);
+            let bytes = self
+                .renderer
+                .map_texture(&mapping)
+                .map_err(io::Error::other)?;
+            if bytes.len() != stride * usize::try_from(h).map_err(io::Error::other)? {
+                return Err(io::Error::other("invalid GLES readback size"));
+            }
+            let full_stride = stride * usize::try_from(n).map_err(io::Error::other)?;
+            for (row, src) in image
+                .as_mut()
+                .chunks_exact_mut(full_stride)
+                .zip(bytes.chunks_exact(stride))
+            {
+                row[i * stride..(i + 1) * stride].copy_from_slice(src);
+            }
+        }
+        image
+            .save_with_format(path, image::ImageFormat::Png)
+            .map_err(io::Error::other)
+    }
+}
+
+struct Pass<'a> {
+    view: Rectangle<i32, Logical>,
+    canvas: Size<i32, Logical>,
+    layer: Layer,
+    phase: &'a Value,
+    gradient: &'a GlesPixelProgram,
+}
+
+impl Pass<'_> {
+    // Center-cover the whole desktop, then take this head's slice.
+    fn crop(&self, t: &GlesTexture) -> Rectangle<f64, Buffer> {
+        let size = t.size().to_f64();
+        let canvas = self.canvas.to_f64();
+        let scale = (size.w / canvas.w).min(size.h / canvas.h);
+        let x = f64::from(self.view.loc.x).mul_add(scale, canvas.w.mul_add(-scale, size.w) * 0.5);
+        let y = canvas.h.mul_add(-scale, size.h) * 0.5;
+        Rectangle::new(
+            (x, y).into(),
+            (f64::from(self.view.size.w) * scale, canvas.h * scale).into(),
+        )
+    }
+
+    fn composite(
+        &self,
+        renderer: &mut GlesRenderer,
+        target: &mut GlesTexture,
+        scratch: &mut Option<GlesTexture>,
+        element: crate::drm::SceneElement,
+    ) -> io::Result<()> {
+        let size = target.size();
+        let render = |renderer: &mut GlesRenderer, dest: &mut GlesTexture| -> io::Result<()> {
+            let mut fb = renderer.bind(dest).map_err(io::Error::other)?;
+            OutputDamageTracker::new((size.w, size.h), 1., Transform::Normal)
+                .render_output(renderer, &mut fb, 0, &[element], Color32F::BLACK)
+                .map_err(io::Error::other)?;
+            Ok(())
+        };
+        if self.layer.width == i32::MAX {
+            return render(renderer, target);
+        }
+        let temp = match scratch {
+            Some(t) => t,
+            None => scratch.insert(
+                renderer
+                    .create_buffer(FORMAT, size)
+                    .map_err(io::Error::other)?,
+            ),
+        };
+        render(renderer, temp)?;
+        self.paint(
+            renderer,
+            target,
+            Some((temp, Rectangle::from_size(size.to_f64()))),
+        )
+    }
+
+    fn paint(
+        &self,
+        renderer: &mut GlesRenderer,
+        target: &mut GlesTexture,
+        picture: Option<(&GlesTexture, Rectangle<f64, Buffer>)>,
+    ) -> io::Result<()> {
+        let mut fb = renderer.bind(target).map_err(io::Error::other)?;
+        let mut frame = renderer
+            .render(
+                &mut fb,
+                (self.view.size.w, self.view.size.h).into(),
+                Transform::Normal,
+            )
+            .map_err(io::Error::other)?;
+        self.paint_frame(&mut frame, picture)?;
+        frame.finish().map(drop).map_err(io::Error::other)
+    }
+
+    fn paint_frame(
+        &self,
+        frame: &mut smithay::backend::renderer::gles::GlesFrame<'_, '_>,
+        picture: Option<(&GlesTexture, Rectangle<f64, Buffer>)>,
+    ) -> io::Result<()> {
+        let (w, h) = (self.view.size.w, self.view.size.h);
+        let dest = Rectangle::from_size((w, h).into());
+        let damage = [Rectangle::from_size(
+            ((self.layer.width - self.view.loc.x).min(w), h).into(),
+        )];
+        let alpha = self.layer.alpha;
+        if let Some((texture, src)) = picture {
+            if self.layer.width == i32::MAX {
+                frame
+                    .clear(Color32F::BLACK, &damage)
+                    .map_err(io::Error::other)?;
+            }
+            Frame::render_texture_from_to(
+                frame,
+                texture,
+                src,
+                dest,
+                &damage,
+                &[],
+                Transform::Normal,
+                alpha,
+            )
+        } else if self.phase["type"] == "gradient" {
+            let rgb = |[r, g, b]: [f32; 3]| UniformValue::_3f(r, g, b);
+            let uniforms = [
+                Uniform::new("first", rgb(color(&self.phase["a"])?)),
+                Uniform::new("last", rgb(color(&self.phase["b"])?)),
+            ];
+            let size = Size::from((w, h));
+            frame.render_pixel_shader_to(
+                self.gradient,
+                Rectangle::from_size(size.to_f64()),
+                dest,
+                size,
+                Some(&damage),
+                alpha,
+                &uniforms,
+            )
+        } else {
+            let [red, green, blue] = if self.phase.is_null() {
+                [0.; 3]
+            } else {
+                color(&self.phase["a"])?
+            };
+            frame.draw_solid(dest, &damage, Color32F::new(red, green, blue, 1.) * alpha)
+        }
+        .map_err(io::Error::other)
+    }
+}

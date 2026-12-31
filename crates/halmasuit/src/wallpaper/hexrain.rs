@@ -3,6 +3,8 @@
 //! All passes stay on the compositor's GLES context.
 mod motion;
 mod pipeline;
+#[cfg(feature = "backdrop")]
+pub(in crate::wallpaper) use pipeline::preview_uniforms;
 mod scene;
 mod targets;
 
@@ -95,6 +97,17 @@ impl Hexrain {
             prepared: None,
             targets: HashMap::new(),
         })
+    }
+
+    #[cfg(feature = "backdrop")]
+    pub(crate) fn preview_resize(&mut self) {
+        self.targets.clear();
+        self.prepared = None;
+    }
+
+    #[cfg(feature = "backdrop")]
+    pub(crate) const fn scaled_turns(&self) -> bool {
+        self.pipeline.scaled_turns
     }
 
     #[cfg(feature = "backdrop")]

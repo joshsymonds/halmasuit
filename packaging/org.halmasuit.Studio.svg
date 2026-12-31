@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <title>Halmasuit Studio</title>
+  <defs>
+    <linearGradient id="dawn" x2="0" y2="1">
+      <stop stop-color="#ffdfa0"/>
+      <stop offset=".5" stop-color="#ff997d"/>
+      <stop offset="1" stop-color="#ac84fa"/>
+    </linearGradient>
+  </defs>
+  <rect width="128" height="128" rx="28" fill="#171924"/>
+  <path fill="url(#dawn)" fill-rule="evenodd"
+        d="M64 9 112 37V91L64 119 16 91V37ZM64 18 24 41V86L64 110 104 86V41Z
+           M37 40 48 34V60H80V34L91 40V86L80 92V70H48V92L37 86Z"/>
+  <circle cx="64" cy="43" r="10" fill="#ffdfa0"/>
+</svg>

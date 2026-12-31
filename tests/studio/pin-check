@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Read only. Run in the nix-config checkout. No Nix evaluation.
+set -euo pipefail
+sha=${1:?pass the full accepted Halmasuit SHA}
+[[ $sha =~ ^[0-9a-f]{40}$ ]]
+jq -e --arg sha "$sha" '
+  .nodes as $nodes | $nodes[.root].inputs as $inputs |
+  ($nodes[$inputs.halmasuit].locked |
+    .owner == "joshsymonds" and .repo == "halmasuit" and
+    .type == "github" and .rev == $sha) and
+  ([$inputs[] | select(type == "string") | $nodes[.].locked |
+    select(.owner == "joshsymonds" and .repo == "halmasuit")] | length == 1)
+' flake.lock >/dev/null
+grep -Fq 'inputs.halmasuit.packages.' home-manager/hosts/gnomon.nix
+grep -Fq '.halmasuit-studio' home-manager/hosts/gnomon.nix
+grep -Fq 'inputs.halmasuit.nixosModules.continuity' hosts/gnomon/continuity.nix
+grep -Fq 'nativeTurns = true;' hosts/gnomon/continuity.nix
+printf 'Shared lock and consumer source checks passed for %s\n' "$sha"

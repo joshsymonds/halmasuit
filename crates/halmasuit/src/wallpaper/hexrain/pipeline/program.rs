@@ -52,13 +52,49 @@ fn check(gl: &Gles2, id: u32, shader: bool) -> io::Result<()> {
     )))
 }
 
-#[expect(unsafe_code, reason = "GLES shader creation and linking")]
 pub(super) fn link(gl: &Gles2, program: u32, fragment: &str) -> io::Result<Vec<Uniform>> {
-    // SAFETY: Pipeline owns the new program in this current context.
+    link_sources(gl, program, VERTEX, fragment)
+}
+
+// Smithay logs compiler diagnostics but does not return them to the caller.
+// Studio also needs active GLSL types before accepting a control manifest.
+#[cfg(feature = "backdrop")]
+#[expect(unsafe_code, reason = "temporary program owned only during reflection")]
+pub(in crate::wallpaper) fn preview_uniforms(
+    renderer: &mut smithay::backend::renderer::gles::GlesRenderer,
+    fragment: &str,
+) -> io::Result<std::collections::HashMap<String, u32>> {
+    const QUAD: &str = "attribute vec2 point; varying vec2 v_coords;
+        void main(){ v_coords=point; gl_Position=vec4(point,0.,1.); }";
+    renderer
+        .with_context(|gl| {
+            // SAFETY: current context owns the program, which is never bound
+            // and is deleted on both success and failure.
+            let id = unsafe { gl.CreateProgram() };
+            if id == 0 {
+                return Err(io::Error::other("cannot allocate Studio program"));
+            }
+            let result = link_sources(gl, id, QUAD, fragment);
+            unsafe {
+                gl.DeleteProgram(id);
+            }
+            Ok(result?.into_iter().map(|u| (u.name, u.kind)).collect())
+        })
+        .map_err(io::Error::other)?
+}
+
+#[expect(unsafe_code, reason = "GLES shader creation and linking")]
+fn link_sources(
+    gl: &Gles2,
+    program: u32,
+    vertex: &str,
+    fragment: &str,
+) -> io::Result<Vec<Uniform>> {
+    // SAFETY: The caller owns the new program in this current context.
     // ShaderSource copies one live NUL-terminated string. Attached shaders
     // are marked for deletion immediately, including on partial failure.
     unsafe {
-        for (kind, source) in [(gl::VERTEX_SHADER, VERTEX), (gl::FRAGMENT_SHADER, fragment)] {
+        for (kind, source) in [(gl::VERTEX_SHADER, vertex), (gl::FRAGMENT_SHADER, fragment)] {
             let source = CString::new(source).map_err(io::Error::other)?;
             let shader = gl.CreateShader(kind);
             if shader == 0 {

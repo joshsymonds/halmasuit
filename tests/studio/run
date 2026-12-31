@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Run from the checkout root. Only the harness needs these tools.
+set -eu
+exec nix shell --impure --expr '
+  with import (builtins.getFlake (toString ./.)).inputs.nixpkgs {};
+  [ python3 weston ffmpeg_8-headless.bin ]
+' --command python3 -B tests/studio-live.py "$@"

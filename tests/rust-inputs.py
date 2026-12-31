@@ -10,7 +10,7 @@ import tempfile
 
 PACKAGES = [
     "halmasuit", "halmasuit-debug", "halmasuit-session",
-    "halmasuit-backdrop", "halmasuit-luks", "halmasuit-vm-client",
+    "halmasuit-backdrop", "halmasuit-studio", "halmasuit-luks", "halmasuit-vm-client",
 ]
 GATES = ["login-flash", "visual-halmasuit-clear", "vt-cooperative-switch", "luks-unlock",
          "halmasuit-shutdown-probe-phase0"]
@@ -20,7 +20,8 @@ def keys(root, vm):
     group, names = ("checks", GATES) if vm else ("packages", PACKAGES)
     fields = ["drvPath", "outPath"]
     if not vm:
-        fields.append("cargoDeps.drvPath")
+        # The Studio launcher uses the backdrop binary and its vendor tree.
+        fields.append('(if name == "halmasuit-studio" then creator.cargoDeps.drvPath else cargoDeps.drvPath)')
     expression = """p: builtins.listToAttrs (map (name: {
         inherit name;
         value = with p.${name}; [ %s ];
@@ -46,12 +47,18 @@ def check(root, vm):
             if actual != want:
                 raise AssertionError(f"{path} changed {field} for {actual}, expected {want}")
 
-    builds = {"halmasuit", "halmasuit-debug", "halmasuit-backdrop"}
+    studio = {"halmasuit-studio"}
+    creators = studio | {"halmasuit-backdrop"}
+    builds = creators | {"halmasuit", "halmasuit-debug"}
     compositor = {"login-flash", "visual-halmasuit-clear", "vt-cooperative-switch"}
     comment = b"\n// cache probe\n"
-    edit("crates/halmasuit/src/backdrop/template/main.glsl", comment, {"halmasuit-backdrop"}, set())
-    edit("hexrain/controls.json", b"\n", {"halmasuit-backdrop"}, set())
-    edit("crates/halmasuit/src/studio_gl.rs", comment, {"halmasuit-backdrop"}, set())
+    edit("crates/halmasuit/src/backdrop/template/main.glsl", comment, creators, set())
+    edit("hexrain/controls.json", b"\n", creators, set())
+    edit("crates/halmasuit/src/studio_gl.rs", comment, creators, set())
+    edit("crates/halmasuit/src/backdrop/studio.rs", comment, creators, set())
+    edit("packaging/org.halmasuit.Studio.svg", b"\n", studio, set())
+    for name in ("hanami", "horizon"):
+        edit(f"backdrops/{name}/main.glsl", comment, creators, set())
     edit("tests/fixtures/wallpaper-shader.glsl", comment, set(), {"vt-cooperative-switch"})
     edit("crates/halmasuit/tests/lifecycle.rs", comment, set(), set())
     edit("crates/halmasuit/src/frame_audit.rs", comment, {"halmasuit-debug"}, {"login-flash", "visual-halmasuit-clear"})

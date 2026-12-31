@@ -5,7 +5,7 @@ over the same wallpaper you saw at disk unlock. One Wayland server owns
 the display while the greeter and desktop take turns in the foreground.
 There is no display server restart at login.
 
-[Preview Hexrain transitions](https://halmasuit.dev/#boot) · [Explore the backdrops](https://halmasuit.dev/backdrops/) · [Make your own](design/backdrops.md)
+[Preview Hexrain transitions](https://halmasuit.dev/#boot) · [Explore the backdrops](https://halmasuit.dev/backdrops/) · [Make your own](design/backdrops.md) · [Native Studio editor and CLI](design/studio/native.md)
 
 ## Continuity on NixOS
 

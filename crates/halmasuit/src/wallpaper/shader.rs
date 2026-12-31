@@ -300,6 +300,17 @@ impl ShaderBackend {
         self.events = EventState::replay(&self.bindings, cues);
     }
 
+    /// Studio compiles once per source revision, then samples the controls
+    /// on the same clock as the built-in event tracks.
+    #[cfg(feature = "backdrop")]
+    pub(crate) fn preview_values(&mut self, values: &HashMap<String, StaticValue>) {
+        for (name, binding) in &mut self.bindings {
+            if let (UniformBinding::Static { value }, Some(sample)) = (binding, values.get(name)) {
+                value.clone_from(sample);
+            }
+        }
+    }
+
     /// Read the GLSL source from `source`, assemble the final
     /// shader (injecting the Shadertoy preamble if applicable),
     /// compile via smithay's `compile_custom_pixel_shader`, and
@@ -320,8 +331,47 @@ impl ShaderBackend {
         let raw = std::fs::read_to_string(source).map_err(|e| {
             io::Error::other(format!("read wallpaper shader {}: {e}", source.display()))
         })?;
-        let shadertoy = is_shadertoy_shape(&raw);
-        let final_src = assemble_source(&raw);
+        Self::compile(renderer, source, &raw, uniforms)
+    }
+
+    #[cfg(feature = "backdrop")]
+    pub(crate) fn preview_source(
+        renderer: &mut GlesRenderer,
+        id: &str,
+        raw: &str,
+        uniforms: HashMap<String, UniformBinding>,
+    ) -> io::Result<Self> {
+        use smithay::backend::renderer::gles::ffi as gl;
+        let active = super::hexrain::preview_uniforms(renderer, &assemble_source(raw))?;
+        for (name, binding) in &uniforms {
+            let UniformBinding::Static { value } = binding else {
+                continue;
+            };
+            let expected = match value {
+                StaticValue::Float(_) => gl::FLOAT,
+                StaticValue::Int(_) => gl::INT,
+                StaticValue::Bool(_) => gl::BOOL,
+                StaticValue::Vec2(_) => gl::FLOAT_VEC2,
+                StaticValue::Vec3(_) => gl::FLOAT_VEC3,
+                StaticValue::Vec4(_) => gl::FLOAT_VEC4,
+            };
+            if active.get(name) != Some(&expected) {
+                return Err(io::Error::other(format!(
+                    "{id}: inactive or incompatible uniform {name}"
+                )));
+            }
+        }
+        Self::compile(renderer, Path::new(id), raw, uniforms)
+    }
+
+    fn compile(
+        renderer: &mut GlesRenderer,
+        source: &Path,
+        raw: &str,
+        uniforms: HashMap<String, UniformBinding>,
+    ) -> io::Result<Self> {
+        let shadertoy = is_shadertoy_shape(raw);
+        let final_src = assemble_source(raw);
 
         // Shadertoy shape couples its injected preamble + wrapper to
         // a fixed set of uniforms (iResolution, iTime, …). The

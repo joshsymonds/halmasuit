@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Rehearse a shared lock and a mismatched or duplicate source without fetching.
+set -euo pipefail
+check=$(realpath "$(dirname "$0")/pin-check")
+dir=$(mktemp -d)
+trap 'rm -rf "$dir"' EXIT
+cd "$dir"
+mkdir -p home-manager/hosts hosts/gnomon
+echo 'inputs.halmasuit.packages.x86_64-linux.halmasuit-studio' > home-manager/hosts/gnomon.nix
+printf '%s\n' 'inputs.halmasuit.nixosModules.continuity' 'nativeTurns = true;' > hosts/gnomon/continuity.nix
+sha=4d6c459a254461a4c505791ca6306fce1f542df6
+jq -n --arg sha "$sha" '{root:"root",nodes:{
+    root:{inputs:{halmasuit:"halmasuit"}},
+    halmasuit:{locked:{type:"github",owner:"joshsymonds",repo:"halmasuit",rev:$sha}}
+}}' > flake.lock
+"$check" "$sha"
+if "$check" "0000000000000000000000000000000000000000"; then exit 1; fi
+jq '.nodes.root.inputs.studio="studio" | .nodes.studio=.nodes.halmasuit' flake.lock > split
+mv split flake.lock
+if "$check" "$sha"; then exit 1; fi
+echo 'Rejected stale revision and split pin'

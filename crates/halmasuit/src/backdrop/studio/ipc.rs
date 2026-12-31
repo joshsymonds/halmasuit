@@ -1,0 +1,489 @@
+//! One newline-delimited JSON command per private Unix connection.
+//! "watch" streams subsequent events, including {"op":"gap","dropped":N}
+//! when a reader falls behind. All socket I/O runs outside the UI thread.
+use std::{
+    collections::VecDeque,
+    env, fs,
+    io::{self, BufRead, BufReader, Read, Write},
+    os::unix::{
+        fs::{DirBuilderExt, FileTypeExt, MetadataExt},
+        net::{UnixListener, UnixStream},
+    },
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, SyncSender, TryRecvError},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, ensure};
+use serde_json::{Value, json};
+
+const TICK: Duration = Duration::from_millis(10);
+const LIMIT: usize = 1024 * 1024;
+const HISTORY: usize = 32;
+const CLIENTS: usize = 32;
+const WATCHERS: usize = 16;
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+fn directory() -> Result<PathBuf> {
+    let runtime = PathBuf::from(env::var_os("XDG_RUNTIME_DIR").context("missing XDG_RUNTIME_DIR")?);
+    private_directory(&runtime)
+}
+
+fn private_directory(runtime: &Path) -> Result<PathBuf> {
+    let uid = fs::metadata("/proc/self")?.uid();
+    let dir = runtime.join("halmasuit-studio");
+    for path in [runtime, &dir] {
+        if path == dir {
+            match fs::DirBuilder::new().mode(0o700).create(path) {
+                Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e.into()),
+                _ => {}
+            }
+        }
+        let meta = path.symlink_metadata()?;
+        ensure!(
+            path.is_absolute()
+                && meta.is_dir()
+                && meta.uid() == uid
+                && meta.mode() & 0o777 == 0o700,
+            "expected a private Studio directory at {}",
+            path.display()
+        );
+    }
+    Ok(dir)
+}
+
+fn valid(target: &str) -> bool {
+    target.len() == 16 && target.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub fn list() -> Result<Value> {
+    targets(&directory()?)
+}
+
+// A private XDG_RUNTIME_DIR can be longer than sockaddr_un.sun_path.
+// Keep the directory open through bind/connect, using its short Linux fd link.
+fn endpoint<T>(
+    dir: &Path,
+    target: &str,
+    call: impl FnOnce(PathBuf) -> io::Result<T>,
+) -> io::Result<T> {
+    use std::os::fd::AsRawFd;
+    let parent = fs::File::open(dir)?;
+    call(PathBuf::from(format!("/proc/self/fd/{}", parent.as_raw_fd())).join(target))
+}
+
+fn targets(dir: &Path) -> Result<Value> {
+    let mut names = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if valid(&name)
+            && entry.file_type()?.is_socket()
+            && endpoint(dir, &name, UnixStream::connect).is_ok()
+        {
+            names.push(name);
+        }
+    }
+    names.sort();
+    Ok(json!({"targets":names}))
+}
+
+fn encode(value: &Value) -> Result<Vec<u8>> {
+    let mut bytes = serde_json::to_vec(value)?;
+    ensure!(bytes.len() < LIMIT, "Studio message too large");
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+fn connect(dir: &Path, target: &str, command: &Value) -> Result<BufReader<UnixStream>> {
+    ensure!(valid(target), "expected one explicit Studio window target");
+    ensure!(
+        command["op"].is_string(),
+        "expected a Studio command with an op"
+    );
+    let mut socket = endpoint(dir, target, UnixStream::connect)
+        .with_context(|| format!("cannot attach to Studio window {target}"))?;
+    socket.set_write_timeout(Some(TIMEOUT))?;
+    socket.write_all(&encode(command)?)?;
+    Ok(BufReader::new(socket))
+}
+
+fn receive(reader: &mut impl BufRead) -> Result<Value> {
+    let mut line = Vec::new();
+    reader.take(LIMIT as u64).read_until(b'\n', &mut line)?;
+    ensure!(
+        line.last() == Some(&b'\n'),
+        "Studio disconnected or sent an oversized message"
+    );
+    Ok(serde_json::from_slice(&line)?)
+}
+
+pub fn attach(target: &str, command: Value) -> Result<Value> {
+    ensure!(command["op"] != "watch", "use subscribe for watch");
+    let mut reader = connect(&directory()?, target, &command)?;
+    drop(command);
+    reader
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_secs(300)))?;
+    receive(&mut reader)
+}
+
+pub fn subscribe(target: &str) -> Result<()> {
+    let mut reader = connect(&directory()?, target, &json!({"op":"watch"}))?;
+    let mut output = io::stdout().lock();
+    loop {
+        writeln!(output, "{}", receive(&mut reader)?)?;
+        output.flush()?;
+    }
+}
+
+pub struct Request {
+    pub command: Value,
+    answer: SyncSender<Value>,
+}
+
+impl Request {
+    pub fn reply(self, response: Value) {
+        let _ = self.answer.try_send(response);
+    }
+}
+
+#[derive(Default)]
+struct Events {
+    end: u64,
+    history: VecDeque<Arc<Value>>,
+}
+
+impl Events {
+    fn push(&mut self, event: Value) {
+        if self.history.len() == HISTORY {
+            self.history.pop_front();
+        }
+        self.history.push_back(Arc::new(event));
+        self.end += 1;
+    }
+
+    fn read(&self, cursor: &mut u64) -> Option<Arc<Value>> {
+        let oldest = self.end - self.history.len() as u64;
+        if *cursor < oldest {
+            // Skip superseded readings and report exactly how many were lost.
+            let latest = self.end - 1;
+            let dropped = latest - *cursor;
+            *cursor = latest;
+            return Some(Arc::new(json!({"op":"gap","dropped":dropped})));
+        }
+        let event = self.history.get(usize::try_from(*cursor - oldest).ok()?)?;
+        *cursor += 1;
+        Some(Arc::clone(event))
+    }
+}
+
+#[derive(Default)]
+struct Shared {
+    events: Mutex<Events>,
+    closing: AtomicBool,
+}
+
+struct Endpoint(PathBuf);
+
+impl Drop for Endpoint {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+pub struct Server {
+    target: String,
+    requests: Receiver<Request>,
+    shared: Arc<Shared>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl Server {
+    pub fn bind() -> Result<Self> {
+        Self::bind_in(&directory()?)
+    }
+
+    fn bind_in(dir: &Path) -> Result<Self> {
+        let mut random = [0; 8];
+        fs::File::open("/dev/urandom")?.read_exact(&mut random)?;
+        let target = format!("{:016x}", u64::from_ne_bytes(random));
+        let path = dir.join(&target);
+        let listener = endpoint(dir, &target, UnixListener::bind)?;
+        let endpoint = Endpoint(path);
+        listener.set_nonblocking(true)?;
+        let (tx, requests) = mpsc::sync_channel(16);
+        let shared = Arc::new(Shared::default());
+        let state = Arc::clone(&shared);
+        let worker = thread::Builder::new()
+            .name("studio-ipc".into())
+            .spawn(move || {
+                let _endpoint = endpoint;
+                serve(&listener, &tx, &state);
+            })?;
+        Ok(Self {
+            target,
+            requests,
+            shared,
+            worker: Some(worker),
+        })
+    }
+
+    pub fn target(&self) -> &str {
+        &self.target
+    }
+
+    /// Once queued, a command can still be applied if its caller disconnects.
+    pub fn next(&self) -> Option<Request> {
+        self.requests.try_recv().ok()
+    }
+
+    pub fn publish(&self, event: Value) {
+        self.shared.events.lock().unwrap().push(event);
+        if let Some(worker) = &self.worker {
+            worker.thread().unpark();
+        }
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.shared.closing.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            worker.thread().unpark();
+            let _ = worker.join();
+        }
+    }
+}
+
+enum State {
+    Reading(Vec<u8>),
+    Waiting(Receiver<Value>),
+    Watching(u64),
+    Finished,
+}
+
+struct Peer {
+    socket: UnixStream,
+    state: State,
+    pending: Vec<u8>,
+    offset: usize,
+    since: Instant,
+}
+
+impl Peer {
+    fn new(socket: UnixStream) -> io::Result<Self> {
+        socket.set_nonblocking(true)?;
+        Ok(Self {
+            socket,
+            state: State::Reading(Vec::new()),
+            pending: Vec::new(),
+            offset: 0,
+            since: Instant::now(),
+        })
+    }
+
+    fn read_command(
+        &mut self,
+        tx: &SyncSender<Request>,
+        watch: bool,
+        shared: &Shared,
+    ) -> Result<()> {
+        let State::Reading(bytes) = &mut self.state else {
+            return Ok(());
+        };
+        ensure!(self.since.elapsed() < TIMEOUT, "command timeout");
+        let mut block = [0; 8192];
+        let count = self.socket.read(&mut block)?;
+        ensure!(count != 0, "disconnected");
+        bytes.extend_from_slice(&block[..count]);
+        ensure!(bytes.len() <= LIMIT, "oversized command");
+        if !block[..count].contains(&b'\n') {
+            return Ok(());
+        }
+        let command: Value = serde_json::from_slice(bytes)?;
+        ensure!(command["op"].is_string(), "missing op");
+        if command["op"] == "watch" {
+            ensure!(watch, "too many subscriptions");
+            self.state = State::Watching(shared.events.lock().unwrap().end);
+        } else {
+            let (answer, rx) = mpsc::sync_channel(1);
+            tx.try_send(Request { command, answer })
+                .map_err(|_| anyhow::anyhow!("Studio busy"))?;
+            self.state = State::Waiting(rx);
+        }
+        Ok(())
+    }
+
+    fn step(&mut self, shared: &Shared) -> Result<bool> {
+        // A second command is invalid. Detect EOF even for idle subscribers.
+        match self.socket.read(&mut [0]) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            _ => return Ok(false),
+        }
+        if self.pending.is_empty() {
+            self.pending = match &mut self.state {
+                State::Waiting(rx) => match rx.try_recv() {
+                    Ok(value) => {
+                        self.state = State::Finished;
+                        encode(&value)?
+                    }
+                    Err(TryRecvError::Empty) => return Ok(true),
+                    Err(TryRecvError::Disconnected) => return Ok(false),
+                },
+                State::Watching(cursor) => {
+                    let event = shared.events.lock().unwrap().read(cursor);
+                    let Some(event) = event else { return Ok(true) };
+                    encode(&event)?
+                }
+                State::Finished | State::Reading(_) => return Ok(false),
+            };
+            self.since = Instant::now();
+        }
+        ensure!(self.since.elapsed() < TIMEOUT, "stalled reader");
+        let sent = self.socket.write(&self.pending[self.offset..])?;
+        self.offset += sent;
+        if self.offset == self.pending.len() {
+            self.pending.clear();
+            self.offset = 0;
+            return Ok(!matches!(self.state, State::Finished));
+        }
+        Ok(sent != 0)
+    }
+}
+
+fn keep(result: Result<bool>) -> bool {
+    result.unwrap_or_else(|e| {
+        e.downcast_ref::<io::Error>()
+            .is_some_and(|e| e.kind() == io::ErrorKind::WouldBlock)
+    })
+}
+
+fn serve(listener: &UnixListener, tx: &SyncSender<Request>, shared: &Shared) {
+    let mut peers = Vec::new();
+    while !shared.closing.load(Ordering::Acquire) {
+        for _ in 0..CLIENTS {
+            let Ok((socket, _)) = listener.accept() else {
+                break;
+            };
+            if peers.len() < CLIENTS
+                && let Ok(peer) = Peer::new(socket)
+            {
+                peers.push(peer);
+            }
+        }
+        let mut watching = peers
+            .iter()
+            .filter(|peer| matches!(peer.state, State::Watching(_)))
+            .count();
+        peers.retain_mut(|peer| {
+            if matches!(peer.state, State::Reading(_)) {
+                let result = peer.read_command(tx, watching < WATCHERS, shared);
+                watching += usize::from(matches!(peer.state, State::Watching(_)));
+                return keep(result.map(|()| true));
+            }
+            keep(peer.step(shared))
+        });
+        thread::park_timeout(TICK);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn windows_route_independently() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700))?;
+        let dir = private_directory(root.path())?;
+        let first = Server::bind_in(&dir)?;
+        let second = Server::bind_in(&dir)?;
+        assert_ne!(first.target(), second.target());
+        let windows = targets(&dir)?;
+        for window in [&first, &second] {
+            assert!(
+                windows["targets"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(window.target()))
+            );
+        }
+        let target = second.target().to_owned();
+        let _partial = endpoint(&dir, &target, UnixStream::connect)?;
+        let mut cli = connect(&dir, &target, &json!({"op":"seek","time":3}))?;
+        cli.get_ref()
+            .set_read_timeout(Some(Duration::from_secs(2)))?;
+        let start = Instant::now();
+        loop {
+            assert!(first.next().is_none());
+            if let Some(req) = second.next() {
+                assert_eq!(req.command["time"], 3);
+                req.reply(json!({"revision":7}));
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(2));
+            thread::sleep(TICK);
+        }
+        assert_eq!(receive(&mut cli)?, json!({"revision":7}));
+        drop(second);
+        assert!(connect(&dir, &target, &json!({"op":"read"})).is_err());
+        assert!(connect(&dir, "../bad", &json!({"op":"read"})).is_err());
+        assert!(!dir.join(target).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn watch_skips_to_latest_with_gap_and_detects_disconnect() -> Result<()> {
+        let (socket, mut client) = UnixStream::pair()?;
+        client.set_read_timeout(Some(Duration::from_secs(2)))?;
+        let mut peer = Peer::new(socket)?;
+        let (tx, rx) = mpsc::sync_channel(1);
+        let shared = Shared::default();
+        client.write_all(&encode(&json!({"op":"watch"}))?)?;
+        peer.read_command(&tx, true, &shared)?;
+        assert!(rx.try_recv().is_err());
+        for frame in 0..=HISTORY {
+            shared.events.lock().unwrap().push(json!({"frame":frame}));
+        }
+        let mut stream = BufReader::new(client);
+        assert!(peer.step(&shared)?);
+        assert_eq!(receive(&mut stream)?, json!({"op":"gap","dropped":HISTORY}));
+        assert!(peer.step(&shared)?);
+        assert_eq!(receive(&mut stream)?, json!({"frame":HISTORY}));
+        drop(stream);
+        assert!(!peer.step(&shared)?);
+        Ok(())
+    }
+
+    #[test]
+    fn full_queue_rejects_without_replacing_accepted_command() -> Result<()> {
+        let shared = Shared::default();
+        let (tx, rx) = mpsc::sync_channel(1);
+        for revision in 0..2 {
+            let (socket, mut client) = UnixStream::pair()?;
+            let mut peer = Peer::new(socket)?;
+            client.write_all(&encode(&json!({"op":"edit","revision":revision}))?)?;
+            assert_eq!(peer.read_command(&tx, true, &shared).is_ok(), revision == 0);
+        }
+        assert_eq!(rx.try_recv()?.command["revision"], 0);
+        assert!(rx.try_recv().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_public_runtime_and_unframed_input() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o755))?;
+        assert!(private_directory(root.path()).is_err());
+        assert!(receive(&mut &b"{}"[..]).is_err());
+        assert!(encode(&json!("x".repeat(LIMIT))).is_err());
+        Ok(())
+    }
+}

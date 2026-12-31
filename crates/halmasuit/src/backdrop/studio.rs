@@ -1,6 +1,21 @@
 //! Edit a portable Studio draft without a graphics context or a running seat.
+mod app;
 mod bench;
+mod commands;
+mod document;
+mod export;
+mod fonts;
+mod ipc;
+mod jobs;
+mod media;
+mod metrics;
+mod project;
+mod scene;
+mod story;
 mod timeline;
+mod transport;
+mod ui;
+mod window;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -15,7 +30,10 @@ const SCENE: &str = include_str!("../../../../hexrain/scenes/wallpaper.json");
 const PHASES: [&str; 7] = [
     "boot", "luks", "greeter", "desktop", "lock", "unlock", "shutdown",
 ];
-const HELP: &str = "halmasuit studio describe hexrain [--json]
+const HELP: &str = "halmasuit studio open [DRAFT.json|SHADER.glsl]
+halmasuit studio list
+halmasuit studio attach TARGET status|watch|COMMAND|JSON
+halmasuit studio describe hexrain|SHADER.glsl [--json]
 halmasuit studio get KEY [--phase PHASE]
 halmasuit studio set KEY VALUE [--phase PHASE [--duration-ms N] [--delay-ms N] [--easing linear|smoothstep]]
 halmasuit studio reset KEY [--phase PHASE]
@@ -281,6 +299,11 @@ fn execute(args: &[String]) -> io::Result<Value> {
     if words == ["describe", "hexrain"] && flags.is_empty() {
         return Ok(serde_json::from_str(MANIFEST)?);
     }
+    if let ["describe", shader] = words.as_slice()
+        && flags.is_empty()
+    {
+        return commands::describe(Path::new(shader));
+    }
     let draft_path = flags.remove("--draft");
     let path = Path::new(draft_path.unwrap_or("halmasuit-studio.json"));
     if let ["compare", before, after] = words.as_slice()
@@ -302,6 +325,12 @@ fn execute(args: &[String]) -> io::Result<Value> {
     let (draft, mut edits) = load(path)?;
     manifest.validate(&edits)?;
     if render {
+        // Isolated benchmarks keep their own clock. Resolve the project's
+        // turn variant unless the caller explicitly chose another bundle.
+        let default_bundle = export::bundle(draft["nativeTurns"] != false);
+        if let Some(path) = default_bundle.to_str() {
+            flags.entry("--bundle").or_insert(path);
+        }
         return bench::run(&manifest, &edits, &words, flags);
     }
     let phase = flags.remove("--phase");
@@ -366,7 +395,7 @@ pub(super) fn run() -> io::Result<()> {
     if args.is_empty() || args == ["--help"] || args == ["help"] {
         println!("{HELP}");
     } else {
-        println!("{}", serde_json::to_string_pretty(&execute(&args)?)?);
+        return commands::run(&args);
     }
     Ok(())
 }

@@ -224,7 +224,7 @@ impl Render {
     }
 }
 
-fn stats(mut samples: Vec<(u16, u128)>, hz: u16) -> Value {
+pub(super) fn stats(mut samples: Vec<(u16, u128)>, hz: u16) -> Value {
     if samples.is_empty() {
         return Value::Null;
     }
