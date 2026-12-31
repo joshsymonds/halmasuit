@@ -1,5 +1,6 @@
 //! Single-window Wayland host. Smithay draws offscreen and egui presents
 //! on the same GLES context, on the event-loop thread.
+use super::{completion::Completion, isolation::Paint};
 use std::{
     collections::HashMap,
     io,
@@ -35,7 +36,8 @@ use winit::{
 pub trait App {
     /// Draw and publish all heads before constructing UI shapes.
     /// Return true for visible changes, including during a hidden IPC tick.
-    fn prepare(&mut self) -> bool;
+    fn prepare(&mut self, completion: &Completion) -> bool;
+    fn completion_error(&mut self, error: io::Error);
     /// Continuous demand, independent of input and one-shot changes.
     fn needs_redraw(&self) -> bool {
         true
@@ -154,7 +156,8 @@ impl Host {
                     events.exit();
                 }
             }
-            studio.deadline = Instant::now() + Duration::from_millis(100);
+            let retry = if studio.redraw.deferred { 4 } else { 100 };
+            studio.deadline = Instant::now() + Duration::from_millis(retry);
         }
     }
 }
@@ -204,6 +207,8 @@ impl Redraw {
 
 // Field order keeps the external EGL objects alive until both renderers drop.
 struct Studio {
+    completion: Completion,
+    paint: Paint,
     app: Box<dyn App>,
     input: egui_winit::State,
     ctx: egui::Context,
@@ -217,7 +222,8 @@ struct Studio {
 
 impl Studio {
     fn new(events: &ActiveEventLoop, build: Builder) -> io::Result<Self> {
-        let (gpu, renderer) = Gpu::new(events)?;
+        let (gpu, mut renderer) = Gpu::new(events)?;
+        let completion = Completion::new(&mut renderer)?;
         let app = build(renderer)?;
         gpu.current()?;
         let painter = gpu.painter()?;
@@ -233,6 +239,8 @@ impl Studio {
             Some(painter.max_texture_side()),
         );
         Ok(Self {
+            completion,
+            paint: Paint::default(),
             app,
             input,
             ctx,
@@ -248,6 +256,14 @@ impl Studio {
         })
     }
 
+    fn recover_completion(&mut self) -> io::Result<()> {
+        if let Some(error) = self.completion.recover(|| self.gpu.drain_failed_fence())? {
+            self.app.completion_error(error);
+            self.redraw.input = true;
+        }
+        Ok(())
+    }
+
     fn update(&mut self, present: bool) -> io::Result<bool> {
         let window = &self.gpu.window;
         let size = window.inner_size();
@@ -258,15 +274,21 @@ impl Studio {
         // actual names before emitting the UI meshes which reference them.
         let profiling = self.app.profiling();
         if !present {
+            // A hidden window may never receive the requested redraw.
+            if !self.redraw.deferred {
+                self.paint = Paint::default();
+            }
             self.redraw.service();
         }
-        self.redraw.input |= self.app.prepare();
+        self.redraw.input |= self.app.prepare(&self.completion);
+        self.recover_completion()?;
         self.redraw.input |= profiling != self.app.profiling();
         self.textures
             .sync(&self.app.textures(), &mut self.painter)?;
         let output = self
             .ctx
             .run_ui(input, |root| self.app.update(root, &self.textures.ids));
+        let window = &self.gpu.window;
         self.input
             .handle_platform_output(window, output.platform_output);
         if let Some(root) = output.viewport_output.get(&ViewportId::ROOT) {
@@ -298,7 +320,7 @@ impl Studio {
         if !paint || size.width == 0 || size.height == 0 {
             return Ok(false);
         }
-        let Some(guard) = super::isolation::interactive()? else {
+        let Some(guard) = self.paint.acquire()? else {
             self.redraw.defer();
             return Ok(false);
         };
@@ -321,11 +343,10 @@ impl Studio {
             }
         }
         self.pending.set.clear();
-        // Even an asynchronous swap must not leave UI draws pending when
-        // a peer starts sampling. Wayland may block the swap indefinitely.
-        self.gpu.finish();
-        drop(guard);
-        window.pre_present_notify();
+        // Transfer ownership before Wayland can block indefinitely in swap.
+        self.completion.paint(&self.gpu.gl, guard);
+        self.recover_completion()?;
+        self.gpu.window.pre_present_notify();
         self.gpu
             .surface
             .swap_buffers(&self.gpu.context)
@@ -337,6 +358,8 @@ impl Studio {
 
 impl Drop for Studio {
     fn drop(&mut self) {
+        self.completion.close();
+        let _ = self.completion.recover(|| self.gpu.drain_failed_fence());
         if self.gpu.current().is_ok() {
             self.painter.destroy();
         }
@@ -532,11 +555,13 @@ impl Gpu {
 
     #[expect(
         unsafe_code,
-        reason = "complete UI work before releasing the sample lease"
+        reason = "drain only on EGL fence creation or wait failure"
     )]
-    fn finish(&self) {
+    fn drain_failed_fence(&self) -> io::Result<()> {
+        self.current()?;
         // SAFETY: The window context is current on this thread.
         unsafe { self.gl.finish() }
+        Ok(())
     }
 
     #[expect(

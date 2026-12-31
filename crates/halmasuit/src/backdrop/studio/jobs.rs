@@ -85,7 +85,7 @@ impl Jobs {
                 };
                 snapshot.track_media()?;
                 let _lease = if cmd["op"] == "capture" {
-                    isolation::live()?.ok_or_else(|| io::Error::other("profiling in progress"))?
+                    isolation::capture()?
                 } else {
                     isolation::profile(&flag)?
                 };
@@ -95,7 +95,10 @@ impl Jobs {
                 offline.scene.poll_exact();
                 if cmd["op"] == "capture" {
                     let path = Path::new(string(&cmd, "path")?);
-                    snapshot.capture(&mut offline.scene, path, &flag)?;
+                    if let Err(error) = snapshot.capture(&mut offline.scene, path, &flag) {
+                        offline.drain_failed_capture()?;
+                        return Err(error);
+                    }
                     return Ok((json!({"device":offline.device,"capture":path}), None));
                 }
                 let report = snapshot.measure(&mut offline, &flag)?;
