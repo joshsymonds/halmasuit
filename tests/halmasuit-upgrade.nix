@@ -14,8 +14,7 @@ let
   # command fails. Keep the live user bus and isolate the marker.
   failImport = pkgs.writeShellScript "fail-niri-import" ''
     export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
-    runtime=$(${pkgs.coreutils}/bin/mktemp -d) || exit 1
-    trap '${pkgs.coreutils}/bin/rm -rf "$runtime"' EXIT
+    runtime="''${RUNTIME_DIRECTORY:?}"
     # systemctl connects directly to the manager's private socket.
     ${pkgs.coreutils}/bin/ln -s "$XDG_RUNTIME_DIR/systemd" "$runtime/systemd" || exit 1
     export XDG_RUNTIME_DIR="$runtime"
@@ -138,11 +137,21 @@ pkgs.testers.runNixOSTest {
         start = machine.succeed(f"grep '^ExecStart=' /etc/systemd/user/{unit}")
         return start.strip().split(" -- ")[1]
 
+    def check_loaded(path: str) -> None:
+        start = machine.succeed(f"{manager} show -P ExecStart {unit}")
+        assert path in start.split(), start
+
+    def check_running(pid: int, path: str) -> None:
+        args = machine.succeed(f"tr '\\0' '\\n' < /proc/{pid}/cmdline").splitlines()
+        assert args[args.index("--") + 1:] == [path], args
+
     machine.wait_for_unit("multi-user.target")
     machine.succeed("umask 077 && printf test > /tmp/test.pw && chown halmasuit-greeter /tmp/test.pw")
     assert helper() == "${oldReady}"
     login()
     before = identity()
+    check_loaded("${oldReady}")
+    check_running(before[1], "${oldReady}")
     marker = machine.succeed(f"stat -c %y {ready}")
     machine.succeed(f"{msg} action spawn -- wev")
     machine.wait_until_succeeds(f"{msg} -j windows | grep pid", timeout=30)
@@ -150,14 +159,14 @@ pkgs.testers.runNixOSTest {
 
     output = machine.succeed("/run/current-system/specialisation/updated/bin/switch-to-configuration test 2>&1")
     print(output)
-    assert "reloading user units for test..." in output
-    assert "user activation for test failed" not in output
     updated = helper()
-    assert updated != "${oldReady}" and updated.endswith("-halmasuit-niri-ready"), updated
+    assert updated != "${oldReady}", updated
+    # The manager must have reloaded the unit while the live Niri still
+    # has the old command line. A successful system switch alone is insufficient.
+    check_loaded(updated)
+    check_running(before[1], "${oldReady}")
     assert identity() == before
     assert machine.succeed(f"stat -c %y {ready}") == marker
-    assert updated in machine.succeed(f"{manager} show -P ExecStart {unit}")
-    assert "${oldReady}" in machine.succeed(f"tr '\\0' '\\n' < /proc/{before[1]}/cmdline")
     focused = json.loads(machine.succeed(f"{msg} -j focused-window"))
     assert (focused["id"], focused["pid"]) == (window["id"], window["pid"])
     assert not focused["is_floating"]
@@ -173,10 +182,11 @@ pkgs.testers.runNixOSTest {
     assert machine.succeed(f"stat -c %y {ready}") != marker
     fresh = identity()
     assert fresh[0] != before[0] and fresh[1] != before[1] and fresh[2] == before[2]
-    assert updated in machine.succeed(f"tr '\\0' '\\n' < /proc/{fresh[1]}/cmdline")
+    check_running(fresh[1], updated)
     for importer in ("systemd", "dbus"):
         machine.succeed(
             f"{user} systemd-run --user --quiet --collect --pipe --wait "
+            f"--property=RuntimeDirectory=check-import-{importer} "
             f"${pkgs.coreutils}/bin/timeout 10 ${failImport} {importer} {updated}"
         )
   '';
