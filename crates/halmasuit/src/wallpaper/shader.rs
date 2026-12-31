@@ -285,10 +285,10 @@ impl EventState {
     }
 
     #[cfg(feature = "backdrop")]
-    fn replay(bindings: &[(String, UniformBinding)], cues: &[(u16, &str)]) -> Self {
+    fn replay(bindings: &[(String, UniformBinding)], cues: &[(Duration, &str)]) -> Self {
         let mut events = Self::new(bindings);
-        for &(ms, name) in cues {
-            events.notify(bindings, Duration::from_millis(ms.into()), name, 1.);
+        for &(at, name) in cues {
+            events.notify(bindings, at, name, 1.);
         }
         events
     }
@@ -297,6 +297,16 @@ impl EventState {
 impl ShaderBackend {
     #[cfg(feature = "backdrop")]
     pub(crate) fn replay(&mut self, cues: &[(u16, &str)]) {
+        let cues: Vec<_> = cues
+            .iter()
+            .map(|&(ms, name)| (Duration::from_millis(ms.into()), name))
+            .collect();
+        self.replay_studio(&cues);
+    }
+
+    /// Rebuild from the history through the seek point, in recorded order even for ties.
+    #[cfg(feature = "backdrop")]
+    pub(crate) fn replay_studio(&mut self, cues: &[(Duration, &str)]) {
         self.events = EventState::replay(&self.bindings, cues);
     }
 
@@ -597,9 +607,8 @@ mod tests {
     }
 
     #[cfg(feature = "backdrop")]
-    #[test]
-    fn replay_reconstructs_tracks_timestamps_and_latches_on_backward_seek() {
-        let table = bindings(&[
+    fn replay_bindings() -> Vec<(String, UniformBinding)> {
+        bindings(&[
             (
                 "time",
                 UniformBinding::EventTime {
@@ -622,8 +631,18 @@ mod tests {
                 )
                 .unwrap(),
             ),
-        ]);
-        let cues = [(4000, "desk"), (7000, "lock"), (8500, "desk")];
+        ])
+    }
+
+    #[cfg(feature = "backdrop")]
+    #[test]
+    fn replay_reconstructs_tracks_timestamps_and_latches_on_backward_seek() {
+        let table = replay_bindings();
+        let cues = [
+            (Duration::from_secs(4), "desk"),
+            (Duration::from_secs(7), "lock"),
+            (Duration::from_millis(8500), "desk"),
+        ];
         let events = EventState::replay(&table, &cues);
         assert_eq!(events.event_times["desk"], 8.5);
         assert_eq!(events.event_values["lock"], 1.);
@@ -638,6 +657,59 @@ mod tests {
         let start = EventState::replay(&table, &[]);
         assert!(start.event_times.is_empty());
         assert_eq!(start.tracks["stage"].sample(Duration::ZERO), 0.);
+    }
+
+    #[cfg(feature = "backdrop")]
+    fn replay_shader(renderer: &mut GlesRenderer) -> io::Result<ShaderBackend> {
+        ShaderBackend::preview_source(
+            renderer,
+            "replay",
+            "uniform float time, seen, stage;
+             void mainImage(out vec4 c, in vec2 p) { c = vec4(time, seen, stage, 1.0); }",
+            replay_bindings().into_iter().collect(),
+        )
+    }
+
+    #[cfg(feature = "backdrop")]
+    #[test]
+    fn replay_studio_preserves_long_and_submillisecond_track_times() -> io::Result<()> {
+        let mut renderer = crate::studio_gl::preview_renderer()?;
+        let mut shader = replay_shader(&mut renderer)?;
+        let at = Duration::from_nanos(90_000_500_123);
+        shader.replay_studio(&[(at, "desk")]);
+        assert_eq!(shader.events.event_times["desk"], at.as_secs_f32());
+        let track = &shader.events.tracks["stage"];
+        assert_eq!(track.end(), at + Duration::from_secs(1));
+        assert_eq!(track.sample(at + Duration::from_millis(500)), 0.5);
+
+        shader.replay(&[(u16::MAX, "desk")]);
+        let legacy = Duration::from_millis(u16::MAX.into());
+        assert_eq!(shader.events.event_times["desk"], legacy.as_secs_f32());
+        assert_eq!(
+            shader.events.tracks["stage"].end(),
+            legacy + Duration::from_secs(1)
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "backdrop")]
+    #[test]
+    fn replay_studio_preserves_tie_order_and_resets_on_backward_seek() -> io::Result<()> {
+        let mut renderer = crate::studio_gl::preview_renderer()?;
+        let mut shader = replay_shader(&mut renderer)?;
+        let at = Duration::from_secs(4);
+        let settled = at + Duration::from_secs(1);
+        shader.replay_studio(&[(at, "desk"), (at, "lock")]);
+        assert_eq!(shader.events.tracks["stage"].sample(settled), 0.);
+        shader.replay_studio(&[(at, "lock"), (at, "desk")]);
+        assert_eq!(shader.events.tracks["stage"].sample(settled), 1.);
+        assert_eq!(shader.events.event_values["lock"], 1.);
+
+        shader.replay_studio(&[]);
+        assert!(shader.events.event_times.is_empty());
+        assert!(shader.events.event_values.is_empty());
+        assert_eq!(shader.events.tracks["stage"].sample(settled), 0.);
+        Ok(())
     }
 
     #[test]
