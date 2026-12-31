@@ -272,6 +272,8 @@ fn invalid() -> io::Error {
 
 impl Index {
     fn probe(path: &Path, lifetime: &Weak<()>, full: bool) -> io::Result<Self> {
+        // Keep filesystem errors such as NotFound distinct from malformed media.
+        path.metadata()?;
         // Preserve /proc/<pid>/fd paths. Resolving links here would reopen
         // the mutable asset name instead of the pinned file.
         let mut probe = Command::new("ffprobe");
