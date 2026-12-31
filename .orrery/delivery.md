@@ -52,12 +52,12 @@ readlink -f /run/current-system /run/booted-system /nix/var/nix/profiles/system
 sudo nix-env -p /nix/var/nix/profiles/system --list-generations
 bootctl status
 loginctl list-sessions
-systemctl show halmasuit -p MainPID -p ActiveState -p ExecMainStartTimestamp
+systemctl show halmasuit halmasuit-session -p Id -p MainPID -p ActiveState -p ExecMainStartTimestamp
 pid=$(systemctl show halmasuit -p MainPID --value)
 sudo readlink "/proc/$pid/exe"
 pgrep -a -u "$USER" -x niri
 systemctl --user show halmasuit-niri.service dms.service graphical-session.target \
-  -p ActiveState -p MainPID -p ExecMainStartTimestampMonotonic -p InvocationID \
+  -p Id -p ActiveState -p MainPID -p ExecMainStartTimestampMonotonic -p InvocationID \
   -p FragmentPath -p DropInPaths -p BindsTo -p PartOf
 systemctl --failed
 ```
@@ -109,8 +109,10 @@ the system renderer's own restart protection in `nix/module.nix` also holds.
 
 **Block activation** on any risk of session teardown, including removal,
 masking, a change of unit owner, a dependency stop or a Home Manager
-restart that could disrupt Niri, the shell, seat or graphics stack. Hold
-if the effective actions are uncertain. Resolve unrelated changes and
+restart that could disrupt Niri, the shell, seat or graphics stack. Also
+block stops or restarts of the active `halmasuit-session.service` or its
+required socket. The broker holds the login's PAM handle until logout.
+Hold if the effective actions are uncertain. Resolve unrelated changes and
 review initrd assets. Keep an independent SSH connection.
 Only after reconciling the plan use Gnomon's update command or equivalent
 `sudo nixos-rebuild switch --flake .#gnomon` at exactly CFG. Never restart
@@ -146,8 +148,8 @@ halmasuit, log out the user, or reboot to prove the new version.
   notify the Director through Orrery. Review the saved generation's
   dry-activate plan, repeat the user-unit comparison in the rollback
   direction (the older unit may lack protection), and review any Home
-  Manager recovery separately with the owner
-  before rollback. Do not repeat pushes or switch blindly.
+  Manager recovery separately with the owner before rollback. Do not
+  repeat pushes or switch blindly.
 
 ---
 
