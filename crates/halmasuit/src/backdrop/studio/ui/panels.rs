@@ -38,16 +38,24 @@ struct Buffer {
 }
 
 impl Buffer {
+    fn source_path(s: &Value) -> &Value {
+        &s["draft"]["assets"][string(&s["active"])]["path"]
+    }
+
     fn new(s: &Value, text: &str) -> Self {
         Self {
             base: text.to_owned(),
-            path: s["draft"]["assets"][string(&s["active"])]["path"].clone(),
+            path: Self::source_path(s).clone(),
             text: text.to_owned(),
         }
     }
 
+    fn pending(&self, s: &Value, text: &str) -> bool {
+        self.text != text || &self.path != Self::source_path(s)
+    }
+
     fn conflict(&self, s: &Value, text: &str) -> bool {
-        self.base != text || self.path != s["draft"]["assets"][string(&s["active"])]["path"]
+        self.base != text || &self.path != Self::source_path(s)
     }
 
     fn command(&self, s: &Value) -> Value {
@@ -225,7 +233,7 @@ impl Files {
         let mut buffer = self
             .buffers
             .remove(&id)
-            .filter(|buf| buf.text != text)
+            .filter(|buf| buf.pending(s, text))
             .unwrap_or_else(|| Buffer::new(s, text));
         e::ScrollArea::both().max_height(420.).show(ui, |ui| {
             ui.add(
@@ -236,7 +244,7 @@ impl Files {
                     .desired_rows(20),
             );
         });
-        let mut keep = buffer.text != text;
+        let mut keep = buffer.pending(s, text);
         let conflict = keep && buffer.conflict(s, text);
         if conflict {
             ui.colored_label(
@@ -254,6 +262,8 @@ impl Files {
                 "Apply source"
             };
             if gold(ui, label) {
+                // Only an explicit overwrite can retarget an edit after a relink.
+                buffer.path = Buffer::source_path(s).clone();
                 out.push(buffer.command(s));
             }
             if keep {
@@ -713,6 +723,46 @@ mod tests {
             Document::open(Some(&path))?.inspect(3)["source_text"],
             "local"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn equal_text_at_relinked_path_preserves_pending_edit_through_undo() -> std::io::Result<()> {
+        use super::super::super::document::Document;
+        let dir = tempfile::tempdir()?;
+        let original = dir.path().join("A.glsl");
+        let replacement = dir.path().join("B.glsl");
+        std::fs::write(&original, "X")?;
+        std::fs::write(&replacement, "Y")?;
+        let mut doc = Document::open(Some(&original))?;
+        let initial = doc.inspect(1);
+        let id = source_id(&initial).unwrap();
+        let mut buffer = Buffer::new(&initial, "X");
+        buffer.text = "Y".into();
+        let mut files = Files::default();
+        files.buffers.insert(id.clone(), buffer);
+        let ctx = e::Context::default();
+        ctx.set_fonts(super::super::super::fonts::load().unwrap());
+        let draw = |files: &mut Files, status: &Value| {
+            let mut commands = vec![];
+            let _ = ctx.run_ui(e::RawInput::default(), |ui| {
+                files.source(ui, status, &mut commands);
+            });
+            assert_eq!(commands, Vec::<Value>::new());
+        };
+        doc.edit(1, &json!({"op":"relink","path":replacement}))?;
+        let linked = doc.inspect(1);
+        assert_eq!(linked["source_text"], "Y");
+        draw(&mut files, &linked);
+        assert!(files.pending());
+        assert!(files.buffers[&id].conflict(&linked, "Y"));
+        doc.edit(1, &json!({"op":"undo"}))?;
+        let restored = doc.inspect(1);
+        assert_eq!(restored["source_text"], "X");
+        draw(&mut files, &restored);
+        assert!(files.pending());
+        assert_eq!(files.buffers[&id].text, "Y");
+        assert!(!files.buffers[&id].conflict(&restored, "X"));
         Ok(())
     }
 
