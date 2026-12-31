@@ -339,6 +339,7 @@ test-vm jobs="" *only:
         halmasuit-greeter-contracts
         halmasuit-greeter-popup
         halmasuit-session-handover
+        halmasuit-upgrade
         halmasuit-fast-switch
         halmasuit-fast-switch-lock
         halmasuit-system-lock

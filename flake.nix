@@ -1796,6 +1796,13 @@
           inherit (self.packages.x86_64-linux) halmasuit-session halmasuit-layer-shell-test-client halmasuit-vm-client;
           halmasuit = self.packages.x86_64-linux.halmasuit-debug;
         };
+        halmasuit-upgrade = import ./tests/halmasuit-upgrade.nix {
+          system = "x86_64-linux";
+          inherit nixpkgs;
+          inherit (self.packages.x86_64-linux)
+            niri-hosted halmasuit halmasuit-session
+            halmasuit-layer-shell-test-client halmasuit-vm-client;
+        };
         # The production session path: the system's niri-session,
         # launched with no env of its own, registers with logind and
         # exposes both halmasuit heads to the hosted desktop.
