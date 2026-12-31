@@ -45,7 +45,7 @@ pub struct Scene {
     values: Value,
     back: Vec<GlesTexture>,
     scratch: Option<GlesTexture>,
-    sources: HashMap<String, Option<Cached>>,
+    sources: HashMap<(String, Option<usize>), Option<Cached>>,
     gradient: GlesPixelProgram,
     media: Media,
     inputs: Inputs,
@@ -246,8 +246,12 @@ impl Scene {
             self.prime(draft, ms, &layers, false)?;
         }
         self.allocate(size.into(), heads.into())?;
-        self.sources
-            .retain(|id, _| layers.iter().any(|l| phases[l.index]["source"] == *id));
+        self.sources.retain(|(id, origin), _| {
+            layers.iter().any(|layer| {
+                phases[layer.index]["source"] == *id
+                    && sources::video_origin(phases, layer.index) == *origin
+            })
+        });
         let mut rendered = Vec::with_capacity(layers.len());
         let mut sample = Sample {
             values: Value::Object(serde_json::Map::new()),
@@ -269,9 +273,10 @@ impl Scene {
                     .as_str()
                     .ok_or_else(|| io::Error::other("missing phase source"))?;
                 rendered.push(id.into());
+                let key = (id.into(), sources::video_origin(phases, layer.index));
                 Some(sample.prepare(
                     &mut self.renderer,
-                    self.sources.entry(id.into()).or_default(),
+                    self.sources.entry(key).or_default(),
                     layer.index,
                 )?)
             };

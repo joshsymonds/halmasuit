@@ -72,6 +72,7 @@ enum Mode {
 
 struct Clip {
     requested_ms: f64,
+    sampled_ms: f64,
     path: PathBuf,
     index: Option<Arc<Index>>,
     batches: Vec<Batch>,
@@ -123,6 +124,7 @@ impl Clip {
             })?;
         Ok(Self {
             requested_ms: 0.,
+            sampled_ms: 0.,
             path: path.to_owned(),
             index: None,
             batches: Vec::new(),
@@ -137,6 +139,7 @@ impl Clip {
     fn reset(&mut self, path: &Path) {
         path.clone_into(&mut self.path);
         self.lifetime = Arc::default();
+        self.sampled_ms = 0.;
         self.reverse = false;
         self.index = None;
         self.batches.clear();
@@ -194,6 +197,11 @@ impl Clip {
 
     fn frame(&mut self, ms: f64, repeat: bool, mode: Mode) -> io::Result<Frame> {
         let blocking = mode == Mode::Blocking;
+        // A prefetch may have started before the pending presentation.
+        // Once the caller retries that instant, aim directly at it even if
+        // the older prefetch only completes on this retry.
+        let moving = (ms - self.sampled_ms).abs() > f64::EPSILON;
+        self.sampled_ms = ms;
         let mut lead = 0.;
         loop {
             if let Some(index) = &self.index {
@@ -239,7 +247,7 @@ impl Clip {
                     predicted
                 };
                 self.request(seek, ms, blocking)?;
-                if mode == Mode::Live {
+                if mode == Mode::Live && moving {
                     lead = ms - self.requested_ms;
                 }
             } else {
@@ -847,6 +855,52 @@ mod tests {
                 break;
             }
         }
+    }
+
+    #[test]
+    fn stationary_retry_after_late_prefetch_targets_pending_instant() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(
+            dir.path(),
+            "late.mkv",
+            "testsrc=size=32x24:rate=20:duration=1",
+        );
+        let mut clip = Clip::new(&path).unwrap();
+        let mut index = Index::probe(&path, &Arc::downgrade(&clip.lifetime), false).unwrap();
+        index.batch = 1;
+        clip.index = Some(Arc::new(index));
+        clip.frame(0., false, Mode::Blocking).unwrap();
+        let (sender, jobs) = mpsc::sync_channel(1);
+        clip.worker = sender;
+        clip.frame(0., false, Mode::Live).unwrap();
+        let prefetch = jobs.try_recv().unwrap();
+
+        // Playback jumped forward after the previous draw. While that draw's
+        // prefetch is late, the app retries the exact pending presentation.
+        let retry = |clip: &mut Clip| {
+            assert_eq!(
+                clip.frame(150., false, Mode::Live).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+        };
+        retry(&mut clip);
+        retry(&mut clip);
+        let deliver = |job: Job| {
+            let (index, start) = job.decode.unwrap();
+            let batch = index.decode(&path, start, &job.lifetime).unwrap();
+            let frame = batch.frames[0].clone();
+            job.reply.send(Ok(Output::Batch(batch))).unwrap();
+            frame
+        };
+        deliver(prefetch);
+        retry(&mut clip);
+        let pending = jobs.try_recv().unwrap();
+        assert_eq!(pending.decode.as_ref().unwrap().1, 3);
+        let expected = deliver(pending);
+        assert!(Arc::ptr_eq(
+            &expected,
+            &clip.frame(150., false, Mode::Live).unwrap()
+        ));
     }
 
     #[test]
