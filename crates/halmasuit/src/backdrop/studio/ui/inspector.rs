@@ -477,7 +477,7 @@ fn parameter(
             event["easing"] = json!("linear");
             &event.clone()
         } else {
-            ui.small("Instant preset · New override settings");
+            ui.small("Instant now · Timing for new override");
             &transition["default"]
         };
         changed |= edit_timing(ui, transition, timing, &mut event);
@@ -671,6 +671,25 @@ mod tests {
             modifiers: e::Modifiers::NONE,
         };
         vec![e::Event::PointerMoved(pos), press]
+    }
+
+    #[test]
+    fn native_duration_uses_remaining_distance_and_shutdown_rate() -> std::io::Result<()> {
+        let status = super::super::super::document::Document::open(None)?.inspect(4);
+        let mut edits = status["draft"]["controls"]["hexrain"].clone();
+        assert_eq!(
+            native_turn_ms(&status, &edits, "shutdown", &json!(0)),
+            Some(4500)
+        );
+        // Desktop starts at stage 2 and is halfway to 3 when Lock interrupts.
+        edits["phases"]["desktop"]["stage"] = json!({
+            "value":3,"duration_ms":10000,"delay_ms":0,"easing":"linear"
+        });
+        assert_eq!(
+            native_turn_ms(&status, &edits, "lock", &json!(2)),
+            Some(1500)
+        );
+        Ok(())
     }
 
     #[test]
