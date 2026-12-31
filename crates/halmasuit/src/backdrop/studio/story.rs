@@ -45,7 +45,7 @@ impl Ramp {
                 // value to the next cue. Rounding only at upload can flip step().
                 let seconds = |ms| Duration::from_secs_f64(ms / 1000.).as_secs_f32();
                 let fraction = seconds(elapsed) / seconds(self.duration);
-                return f64::from((to - from).mul_add(fraction, from));
+                return f64::from(crate::wallpaper::interpolate_uniform(from, to, fraction));
             }
         };
         (self.to - self.from).mul_add(weight, self.from)

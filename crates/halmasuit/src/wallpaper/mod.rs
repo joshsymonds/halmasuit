@@ -7,6 +7,8 @@ pub mod config;
 mod cues;
 mod track;
 pub use cues::Appearance;
+#[cfg(feature = "backdrop")]
+pub use track::interpolate_uniform;
 pub mod decoder_relay;
 pub mod dissolve;
 pub mod hexrain;
