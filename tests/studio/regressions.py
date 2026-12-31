@@ -1,5 +1,6 @@
 """Interactions between the installed command, document, scene and worker."""
 
+import fcntl
 import json
 import shutil
 import socket
@@ -34,6 +35,16 @@ def shared_editor(app, peer, shader):
     app.target = original
     app.until("peer resumed", lambda s: s["frame"] > frozen["frame"])
     app.call("seek", ms=8500)
+    # Hold a peer's shared lease until the attached cancel has completed.
+    # A worker blocked in lock() cannot report cancellation in this interval.
+    runtime = Path(app.options["env"]["XDG_RUNTIME_DIR"])
+    with (runtime / "halmasuit-studio/sample").open("rb") as sample:
+        fcntl.flock(sample, fcntl.LOCK_SH)
+        started = app.call("profile", frames=1, warmup=0)
+        app.until("waiting for peer paint", lambda s: s["profiling"] and s["busy"])
+        app.call("cancel")
+        report = app.until("cancel with peer painting", lambda s: not s["busy"])["job"]
+        assert report["cancelled"] and report["revision"] == started["revision"], report
 
 
 def revisions(app, shader):
@@ -50,9 +61,16 @@ def revisions(app, shader):
     assert moved["revision"] == state["revision"] + 1
     assert app.call()["ms"] == 4000
     app.call("open", path=shader)
-    app.rendered()
+    good = app.rendered()
     failed = app.call("source", text="void broken(")
     assert failed["diagnostic"] and failed["rendered_revision"] < failed["revision"]
+    resized = app.call("layout", width=good["width"] + 2)
+    assert resized["width"] != good["width"] and resized["diagnostic"]
+    retained = app.call("viewport", path=app.root / "retained.png")
+    for key in ("frame", "rendered_revision", "rendered_layout", "rendered_assets"):
+        assert retained["result"][key] == retained[key] == good[key], key
+    assert retained["rendered_layout"]["width"] == good["width"]
+    app.call("layout", width=good["width"])
     dest = app.root / "rejected"
     app.call("export", path=dest, reject=True)
     assert not dest.exists()
@@ -72,6 +90,13 @@ def replace_media(app, image, video):
         args = ["-frames:v", "1"] if kind == "image" else ["-c:v", "libx264"]
         ffmpeg("-f", "lavfi", "-i", "color=orange:s=160x90:r=12:d=2", *args, other)
         other.replace(path)
+        # The paused preview has not reloaded. A capture cannot silently
+        # stamp replacement pixels with the old displayed frame.
+        stale = app.root / f"stale-{kind}.png"
+        start = app.call("capture", path=stale)
+        report = app.until("stale capture rejected", lambda s: not s["busy"])["job"]
+        assert report["error"] and report["frame"] == start["frame"], report
+        assert not stale.exists()
         app.call("reload")
         orange = app.parity()
         assert before != orange, kind
