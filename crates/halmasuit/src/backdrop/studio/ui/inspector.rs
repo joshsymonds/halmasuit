@@ -143,14 +143,17 @@ impl Ui {
             ) {
                 out.push(assign("effect", json!(fx)));
             }
-            field(duration, "Duration");
-            let mut ms = p["ms"].as_u64().unwrap_or(800);
-            if duration
-                .add(e::DragValue::new(&mut ms).range(0..=60000).suffix(" ms"))
-                .changed()
-            {
-                out.push(assign("ms", json!(ms)));
-            }
+            // A held drag must stop when playback enters a different cue.
+            duration.push_id(("duration", n), |ui| {
+                field(ui, "Duration");
+                let mut ms = p["ms"].as_u64().unwrap_or(800);
+                if ui
+                    .add(e::DragValue::new(&mut ms).range(0..=60000).suffix(" ms"))
+                    .changed()
+                {
+                    out.push(assign("ms", json!(ms)));
+                }
+            });
         });
         if p["type"] == "video" {
             ui.push_id(string(&s["active"]), |ui| video(ui, s, out));
