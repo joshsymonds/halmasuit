@@ -1,4 +1,8 @@
 //! Random-access replay of the Studio storyboard. Isolated benchmarks use timeline.
+pub(super) mod history;
+use history::{History, Replay};
+#[cfg(test)]
+mod journeys;
 mod spans;
 pub(super) use spans::transitions;
 use std::fmt::Write;
@@ -114,8 +118,7 @@ impl Track {
         key: &str,
         control: &Control,
         edits: &Edits,
-        ms: f64,
-        schedule: Schedule,
+        replay: Replay<'_>,
         read: impl Fn(&Value) -> io::Result<f64>,
     ) -> io::Result<Self> {
         let base = read(edits.base.get(key).unwrap_or(&control.default))?;
@@ -123,9 +126,14 @@ impl Track {
             base,
             ramps: Vec::new(),
         };
-        for (i, cue) in PHASES.into_iter().enumerate().take(schedule.phase(ms) + 1) {
+        let mut cues = replay
+            .events
+            .iter()
+            .filter_map(|event| Some((event.ms, event.cue(replay.legacy, edits, key)?)))
+            .peekable();
+        while let Some((at, cue)) = cues.next() {
             let target = edits.phases.get(cue).and_then(|map| map.get(key));
-            let start = schedule.start(i) + target.map_or(0., |t| f64::from(t.delay_ms));
+            let start = at + target.map_or(0., |t| f64::from(t.delay_ms));
             // Hexrain starts turning toward stage 1 before it receives Boot.
             // A delayed Boot edit leaves that native turn running.
             if cue == "boot" && control.binding == "track.stage" && start > 0. {
@@ -142,7 +150,7 @@ impl Track {
             }
             // A newer cue replaces a still pending retarget. Until the delay
             // expires the previous ramp remains active, even across the cue.
-            if start > ms || start > schedule.start(i + 1) {
+            if start > replay.ms || cues.peek().is_some_and(|(next, _)| start > *next) {
                 continue;
             }
             let from = track.at(start);
@@ -229,16 +237,10 @@ fn number(value: &Value) -> io::Result<f64> {
         .ok_or_else(|| io::Error::other("expected numeric storyboard control"))
 }
 
-fn color(
-    key: &str,
-    control: &Control,
-    edits: &Edits,
-    ms: f64,
-    schedule: Schedule,
-) -> io::Result<Value> {
+fn color(key: &str, control: &Control, edits: &Edits, replay: Replay<'_>) -> io::Result<Value> {
     let mut result = String::from("#");
     for offset in [1, 3, 5] {
-        let channel = Track::replay(key, control, edits, ms, schedule, |value| {
+        let channel = Track::replay(key, control, edits, replay, |value| {
             value
                 .as_str()
                 .and_then(|s| s.get(offset..offset + 2))
@@ -247,7 +249,7 @@ fn color(
                 .ok_or_else(|| io::Error::other("invalid storyboard color"))
         })?;
         let byte = channel
-            .at(ms)
+            .at(replay.ms)
             .round()
             .to_string()
             .parse::<u8>()
@@ -271,6 +273,11 @@ pub fn sample_at(
     if !ms.is_finite() || !(0.0..=24_000.).contains(&ms) {
         return Err(io::Error::other("storyboard time outside 0..24000 ms"));
     }
+    History::legacy(schedule)?.sample(manifest, edits, ms)
+}
+
+fn sample_replay(manifest: &Manifest, edits: &Edits, replay: Replay<'_>) -> io::Result<Value> {
+    let ms = replay.ms;
     let mut values = manifest.resolve(edits, None);
     let hexrain = manifest
         .controls
@@ -284,10 +291,10 @@ pub fn sample_at(
             continue;
         }
         if control.kind == "color" {
-            values[key] = color(key, control, edits, ms, schedule)?;
+            values[key] = color(key, control, edits, replay)?;
             continue;
         }
-        let track = Track::replay(key, control, edits, ms, schedule, number)?;
+        let track = Track::replay(key, control, edits, replay, number)?;
         if let Some(ramp) = track.ramps.last()
             && matches!(ramp.interpolation, Interpolation::Close)
         {
@@ -362,7 +369,7 @@ mod tests {
     use super::super::MANIFEST;
     use super::*;
 
-    fn linear(value: f64, duration: u32, delay: u32) -> Value {
+    pub(super) fn linear(value: f64, duration: u32, delay: u32) -> Value {
         json!({"value":value,"duration_ms":duration,"delay_ms":delay,"easing":"linear"})
     }
 

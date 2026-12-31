@@ -1,5 +1,5 @@
 //! Transition strips are computed on document change, outside the frame loop.
-use super::{Edits, Manifest, PHASES, Schedule, Track, Value, number};
+use super::{Edits, History, Manifest, PHASES, Schedule, Track, Value, number};
 use crate::backdrop::studio::project;
 
 type Span = [f64; 2];
@@ -40,6 +40,12 @@ fn shader(draft: &Value, id: &str, schedule: Schedule) -> Vec<Span> {
         return spans;
     };
     let edits: Edits = serde_json::from_value(draft["controls"][id].clone()).unwrap_or_default();
+    let Ok(history) = History::legacy(schedule) else {
+        return spans;
+    };
+    let Ok(replay) = history.replay(24000.) else {
+        return spans;
+    };
     for (key, control) in &manifest.controls {
         if control.phase_defaults.is_none() && !edits.phases.values().any(|m| m.contains_key(key)) {
             continue;
@@ -53,7 +59,7 @@ fn shader(draft: &Value, id: &str, schedule: Schedule) -> Vec<Span> {
                     }
                 }
             }
-        } else if let Ok(track) = Track::replay(key, control, &edits, 24000., schedule, number) {
+        } else if let Ok(track) = Track::replay(key, control, &edits, replay, number) {
             for (i, ramp) in track.ramps.iter().enumerate() {
                 if (ramp.from - ramp.to).abs() > 0. {
                     let end = track.ramps.get(i + 1).map_or(24000., |r| r.start);
