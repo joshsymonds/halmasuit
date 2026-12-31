@@ -9,8 +9,9 @@ use std::thread::{self, JoinHandle};
 use serde_json::{Value, json};
 
 use super::{
-    bench, export, isolation, project,
+    bench, export, isolation, journey, project,
     scene::{self, Scene},
+    story::history::History,
 };
 use crate::studio_gl::Timing;
 
@@ -507,6 +508,8 @@ impl Inputs {
 }
 
 struct Snapshot {
+    // Parse on the worker, outside the timer. Sweep edits change controls only.
+    history: std::cell::OnceCell<History>,
     media: Inputs,
     draft: Value,
     state: Value,
@@ -592,6 +595,7 @@ impl Snapshot {
             }
         }
         Ok(Self {
+            history: std::cell::OnceCell::new(),
             draft: draft.clone(),
             media: displayed.clone(),
             state,
@@ -614,10 +618,21 @@ impl Snapshot {
         })
     }
 
+    fn history(&self) -> io::Result<&History> {
+        if let Some(history) = self.history.get() {
+            return Ok(history);
+        }
+        let history = journey::history(&self.draft)?;
+        Ok(self.history.get_or_init(|| history))
+    }
+
     fn paths(
         &self,
         indices: impl Iterator<Item = u16>,
+        cancel: &AtomicBool,
     ) -> io::Result<std::collections::BTreeSet<String>> {
+        check(cancel)?;
+        let history = self.history()?;
         let [width, _, heads] = self.layout;
         let canvas = width
             .checked_mul(heads)
@@ -625,8 +640,15 @@ impl Snapshot {
             .ok_or_else(|| io::Error::other("invalid canvas width"))?;
         let mut used = std::collections::BTreeSet::new();
         for i in indices {
-            used.extend(scene::contributing(&self.draft, self.ms(i), canvas)?);
+            check(cancel)?;
+            used.extend(scene::contributing(
+                &self.draft,
+                self.ms(i),
+                canvas,
+                history,
+            )?);
         }
+        check(cancel)?;
         used.into_iter()
             .flat_map(|i| scene::input_paths(&self.draft, i))
             .map(|p| {
@@ -638,11 +660,12 @@ impl Snapshot {
     }
 
     fn selected(&self, index: u16) -> io::Result<Inputs> {
-        self.media.subset(&self.paths(std::iter::once(index))?)
+        self.media
+            .subset(&self.paths(std::iter::once(index), &AtomicBool::new(false))?)
     }
 
     fn track_media(&mut self, cancel: &AtomicBool) -> io::Result<()> {
-        self.media = self.media.subset(&self.paths(0..self.frames)?)?;
+        self.media = self.media.subset(&self.paths(0..self.frames, cancel)?)?;
         self.media.freeze(cancel)
     }
 
@@ -683,8 +706,9 @@ impl Snapshot {
 
     fn capture(&self, scene: &mut Scene, path: &Path, flag: &AtomicBool) -> io::Result<()> {
         check(flag)?;
-        scene.wait_for_video(&self.draft, self.start, self.layout, flag)?;
-        scene.draw(&self.draft, self.start, self.layout, true)?;
+        let history = self.history()?;
+        scene.wait_for_video(&self.draft, self.start, self.layout, flag, history)?;
+        scene.draw(&self.draft, self.start, self.layout, true, history)?;
         check(flag)?;
         let temp = tempfile::Builder::new()
             .suffix(".png")
@@ -697,6 +721,7 @@ impl Snapshot {
     }
 
     fn measure(&self, offline: &mut timer::Offline, flag: &AtomicBool) -> io::Result<Value> {
+        let history = self.history()?;
         let mut points = Vec::new();
         for (point, value) in self.values.iter().enumerate() {
             check(flag)?;
@@ -708,10 +733,10 @@ impl Snapshot {
                     let ms = self.ms(i % self.frames);
                     offline
                         .scene
-                        .wait_for_video(&draft, ms, self.layout, flag)?;
+                        .wait_for_video(&draft, ms, self.layout, flag, history)?;
                     let _sample = isolation::sample(flag)?;
                     check(flag)?;
-                    let timing = offline.sample(&draft, ms, self.layout)?;
+                    let timing = offline.sample(&draft, ms, self.layout, history)?;
                     if !warmup {
                         samples.push(i, &timing);
                     }
@@ -820,7 +845,7 @@ mod scope_tests {
             1000,
             &json!({"op":"profile","frames":1,"warmup":0}),
         )?;
-        let dependencies = boot.paths(0..1)?;
+        let dependencies = boot.paths(0..1, &AtomicBool::new(false))?;
         assert!(dependencies.iter().any(|path| path.ends_with("scene.json")));
         assert!(!dependencies.contains("missing.png"));
         // Keep the replay fixture independent of the installed Hexrain bundle.
