@@ -288,3 +288,23 @@ at 10.535 s and its first overlay arrived at 11.846 s. The driver
 recorded no primary retrain on any of the four boots, including both
 filmed blackouts. Neither the flip timestamps nor the VSC decision
 can establish uninterrupted panel light on the unfilmed runs.
+
+### Gnomon repeat, 20261231T014825Z, 4fe7508
+
+**Physical continuity failed.** The observer saw a black flash on the
+left and the right panel came on first. The same normal-speed image
+as 20261231T000022Z logged `boot_vsc keep=1` and `retain_end head=0
+core=1 frame=1 transferred=1`. Preserving the disabled VSC generator
+was insufficient. No recording was required to establish the failure.
+
+The kernel acknowledged the left flip at 10.307 s and the right at
+10.424 s, in the opposite order from the observed first light. No
+DP-3 link reset or training request appeared in the trace. The overlay
+arrived 3.340 s after the dissolve finished. The greeter ordering and
+flip cadence checks both passed despite the blackout.
+
+The lab image holds the left display at 59.951 Hz through login. The
+user noticed degraded motion in Electron on that output. Returning to
+generation 948 restored 2560×1440 at 120 Hz on both connectors. Check
+both physical modes after testing. A retained 60 Hz desktop does not
+meet the 120 Hz requirement.
