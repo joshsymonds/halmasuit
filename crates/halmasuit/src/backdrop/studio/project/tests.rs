@@ -201,3 +201,27 @@ fn invalid_drafts_leave_saved_file_intact() -> io::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn shader_asset_hexrain_requires_pass_specific_text() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("draft.json");
+    let mut draft = defaults();
+    draft["assets"]["hexrain"] = json!({"type":"shader","name":"hexrain","text":"ignored"});
+    for pass in [None, Some("edited")] {
+        if let Some(text) = pass {
+            draft["assets"]["hexrain"]["files"]["chrome_hexrain.frag"] = json!(text);
+        }
+        fs::write(&path, serde_json::to_vec(&draft)?)?;
+        assert!(
+            Project::open(Some(&path))
+                .is_err_and(|e| e.to_string().contains("assets.hexrain.files"))
+        );
+        assert!(
+            super::super::export::diagnostics(&draft)
+                .iter()
+                .any(|e| e.contains("assets.hexrain.files"))
+        );
+    }
+    Ok(())
+}

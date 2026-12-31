@@ -212,22 +212,9 @@ const PASSES: [&str; 5] = [
 ];
 
 fn source_path(draft: &Value, id: &str, file: &str) -> Option<PathBuf> {
-    let env = |key, default: Option<&str>| {
-        std::env::var_os(key)
-            .map(PathBuf::from)
-            .or_else(|| default.map(PathBuf::from))
-    };
     match id {
         "hexrain" => Some(super::export::bundle(draft["nativeTurns"] != false).join(file)),
-        "hanami" | "horizon" => Some(
-            env(
-                "HALMASUIT_STUDIO_BACKDROPS",
-                option_env!("HALMASUIT_STUDIO_BACKDROPS"),
-            )
-            .unwrap_or_else(|| PathBuf::from("backdrops"))
-            .join(id)
-            .join("main.glsl"),
-        ),
+        "hanami" | "horizon" => Some(project::preset_dir(id).join("main.glsl")),
         _ => draft["assets"][id]["path"].as_str().map(PathBuf::from),
     }
 }
@@ -238,9 +225,7 @@ fn source(draft: &Value, id: &str, file: &str) -> String {
         return String::new();
     }
     let embedded = if id == "hexrain" {
-        asset["files"][file]
-            .as_str()
-            .or_else(|| asset["text"].as_str())
+        asset["files"][file].as_str()
     } else {
         asset["text"].as_str()
     };
@@ -677,6 +662,26 @@ mod tests {
         assert_eq!(doc.inspect(1)["file"], "main");
         assert_eq!(doc.inspect(1)["source_text"], "second");
         assert!(doc.draft()["assets"].get("file-2").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn shader_asset_inspection_and_reload_use_preset_bundle() -> io::Result<()> {
+        let mut doc = Document::open(None)?;
+        for id in ["hanami", "horizon"] {
+            let root = std::env::var_os("HALMASUIT_STUDIO_BACKDROPS")
+                .map(PathBuf::from)
+                .or_else(|| option_env!("HALMASUIT_STUDIO_BACKDROPS").map(PathBuf::from))
+                .unwrap_or_else(|| {
+                    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../backdrops")
+                });
+            let expected = fs::read_to_string(root.join(id).join("main.glsl"))?;
+            doc.edit(0, &json!({"op":"assign","source":id}))?;
+            assert!(doc.inspect(0)["source_text"] == expected);
+            doc.edit(0, &json!({"op":"source","text":"edited"}))?;
+            doc.edit(0, &json!({"op":"reload"}))?;
+            assert!(doc.inspect(0)["source_text"] == expected);
+        }
         Ok(())
     }
 }

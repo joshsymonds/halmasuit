@@ -369,14 +369,11 @@ fn shader(draft: &Value, id: &str) -> io::Result<Plan> {
     if !preset && asset["type"] != "shader" {
         return Err(io::Error::other(format!("missing shader asset {id}")));
     }
-    let root = std::env::var_os("HALMASUIT_STUDIO_BACKDROPS")
-        .map(PathBuf::from)
-        .or_else(|| option_env!("HALMASUIT_STUDIO_BACKDROPS").map(PathBuf::from))
-        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../backdrops"));
+    let dir = super::project::preset_dir(id);
     let source = if let Some(text) = asset["text"].as_str() {
         text.to_owned()
     } else if preset {
-        fs::read_to_string(root.join(id).join("main.glsl"))?
+        fs::read_to_string(dir.join("main.glsl"))?
     } else {
         return Err(io::Error::other(format!("missing shader text for {id}")));
     };
@@ -393,8 +390,7 @@ fn shader(draft: &Value, id: &str) -> io::Result<Plan> {
                 "preset shader requires its original event tracks",
             ));
         }
-        let config: Value =
-            serde_json::from_slice(&fs::read(root.join(id).join("wallpaper.json"))?)?;
+        let config: Value = serde_json::from_slice(&fs::read(dir.join("wallpaper.json"))?)?;
         config["uniforms"].clone()
     } else {
         custom(draft, id, &source)?
@@ -486,7 +482,7 @@ fn hexrain(draft: &Value) -> io::Result<Plan> {
     );
     let native = native(draft)?;
     let dir = bundle(native);
-    let edited = &draft["assets"]["hexrain"]["files"];
+    let edited = super::project::hexrain_files(&draft["assets"]["hexrain"])?;
     if !edited.is_null()
         && !edited
             .as_object()

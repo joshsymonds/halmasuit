@@ -17,6 +17,23 @@ const CUES: [&str; 7] = [
 ];
 const BUILTINS: [&str; 3] = ["hexrain", "hanami", "horizon"];
 
+pub(super) fn preset_dir(id: &str) -> PathBuf {
+    std::env::var_os("HALMASUIT_STUDIO_BACKDROPS")
+        .map(PathBuf::from)
+        .or_else(|| option_env!("HALMASUIT_STUDIO_BACKDROPS").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../backdrops"))
+        .join(id)
+}
+
+pub(super) fn hexrain_files(asset: &Value) -> io::Result<&Value> {
+    if !asset["text"].is_null() {
+        return Err(io::Error::other(
+            "assets.hexrain.text is ambiguous. Put each pass in assets.hexrain.files",
+        ));
+    }
+    Ok(&asset["files"])
+}
+
 pub struct Project {
     pub draft: Value,
     saved: Option<(PathBuf, Vec<u8>)>,
@@ -336,6 +353,9 @@ pub fn validate(draft: &Value) -> io::Result<()> {
         .as_object()
         .ok_or_else(|| io::Error::other("invalid assets"))?;
     for (id, a) in assets {
+        if id == "hexrain" {
+            hexrain_files(a)?;
+        }
         if id.is_empty()
             || (id == "hexrain" && !valid_passes(a))
             || (BUILTINS.contains(&id.as_str())

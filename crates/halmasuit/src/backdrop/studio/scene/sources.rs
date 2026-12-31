@@ -54,14 +54,6 @@ const RAIN_FILES: [&str; 6] = [
     "scene.json",
 ];
 
-fn builtin_dir(id: &str) -> PathBuf {
-    std::env::var_os("HALMASUIT_STUDIO_BACKDROPS")
-        .map(PathBuf::from)
-        .or_else(|| option_env!("HALMASUIT_STUDIO_BACKDROPS").map(PathBuf::from))
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../backdrops"))
-        .join(id)
-}
-
 pub(in super::super) fn input_paths(draft: &Value, index: usize) -> Vec<PathBuf> {
     let phase = &draft["phases"][index];
     let Some(id) = phase["source"].as_str() else {
@@ -78,7 +70,7 @@ pub(in super::super) fn input_paths(draft: &Value, index: usize) -> Vec<PathBuf>
                 .collect()
         }
         (Some("shader"), "hanami" | "horizon") => {
-            let root = builtin_dir(id);
+            let root = super::super::project::preset_dir(id);
             let mut paths = vec![root.join("wallpaper.json")];
             if !asset["text"].is_string() {
                 paths.push(root.join("main.glsl"));
@@ -171,7 +163,7 @@ fn shader(
     inputs: &mut Inputs,
 ) -> io::Result<ShaderBackend> {
     let mut bindings = HashMap::new();
-    let dir = builtin_dir(id);
+    let dir = super::super::project::preset_dir(id);
     let builtin = matches!(id, "hanami" | "horizon");
     if builtin {
         let root = tempfile::tempdir()?;
@@ -235,7 +227,8 @@ fn compile(
 ) -> io::Result<(Option<Manifest>, Source)> {
     if id == "hexrain" {
         let manifest = serde_json::from_str(MANIFEST)?;
-        let rain = rain(renderer, &asset["files"], native, inputs)?;
+        let files = super::super::project::hexrain_files(asset)?;
+        let rain = rain(renderer, files, native, inputs)?;
         return Ok((Some(manifest), Source::Rain(Box::new(rain), Value::Null)));
     }
     let manifest = asset
