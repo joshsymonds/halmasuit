@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use image::RgbaImage;
 use serde_json::Value;
@@ -25,7 +25,7 @@ pub(super) enum Source {
     Rain(Box<Hexrain>, Value),
     Shader(Box<ShaderBackend>),
     Picture(GlesTexture),
-    Video(Arc<RgbaImage>, GlesTexture),
+    Video(Weak<RgbaImage>, GlesTexture),
 }
 
 pub(super) struct Cached {
@@ -287,14 +287,14 @@ pub(super) struct Sample<'a> {
     pub inputs: &'a mut Inputs,
 }
 
-pub(super) fn video(
+pub(super) fn prime(
     media: &mut Media,
     inputs: &mut Inputs,
     draft: &Value,
     layer: Layer,
     ms: f64,
     exact: bool,
-) -> io::Result<Arc<RgbaImage>> {
+) -> io::Result<usize> {
     let run = layer
         .run
         .ok_or_else(|| io::Error::other("expected video phase"))?;
@@ -302,8 +302,8 @@ pub(super) fn video(
         .as_str()
         .ok_or_else(|| io::Error::other("missing video"))?;
     let asset = &draft["assets"][id];
-    media.frame(
-        run.origin,
+    media.stage(
+        layer.index,
         &inputs.pin(path(asset)?)?,
         ms - run.start,
         super::super::project::clip_loop(asset)?,
@@ -311,11 +311,43 @@ pub(super) fn video(
     )
 }
 
+pub(super) type Cache = HashMap<(String, Option<usize>), Option<Cached>>;
+
+// Keep both sides of an ordinary blend hot. Deeper stacks can release
+// each texture after paint since the back buffer owns the composite.
+// Tied or looping visits to the same sample only need one upload.
+fn video_slot<'a>(
+    cache: &'a mut Cache,
+    id: &str,
+    origin: usize,
+    pixels: &Weak<RgbaImage>,
+) -> &'a mut Option<Cached> {
+    let key = (id.to_owned(), Some(origin));
+    for (old, cached) in cache.iter() {
+        if old.0 == id
+            && let Some(Source::Video(image, _)) = cached.as_ref().map(|c| &c.source)
+            && image.ptr_eq(pixels)
+        {
+            let hit = old.clone();
+            return cache.get_mut(&hit).unwrap();
+        }
+    }
+    if !cache.contains_key(&key) {
+        let mut videos = cache.keys().filter(|k| k.1.is_some());
+        if let Some(old) = videos.next().cloned()
+            && videos.next().is_some()
+        {
+            cache.remove(&old);
+        }
+    }
+    cache.entry(key).or_default()
+}
+
 impl Sample<'_> {
     pub fn prepare<'a>(
         &mut self,
         renderer: &mut GlesRenderer,
-        slot: &'a mut Option<Cached>,
+        cache: &'a mut Cache,
         layer: Layer,
     ) -> io::Result<&'a mut Source> {
         let phase = &self.draft["phases"][layer.index];
@@ -325,23 +357,17 @@ impl Sample<'_> {
         let asset = &self.draft["assets"][id];
         let kind = phase["type"].as_str().unwrap_or_default();
         let native = self.draft["nativeTurns"].as_bool().unwrap_or(true);
-        let reload = slot.as_ref().is_none_or(|c| {
-            c.id != id
-                || c.kind != kind
-                || c.asset != *asset
-                || (id == "hexrain" && c.native != native)
-        });
-        if kind == "video" {
-            let pixels = video(
-                self.media,
-                self.inputs,
-                self.draft,
-                layer,
-                self.ms,
+        if let Some(run) = layer.run {
+            let pixels = self.media.frame(
+                layer.index,
+                &self.inputs.pin(path(asset)?)?,
+                self.ms - run.start,
+                super::super::project::clip_loop(asset)?,
                 self.exact,
             )?;
-            if reload
-                || !matches!(slot.as_ref().map(|c|&c.source),Some(Source::Video(old,_)) if Arc::ptr_eq(old,&pixels))
+            let image = Arc::downgrade(&pixels);
+            let slot = video_slot(cache, id, run.origin, &image);
+            if !matches!(slot.as_ref().map(|c|&c.source),Some(Source::Video(old,_)) if old.ptr_eq(&image))
             {
                 let texture = upload(renderer, &pixels)?;
                 *slot = Some(Cached {
@@ -350,10 +376,18 @@ impl Sample<'_> {
                     kind: kind.into(),
                     native,
                     manifest: None,
-                    source: Source::Video(pixels, texture),
+                    source: Source::Video(image, texture),
                 });
             }
-        } else if reload {
+            return Ok(&mut slot.as_mut().unwrap().source);
+        }
+        let slot = cache.entry((id.into(), None)).or_default();
+        if slot.as_ref().is_none_or(|c| {
+            c.id != id
+                || c.kind != kind
+                || c.asset != *asset
+                || (id == "hexrain" && c.native != native)
+        }) {
             let (manifest, source) = match kind {
                 "shader" => compile(renderer, id, asset, native, self.inputs)?,
                 "image" => (

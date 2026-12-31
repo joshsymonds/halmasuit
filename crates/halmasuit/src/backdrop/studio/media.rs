@@ -1,5 +1,7 @@
 //! Studio-local, timestamped video playback.
 
+mod staging;
+
 use std::{
     collections::{HashMap, hash_map::Entry},
     io::{self, BufRead, BufReader, Read},
@@ -21,9 +23,12 @@ type Frame = Arc<RgbaImage>;
 #[derive(Default)]
 pub struct Media {
     poll_exact: bool,
-    // A paused redraw retries from layer one. Each uninterrupted run
-    // needs its own pending seek and batches, even for the same file.
+    // A row always names the same file within a presentation. Repeated
+    // visits share its index and worker but resolve their own timestamps.
+    presentation: Option<u64>,
+    staging: staging::Staging,
     clips: HashMap<usize, Clip>,
+    warm: Vec<usize>,
 }
 
 impl Media {
@@ -32,25 +37,52 @@ impl Media {
         self.poll_exact = enabled;
     }
 
-    /// Retire decoder threads and batches once their layers disappear.
-    pub fn retain_runs(&mut self, active: impl Fn(usize) -> bool) {
-        self.clips.retain(|origin, _| active(*origin));
+    pub fn begin(&mut self, ms: f64, active: impl Fn(usize) -> bool) {
+        self.clips.retain(|row, _| active(*row));
+        self.warm.retain(|row| active(*row));
+        if self.presentation != Some(ms.to_bits()) {
+            self.finish();
+            self.presentation = Some(ms.to_bits());
+        }
     }
 
-    /// Sample clip time in milliseconds, keyed by the first cue of the run.
+    /// Only unfinished draws need exact samples outside the batch cache.
+    pub fn finish(&mut self) {
+        self.presentation = None;
+        self.staging = staging::Staging::default();
+        for clip in self.clips.values_mut() {
+            clip.samples.clear();
+        }
+    }
+
+    /// Sample clip time in milliseconds, keyed by visual row.
     /// Live and polling callers retry on `WouldBlock`. Otherwise exact waits.
     pub fn frame(
         &mut self,
-        origin: usize,
+        row: usize,
         path: &Path,
         ms: f64,
         repeat: bool,
         exact: bool,
     ) -> io::Result<Frame> {
+        let pos = self.stage(row, path, ms, repeat, exact)?;
+        self.staging.load(&self.clips[&row].samples[&pos])
+    }
+
+    /// Retrying a pending stack should never read spilled pixels. Only
+    /// load those once the renderer actually requests a frame for upload.
+    pub fn stage(
+        &mut self,
+        row: usize,
+        path: &Path,
+        ms: f64,
+        repeat: bool,
+        exact: bool,
+    ) -> io::Result<usize> {
         if !(ms * 1000.).is_finite() || ms < 0. {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let clip = match self.clips.entry(origin) {
+        let clip = match self.clips.entry(row) {
             Entry::Occupied(slot) => slot.into_mut(),
             Entry::Vacant(slot) => slot.insert(Clip::new(path)?),
         };
@@ -64,7 +96,29 @@ impl Media {
         } else {
             Mode::Live
         };
-        clip.frame(ms, repeat, mode)
+        if let Some(index) = &clip.index
+            && (!index.truncated || ms <= INITIAL_PROBE_MS)
+            && clip.samples.contains_key(&index.position(ms, repeat))
+        {
+            return Ok(index.position(ms, repeat));
+        }
+        // Bound batches and speculative decode across the whole stack.
+        // Only two rows can hold two batches and one pending reply each.
+        // Cold rows keep their index and exact samples for retries.
+        self.warm.retain(|&old| old != row);
+        if self.warm.len() == 2 {
+            let old = self.warm.remove(0);
+            let cold = self.clips.get_mut(&old).unwrap();
+            cold.batches.clear();
+            cold.pending = None;
+            cold.lifetime = Arc::default();
+        }
+        self.warm.push(row);
+        let clip = self.clips.get_mut(&row).unwrap();
+        let frame = clip.frame(ms, repeat, mode)?;
+        let pos = clip.index.as_ref().unwrap().position(ms, repeat);
+        clip.samples.insert(pos, self.staging.store(&frame)?);
+        Ok(pos)
     }
 }
 
@@ -80,6 +134,7 @@ struct Clip {
     sampled_ms: f64,
     path: PathBuf,
     index: Option<Arc<Index>>,
+    samples: HashMap<usize, staging::Sample>,
     batches: Vec<Batch>,
     previous: usize,
     reverse: bool,
@@ -132,6 +187,7 @@ impl Clip {
             sampled_ms: 0.,
             path: path.to_owned(),
             index: None,
+            samples: HashMap::new(),
             batches: Vec::new(),
             previous: 0,
             reverse: false,
@@ -147,6 +203,7 @@ impl Clip {
         self.sampled_ms = 0.;
         self.reverse = false;
         self.index = None;
+        self.samples.clear();
         self.batches.clear();
         self.previous = 0;
         // Disconnect even if the same path subsequently returns.
@@ -531,20 +588,38 @@ fn run<T: Send>(
     })
 }
 
+// Cache encoded bytes only. Every test still gets an independent file
+// to replace, pin or delete and drives the real probe and decoder.
+#[cfg(test)]
+pub(super) fn encode(path: &Path, source: &str, lossless: bool) -> io::Result<()> {
+    use std::sync::{LazyLock, Mutex};
+    type Encodes = HashMap<(String, bool), Vec<u8>>;
+    static ENCODED: LazyLock<Mutex<Encodes>> = LazyLock::new(Mutex::default);
+    let mut encoded = ENCODED.lock().unwrap();
+    match encoded.entry((source.to_owned(), lossless)) {
+        Entry::Occupied(slot) => std::fs::write(path, slot.get()),
+        Entry::Vacant(slot) => {
+            let mut ffmpeg = Command::new("ffmpeg");
+            ffmpeg.args([
+                "-v", "error", "-y", "-f", "lavfi", "-i", source, "-threads", "1",
+            ]);
+            if lossless {
+                ffmpeg.args(["-c:v", "ffv1"]);
+            }
+            assert!(ffmpeg.arg(path).status()?.success());
+            slot.insert(std::fs::read(path)?);
+            Ok(())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn fixture(dir: &Path, name: &str, source: &str) -> PathBuf {
+    pub(super) fn fixture(dir: &Path, name: &str, source: &str) -> PathBuf {
         let path = dir.join(name);
-        assert!(
-            Command::new("ffmpeg")
-                .args(["-v", "error", "-f", "lavfi", "-i", source, "-c:v", "ffv1"])
-                .arg(&path)
-                .status()
-                .unwrap()
-                .success()
-        );
+        encode(&path, source, true).unwrap();
         path
     }
 
@@ -621,8 +696,10 @@ mod tests {
             media.frame(0, &a, 1000., false, true).unwrap().as_raw(),
             &first[20]
         );
+        media.finish();
         // Start a prefetch, switch away and back before consuming it.
         media.frame(0, &a, 1000., false, false).unwrap();
+        assert!(media.clips[&0].pending.is_some());
         assert_eq!(
             media.frame(0, &b, 1000., false, false).unwrap_err().kind(),
             io::ErrorKind::WouldBlock
@@ -813,21 +890,38 @@ mod tests {
     #[test]
     fn paused_seek_retries_from_first_layer() {
         let dir = tempfile::tempdir().unwrap();
-        let clip = fixture(
-            dir.path(),
-            "reference.mkv",
-            "testsrc=size=32x24:rate=10:duration=21",
-        );
-        let expected = sequential(&clip, 32, 210);
-        let paths = std::array::from_fn::<_, { super::super::PHASES.len() }, _>(|marker| {
+        // Feed the unmarked reference and all seven distinct encodes
+        // from the same source in one ffmpeg invocation.
+        let clip = dir.path().join("reference.mkv");
+        let mut encode = Command::new("ffmpeg");
+        encode
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=32x24:rate=10:duration=21",
+                "-c:v",
+                "ffv1",
+            ])
+            .arg(&clip);
+        let paths: [_; super::super::PHASES.len()] = std::array::from_fn(|marker| {
             let name = super::super::PHASES[marker];
-            let path = fixture(
-                dir.path(),
-                &format!("{name}.mkv"),
-                &format!(
-                    "testsrc=size=32x24:rate=10:duration=21,drawbox=x={marker}:y=0:w=2:h=24:color=magenta:t=fill"
-                ),
-            );
+            let path = dir.path().join(format!("{name}.mkv"));
+            encode
+                .args([
+                    "-vf",
+                    &format!("drawbox=x={marker}:y=0:w=2:h=24:color=magenta:t=fill"),
+                    "-c:v",
+                    "ffv1",
+                ])
+                .arg(&path);
+            path
+        });
+        assert!(encode.status().unwrap().success());
+        let expected = sequential(&clip, 32, 210);
+        let paths = paths.map(|path| {
             let pixels = sequential(&path, 32, 210);
             assert_ne!(pixels[140], expected[140]);
             (path, pixels)
@@ -841,6 +935,7 @@ mod tests {
             (20_000, paths.len(), true),
             (14_000, 5, true),
         ] {
+            live.begin(f64::from(ms), |row| row < count);
             let layers: Vec<_> = paths[..count]
                 .iter()
                 .zip([0, 3000, 5000, 8000, 13000, 16000, 19500])
@@ -869,6 +964,13 @@ mod tests {
                         }
                     }
                 }
+                assert!(
+                    live.clips
+                        .values()
+                        .filter(|c| !c.batches.is_empty() || c.pending.is_some())
+                        .count()
+                        <= 2
+                );
                 break;
             }
         }
@@ -967,6 +1069,7 @@ mod tests {
         for tick in 0.. {
             assert!(start.elapsed() < Duration::from_secs(10));
             let ms = f64::from(tick * 10);
+            live.begin(ms, |_| true);
             for (i, path) in [&a, &b].into_iter().enumerate() {
                 match live.frame(i, path, ms, true, false) {
                     Ok(frame) => {

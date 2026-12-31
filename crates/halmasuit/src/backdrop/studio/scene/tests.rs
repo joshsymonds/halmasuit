@@ -1,8 +1,8 @@
+use super::super::media::encode;
 use super::super::story::history::Action;
 use super::*;
 use crate::studio_gl::preview_renderer;
 use serde_json::json;
-use std::process::Command;
 
 fn shader_draft() -> Value {
     json!({
@@ -85,15 +85,7 @@ fn write_media(path: &Path, kind: &str, color: &str, rgb: [u8; 3]) -> io::Result
             .map_err(io::Error::other)?;
     } else {
         let pattern = format!("color={color}:size=32x24:rate=1:duration=1");
-        assert!(
-            Command::new("ffmpeg")
-                .args([
-                    "-v", "error", "-y", "-f", "lavfi", "-i", &pattern, "-threads", "1"
-                ])
-                .arg(path)
-                .status()?
-                .success()
-        );
+        encode(path, &pattern, false)?;
     }
     Ok(())
 }
@@ -142,22 +134,7 @@ fn video_textures(scene: &Scene) -> Vec<u32> {
 fn overlapping_runs_reuse_only_active_video_textures() -> io::Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("runs.mkv");
-    assert!(
-        Command::new("ffmpeg")
-            .args([
-                "-v",
-                "error",
-                "-f",
-                "lavfi",
-                "-i",
-                "testsrc=size=32x24:rate=12:duration=6",
-                "-threads",
-                "1"
-            ])
-            .arg(&path)
-            .status()?
-            .success()
-    );
+    encode(&path, "testsrc=size=32x24:rate=12:duration=6", false)?;
     let draft = json!({
         "phases":[{"type":"video","source":"clip"},
                   {"type":"solid","a":"#113355","effect":"crossfade","ms":10000},
@@ -296,5 +273,76 @@ fn audition_pins_its_own_images_and_video_even_for_the_same_path() -> io::Result
         scene.draw(&draft, 0., layout, true)?;
         assert_eq!(scene.readback()?, red);
     }
+    Ok(())
+}
+
+#[test]
+fn pending_seek_retires_video() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("one.mkv");
+    write_media(&path, "video", "red", [255, 0, 0])?;
+    let draft = json!({"phases":[{"type":"video","source":"a"},
+        {"type":"video","source":"b","effect":"cut"}],
+        "assets":{"a":{"path":path},"b":{"path":dir.path().join("two.mkv")}}});
+    let mut scene = Scene::new(preview_renderer()?)?;
+    let layout = [32, 24, 1];
+    scene.draw(&draft, 0., layout, true)?;
+    let before = scene.readback()?;
+    std::fs::copy(&path, dir.path().join("two.mkv"))?;
+    assert_eq!(
+        scene.draw(&draft, 3500., layout, false).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert_eq!(video_textures(&scene), Vec::<u32>::new());
+    assert_eq!(before, scene.readback()?);
+    Ok(())
+}
+
+#[test]
+fn absolute_clock_outlasts_signed_shader_counter() -> io::Result<()> {
+    let mut scene = Scene::new(preview_renderer()?)?;
+    scene.main.draw_history(
+        &mut scene.gpu,
+        &shader_draft(),
+        &History::new(),
+        40_000_000_000.,
+        [32, 24, 1],
+        true,
+    )
+}
+
+#[test]
+fn repeated_overlap_is_bounded_and_exact_on_retry() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("many.mkv");
+    write_media(&path, "video", "red", [255, 0, 0])?;
+    let draft = json!({"phases":[{"type":"solid","a":"#000000"},{"type":"hold"},
+        {"type":"video","source":"a","effect":"crossfade","ms":1000},
+        {"type":"solid","a":"#000000","effect":"crossfade","ms":1000}],
+        "assets":{"a":{"path":path}}});
+    let mut history = History::new();
+    history.record(0., Action::ShowGreeter)?;
+    for _ in 0..32 {
+        history.record(0., Action::Login)?;
+        history.record(0., Action::Logout)?;
+    }
+    let mut scene = Scene::new(preview_renderer()?)?;
+    scene.poll_exact();
+    let start = std::time::Instant::now();
+    loop {
+        match scene
+            .main
+            .draw_history(&mut scene.gpu, &draft, &history, 500., [32, 24, 1], true)
+        {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                assert!(start.elapsed() < Duration::from_secs(10));
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            result => break result?,
+        }
+    }
+    assert_eq!(scene.rendered_ids().count(), 33);
+    assert!(scene.readback()?.get_pixel(0, 0)[0].abs_diff(169) <= 3);
+    assert_eq!(video_textures(&scene).len(), 1);
     Ok(())
 }

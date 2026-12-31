@@ -10,7 +10,6 @@ mod tests;
 use super::{jobs::Inputs, story::history::History};
 pub(super) use sources::{input_paths, rain_overlay, validate_shader};
 
-use std::collections::HashMap;
 use std::io;
 use std::path::Path;
 use std::time::Duration;
@@ -27,7 +26,7 @@ use smithay::utils::{Buffer, Logical, Rectangle, Size, Transform};
 
 use super::{super::Layout, media::Media};
 use plan::{Layer, plan};
-use sources::{Cached, Sample, Source, color};
+use sources::{Sample, Source, color};
 
 const FORMAT: Fourcc = Fourcc::Abgr8888;
 const GRADIENT: &str = r"
@@ -60,7 +59,7 @@ struct RenderState {
     values: Value,
     back: Vec<GlesTexture>,
     scratch: Option<GlesTexture>,
-    sources: HashMap<(String, Option<usize>), Option<Cached>>,
+    sources: sources::Cache,
     media: Media,
     inputs: Inputs,
     replay: bool,
@@ -158,7 +157,7 @@ impl Scene {
             .and_then(|w| i32::try_from(w).ok())
             .ok_or_else(|| io::Error::other("invalid canvas"))?;
         let layers = plan(&draft["phases"], history, ms, canvas)?;
-        self.main.retain_runs(&layers);
+        self.main.begin(&draft["phases"], &layers, ms);
         loop {
             super::jobs::check(cancel)?;
             let result = self.main.prime(draft, ms, &layers, true);
@@ -222,26 +221,21 @@ impl Scene {
 }
 
 impl RenderState {
-    fn retain_sources(&mut self, phases: &Value, layers: &[Layer]) {
+    fn begin(&mut self, phases: &Value, layers: &[Layer], ms: f64) {
         self.sources.retain(|(id, origin), _| {
             layers.iter().any(|layer| {
                 phases[layer.index]["source"] == *id && layer.run.map(|run| run.origin) == *origin
             })
         });
-    }
-
-    fn retain_runs(&mut self, layers: &[Layer]) {
-        self.media.retain_runs(|origin| {
-            layers
-                .iter()
-                .any(|l| l.run.is_some_and(|r| r.origin == origin))
+        self.media.begin(ms, |row| {
+            layers.iter().any(|l| l.run.is_some() && l.index == row)
         });
     }
 
     fn prime(&mut self, draft: &Value, ms: f64, layers: &[Layer], exact: bool) -> io::Result<()> {
         for layer in layers {
             if draft["phases"][layer.index]["type"] == "video" {
-                sources::video(&mut self.media, &mut self.inputs, draft, *layer, ms, exact)?;
+                sources::prime(&mut self.media, &mut self.inputs, draft, *layer, ms, exact)?;
             }
         }
         Ok(())
@@ -287,13 +281,13 @@ impl RenderState {
             heads,
         } = checked_layout(layout)?;
         let at = Duration::try_from_secs_f64(ms / 1000.).map_err(io::Error::other)?;
-        let frame =
-            i32::try_from((at.as_micros() * 60 + 500_000) / 1_000_000).map_err(io::Error::other)?;
+        // Only the GLSL iFrame uniform has a signed 32-bit range.
+        let frame = i32::try_from((at.as_micros() * 60 + 500_000) / 1_000_000).unwrap_or(i32::MAX);
         let size = (i32::from(width), i32::from(height));
         let canvas = Size::from((size.0 * i32::from(heads), size.1));
         let phases = &draft["phases"];
         let layers = plan(phases, history, ms, canvas.w)?;
-        self.retain_runs(&layers);
+        self.begin(phases, &layers, ms);
         if self.replay {
             self.inputs.verify()?;
         }
@@ -302,7 +296,6 @@ impl RenderState {
             self.prime(draft, ms, &layers, false)?;
         }
         self.allocate(&mut gpu.renderer, size.into(), heads.into())?;
-        self.retain_sources(phases, &layers);
         let mut rendered = Vec::with_capacity(layers.len());
         let mut asset_layers = Vec::with_capacity(layers.len());
         let mut sample = Sample {
@@ -326,12 +319,7 @@ impl RenderState {
                     .as_str()
                     .ok_or_else(|| io::Error::other("missing phase source"))?;
                 rendered.push(id.into());
-                let key = (id.into(), layer.run.map(|run| run.origin));
-                Some(sample.prepare(
-                    &mut gpu.renderer,
-                    self.sources.entry(key).or_default(),
-                    layer,
-                )?)
+                Some(sample.prepare(&mut gpu.renderer, &mut self.sources, layer)?)
             };
             asset_layers.push(source.is_some());
             for (i, target) in self.back.iter_mut().enumerate() {
@@ -375,6 +363,7 @@ impl RenderState {
         self.rendered = rendered;
         self.asset_layers = asset_layers;
         self.values = sample.values;
+        self.media.finish();
         self.swap_buffers(size.into());
         Ok(())
     }
