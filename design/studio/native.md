@@ -42,12 +42,17 @@ backdrop captures, timing or export.
 **Timeline** expands or collapses in either view. Drag the ruler, select
 a retry marker, or enter seconds or mm:ss.mmm in the clock. Hatching
 marks transitions. **Events** lets you select a visit or change its
-time in milliseconds. Events can coincide and keep their recorded order.
+time in milliseconds, including fractions such as `14000.75`. Committing
+the displayed time leaves the visit unchanged. Events can coincide and
+keep their recorded order.
 Undo and redo include recordings and timing edits. Save in **Config** to
 keep all paths and their shared visual settings. Reopen a draft to resume
 at its stored editing position. A legacy draft keeps its original seven
 cues, start times, shader defaults and overrides. Its first journey edit
 stores the imported prefix separately from newly recorded visits.
+The imported cues retain their per-phase chrome settings and simulated
+failures. For the original draggable cue bars and side panel, choose
+**Seven-cue layout** in the preview inspector before recording a journey.
 
 **Lifecycle** edits the visuals. Select a card for its backdrop or
 an arrow for its incoming transition. The inspector renders the selected
@@ -56,6 +61,15 @@ state live or loops the edge with the current duration and easing. Choose
 assign it directly. The map thumbnails are illustrative. The live preview
 uses the actual sources. Auditioning a selection leaves the scenario clock,
 undo history and CLI readbacks alone. Scrub to see the journey again.
+Fullscreen shows the Simulator. Hiding the inspector pauses its audition.
+If a media file fails to load, correct the source or reload it to retry.
+
+Sign in and Resume share one runtime Desktop binding. In a new recording,
+Resume inherits each Desktop control unless Unlock overrides it. Imported
+Unlock cues keep their own defaults. An explicit Unlock override applies
+to both. Changing just the duration preserves the target, delay and easing.
+An authored LUKS stage ramp can be edited or reset at the Prompt arrow.
+Studio flags unsupported bindings in the export diagnostics.
 
 Use **Scenario** on the right, or its button in a small window, to build
 a path from Boot, skip the disk prompt or simulate retries, and edit

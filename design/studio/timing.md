@@ -133,6 +133,18 @@ Capture, profile and sweep take a snapshot when Studio accepts the job.
 The report identifies the selected `scenario`, its playback boundary
 `end_ms`, the starting `ms`, revision and layout. Selecting another
 scenario or editing an event afterward leaves that recording unchanged.
+Studio builds the selected history once per snapshot before timing. Input
+planning, video preparation and measured draws share it. Planning checks
+for cancellation between samples and skips the scan for drafts with no
+external inputs.
+
+Overlapping video visits share a decoder by visual row. Each sample still
+uses its own visit start time. Two rows keep decoded batches hot. When
+pending samples exceed 64 MiB of staging space, Studio spills the excess
+to an anonymous temporary file until the frame finishes or the time changes.
+Deep blends can incur synchronous file I/O during staging and upload.
+The signed shader `iFrame` counter saturates at 2,147,483,647. The scene
+clock and event sampling continue beyond that frame.
 
 For zero-based sample `i`, the scene clock is
 `ms + 1000 * i / layout.hz`. Each sweep point starts at the same time.
