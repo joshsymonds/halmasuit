@@ -256,6 +256,11 @@ fn missing_link_defers_only_shader_declarations() -> io::Result<()> {
         reopened.draft["controls"]["linked"],
         draft["controls"]["linked"]
     );
+    let mut invalid = reopened.draft.clone();
+    invalid["controls"]["linked"]["base"]["stripes"] = json!(0);
+    assert!(validate(&invalid).is_err());
+    fs::write(&shader, "")?;
+    assert!(Project::open(Some(&file)).is_err());
     fs::write(&shader, "uniform float uStripes;")?;
     assert!(reload(&mut reopened.draft, "linked").is_err());
     fs::write(&shader, custom_example("glsl"))?;
