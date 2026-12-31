@@ -240,18 +240,18 @@ vec4 scaleOrientation(vec2 center) {
 // The main pass casts its rays from the camera through each pixel's
 // point on the canvas plane, so a scale can only be hit at pixels inside
 // its silhouette projected from the camera onto that plane: the hull of
-// its twelve slab corners (inradius grown by the main pass's AA_PX)
-// projected there. Its reach is how far that hull extends past the
-// shared edge, plus half a px for rounding.
+// its twelve projected corners. Pad the reach past the shared edge
+// by the filter radius in screen pixels and half a pixel for rounding.
 float neighbourReach(vec2 center, float k, float pitchX, float pitchY, float i) {
     vec2 c = neighbourCenter(center, k, pitchX, pitchY, i);
     vec4 q = scaleOrientation(c);
     vec3 lift = vec3(c, heightPx(c));
     float seamWidth = max(0.1, ubuf.hexBevel * i * 0.04);
+    float corner = (i - seamWidth) * 1.1547005;   // inradius / cos 30°
 #ifdef HS_SCALED
-    float corner = (i - seamWidth + 0.75 * max(1.0, ubuf.turnPitch)) * 1.1547005;   // inradius / cos 30°
+    float aa = 0.95 * max(1.0, ubuf.turnPitch);
 #else
-    float corner = (i - seamWidth + 0.75) * 1.1547005;   // inradius / cos 30°
+    const float aa = 0.95;
 #endif
     float halfT = halfDepth(c);
     float camDist = max(ubuf.cameraDistance, 100.0);
@@ -270,7 +270,7 @@ float neighbourReach(vec2 center, float k, float pitchX, float pitchY, float i) 
             nearest = min(nearest, dot(onPlane - center, n));
         }
     }
-    return i - nearest + 0.5;
+    return i - nearest + aa + 0.5;
 }
 
 vec4 edgeStreams(vec2 cellCenter, float bucket, float i) {

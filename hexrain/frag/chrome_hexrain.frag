@@ -202,37 +202,6 @@ float hexExtent(vec2 p) {
                              abs(dot(p, vec2(-0.5, 0.8660254)))));
 }
 
-// Exact fraction of a unit pixel on the inner side of a straight edge
-// whose unit normal is n, with the pixel centre `t` px inside it (box
-// filter): linear across the middle, quadratic where the pixel's
-// corners cross.
-float edgeCoverage(float t, vec2 n) {
-    float a = max(abs(n.x), abs(n.y));
-    float b = min(abs(n.x), abs(n.y));
-    float reach = 0.5 * (a + b);
-    if (t >= reach) return 1.0;
-    if (t <= -reach) return 0.0;
-    if (abs(t) <= 0.5 * (a - b)) return 0.5 + t / a;
-    float s = reach - abs(t);
-    float corner = s * s / (2.0 * a * b);
-    return t > 0.0 ? 1.0 - corner : corner;
-}
-
-// How much of the unit pixel centred at local point p a hex face of
-// inradius a covers, judged against its nearest edge.
-float hexCoverage(vec2 p, float a) {
-    float e0 = abs(p.x);
-    float e1 = abs(dot(p, vec2(0.5, 0.8660254)));
-    float e2 = abs(dot(p, vec2(-0.5, 0.8660254)));
-    float extent = max(e0, max(e1, e2));
-    vec2 normal = (e0 >= e1 && e0 >= e2) ? vec2(1.0, 0.0) : vec2(0.5, 0.8660254);
-#ifdef HS_SCALED
-    return edgeCoverage((a - extent) / max(1.0, ubuf.turnPitch), normal);
-#else
-    return edgeCoverage(a - extent, normal);
-#endif
-}
-
 vec3 rotate(vec4 q, vec3 v) {
     return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v);
 }
@@ -252,62 +221,89 @@ struct Hit {
     vec2 cell;      // lattice index
     vec3 p;         // hit point, scale-local
     float face;     // 0 = top/bottom, 1..3 = side pair k-1
+    float coverage; // filtered fraction of the pixel
     float side;     // +1 = top / +n side, -1 = bottom / -n side
 };
 
-// Ray (ro, rd) against the scale of `cell`: a hexagonal slab of inradius
-// `apothem` and half-thickness `halfT` (edges facing the six neighbour
-// directions), centred on its cell lifted by its height and oriented by
-// its quaternion. A scale at rest — either way up, before or after its
-// half-turn — is tested by the face toward the camera alone: its tilted
-// rim would show only as sub-pixel slivers. A turning scale is
-// tested as the full slab (slab method over the z pair and three edge
-// pairs), so its rim shows as it goes edge-on. Keeps the two nearest
-// hits in `best` and `next`.
+void insertHit(Hit hit, inout Hit best, inout Hit next) {
+    if (hit.t < best.t) {
+        next = best;
+        best = hit;
+    } else if (hit.t < next.t) {
+        next = hit;
+    }
+}
+
+vec3 hexAxes(vec2 v) {
+    return vec3(v.x, 0.5 * v.x + 0.8660254 * v.y, -0.5 * v.x + 0.8660254 * v.y);
+}
+
+float least(vec3 v) { return min(v.x, min(v.y, v.z)); }
+
+// Project the hexagonal slab onto a plane perpendicular to the eye ray.
+// The front hexagon sweeps a line segment as it moves to the back.
+// Filter both that silhouette and the front hexagon. Their difference
+// is the visible thickness, including rims narrower than one pixel.
 void testScale(vec2 cell, vec3 ro, vec3 rd, float pitchX, float pitchY,
-               float apothem, inout Hit best, inout Hit next) {
+               float apothem, float aa, inout Hit best, inout Hit next) {
     float halfT = depthOf(cell);
     vec4 q = cellTexel(cell, 8.0);
     vec4 pose = cellTexel(cell, 9.0);
     vec4 qInv = vec4(-q.xyz, q.w);
     vec3 o = rotate(qInv, ro - vec3(latticeCenter(cell, pitchX, pitchY), pose.x));
     vec3 d = rotate(qInv, rd);
-    float dz = abs(d.z) > 1e-6 ? d.z : (d.z < 0.0 ? -1e-6 : 1e-6);
-
-    float t;
-    float face = 0.0;
     float side = d.z < 0.0 ? 1.0 : -1.0;
-    {
-        float z0 = (-halfT - o.z) / dz;
-        float z1 = (halfT - o.z) / dz;
-        t = min(z0, z1);
-        float tFar = max(z0, z1);
-        for (int k = 0; k < 3; k++) {
-            float ang = float(k) * PI3;
-            vec2 n = vec2(cos(ang), sin(ang));
-            float dn = dot(d.xy, n);
-            dn = abs(dn) > 1e-6 ? dn : (dn < 0.0 ? -1e-6 : 1e-6);
-            float on = dot(o.xy, n);
-            float t0 = (-apothem - on) / dn;
-            float t1 = (apothem - on) / dn;
-            float tn = min(t0, t1);
-            if (tn > t) {
-                t = tn;
-                face = float(k + 1);
-                side = dn < 0.0 ? 1.0 : -1.0;
-            }
-            tFar = min(tFar, max(t0, t1));
-        }
-        if (!(t <= tFar && t > 0.0))
-            return;
+    float dz = max(abs(d.z), 1e-6);
+    vec3 dn = hexAxes(d.xy);
+    vec3 on = hexAxes(o.xy);
+    vec3 signN = mix(vec3(-1.0), vec3(1.0), greaterThanEqual(dn, vec3(0.0)));
+    vec3 start = (-apothem - signN * on) / max(abs(dn), vec3(1e-6));
+    float wallT = max(start.x, max(start.y, start.z));
+    float capT = (side * o.z - halfT) / dz;
+#ifdef HS_SCATTER
+    // Light shafts need only the first intersection, never its material.
+    float t = max(capT, wallT);
+    vec3 end = (apothem - signN * on) / max(abs(dn), vec3(1e-6));
+    if (t > 0.0 && t < best.t && t <= min(least(end), capT + 2.0 * halfT / dz))
+        best.t = t;
+#else
+    // The cap and the slab share the far edges. Compute these once so
+    // roundoff cannot create a phantom rim that displaces the next tile.
+    // Multiplying through by dz keeps the projection stable at grazing angles.
+    vec3 scale = inversesqrt(dz * dz + dn * dn);
+    vec3 projected = signN * (on * dz + (side * o.z - halfT) * dn);
+    vec3 nearEdge = (apothem * dz + projected) * scale;
+    float farEdge = least((apothem * dz - projected) * scale);
+    float cap = min(least(nearEdge), farEdge);
+    float hull = min(least(nearEdge + 2.0 * halfT * abs(dn) * scale), farEdge);
+
+    // The sweep also exposes the two opposite corners along its sides.
+    vec2 across = vec2(-d.y, d.x);
+    vec2 a = abs(across);
+    float support = apothem * (a.y * 0.57735027 + max(a.x, a.y * 0.57735027));
+    float corner = (support - abs(dot(o.xy, across))) * inversesqrt(max(dot(across, across), 1e-12));
+    if (dot(across, across) > 1e-12)
+        hull = min(hull, corner);
+    if (hull <= -aa) return;
+
+    float covered = smoothstep(-aa, aa, hull);
+    float front = smoothstep(-aa, aa, min(cap, hull));
+    // An almost edge-on cap is thinner than the filter. Its opposite
+    // edge cuts into this pixel too. Keep the shading point on the tile.
+    if (apothem * dz < aa)
+        front = min(front, max(0.0, smoothstep(-aa, aa, least(nearEdge))
+                                   + smoothstep(-aa, aa, farEdge) - 1.0));
+    if (front > 0.0 && capT > 0.0) {
+        vec3 p = o + d * capT;
+        p.xy *= apothem / max(apothem, hexExtent(p.xy));
+        insertHit(Hit(capT, cell, p, 0.0, front, side), best, next);
     }
-    Hit hit = Hit(t, cell, o + d * t, face, side);
-    if (t < best.t) {
-        next = best;
-        best = hit;
-    } else if (t < next.t) {
-        next = hit;
+    if (covered > front && wallT > 0.0) {
+        int k = start.x == wallT ? 0 : (start.y == wallT ? 1 : 2);
+        float t = clamp(wallT, capT, capT + 2.0 * halfT / dz);
+        insertHit(Hit(t, cell, o + d * t, float(k + 1), covered - front, -signN[k]), best, next);
     }
+#endif
 }
 
 // Strength of the light streaming out through an opening of `opening` px
@@ -911,57 +907,6 @@ vec3 shadeScale(Hit hit, vec3 ro, vec3 rd, float i, float pitchX, float pitchY,
     return color;
 }
 
-// A cheap stand-in for a scale covering the lesser part of an edge pixel
-// shared with another scale: its matte tint under ambient and key light,
-// sunk by its depth and taken as partly shadowed.
-vec3 standInScale(Hit hit, vec3 ro, vec3 rd, float i, float apothem, float halfT) {
-    vec3 tint = hit.side > 0.0 ? ubuf.colorPrimaryContainer.rgb : ubuf.colorPrimaryContainerNext.rgb;
-    float lowness = clamp(0.5 - cellTexel(hit.cell, 9.0).x / max(ubuf.heightRange, 0.001) * 0.5, 0.0, 1.0);
-    vec3 body = tint * (0.55 + ubuf.keyLight * 0.8)
-              * (1.0 - ubuf.occlusion * 0.45 * lowness) * (1.0 - 0.35 * ubuf.scaleShadow);
-    // Near an opening it is lit like the full shading would light it:
-    // light streaming in from the edge, the seam colour at the edge.
-    vec4 d03, d45;
-    cellDeltas(hit.cell, d03, d45);
-    float pour = edgeOpening(hit.cell, d03, d45, hit.p.xy, halfT);
-    if (pour <= 0.0)
-        return body;
-    float distIn = max(apothem - hexExtent(hit.p.xy), 0.0);
-    vec3 seam = underlayer(ro, rd, pour);
-    float reach = (2.0 + 3.0 * halfT) * mix(1.6, 0.35, ubuf.matteness);
-    body += underlayer(ro, rd, 1.0) * pour * exp(-distIn / reach)
-          * ubuf.heightAmount * ubuf.domeStrength;
-    return mix(body, seam, pour * (1.0 - smoothstep(0.0, HALO_PX, distIn)));
-}
-
-#ifdef HS_SCALED
-// The lesser share of an edge sample gets the material facing
-// the viewer. Use the desktop approximation as Satin turns up.
-vec3 edgeShade(Hit hit, vec3 ro, vec3 rd, float i, float apothem, float halfT) {
-#ifdef HS_ANDROID
-    if (HS_STAGE >= 3.0 || hit.side > 0.0)
-#else
-    if (HS_STAGE >= 3.0 || (HS_STAGE >= 2.0 && hit.side > 0.0))
-#endif
-        return standInScale(hit, ro, rd, i, apothem, halfT);
-#ifndef HS_ANDROID
-    if (hit.side < 0.0 && HS_STAGE < 1.0) return vec3(0.0);
-#endif
-    vec2 pos = ro.xy + rd.xy * hit.t;
-    vec4 light = lightAt(pos, 0.0);
-    float wash = dot(light.rgb, vec3(0.27, 0.62, 0.11));
-#ifndef HS_ANDROID
-    if (hit.side > 0.0)
-        return vec3(0.018,0.055,0.13) + vec3(0.06,0.29,1.0) * (0.10 + 0.035*wash)
-            + vec3(0.56,0.91,1.0) * light.a * 0.25;
-#endif
-    float height = cellTexel(hit.cell, 9.0).x;
-    float raised = clamp(0.5 + height / max(2.0 * ubuf.heightRange, 0.001), 0.0, 1.0);
-    return vec3(0.046 + 0.111*raised + 0.065*wash + 0.20*light.a);
-}
-
-#endif
-
 // Reach of neighbour k into this cell (cell pass): k = 0..3 in r03, 4, 5
 // in the zw of d45's texel.
 float reachAt(vec4 r03, vec4 d45, int k) {
@@ -1002,18 +947,12 @@ vec3 gapGlow(vec2 px, vec2 cell, vec2 local, vec3 ro, vec3 rd, float pitchY, flo
     return underlayer(ro, rd, opening);
 }
 
-// Colour of the 3D scale field at canvas pixel px. One ray, tested
-// against scales grown by AA_PX so the pixels just outside an outline
-// still find the face; its coverage of the pixel (from the distance to
-// the true outline) blends it over what the ray meets next — the scale
-// behind, or the underglow through the gap. That antialiases both sides
-// of every outline, gaps and overlaps alike.
+// The cell pass pads the neighbour bounds by the same filter radius.
 vec3 scaleField(vec2 px, float i, float pitchX, float pitchY) {
 #ifdef HS_SCALED
-    // Match the sample footprint used by neighbourReach and hexCoverage.
-    float AA_PX = 0.75 * max(1.0, ubuf.turnPitch);
+    float AA_PX = 0.95 * max(1.0, ubuf.turnPitch);
 #else
-    const float AA_PX = 0.75;
+    const float AA_PX = 0.95;
 #endif
     float seamWidth = max(0.1, ubuf.hexBevel * i * 0.04);
     float apothem = i - seamWidth;
@@ -1039,17 +978,17 @@ vec3 scaleField(vec2 px, float i, float pitchX, float pitchY) {
     // A neighbouring scale reaches past the edge it shares with this cell
     // only by parallax, tilt and (while turning over) its thickness; the
     // cell pass works out how far for each (its projected silhouette,
-    // already grown by AA_PX), and only neighbours reaching px are tested.
+    // padded by AA_PX in screen space), and only neighbours reaching px are tested.
     float halfT = depthOf(cellIdx);
     vec4 reach03 = cellTexel(cellIdx, 10.0);
     vec4 reach45 = cellTexel(cellIdx, 7.0);
-    Hit hit = Hit(1e30, vec2(0.0), vec3(0.0), 0.0, 0.0);
+    Hit hit = Hit(1e30, vec2(0.0), vec3(0.0), 0.0, 0.0, 0.0);
     Hit behind = hit;
-    testScale(cellIdx, ro, rd, pitchX, pitchY, apothem + AA_PX, hit, behind);
+    testScale(cellIdx, ro, rd, pitchX, pitchY, apothem, AA_PX, hit, behind);
     for (int k = 0; k < 6; k++) {
         float ang = float(k) * PI3;
         if (i - dot(local, vec2(cos(ang), sin(ang))) < reachAt(reach03, reach45, k))
-            testScale(neighbourIdx(cellIdx, k), ro, rd, pitchX, pitchY, apothem + AA_PX, hit, behind);
+            testScale(neighbourIdx(cellIdx, k), ro, rd, pitchX, pitchY, apothem, AA_PX, hit, behind);
     }
 #ifdef HS_SCATTER
     vec3 beam=columnLight(px,ro,rd,hit.t>1e29 ? 0.0 : ro.z+rd.z*hit.t,pitchX,pitchY,apothem);
@@ -1081,36 +1020,12 @@ vec3 scaleField(vec2 px, float i, float pitchX, float pitchY) {
     // side of a gap cover separate parts of the pixel; one overlapping
     // another by parallax shows only where the front one doesn't), and
     // the underglow in the gap whatever remains.
-    float coverage = hit.face < 0.5 ? hexCoverage(hit.p.xy, apothem) : 1.0;
-    float behindCoverage = coverage < 1.0 && behind.t < 1e29 && behind.face < 0.5
-        ? min(hexCoverage(behind.p.xy, apothem), 1.0 - coverage) : 0.0;
+    float coverage = hit.coverage;
+    float behindCoverage = min(behind.coverage, 1.0 - coverage);
 
-    // The surface covering more of the pixel gets the full shading, the
-    // other the cheap stand-in: a front scale found only through the
-    // antialiasing margin mustn't push the scale actually filling the
-    // pixel down to the stand-in.
-    Hit main = hit;
-    Hit other = behind;
-    float mainCoverage = coverage;
-    float otherCoverage = behindCoverage;
-    if (behindCoverage > coverage) {
-        main = behind;
-        other = hit;
-        mainCoverage = behindCoverage;
-        otherCoverage = coverage;
-    }
-    vec3 color = shadeScale(main, ro, rd, i, pitchX, pitchY, apothem, depthOf(main.cell)) * mainCoverage;
-    if (mainCoverage >= 1.0)
-        return color+fog;
-#ifdef HS_SCALED
-    if (otherCoverage > 0.0)
-        color += edgeShade(other, ro, rd, i, apothem, depthOf(other.cell)) * otherCoverage;
-#else
-    if (otherCoverage > 0.0)
-        color += (HS_STAGE < 3.0
-                  ? shadeScale(other, ro, rd, i, pitchX, pitchY, apothem, depthOf(other.cell))
-                  : standInScale(other, ro, rd, i, apothem, depthOf(other.cell))) * otherCoverage;
-#endif
+    vec3 color = shadeScale(hit, ro, rd, i, pitchX, pitchY, apothem, depthOf(hit.cell)) * coverage;
+    if (behindCoverage > 0.0)
+        color += shadeScale(behind, ro, rd, i, pitchX, pitchY, apothem, depthOf(behind.cell)) * behindCoverage;
     float gap = 1.0 - coverage - behindCoverage;
     if (gap > 0.0)
         color += gapGlow(px, cellIdx, local, ro, rd, pitchY, halfT) * gap;

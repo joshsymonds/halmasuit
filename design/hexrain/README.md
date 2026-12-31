@@ -34,8 +34,9 @@ same motion in reverse at twice the speed, so the gold wave travels inward.
 
 `lib.mkHexrain` compiles the [Hexrain sources](../../hexrain/) in this
 checkout. Run `just hexrain-bundle` to build the default bundle.
-Run `just test-hexrain-wave` in the development shell to sample both
-desktop variants with GL transform feedback on six canvas shapes.
+Run `just test-hexrain-wave` in the development shell to check both
+desktop variants with GL transform feedback. It samples the wave on six
+canvas shapes and checks face and rim coverage through a half turn.
 To check the Mesa software path too, run `LIBGL_ALWAYS_SOFTWARE=1 just test-hexrain-wave`.
 
 The moving tiles reveal light from the next face. A shared pass computes
@@ -47,9 +48,16 @@ Bilinear filtering blends nearby samples without using a previous frame.
 By default during a turn the color pass shades half the width and height of each
 output, rounding up. The shader maps those samples onto the native
 viewport. Cells, lights and the flip origin stay in canvas coordinates.
-The cell bounds and edge coverage account for the wider samples. On a
-shared edge only the dominant face gets full shading. The other face
-uses its material and local light. This also applies at rest.
+The cell pass projects the real slab and
+adds the filter radius to its neighbour bounds in screen pixels.
+
+The color shader projects the front face and the complete slab along
+the view ray. A smooth filter spans 0.95 sample pitches on either side
+of each outline. The difference between the two coverages gives the
+visible side wall, even when it is thinner than a pixel. Both visible
+surfaces get their own material, so changing which one covers more
+than half a pixel cannot swap in an approximate color. Each pixel
+still uses a single eye ray and at most two shaded surfaces.
 
 Smithay scales the wallpaper in the existing composite, including for
 hosted wallpaper exports. Client surfaces stay at native resolution.
