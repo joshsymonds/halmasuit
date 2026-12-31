@@ -5,6 +5,7 @@ use super::{
 };
 use serde_json::{Value, json};
 use std::{
+    collections::HashSet,
     fs, io,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
@@ -14,10 +15,10 @@ pub struct Document {
     project: Project,
     pub path: Option<PathBuf>,
     saved: Value,
-    last_import: u64,
+    reserved_imports: HashSet<u64>,
     back: Vec<Vec<Change>>,
     forward: Vec<Vec<Change>>,
-    watch: Option<(String, Option<Stamp>)>,
+    watch: Option<ShaderWatch>,
     pub selected: String,
 }
 
@@ -119,22 +120,27 @@ fn common_bytes(a: impl Iterator<Item = char>, b: impl Iterator<Item = char>) ->
         .sum()
 }
 
-fn highest_import(draft: &Value) -> u64 {
+fn import_numbers(draft: &Value) -> impl Iterator<Item = u64> {
     draft["assets"]
         .as_object()
         .into_iter()
         .flat_map(serde_json::Map::keys)
         .filter_map(|id| id.strip_prefix("file-")?.parse().ok())
-        .max()
-        .unwrap_or_default()
+}
+
+struct ShaderWatch {
+    id: String,
+    path: String,
+    baseline: Option<Stamp>,
 }
 
 type Stamp = (u64, i64, i64, u64);
 
-fn stamp(path: &str) -> Option<Stamp> {
-    fs::metadata(path)
-        .ok()
-        .map(|m| (m.ino(), m.mtime(), m.mtime_nsec(), m.len()))
+fn stamp(path: &str) -> io::Result<Stamp> {
+    let m = fs::metadata(path)?;
+    // A metadata lookup can succeed even when the shader cannot be read.
+    nix::unistd::access(path, nix::unistd::AccessFlags::R_OK)?;
+    Ok((m.ino(), m.mtime(), m.mtime_nsec(), m.len()))
 }
 
 pub fn field<'a>(cmd: &'a Value, key: &str) -> io::Result<&'a str> {
@@ -267,7 +273,7 @@ impl Document {
     pub fn open(path: Option<&Path>) -> io::Result<Self> {
         let project = Project::open(path)?;
         Ok(Self {
-            last_import: highest_import(&project.draft),
+            reserved_imports: import_numbers(&project.draft).collect(),
             saved: project.draft.clone(),
             project,
             path: path
@@ -302,7 +308,7 @@ impl Document {
         project::validate(&next)?;
         let changes = Change::between(self.draft(), &next);
         if !changes.is_empty() {
-            self.last_import = self.last_import.max(highest_import(&next));
+            self.reserved_imports.extend(import_numbers(&next));
             self.project.draft = next;
             self.back.push(changes);
             self.forward.clear();
@@ -342,11 +348,10 @@ impl Document {
             "assign" => assign(&mut next, index, cmd)?,
             "import" => {
                 let kind = field(cmd, "type")?;
-                // Project chooses the first vacant ID. A buffer can still
-                // refer to that ID after undo, so advance across branches.
-                let serial = self
-                    .last_import
-                    .checked_add(1)
+                // Buffers outlive undo. Reserve IDs across branches, but leave
+                // gaps below sparse IDs from the draft available for imports.
+                let serial = (1..=u64::MAX)
+                    .find(|n| !self.reserved_imports.contains(n))
                     .ok_or_else(|| io::Error::other("asset IDs exhausted"))?;
                 let new = format!("file-{serial}");
                 let temporary = project::import(&mut next, Path::new(field(cmd, "path")?), kind)?;
@@ -391,38 +396,42 @@ impl Document {
     }
     // Establish the baseline before returning an import or cue reply.
     pub fn watch_active(&mut self, i: usize) {
-        let asset = &self.draft()["assets"][active(self.draft(), i)];
-        let Some(path) = asset["path"].as_str().filter(|_| asset["type"] == "shader") else {
-            self.watch = None;
-            return;
-        };
-        if self.watch.as_ref().is_none_or(|(key, _)| key != path) {
-            self.watch = stamp(path).map(|s| (path.to_owned(), Some(s)));
-        }
-    }
-    pub fn changed_on_disk(&mut self, i: usize) -> io::Result<bool> {
         let id = active(self.draft(), i);
         let asset = &self.draft()["assets"][id];
         let Some(path) = asset["path"].as_str().filter(|_| asset["type"] == "shader") else {
             self.watch = None;
-            return Ok(false);
+            return;
         };
-        let stamp = stamp(path);
-        let key = path.to_owned();
-        let changed = self
+        if self
             .watch
             .as_ref()
-            .is_some_and(|(p, s)| p == &key && *s != stamp);
-        let missing = stamp.is_none()
-            && self
-                .watch
-                .as_ref()
-                .is_none_or(|(p, s)| p != &key || s.is_some());
-        self.watch = Some((key, stamp));
-        if changed || missing {
-            self.edit(i, &json!({"op":"reload"}))?;
+            .is_none_or(|w| w.id != id || w.path != path)
+        {
+            self.watch = Some(ShaderWatch {
+                id: id.to_owned(),
+                path: path.to_owned(),
+                baseline: stamp(path).ok(),
+            });
         }
-        Ok(changed)
+    }
+    pub fn changed_on_disk(&mut self, i: usize) -> io::Result<bool> {
+        self.watch_active(i);
+        let Some(watch) = &mut self.watch else {
+            return Ok(false);
+        };
+        let previous = watch.baseline.take();
+        let current = stamp(&watch.path)?;
+        if Some(current) == previous {
+            watch.baseline = previous;
+            return Ok(false);
+        }
+        // A failed read can recover without a new timestamp (permissions,
+        // controls.json). Keep retrying until the whole reload succeeds.
+        self.edit(i, &json!({"op":"reload"}))?;
+        if let Some(watch) = &mut self.watch {
+            watch.baseline = Some(current);
+        }
+        Ok(true)
     }
     pub fn inspect(&self, i: usize) -> Value {
         let draft = self.draft();
@@ -570,6 +579,86 @@ mod tests {
             assert_eq!(view["source_text"], id);
         }
         assert_eq!(doc.inspect(0)["file"], PASSES[2]);
+        Ok(())
+    }
+
+    #[test]
+    fn reimport_same_path_starts_a_fresh_watch() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("local.glsl");
+        fs::write(&path, "first")?;
+        let mut doc = Document::open(Some(&path))?;
+        doc.watch_active(1);
+        fs::write(&path, "second")?;
+        doc.edit(1, &json!({"op":"import","type":"shader","path":path}))?;
+        doc.watch_active(1);
+        doc.edit(1, &json!({"op":"source","text":"unsaved"}))?;
+        doc.watch_active(1);
+        assert!(!doc.changed_on_disk(1)?);
+        assert_eq!(doc.inspect(1)["source_text"], "unsaved");
+        fs::write(path, "third")?;
+        assert!(doc.changed_on_disk(1)?);
+        assert_eq!(doc.inspect(1)["source_text"], "third");
+        Ok(())
+    }
+
+    #[test]
+    fn unreadable_shader_recovers_after_same_stamp_repair() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("local.glsl");
+        fs::write(&path, "first")?;
+        let mut doc = Document::open(Some(&path))?;
+        doc.watch_active(1);
+        fs::write(&path, [0xff; 6])?;
+        let modified = fs::metadata(&path)?.modified()?;
+        assert!(doc.changed_on_disk(1).is_err());
+        assert_eq!(doc.inspect(1)["source_text"], "first");
+        fs::write(&path, "second")?;
+        fs::File::open(&path)?.set_modified(modified)?;
+        assert!(doc.changed_on_disk(1)?);
+        assert_eq!(doc.inspect(1)["source_text"], "second");
+        doc.edit(1, &json!({"op":"undo"}))?;
+        assert!(!doc.changed_on_disk(1)?);
+        assert_eq!(doc.inspect(1)["source_text"], "first");
+        Ok(())
+    }
+
+    #[test]
+    fn failed_read_recovers_even_when_shader_stamp_is_unchanged() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("local.glsl");
+        let controls = dir.path().join("controls.json");
+        fs::write(&path, "first")?;
+        let mut doc = Document::open(Some(&path))?;
+        doc.watch_active(1);
+        fs::create_dir(&controls)?;
+        fs::write(path, "second")?;
+        assert!(doc.changed_on_disk(1).is_err());
+        assert_eq!(doc.inspect(1)["source_text"], "first");
+        doc.watch_active(1);
+        fs::remove_dir(controls)?;
+        assert!(doc.changed_on_disk(1)?);
+        assert_eq!(doc.inspect(1)["source_text"], "second");
+        assert!(!doc.changed_on_disk(1)?);
+        Ok(())
+    }
+
+    #[test]
+    fn maximum_asset_id_leaves_lower_ids_available_across_undo() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("local.glsl");
+        fs::write(&path, "first")?;
+        let mut doc = Document::open(Some(&path))?;
+        let mut draft = doc.draft().clone();
+        let max = format!("file-{}", u64::MAX);
+        let asset = json!({"name":"existing","type":"shader","text":"keep"});
+        draft["assets"][&max] = asset.clone();
+        doc.replace(draft)?;
+        let import = json!({"op":"import","type":"shader","path":path});
+        assert_eq!(doc.edit(1, &import)?, "file-2");
+        doc.edit(1, &json!({"op":"undo"}))?;
+        assert_eq!(doc.edit(1, &import)?, "file-3");
+        assert_eq!(doc.draft()["assets"][&max], asset);
         Ok(())
     }
 
