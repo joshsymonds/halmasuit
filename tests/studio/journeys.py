@@ -112,8 +112,9 @@ def visits(app):
     changed = events(state)
     changed[4] = (101000, "unlock")
     assert events(retimed) == changed
-    assert app.call("seek", ms=100900)["state"] == "locked"
-    assert frame(app, 100900) != interrupted
+    locked = app.call("seek", ms=100900)
+    assert locked["ms"] == 100900 and locked["state"] == "locked"
+    assert app.parity() != interrupted
     assert events(app.call("undo")) == events(state)
     assert frame(app, 100900) == interrupted
     assert events(app.call("redo")) == changed
