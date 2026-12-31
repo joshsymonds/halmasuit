@@ -104,7 +104,11 @@ fn selected_clips_and_fallback_use_generated_names() -> io::Result<()> {
         ("private", "video"),
     ] {
         let path = temp.path().join(format!("{key} ${{throw 1}}"));
-        fs::write(&path, key)?;
+        if kind == "image" {
+            png(&path)?;
+        } else {
+            fs::write(&path, key)?;
+        }
         draft["assets"][key] =
             json!({"type":kind,"path":path,"fallback":"still","loop":key=="first"});
     }
@@ -118,7 +122,10 @@ fn selected_clips_and_fallback_use_generated_names() -> io::Result<()> {
         json!(["clip-0.mp4", "clip-1.mp4", "fallback.png"])
     );
     assert_eq!(fs::read_to_string(dir.join("clip-1.mp4"))?, "second");
-    assert_eq!(fs::read_to_string(dir.join("fallback.png"))?, "still");
+    assert_eq!(
+        fs::read(dir.join("fallback.png"))?,
+        fs::read(temp.path().join("still ${throw 1}"))?
+    );
     assert_eq!(fs::read_dir(&dir)?.count(), 5);
     let config: Value = serde_json::from_slice(&fs::read(dir.join("wallpaper.json"))?)?;
     assert_eq!(
@@ -299,7 +306,7 @@ fn desktop_and_unlock_can_hold_different_running_videos() -> io::Result<()> {
     let temp = tempfile::tempdir()?;
     let mut draft = project("video", "opening");
     let still = temp.path().join("still");
-    fs::write(&still, "fallback")?;
+    png(&still)?;
     draft["assets"]["still"] = json!({"type":"image","path":still});
     for key in ["opening", "locked"] {
         let path = temp.path().join(key);
@@ -369,7 +376,7 @@ fn edited_boot_needs_an_explicit_luks_stage_turn() -> io::Result<()> {
 }
 
 #[test]
-fn greeter_video_returns_after_desktop_even_when_it_matches_boot() -> io::Result<()> {
+fn greeter_keeps_the_opening_video_running_until_desktop() -> io::Result<()> {
     let temp = tempfile::tempdir()?;
     let mut draft = project("video", "opening");
     for key in ["opening", "session"] {
@@ -382,19 +389,106 @@ fn greeter_video_returns_after_desktop_even_when_it_matches_boot() -> io::Result
         draft["phases"][index]["source"] = json!("session");
     }
     let config = plan(&draft, &mut Vec::new())?.config;
+    // Each emitted switch reloads the decoder at frame zero.
     assert_eq!(
-        config["cues"]["halmasuit.visual.greeter"],
-        json!({"source":"clip-0.mp4","loop":true,"delay_ms":0})
+        config["cues"],
+        json!({
+            "halmasuit.visual.desktop":{"source":"clip-1.mp4","loop":true,"delay_ms":0},
+            "halmasuit.visual.locked":{"source":"clip-0.mp4","loop":true,"delay_ms":0},
+            "halmasuit.visual.shutdown":{"source":"clip-0.mp4","loop":true,"delay_ms":0}
+        })
     );
-    // LUKS is optional. A Greeter matching LUKS must also work from Boot.
+
     draft["phases"][0]["source"] = json!("session");
     for index in [3, 5] {
         draft["phases"][index]["source"] = json!("opening");
     }
     let config = plan(&draft, &mut Vec::new())?.config;
     assert_eq!(
-        config["cues"]["halmasuit.visual.greeter"]["source"],
-        "clip-1.mp4"
+        config["cues"],
+        json!({
+            "halmasuit.luks.prompt":{"source":"clip-1.mp4","loop":true,"delay_ms":0}
+        })
     );
+    Ok(())
+}
+
+fn png(path: &Path) -> io::Result<()> {
+    image::RgbaImage::new(2, 2)
+        .save_with_format(path, image::ImageFormat::Png)
+        .map_err(io::Error::other)
+}
+
+#[test]
+fn invalid_images_and_fallbacks_never_publish() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("still");
+    let dir = temp.path().join("output");
+    let mut draft = project("image", "still");
+    draft["assets"]["still"] = json!({"type":"image","path":path});
+    fs::write(&path, [])?;
+    assert!(
+        write(&draft, &dir)
+            .unwrap_err()
+            .to_string()
+            .contains("image.png")
+    );
+    assert!(!dir.exists());
+    let mut video = project("video", "clip");
+    video["assets"] = draft["assets"].clone();
+    video["assets"]["clip"] = json!({"type":"video","path":path,"fallback":"still"});
+    assert!(
+        write(&video, &dir)
+            .unwrap_err()
+            .to_string()
+            .contains("fallback.png")
+    );
+    assert_eq!(fs::read_dir(temp.path())?.count(), 1);
+    png(&path)?;
+    write(&draft, &dir)?;
+    assert_eq!(fs::read(dir.join("image.png"))?, fs::read(path)?);
+    Ok(())
+}
+
+#[test]
+fn empty_phase_defaults_keep_integer_uniform_static() -> io::Result<()> {
+    let mut draft = shader();
+    draft["assets"]["local"]["text"] = json!("uniform float uGlow; uniform int uStripes;");
+    draft["assets"]["local"]["manifest"]["controls"]["stripes"] = json!({
+        "type":"integer","binding":"uniform.uStripes","min":1,"max":10,"default":5,"animatable":false,"phaseDefaults":{}
+    });
+    let config = plan(&draft, &mut Vec::new())?.config;
+    assert_eq!(
+        config["uniforms"]["uStripes"],
+        json!({"kind":"static","value":{"type":"int","value":5}})
+    );
+    Ok(())
+}
+
+#[test]
+fn delayed_boot_can_leave_a_settled_native_turn_at_luks() -> io::Result<()> {
+    let mut draft = project("shader", "hexrain");
+    for pass in PASSES {
+        draft["assets"]["hexrain"]["files"][pass] = json!("void main(){}");
+    }
+    let stage = json!({"value":1,"duration_ms":1000,"delay_ms":3000,"easing":"linear"});
+    draft["controls"]["hexrain"] = json!({"base":{},"phases":{"boot":{"stage":stage}}});
+    let manifest = serde_json::from_str(MANIFEST)?;
+    let edits = edits(&draft, "hexrain", &manifest)?;
+    for ms in [3000., 3500., 5000.] {
+        assert_eq!(
+            super::super::story::sample(&manifest, &edits, ms)?["stage"],
+            1.0
+        );
+    }
+    let config = plan(&draft, &mut Vec::new())?.config;
+    assert_eq!(
+        config["uniforms"]["stage"]["targets"],
+        json!({
+            "halmasuit.visual.boot":{"value":1,"duration_ms":1000,"delay_ms":3000}
+        })
+    );
+    draft["controls"]["hexrain"]["phases"]["boot"]["stage"]["delay_ms"] = json!(2999);
+    assert!(diagnostics(&draft).join(" ").contains("LUKS"));
     Ok(())
 }
