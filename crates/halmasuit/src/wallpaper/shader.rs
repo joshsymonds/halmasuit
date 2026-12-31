@@ -660,21 +660,23 @@ mod tests {
     }
 
     #[cfg(feature = "backdrop")]
-    fn replay_shader(renderer: &mut GlesRenderer) -> io::Result<ShaderBackend> {
-        ShaderBackend::preview_source(
-            renderer,
+    #[test]
+    fn replay_studio_preserves_timing_and_order_across_seeks() -> io::Result<()> {
+        let mut renderer = crate::studio_gl::preview_renderer()?;
+        let mut shader = ShaderBackend::preview_source(
+            &mut renderer,
             "replay",
             "uniform float time, seen, stage;
              void mainImage(out vec4 c, in vec2 p) { c = vec4(time, seen, stage, 1.0); }",
             replay_bindings().into_iter().collect(),
-        )
+        )?;
+        assert_precise_and_legacy_timing(&mut shader);
+        assert_tie_order_and_empty_reset(&mut shader);
+        Ok(())
     }
 
     #[cfg(feature = "backdrop")]
-    #[test]
-    fn replay_studio_preserves_long_and_submillisecond_track_times() -> io::Result<()> {
-        let mut renderer = crate::studio_gl::preview_renderer()?;
-        let mut shader = replay_shader(&mut renderer)?;
+    fn assert_precise_and_legacy_timing(shader: &mut ShaderBackend) {
         let at = Duration::from_nanos(90_000_500_123);
         shader.replay_studio(&[(at, "desk")]);
         assert_eq!(shader.events.event_times["desk"], at.as_secs_f32());
@@ -689,14 +691,10 @@ mod tests {
             shader.events.tracks["stage"].end(),
             legacy + Duration::from_secs(1)
         );
-        Ok(())
     }
 
     #[cfg(feature = "backdrop")]
-    #[test]
-    fn replay_studio_preserves_tie_order_and_resets_on_backward_seek() -> io::Result<()> {
-        let mut renderer = crate::studio_gl::preview_renderer()?;
-        let mut shader = replay_shader(&mut renderer)?;
+    fn assert_tie_order_and_empty_reset(shader: &mut ShaderBackend) {
         let at = Duration::from_secs(4);
         let settled = at + Duration::from_secs(1);
         shader.replay_studio(&[(at, "desk"), (at, "lock")]);
@@ -709,7 +707,6 @@ mod tests {
         assert!(shader.events.event_times.is_empty());
         assert!(shader.events.event_values.is_empty());
         assert_eq!(shader.events.tracks["stage"].sample(settled), 0.);
-        Ok(())
     }
 
     #[test]
