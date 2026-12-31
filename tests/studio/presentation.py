@@ -1,4 +1,8 @@
-"""Check the native Studio window on a disposable headless GLES Sway output."""
+"""Check the native Studio window on a disposable headless GLES Sway output.
+
+Set WLR_RENDER_DRM_DEVICE or HALMASUIT_PREVIEW_RENDER_NODE to select a
+render node for both processes. Set both to select them independently.
+"""
 
 import argparse
 import json
@@ -140,15 +144,19 @@ def main():
             "output HEADLESS-1 mode 1252x1432\n"
         )
         # No inherited display, socket descriptor, runtime directory or Sway IPC.
+        sway_node = os.environ.get("WLR_RENDER_DRM_DEVICE")
+        preview_node = os.environ.get("HALMASUIT_PREVIEW_RENDER_NODE")
         env = dict(PATH=os.environ["PATH"], HOME=tmp, XDG_RUNTIME_DIR=tmp, TMPDIR=tmp,
                    WLR_BACKENDS="headless", WLR_HEADLESS_OUTPUTS="1", WLR_RENDERER="gles2",
-                   WLR_RENDER_DRM_DEVICE="/dev/dri/renderD128")
+                   WLR_RENDER_DRM_DEVICE=sway_node or preview_node or "/dev/dri/renderD128")
         with child(args.sway.absolute(), "--unsupported-gpu", "-c", config, env=env) as sway:
             def sockets():
                 return [p for p in root.glob("wayland-*") if not p.is_symlink() and p.is_socket()]
 
             display, = wait("private Sway socket", sway, sockets)
             client = dict(env, WAYLAND_DISPLAY=str(display))
+            if preview_node or sway_node:
+                client["HALMASUIT_PREVIEW_RENDER_NODE"] = preview_node or sway_node
             binary = args.studio.absolute()
             with child(binary, "open", env=client) as studio:
                 check_window(binary, studio, client)
