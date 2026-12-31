@@ -70,6 +70,30 @@ fn reject_alias_easing_and_mixed_effects_before_writing() -> io::Result<()> {
 }
 
 #[test]
+fn replaced_fallback_cannot_be_published_as_the_dispatched_revision() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path().join("export");
+    let clip = temp.path().join("clip.mp4");
+    let png = temp.path().join("fallback.png");
+    fs::write(&clip, "clip")?;
+    let image = image::RgbaImage::new(2, 2);
+    image.save(&png).map_err(io::Error::other)?;
+    let mut draft = project("video", "clip");
+    draft["assets"] = json!({"clip":{"type":"video","path":clip,"fallback":"still"},
+        "still":{"type":"image","path":png}, "unused":{"type":"image","path":"/not-selected"}});
+    let inputs = Inputs::for_export(&draft, &Inputs::default())?;
+    let next = temp.path().join("replacement.png");
+    image::RgbaImage::new(3, 3)
+        .save(&next)
+        .map_err(io::Error::other)?;
+    fs::rename(next, png)?;
+    let error = write_pinned(&draft, &dir, &AtomicBool::new(false), &inputs).unwrap_err();
+    assert!(error.to_string().contains("media changed"), "{error}");
+    assert!(!dir.exists());
+    Ok(())
+}
+
+#[test]
 fn selected_clips_and_fallback_use_generated_names() -> io::Result<()> {
     let mut draft = project("video", "first");
     let temp = tempfile::tempdir()?;

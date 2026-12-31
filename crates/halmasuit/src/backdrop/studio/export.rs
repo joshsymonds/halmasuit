@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use nix::fcntl::{AT_FDCWD, RenameFlags, renameat2};
 use serde_json::{Value, json};
 
+use super::jobs::Inputs;
 use super::{Edits, MANIFEST, Manifest, PHASES};
 use crate::wallpaper::Phase;
 
@@ -73,7 +74,7 @@ fn check(cancel: &AtomicBool) -> io::Result<()> {
     Ok(())
 }
 
-fn copy_chunks(
+pub(super) fn copy_chunks(
     mut source: impl io::Read,
     mut dest: impl io::Write,
     cancel: &AtomicBool,
@@ -93,9 +94,21 @@ fn copy_chunks(
     }
 }
 
+#[cfg(test)]
+fn write_cancellable(draft: &Value, dir: &Path, cancel: &AtomicBool) -> io::Result<Value> {
+    let inputs = Inputs::for_export(draft, &Inputs::default())?;
+    write_pinned(draft, dir, cancel, &inputs)
+}
+
 /// The worker validates shaders on its GL context before staging this draft.
-pub fn write_cancellable(draft: &Value, dir: &Path, cancel: &AtomicBool) -> io::Result<Value> {
+pub(super) fn write_pinned(
+    draft: &Value,
+    dir: &Path,
+    cancel: &AtomicBool,
+    inputs: &Inputs,
+) -> io::Result<Value> {
     check(cancel)?;
+    inputs.verify()?;
     let mut errors = Vec::new();
     let plan = plan(draft, &mut errors)?;
     if !errors.is_empty() {
@@ -117,7 +130,7 @@ pub fn write_cancellable(draft: &Value, dir: &Path, cancel: &AtomicBool) -> io::
         match file {
             File::Text(text) => io::Write::write_all(&mut dest, text.as_bytes())?,
             File::Copy(source) => {
-                copy_chunks(fs::File::open(source)?, &mut dest, cancel)?;
+                copy_chunks(inputs.reader(source)?, &mut dest, cancel)?;
             }
         }
     }
@@ -136,6 +149,7 @@ pub fn write_cancellable(draft: &Value, dir: &Path, cancel: &AtomicBool) -> io::
     });
     // Commit in one step. A cancellation or failed rename leaves neither
     // an empty reservation nor a partially populated destination.
+    inputs.verify()?;
     check(cancel)?;
     renameat2(
         AT_FDCWD,

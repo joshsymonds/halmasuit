@@ -138,7 +138,7 @@ fn tracked_clip(path: &std::path::Path) -> io::Result<Snapshot> {
     }});
     let state = json!({"ms":0,"width":640,"height":360,"heads":1,"hz":60});
     let mut snapshot = Snapshot::new(&draft, &state, &json!({"op":"profile"}))?;
-    snapshot.track_media()?;
+    snapshot.track_media(&AtomicBool::new(false))?;
     snapshot.replay(0, 0)?;
     Ok(snapshot)
 }
@@ -158,6 +158,20 @@ fn replay_rejects_replaced_media_but_ignores_unused_assets() -> io::Result<()> {
     assert_ne!(original.inode, replacement.inode);
     original.changed = replacement.changed;
     assert!(snapshot.replay(0, 0).is_err());
+    Ok(())
+}
+
+#[test]
+fn replay_keeps_sampled_bytes_even_when_the_filesystem_stamp_repeats() -> io::Result<()> {
+    let clip = tempfile::NamedTempFile::new()?;
+    std::fs::write(clip.path(), b"red")?;
+    let mut snapshot = tracked_clip(clip.path())?;
+    std::fs::write(clip.path(), b"blu")?;
+    // Model a dirty shared page rewritten within one timestamp.
+    let (path, original) = tracked_stamp(&mut snapshot)?;
+    original.changed = stamp(path)?.changed;
+    let mut frame = snapshot.selected(0)?;
+    assert_eq!(std::fs::read(frame.pin(clip.path())?)?, b"red");
     Ok(())
 }
 
@@ -184,7 +198,7 @@ fn dispatch_freezes_visible_input_before_worker_planning() -> io::Result<()> {
     tempfile::NamedTempFile::new_in(dir.path())?.persist(&path)?;
     assert!(
         snapshot
-            .track_media()
+            .track_media(&AtomicBool::new(false))
             .and_then(|()| snapshot.verify_media())
             .is_err()
     );
@@ -220,7 +234,7 @@ fn disk_shader_changes_only_invalidate_contributing_frames() -> io::Result<()> {
         "assets":{"sky":{"type":"shader","path":file.path(),"text":null}}});
     let status = json!({"width":32,"height":24,"heads":1,"hz":100,"ms":2990});
     let mut run = Snapshot::new(&draft, &status, &json!({"op":"profile","frames":2}))?;
-    run.track_media()?;
+    run.track_media(&AtomicBool::new(false))?;
     let held = run.selected(0)?;
     std::fs::remove_file(file.path())?;
     assert!(held.verify().is_err());
