@@ -152,7 +152,7 @@ fn merge(mut spans: Vec<Span>, start: f64, end: f64) -> Vec<Span> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Value, journey, project, transitions};
+    use super::{Span, Value, journey, project, transitions};
     use serde_json::json;
     use std::io;
 
@@ -186,8 +186,8 @@ mod tests {
         let spans = transitions(&draft);
         assert_eq!(tint(&draft, 15000.)?, "#000000");
         assert_eq!(spans[4], [[9000., 14000.]]);
-        assert!(spans[5].is_empty());
-        assert!(spans[6].is_empty());
+        assert_eq!(spans[5], [] as [Span; 0]);
+        assert_eq!(spans[6], [] as [Span; 0]);
         Ok(())
     }
 
