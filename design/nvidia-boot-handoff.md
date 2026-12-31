@@ -1,11 +1,80 @@
 # Where Gnomon loses the boot head
 
-**Keep dual 120 Hz. Defer a matched 60 Hz boot.** In all six saved boots
-the first modeset already requested only the primary. The pinned driver
-tears down a changed, active DPLib head even in the best case of identical
-raster and identical hardware head. No supported live route import for this
-path turned up in the open code. This is a driver dependency for the
-[physical handoff](firmware-handoff.md#test-the-physical-handoff-separately).
+## Gnomon decision
+
+**December 30, 2026 · Park the firmware handoff work.** Leave the Gigabyte
+logo to firmware. Accept one blackout as NVIDIA takes over. Start live
+Hexrain on the first native frame on each display at 2560×1440 and 120 Hz.
+Keep the normal link setup, with no early still, logo replay, artificial
+hold, or intermediate 60 Hz desktop. The greeter-to-session
+[`login-flash` gate](../tests/login-flash.nix) remains unchanged.
+
+The return boot used generation 948, also the default after removal of the
+one-shot lab entry. The initrd renderer selected native Hexrain with
+`rendering.firmwareDissolve = null` and DP-3 primary. The journal recorded
+the wallpaper marker before both initial modesets. Live DRM state confirmed
+120 Hz at 488.400 MHz on both DP-3 (left) and DP-2 (right).
+[Startup](../crates/halmasuit/src/main.rs) emits the marker before rendering
+and `scanout_active` after queuing. Neither measures when a panel lights.
+
+### What the experiments established
+
+Gnomon used an RTX 5070 Ti, NVIDIA 615.78.08 and two Dell U2724D panels.
+The 1024×768 firmware framebuffer, the physical DP-3 timing and the Linux
+desktop mode are three different measurements. The inherited stream was
+2560×1440 at 59.951 Hz, 241.500 MHz, four lanes at 2.7 Gbit/s each.
+The normal desktop uses 488.400 MHz. With 8b/10b encoding the inherited
+link carries 8.64 Gbit/s. Even the active pixels alone require 10.62 Gbit/s
+for uncompressed RGB8 at 120 Hz. The offline bandwidth checks passed with
+four 5.4 Gbit/s lanes. A test-only change to 120 Hz on the retained route
+was rejected.
+
+| Experiment | Result |
+| --- | --- |
+| [Match the firmware timing](https://github.com/joshsymonds/halmasuit/blob/a3858fe19da24f2150fb4db500ddc5d91d7a434b/design/nvidia-validation.md#matched-timing-on-gnomon-2026-12-30) | The driver still detached the head. Powerdown to successful training took 220.595 ms at 59.951 Hz and 221.058 ms in the 120 Hz comparison. These are driver intervals. |
+| Retain the boot head and stream | The lab driver transferred ownership. A delayed link assessment initially retrained DP-3. Later runs removed that recorded retrain and tried fixed timing. The observer still saw black. |
+| [Delay the first submission](https://github.com/joshsymonds/halmasuit/blob/a3858fe19da24f2150fb4db500ddc5d91d7a434b/design/desktop-continuity.md#first-commit-control-and-return-to-normal-timing) | With DP-2 gated, a three-second hold moved the onset of darkness from about 10.90 to 13.78 s after kernel start. The camera measured 2.248 and 2.244 s of darkness. The gap followed the first DP-3 commit, before the secondary or the dissolve. |
+| Preserve the disabled video stream configuration packet generator | On the witnessed repeat `20261231T014825Z` (UTC), the driver reported `boot_vsc keep=1` and a successful transfer. DP-3 acknowledged its flip at 10.307 s, DP-2 at 10.424 s. The left flashed and the right lit first. Holding DP-3 at 59.951 Hz through login also made Electron motion visibly worse. |
+
+The staged boots exposed a separate bug. A reconstructed logo could remain
+under the greeter and even survive login. [The ordering fix](https://github.com/joshsymonds/halmasuit/commit/193de02c43c826810c06729fac295c9ab2b6f17c)
+bounds the wait for an optional dissolve. On the witnessed lab repeat the
+first overlay arrived 3.340 s after the dissolve ended. That fixed ordering
+still coincided with a physical blackout. The exact electrical or panel
+cause remains open. A clean driver trace and good flip cadence cannot
+prove uninterrupted light.
+
+### Why the EFI proposal stopped here
+
+Both monitors list 59.951 Hz first in the base EDID and 120 Hz first in
+the CTA extension. In the [offline replay](https://github.com/joshsymonds/halmasuit/blob/a3858fe19da24f2150fb4db500ddc5d91d7a434b/design/desktop-continuity.md#offline-edid-replay-on-gnomon),
+setting the preference flag alone did nothing. Moving 120 Hz first, setting
+the flag and clearing the CTA native timing count changed NVIDIA's public
+timing library preference to 120 Hz. Both rates remained selectable. The
+discrete GPU's own UEFI selection algorithm was outside this test.
+
+I traced the published [Gigabyte X870 EAGLE WIFI7 F13g image](https://www.gigabyte.com/Motherboard/X870-EAGLE-WIFI7-rev-1x/support)
+offline. Its SHA-256 was `af4087b68ffcf363372c4f0a798ff9bd557c33149a66124532c9bb627299f6ee`.
+The AMI Bds module walks a table at RVA `0x17f20` in ascending order.
+The following slots are zero-based.
+
+| Slot | Entry RVA | Action |
+| --- | --- | --- |
+| 2 | `0xe47c` | Installs an EDID override. Its sole callback at `0xe470` returns `EFI_UNSUPPORTED`. |
+| 10 | `0x2c54` | Retries [deferred images](https://uefi.org/specs/UEFI/2.10/36_User_Identification.html) only. |
+| 20 | `0x35b4` | Connects the saved `ConOut` path, which points to the NVIDIA card on Gnomon. |
+| 30 | `0x1670c` | Queries graphics output and discovered EDID handles. |
+| 31 | `0x23a4` | Processes eligible [`DriverOrder` entries](https://uefi.org/specs/UEFI/2.10/03_Boot_Manager.html). |
+
+[UEFI graphics initialization](https://uefi.org/specs/UEFI/2.10/12_Protocols_Console_Support.html)
+consults the override during driver startup. A disk driver loaded through
+`DriverOrder` arrives after the normal console connection attempt here.
+No firmware was flashed. The [signed lab snapshot](https://github.com/joshsymonds/halmasuit/tree/a3858fe19da24f2150fb4db500ddc5d91d7a434b)
+preserves the experimental driver, replays and run notes separately from
+production. If revisited, require visible continuity on both panels all
+the way through dual 120 Hz.
+
+## Earlier driver investigation
 
 **We have a place to start the transition.** The [firmware probe](firmware-handoff.md)
 found the actual logo at UKI entry and before initrd assembly. A separate
@@ -263,7 +332,7 @@ That reply supplies neither a coherent stream and window snapshot nor a
 handoff of firmware group ownership. The open code also independently
 requires the first core transition above.
 
-**Next integration action** — establish with NVIDIA whether an RM-supported
+**Open question if revisited.** Establish with NVIDIA whether an RM-supported
 first core update can preserve the live CA7D window, timing and SST stream
 while transferring ownership. Start at `nvkms-evo.c:5223` and DP resume,
 before MST policy can trigger shutdown. Require a coherent snapshot and a
@@ -272,7 +341,7 @@ the same route to DRM. Keep the stock path on any uncertainty. A real
 integration must preserve both validation and commit checks, and still
 demonstrate the refresh transition and second head through dual 120 Hz.
 
-## Hardware evidence still needed
+## Limits of the earlier hardware evidence
 
 The existing opt-in lab stack now distinguishes `boot_api_head`,
 `firmware_link`, `boot_mst_check`, `console_import`, the first triggering
@@ -285,7 +354,7 @@ compares clock, totals, sync, blanking and polarity. Missing records stay
 unknown. Inspect the raw reset, assessment, fallback and training results
 too. No additional RM/AUX reads, polling, flip logging or training overrides.
 
-**Next decisive hardware question.** Can a driver with verified live-state
+**Unresolved hardware question.** Can a driver with verified live-state
 import expose the boot route and complete a replacement flip without
 ALLOW_MODESET while the panel stays lit and a DP analyzer sees continuous
 active video? First establish the firmware transport and timing. Only if

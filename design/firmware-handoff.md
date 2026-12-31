@@ -1,6 +1,9 @@
 # Can the last firmware screen turn into Hexrain?
 
-**Early capture may work. Gnomon’s observed takeover required a modeset.**
+**Gnomon now starts with live Hexrain on the first native frame.**
+The [hardware results and decision](nvidia-boot-handoff.md#gnomon-decision)
+supersede the proposed Gnomon experiments below.
+
 An early reader can recover DEL/F12 only while those letters remain in the
 firmware display buffer. Even a perfect copy cannot keep a monitor lit while
 the GPU shuts down its DisplayPort link.

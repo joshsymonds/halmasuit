@@ -1,16 +1,17 @@
 # Halmasuit recovery plan
 
 The [desktop profile](README.md#continuity-on-nixos) starts continuity at
-the first Halmasuit frame. Earlier firmware continuity remains a hardware
-experiment.
+the first Halmasuit frame. On Gnomon we accept the initial blackout
+between the Gigabyte logo and native scanout. The
+[firmware handoff investigation is parked](design/nvidia-boot-handoff.md#gnomon-decision).
 
 ## What we want to see in the lab
 
-The firmware logo dissolves in place into an animated shader. Disk unlock,
-login, desktop, logout and shutdown all use the same display. One halmasuit
-process owns the display from early Linux userspace through shutdown. Before
-that process can run, preserve the firmware picture. Move the start of the
-animation earlier as measurements justify it.
+Start live Hexrain on the first native frame at the desktop refresh rate.
+Keep the same display through disk unlock, login, desktop, logout and
+shutdown. One Halmasuit process owns it from early Linux userspace.
+On hardware that already preserves the firmware mode, the logo can
+optionally dissolve into the shader.
 
 Gnomon is a daily development and gaming machine. Develop on Vermissian and
 disposable machines. Reserve a scheduled Gnomon boot for a specific candidate
@@ -19,9 +20,8 @@ and a physical question that remains after the other checks.
 ## Boot and device routing after `71ebe9a`
 
 * [Firmware capture](design/firmware-handoff.md) and [NVIDIA handoff](design/nvidia-boot-handoff.md).
-  The captured bitmap omits the DEL/F12 prompt. Replaying the pinned driver
-  found a separate link teardown even with matching timings. Keep dual
-  120 Hz while investigating live route preservation.
+  Keep both Gnomon displays at 2560×1440 and 120 Hz. The retained
+  59.951 Hz experiment still flashed and degraded desktop motion.
 * [USB playback](design/seat-playback-lab.md) passed the [two seat configurations](design/seat-topology.md)
   with two live players, service loss and a renumbered headset. Continue
   with seatless logins and the [native output owner](design/seat-playback-lab.md#native-output-path).
@@ -609,6 +609,10 @@ and flips rose from 30 to 81. These counts measure the virtual display.
 The full suite and a fresh EC2 login remain for the integrated candidate.
 
 ### Gnomon display handoff experiment
+
+**Archived procedure.** See the [December 30 results and normal boot
+policy](design/nvidia-boot-handoff.md#gnomon-decision) before using these
+earlier lab notes.
 
 The 20261226T230747Z-halmasuit-production capture had a 1024×768
 firmware framebuffer. Both DP-3 and DP-2 had unset KMS routes when
