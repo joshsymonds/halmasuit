@@ -44,6 +44,7 @@ pub(super) fn clip_origin(phases: &Value, index: usize) -> usize {
 
 pub(super) fn plan(phases: &Value, ms: f64, width: i32) -> io::Result<Vec<Layer>> {
     let mut layers = vec![Layer::black()];
+    let mut previous_was_video = false;
     for (index, &start) in story::START.iter().enumerate().take(story::phase(ms) + 1) {
         let p = &phases[index];
         if p["type"] == "hold" {
@@ -52,11 +53,10 @@ pub(super) fn plan(phases: &Value, ms: f64, width: i32) -> io::Result<Vec<Layer>
         let effect = p["effect"].as_str().unwrap_or("auto");
         let duration = p["ms"].as_f64().unwrap_or(800.);
         let elapsed = ms - start;
-        let switch = effect == "auto"
-            && p["type"] == "video"
-            && layers
-                .last()
-                .is_some_and(|l| phases[l.index]["type"] == "video");
+        // A dip can cover the previous cue with black. Holds keep that cue.
+        let is_video = p["type"] == "video";
+        let switch = effect == "auto" && is_video && previous_was_video;
+        previous_was_video = is_video;
         if index == 0 || effect == "cut" || switch || elapsed >= duration {
             layers.clear();
             layers.push(Layer::full(index));
@@ -158,6 +158,19 @@ mod tests {
         assert_eq!(clip_origin(&phases, 2), 0);
         assert_eq!(plan(&phases, 8000., 100)?, [Layer::full(3)]);
         assert_eq!(clip_origin(&phases, 3), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn auto_video_cut_interrupts_dip_at_cue() -> io::Result<()> {
+        let phases = json!([
+            {"type":"video","source":"a"},
+            {"type":"video","source":"b","effect":"dip","ms":5000},
+            {"type":"video","source":"c","effect":"auto","ms":1000}
+        ]);
+        for ms in [5000., 5250., 5499., 5500., 5501.] {
+            assert_eq!(plan(&phases, ms, 100)?, [Layer::full(2)], "at {ms} ms");
+        }
         Ok(())
     }
 
