@@ -190,7 +190,7 @@ pub fn attach(target: &str, command: Value) -> Result<Value> {
     drop(command);
     reader
         .get_ref()
-        .set_read_timeout(Some(Duration::from_secs(300)))?;
+        .set_read_timeout(Some(Duration::from_mins(5)))?;
     receive(&mut reader)
 }
 
@@ -218,12 +218,21 @@ impl Request {
 struct Events {
     end: u64,
     history: VecDeque<Arc<Value>>,
+    // Frames can turn over arbitrarily often between jobs. Retain another
+    // bounded window of displaced reports with their stream positions.
+    reports: VecDeque<(u64, Arc<Value>)>,
 }
 
 impl Events {
     fn push(&mut self, event: Value) {
-        if self.history.len() == HISTORY {
-            self.history.pop_front();
+        if self.history.len() == HISTORY
+            && let Some(old) = self.history.pop_front()
+            && old["op"] == "job"
+        {
+            if self.reports.len() == HISTORY {
+                self.reports.pop_front();
+            }
+            self.reports.push_back((self.end - HISTORY as u64, old));
         }
         self.history.push_back(Arc::new(event));
         self.end += 1;
@@ -255,11 +264,19 @@ impl Watch {
                 .history
                 .iter()
                 .rposition(|event| event["op"] != "job");
-            for (index, event) in events.history.iter().enumerate() {
-                if event["op"] != "job" && Some(index) != latest_frame {
+            let reports = events.reports.iter().map(|(pos, event)| (*pos, event));
+            let recent = events
+                .history
+                .iter()
+                .enumerate()
+                .filter_map(|(index, event)| {
+                    (event["op"] == "job" || Some(index) == latest_frame)
+                        .then_some((oldest + index as u64, event))
+                });
+            for (position, event) in reports.chain(recent) {
+                if position < self.cursor {
                     continue;
                 }
-                let position = oldest + index as u64;
                 if self.cursor < position {
                     let dropped = position - self.cursor;
                     self.pending
@@ -318,8 +335,7 @@ impl Server {
         let worker = thread::Builder::new()
             .name("studio-ipc".into())
             .spawn(move || {
-                let _endpoint = endpoint;
-                serve(&listener, &tx, &state);
+                serve(listener, endpoint, &tx, &state);
             })?;
         Ok(Self {
             target,
@@ -442,6 +458,7 @@ impl Peer {
         }
         ensure!(self.since.elapsed() < TIMEOUT, "stalled reader");
         let sent = self.socket.write(&self.pending[self.offset..])?;
+        self.since = Instant::now();
         self.offset += sent;
         if self.offset == self.pending.len() {
             self.pending.clear();
@@ -459,7 +476,7 @@ fn keep(result: Result<bool>) -> bool {
     })
 }
 
-fn serve(listener: &UnixListener, tx: &SyncSender<Request>, shared: &Shared) {
+fn serve(listener: UnixListener, endpoint: Endpoint, tx: &SyncSender<Request>, shared: &Shared) {
     let mut peers = Vec::new();
     while !shared.closing.load(Ordering::Acquire) {
         for _ in 0..CLIENTS {
@@ -485,6 +502,22 @@ fn serve(listener: &UnixListener, tx: &SyncSender<Request>, shared: &Shared) {
             keep(peer.step(shared))
         });
         thread::park_timeout(TICK);
+    }
+
+    drop(listener);
+    drop(endpoint);
+    // The UI has queued its final replies. Ignore unanswered requests and
+    // watches. Give all applied commands one shared, bounded drain interval.
+    let start = Instant::now();
+    while !peers.is_empty() && start.elapsed() < TIMEOUT {
+        peers.retain_mut(|peer| {
+            matches!(peer.state, State::Waiting(_) | State::Finished)
+                && keep(peer.step(shared))
+                && matches!(peer.state, State::Finished)
+        });
+        if !peers.is_empty() {
+            thread::park_timeout(TICK);
+        }
     }
 }
 
@@ -611,9 +644,97 @@ mod tests {
         assert_eq!(receive(&mut cli)?, json!({"revision":7}));
         drop(second);
         assert!(connect(&dir, &target, &json!({"op":"read"})).is_err());
+        let _listener = endpoint(root.path(), "bad", UnixListener::bind)?;
         assert!(connect(&dir, "../bad", &json!({"op":"read"})).is_err());
         assert!(!dir.join(target).exists());
         Ok(())
+    }
+
+    #[test]
+    fn shutdown_flushes_large_applied_reply() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let server = Server::bind_in(dir.path())?;
+        let mut cli = connect(dir.path(), server.target(), &json!({"op":"save"}))?;
+        cli.get_ref()
+            .set_read_timeout(Some(Duration::from_secs(3)))?;
+        let request = server.requests.recv_timeout(Duration::from_secs(2))?;
+        let reply = json!({"revision":7,"frame":42,"result":"x".repeat(LIMIT/2)});
+        request.reply(reply.clone());
+        let path = dir.path().join(server.target());
+        let worker = thread::spawn(move || drop(server));
+        let start = Instant::now();
+        while path.exists() {
+            assert!(start.elapsed() < Duration::from_secs(2));
+            thread::sleep(TICK);
+        }
+        let received = receive(&mut cli);
+        worker.join().unwrap();
+        assert_eq!(received?, reply);
+        Ok(())
+    }
+
+    #[test]
+    fn draining_watch_survives_partial_writes_but_stalls_expire() -> Result<()> {
+        use nix::sys::socket::{setsockopt, sockopt::SndBuf};
+        let (socket, mut client) = UnixStream::pair()?;
+        setsockopt(&socket, SndBuf, &8192)?;
+        client.set_read_timeout(Some(Duration::from_secs(2)))?;
+        let mut peer = Peer::new(socket)?;
+        let shared = Shared::default();
+        peer.state = State::Watching(shared.events.lock().unwrap().watch());
+        let report = json!({"op":"job","job":{"revision":7,"data":"x".repeat(LIMIT/2)}});
+        shared.events.lock().unwrap().push(report.clone());
+        assert!(peer.step(&shared)?);
+        assert!(peer.offset > 0);
+        for frame in 0..=HISTORY {
+            shared.events.lock().unwrap().push(json!({"frame":frame}));
+        }
+        let mut bytes = vec![0; peer.offset];
+        client.read_exact(&mut bytes)?;
+        peer.since -= TIMEOUT / 2;
+        let progress = Instant::now();
+        assert!(peer.step(&shared)?);
+        assert!(peer.since >= progress);
+        while !peer.pending.is_empty() {
+            let start = bytes.len();
+            bytes.resize(peer.offset, 0);
+            client.read_exact(&mut bytes[start..])?;
+            assert!(peer.step(&shared)?);
+        }
+        let start = bytes.len();
+        bytes.resize(encode(&report)?.len(), 0);
+        client.read_exact(&mut bytes[start..])?;
+        assert_eq!(receive(&mut bytes.as_slice())?, report);
+        let mut stream = BufReader::new(client);
+        for expected in [
+            json!({"op":"gap","dropped":HISTORY}),
+            json!({"frame":HISTORY}),
+        ] {
+            assert!(peer.step(&shared)?);
+            assert_eq!(receive(&mut stream)?, expected);
+        }
+        shared.events.lock().unwrap().push(report);
+        assert!(peer.step(&shared)?);
+        peer.since -= TIMEOUT;
+        assert!(!keep(peer.step(&shared)));
+        Ok(())
+    }
+
+    #[test]
+    fn frames_cannot_evict_completed_job_before_next_busy_update() {
+        let mut events = Events::default();
+        let mut watch = events.watch();
+        let report = json!({"op":"job","revision":7,"job":{"revision":7,"comparison":42}});
+        events.push(report.clone());
+        for frame in 0..HISTORY {
+            events.push(json!({"op":"frame","frame":frame}));
+        }
+        let busy = json!({"op":"frame","revision":8,"busy":true});
+        events.push(busy.clone());
+        for expected in [report, json!({"op":"gap","dropped":HISTORY}), busy] {
+            assert_eq!(*watch.read(&events).unwrap(), expected);
+        }
+        assert!(watch.read(&events).is_none());
     }
 
     #[test]
@@ -662,13 +783,16 @@ mod tests {
     fn overflow_keeps_reports_in_order_even_if_history_turns_over_during_gap() {
         let mut events = Events::default();
         let mut watch = events.watch();
-        events.push(json!({"op":"job","job":{"revision":1}}));
-        let first = json!({"op":"job","job":{"revision":2,"error":"cancelled"}});
+        // Exhaust even the displaced-report buffer so exactly one job is lost.
+        for revision in 1..=HISTORY + 1 {
+            events.push(json!({"op":"job","job":{"revision":revision}}));
+        }
+        let first = json!({"op":"job","job":{"revision":HISTORY+2,"error":"cancelled"}});
         events.push(first.clone());
         for frame in 0..HISTORY - 2 {
             events.push(json!({"op":"frame","frame":frame}));
         }
-        let last = json!({"op":"job","job":{"revision":3}});
+        let last = json!({"op":"job","job":{"revision":HISTORY+3}});
         events.push(last.clone());
         assert_eq!(
             *watch.read(&events).unwrap(),
@@ -677,6 +801,12 @@ mod tests {
 
         for frame in 0..HISTORY {
             events.push(json!({"op":"frame","frame":frame}));
+        }
+        for revision in 2..=HISTORY + 1 {
+            assert_eq!(
+                *watch.read(&events).unwrap(),
+                json!({"op":"job","job":{"revision":revision}})
+            );
         }
         for expected in [
             first,
