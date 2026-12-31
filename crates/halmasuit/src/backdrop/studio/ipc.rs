@@ -115,12 +115,46 @@ fn response(mut value: Value) -> Result<Vec<u8>> {
     if let Ok(frame) = encode(&value) {
         return Ok(frame);
     }
+    // Status is also how a watcher recovers a missed job event. Drop the
+    // inspector before sacrificing any part of the worker report.
     let mut ack = json!({"target":value["target"], "frame":value["frame"],
         "revision":value["revision"],"rendered_revision":value["rendered_revision"],
         "rendered_ms":value["rendered_ms"],"ms":value["ms"],"busy":value["busy"],
         "compact":true,"result":value["result"],"error":value["error"]});
+    if encode(&ack).is_err() {
+        ack["result"] = Value::Null;
+        ack["error"] = json!("Studio result exceeds the message limit");
+    }
+    ack["job"] = value["job"].take();
     if let Ok(frame) = encode(&ack) {
         return Ok(frame);
+    }
+    if let Some(job) = ack["job"].as_object_mut() {
+        // Keep the worker's own snapshot identity, even if the live draft
+        // has advanced. A shortened failure must never look like success.
+        job.retain(|key, _| {
+            matches!(
+                key.as_str(),
+                "op" | "busy"
+                    | "revision"
+                    | "frame"
+                    | "ms"
+                    | "layout"
+                    | "cancel_requested"
+                    | "cancelled"
+                    | "error"
+            )
+        });
+        job.insert("compact".into(), Value::Bool(true));
+        if let Some(Value::String(error)) = job.get_mut("error")
+            && error.len() > 4096
+        {
+            error.truncate(error.floor_char_boundary(4096));
+            error.push('…');
+        }
+        if let Ok(frame) = encode(&ack) {
+            return Ok(frame);
+        }
     }
     ack["result"] = Value::Null;
     ack["error"] = json!("Studio result exceeds the message limit");
@@ -470,6 +504,74 @@ mod tests {
         assert_eq!(reply["rendered_revision"], 11);
         assert_eq!(reply["result"], "imported");
         assert_eq!(reply["compact"], true);
+        Ok(())
+    }
+
+    #[test]
+    fn compact_status_keeps_job_after_watch_gap() -> Result<()> {
+        for job in [
+            json!({"op":"capture","busy":true}),
+            json!({"op":"capture","revision":7,"capture":"still.png"}),
+            json!({"op":"profile","error":"cancelled","cancelled":true}),
+        ] {
+            let original = json!({"manifest":"x".repeat(LIMIT),"revision":8,
+                "busy":job["busy"] == true,"job":job,"result":{"revision":8}});
+            let reply = receive(&mut response(original)?.as_slice())?;
+            assert_eq!(reply["compact"], true);
+            assert_eq!(reply["busy"], job["busy"] == true);
+            assert_eq!(reply["job"], job);
+            assert_eq!(reply["result"]["revision"], 8);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_job_keeps_terminal_summary() -> Result<()> {
+        let header = json!({"op":"sweep","revision":7,"frame":4,"ms":10,
+            "layout":{"width":640,"height":360,"heads":1,"hz":60}});
+        let mut job = header.clone();
+        job["points"] = json!(["x".repeat(LIMIT)]);
+        let reply = receive(
+            &mut response(json!({"busy":false,"job":job,
+            "revision":8,"result":"saved"}))?
+            .as_slice(),
+        )?;
+        assert_eq!(reply["job"]["compact"], true);
+        for (key, value) in header.as_object().unwrap() {
+            assert_eq!(reply["job"][key], *value);
+        }
+        assert!(reply["job"]["error"].is_null());
+        assert_eq!(reply["result"], "saved");
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_command_result_keeps_small_job_intact() -> Result<()> {
+        let job = json!({"op":"capture","capture":"still.png"});
+        let original = json!({"busy":false,"job":job,"result":"x".repeat(LIMIT)});
+        let reply = receive(&mut response(original)?.as_slice())?;
+        assert_eq!(reply["job"], job);
+        assert!(reply["error"].is_string());
+        assert!(reply["result"].is_null());
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_job_error_still_signals_failure() -> Result<()> {
+        let reply = receive(
+            &mut response(json!({"busy":false,"job":{"op":"export",
+            "cancelled":true,"error":"x".repeat(LIMIT)},"result":"x".repeat(LIMIT)}))?
+            .as_slice(),
+        )?;
+        assert_eq!(reply["job"]["op"], "export");
+        assert_eq!(reply["job"]["cancelled"], true);
+        assert!(
+            reply["job"]["error"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
+        assert!(reply["error"].is_string());
+        assert!(reply["result"].is_null());
         Ok(())
     }
 
