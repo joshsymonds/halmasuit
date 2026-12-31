@@ -84,7 +84,20 @@ fn assert_two_heads(width: u16, height: u16, expected_aspect: f32) {
         .iter()
         .filter_map(|s| match &s.shape {
             e::Shape::Mesh(mesh) if textures.contains(&mesh.texture_id) => {
-                Some((mesh.texture_id, mesh.calc_bounds()))
+                let bounds = mesh.calc_bounds();
+                for uv in [
+                    Pos2::ZERO,
+                    e::pos2(1., 0.),
+                    e::pos2(0., 1.),
+                    e::pos2(1., 1.),
+                ] {
+                    let pos = bounds.lerp_inside(uv.to_vec2());
+                    assert!(
+                        mesh.vertices.iter().any(|v| v.pos == pos && v.uv == uv),
+                        "missing head corner {pos:?} with UV {uv:?}"
+                    );
+                }
+                Some((mesh.texture_id, bounds))
             }
             _ => None,
         })
@@ -111,11 +124,27 @@ fn painting_manifest_never_quantizes_presets() {
         "active":"hexrain","revision":12,"manifest":manifest,"phase":"lock",
         "draft":{"controls":{"hexrain":{"phases":{"lock":{"stage":stage}}}}}
     });
+    let collapsed = ctx.run_ui(RawInput::default(), |ctx| {
+        assert_eq!(ui.show(ctx, &[], &status), Vec::<Value>::new());
+    });
+    let count = manifest["controls"].as_object().unwrap().len();
+    let toggle = text_center(&collapsed, &format!("Shader parameters · {count}"));
+    let _ = ctx.run_ui(
+        RawInput {
+            events: click_at(toggle),
+            ..Default::default()
+        },
+        |ctx| {
+            assert_eq!(ui.show(ctx, &[], &status), Vec::<Value>::new());
+        },
+    );
     for scope in [None, Some(4)] {
         ui.scope = scope;
-        let _ = ctx.run_ui(RawInput::default(), |ctx| {
+        let painted = ctx.run_ui(RawInput::default(), |ctx| {
             assert_eq!(ui.show(ctx, &[], &status), Vec::<Value>::new());
         });
+        text_center(&painted, "Front suns");
+        text_center(&painted, "Preset +");
     }
 
     ui.query = "stage".into();
@@ -341,7 +370,7 @@ fn inspector_edits_keep_the_pre_step_revision() {
     let mut status = json!({
         "revision":17,"phase":"desktop","ms":12999,"hz":120,"playing":false,"active":"a",
         "manifest":{"controls":{"count":{"type":"integer","label":"Count",
-            "min":0,"max":10,"step":1,"default":2}}},
+            "min":0,"max":10,"step":1,"default":2,"animatable":false,"phaseDefaults":{}}}},
         "draft":{"phases":[null,null,null,
             {"type":"shader","source":"a"},{"type":"shader","source":"b"}],
             "assets":{"a":{"type":"shader"},"b":{"type":"shader"}}}

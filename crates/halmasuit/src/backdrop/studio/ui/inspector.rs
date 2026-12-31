@@ -639,6 +639,49 @@ mod tests {
     }
 
     #[test]
+    fn lock_preset_preserves_the_native_turn() -> std::io::Result<()> {
+        use super::super::super::{document::Document, project, story};
+        let mut status = Document::open(None)?.inspect(4);
+        let ctx = e::Context::default();
+        ctx.set_fonts(super::super::super::fonts::load().unwrap());
+        let draw = |events| {
+            let mut commands = vec![];
+            let output = ctx.run_ui(
+                e::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    parameter(
+                        ui,
+                        &status,
+                        "stage",
+                        &status["manifest"]["controls"]["stage"],
+                        Some("lock"),
+                        &mut commands,
+                    );
+                },
+            );
+            (output, commands)
+        };
+        let (frame, idle) = draw(vec![]);
+        assert!(idle.is_empty());
+        text_center(&frame, "Ramp 3000 ms");
+        text_center(&frame, "linear");
+        let (_, commands) = draw(click_at(text_center(&frame, "Preset +")));
+        assert_eq!(commands.len(), 1);
+        let manifest = serde_json::from_value(status["manifest"].clone())?;
+        let sample = |status: &Value| {
+            let edits = serde_json::from_value(status["draft"]["controls"]["hexrain"].clone())?;
+            story::sample(&manifest, &edits, 13_800.)
+        };
+        let before = sample(&status)?;
+        project::edit(&mut status["draft"], "hexrain", &commands[0])?;
+        assert_eq!(sample(&status)?["stage"], before["stage"]);
+        Ok(())
+    }
+
+    #[test]
     fn timing_edits_respect_manifest_and_preserve_radians() {
         check_timing("Ramp", "duration_ms");
         check_timing("Delay", "delay_ms");
