@@ -23,9 +23,27 @@ let
     hs = flake;
     dir = builtins.dirOf module;
   };
+  # Check the live fixture independently of wallpaper.json. An exporter
+  # dropping switches could otherwise agree with both service configs.
+  alternate = builtins.getEnv "STUDIO_ALTERNATE_CLIP";
+  checkSwitches =
+    let
+      opening = { inherit (initrd) source; loop = true; delay_ms = 0; };
+      other = { source = initrd.cues."halmasuit.visual.locked".source; loop = false; delay_ms = 0; };
+      digest = builtins.hashFile "sha256";
+    in
+    assert initrd.type == "video" && initrd.loop && initrd ? fallback;
+    assert digest other.source == digest alternate;
+    assert digest other.source != digest opening.source;
+    initrd.cues == {
+      "halmasuit.visual.greeter" = other;
+      "halmasuit.visual.desktop" = opening;
+      "halmasuit.visual.locked" = other;
+    };
 in
 # The hand-written fixture has no portable export. For Studio modules,
 # also require the complete JSON and store-path checks in the initrd.
 assert builtins.baseNameOf module != "default.nix"
   || builtins.fromJSON (builtins.unsafeDiscardStringContext json) == initrd;
+assert alternate == "" || checkSwitches;
 json
