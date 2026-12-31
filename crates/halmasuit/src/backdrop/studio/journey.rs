@@ -418,9 +418,9 @@ mod motion {
         doc.edit(6, &json!({"op":"assign","type":"hold"}))?;
         doc.edit(
             6,
-            &json!({"op":"record","ms":22000.,"action":"shutdown","advance":true}),
+            &json!({"op":"record","ms":13000.,"action":"shutdown","advance":true}),
         )?;
-        assert_eq!(cursor(doc.draft()).to_bits(), 24800_f64.to_bits());
+        assert_eq!(cursor(doc.draft()).to_bits(), 15800_f64.to_bits());
         let selection = Selection {
             from: Some(3),
             row: 6,
@@ -437,6 +437,28 @@ mod motion {
         );
         clip.tick(Duration::from_millis(650));
         assert_eq!(clip.ms().to_bits(), start.to_bits());
+        doc.edit(6, &json!({"op":"undo"}))?;
+        doc.edit(
+            6,
+            &json!({"op":"turn","phase":"shutdown","delay_ms":500,"ms":1500}),
+        )?;
+        doc.edit(
+            6,
+            &json!({"op":"record","ms":13000.,"action":"shutdown","advance":true}),
+        )?;
+        assert_eq!(cursor(doc.draft()).to_bits(), 16000_f64.to_bits());
+        let mut card = Clip::new(
+            doc.draft(),
+            Selection {
+                from: None,
+                ..selection
+            },
+        )?;
+        let start = card.ms();
+        card.tick(Duration::from_millis(2999));
+        assert!(card.ms() > start + 2500.);
+        card.tick(Duration::from_millis(1));
+        assert_eq!(card.ms().to_bits(), start.to_bits());
         Ok(())
     }
 
@@ -448,6 +470,19 @@ mod motion {
                 0,
                 &json!({"op":"assign","phase":"all","source":id,"effect":"cut"}),
             )?;
+            if id == "horizon" {
+                doc.edit(
+                    0,
+                    &json!({"op":"assign","phase":"all","effect":"auto","ms":800}),
+                )?;
+                doc.edit(0, &json!({"op":"new_scenario"}))?;
+                doc.edit(0, &json!({"op":"record","action":"show_greeter","ms":3000}))?;
+                doc.edit(
+                    2,
+                    &json!({"op":"record","action":"login","ms":9000,"advance":true}),
+                )?;
+                assert_eq!(cursor(doc.draft()).to_bits(), 12910_f64.to_bits());
+            }
             let mut clip = Clip::new(
                 doc.draft(),
                 Selection {

@@ -730,6 +730,28 @@ fn simulator_respects_imported_chrome_per_visit() {
             .extend(clock.status().as_object().unwrap().clone());
         s
     };
+    for (phase, mode) in [("greeter", "on"), ("lock", "on"), ("greeter", "off")] {
+        doc.edit(2, &json!({"op":"chrome","phase":phase,"mode":mode}))
+            .unwrap();
+    }
+    assert!(!visible(&draw(&snapshot(&doc, 7000.)), "Studio guest"));
+    assert!(visible(&draw(&snapshot(&doc, 14500.)), "Session locked"));
+    doc.edit(
+        2,
+        &json!({"op":"chrome","phase":"greeter","mode":"failure"}),
+    )
+    .unwrap();
+    assert!(visible(
+        &draw(&snapshot(&doc, 7000.)),
+        "Sign-in failed. Try again."
+    ));
+    doc.edit(2, &json!({"op":"new_scenario"})).unwrap();
+    doc.edit(0, &json!({"op":"scenario","name":"Main"}))
+        .unwrap();
+    assert!(visible(
+        &draw(&snapshot(&doc, 7000.)),
+        "Sign-in failed. Try again."
+    ));
     let chrome = |mode| json!({"op":"chrome","phase":"lock","mode":mode});
     doc.edit(4, &chrome("off")).unwrap();
     assert!(!visible(&draw(&snapshot(&doc, 14500.)), "Session locked"));
@@ -797,25 +819,31 @@ fn simulator_exposes_phase_controls_only_for_imported_cues() {
 fn simulator_prompt_fields_and_arrows_never_accept_input() {
     let ctx = Context::default();
     ctx.set_fonts(super::super::fonts::load().unwrap());
-    let mut ui = Ui::default();
-    let mut draft = json!({});
-    super::super::journey::start(&mut draft);
-    let mut clock = super::super::transport::Clock::default();
-    clock.sync(&draft);
-    for (ms, subtitle) in [
-        (3100., "Encrypted volume"),
-        (3900., "Encrypted volume"),
-        (8500., "Studio guest"),
-        (15000., "Session locked"),
-        (17500., "Session locked"),
+    let mut legacy = super::super::document::Document::open(None).unwrap();
+    legacy
+        .edit(2, &json!({"op":"chrome","phase":"greeter","mode":"on"}))
+        .unwrap();
+    let native = super::super::document::Document::simulator(None).unwrap();
+    for (doc, ms, subtitle, size) in [
+        (&native, 3100., "Encrypted volume", vec2(1280., 800.)),
+        (&native, 3900., "Encrypted volume", vec2(960., 1420.)),
+        (&native, 8500., "Studio guest", vec2(640., 480.)),
+        (&native, 15000., "Session locked", vec2(420., 480.)),
+        (&native, 17500., "Session locked", vec2(1280., 800.)),
+        (&legacy, 7000., "Studio guest", vec2(1280., 800.)),
     ] {
+        let mut ui = Ui::default();
+        let mut clock = super::super::transport::Clock::default();
+        clock.sync(doc.draft());
         clock.seek(ms);
-        let mut s = clock.status();
-        super::super::journey::describe(&draft, &mut s);
+        let mut s = doc.inspect(clock.index());
+        s.as_object_mut()
+            .unwrap()
+            .extend(clock.status().as_object().unwrap().clone());
         let mut draw = |events| {
             ctx.run_ui(
                 RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 800.))),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
                     events,
                     ..Default::default()
                 },
@@ -827,6 +855,7 @@ fn simulator_prompt_fields_and_arrows_never_accept_input() {
                 },
             )
         };
+        draw(vec![]);
         let output = draw(vec![]);
         assert!(visible(&output, subtitle));
         let dots: Vec<_> = output

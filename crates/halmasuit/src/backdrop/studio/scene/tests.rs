@@ -297,14 +297,21 @@ fn pending_seek_retires_video() -> io::Result<()> {
 #[test]
 fn absolute_clock_outlasts_signed_shader_counter() -> io::Result<()> {
     let mut scene = Scene::new(preview_renderer()?)?;
-    scene.main.draw_history(
-        &mut scene.gpu,
-        &shader_draft(),
-        &History::new(),
-        40_000_000_000.,
-        [32, 24, 1],
-        true,
-    )
+    let dir = tempfile::tempdir()?;
+    let capture = dir.path().join("long.png");
+    let mut draft = shader_draft();
+    let greeter = draft["phases"][0].clone();
+    draft["phases"].as_array_mut().unwrap().push(greeter);
+    let ms = 36_000_000_000.;
+    let mut history = History::new();
+    history.record(ms, Action::ShowGreeter)?;
+    scene.render(&draft, ms, [32, 24, 1], true, &history)?;
+    scene.capture(&capture)?;
+    assert_eq!(
+        image::image_dimensions(capture).map_err(io::Error::other)?,
+        (32, 24)
+    );
+    Ok(())
 }
 
 #[test]
@@ -340,5 +347,65 @@ fn repeated_overlap_is_bounded_and_exact_on_retry() -> io::Result<()> {
     assert_eq!(scene.rendered_ids().count(), 33);
     assert!(scene.readback()?.get_pixel(0, 0)[0].abs_diff(169) <= 3);
     assert_eq!(video_textures(&scene).len(), 1);
+    Ok(())
+}
+
+#[test]
+fn rapid_video_returns_share_decoders_and_retire_before_missing_shutdown() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let lock = dir.path().join("lock.mkv");
+    let resume = dir.path().join("resume.mkv");
+    for (path, color) in [(&lock, "red"), (&resume, "blue")] {
+        encode(
+            path,
+            &format!("color={color}:size=1920x1080:rate=4:duration=1"),
+            true,
+        )?;
+    }
+    let mut draft = json!({
+        "phases":[{"type":"solid","a":"#000000"},{"type":"hold"},{"type":"hold"},{"type":"hold"},
+            {"type":"video","source":"lock","effect":"crossfade","ms":60000},
+            {"type":"video","source":"resume","effect":"crossfade","ms":60000},
+            {"type":"video","source":"shutdown","effect":"cut"}],
+        "assets":{"lock":{"path":lock},"resume":{"path":resume},
+            "shutdown":{"path":dir.path().join("missing.mkv")}}
+    });
+    let layout = [32, 24, 1];
+    let mut history = History::new();
+    history.record(0., Action::ShowGreeter)?;
+    history.record(0., Action::Login)?;
+    let mut scene = Scene::new(preview_renderer()?)?;
+    for i in 1..=64 {
+        history.record(
+            f64::from(100 * i),
+            if i % 2 == 1 {
+                Action::Lock
+            } else {
+                Action::Unlock
+            },
+        )?;
+        if i == 40 {
+            scene.render(&draft, 4100., layout, true, &history)?;
+            assert_eq!(scene.rendered_ids().count(), 40);
+            assert_eq!(scene.main.media.workers(), 2);
+            assert!(video_textures(&scene).len() <= 2);
+            let pixel = scene.readback()?.get_pixel(10, 10).0;
+            assert!(pixel[0] > 0 && pixel[2] > 0);
+            draft["phases"][5] =
+                json!({"type":"solid","a":"#000000","effect":"crossfade","ms":60000});
+        }
+    }
+    history.record(6600., Action::Shutdown)?;
+    scene.render(&draft, 6500., layout, true, &history)?;
+    assert_eq!(scene.rendered_ids().count(), 32);
+    assert_eq!(scene.main.media.workers(), 1);
+    let before = scene.readback()?;
+    let error = scene
+        .render(&draft, 6600., layout, false, &history)
+        .unwrap_err();
+    assert_ne!(error.kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(scene.main.media.workers(), 0);
+    assert_eq!(video_textures(&scene), Vec::<u32>::new());
+    assert_eq!(before, scene.readback()?);
     Ok(())
 }

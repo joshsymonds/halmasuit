@@ -32,6 +32,11 @@ pub struct Media {
 }
 
 impl Media {
+    #[cfg(test)]
+    pub(super) fn workers(&self) -> usize {
+        self.clips.len()
+    }
+
     /// Override either caller mode with cancellable, nonblocking exact seeks.
     pub const fn set_poll_exact(&mut self, enabled: bool) {
         self.poll_exact = enabled;
