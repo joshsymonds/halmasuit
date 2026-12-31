@@ -156,7 +156,7 @@ impl Ui {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1450., 960.))),
                     ..Default::default()
                 },
-                |root| assert!(self.show(root, &[], s).is_empty()),
+                |root| assert_eq!(self.show(root, &[], s), Vec::<Value>::new()),
             )
         };
         draw(vec![]);

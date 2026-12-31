@@ -280,7 +280,7 @@ fn pending_seek_retires_video() -> io::Result<()> {
     scene.draw(&draft, 0., layout, true)?;
     let before = scene.readback()?;
     assert!(scene.draw(&draft, 3500., layout, false).is_err());
-    assert!(video_textures(&scene).is_empty());
+    assert_eq!(video_textures(&scene), Vec::<u32>::new());
     assert_eq!(before, scene.readback()?);
     scene.invalidate_media();
     scene.draw(&draft, 0., layout, true)?;
