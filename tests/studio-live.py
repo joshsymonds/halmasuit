@@ -17,7 +17,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "studio"))
 import regressions
-from fixtures import SHADER, child, display, media, pixels, wait
+from fixtures import SHADER, child, desktop_command, display, media, pixels, wait
 
 
 def evaluate(module):
@@ -64,7 +64,8 @@ def main():
 class Studio:
     def __init__(self, binary, root, env, software):
         self.software = software
-        self.binary = binary
+        self.desktop = desktop_command(binary, env)
+        self.binary = self.desktop[0]
         self.root = root
         self.options = dict(cwd=root, env=env)
         self.target = None
@@ -640,7 +641,7 @@ def exercise(app, shader, image, video):
     for target in ("missing", "0" * 16):
         app.cli("attach", target, "set", "frontSunCount", "6", rejected=True)
         assert not (app.root / "halmasuit-studio.json").exists()
-    with child(app.binary, "open", **app.options) as window:
+    with child(*app.desktop, **app.options) as window:
         first = app.start(window, set())
         app.call("cue", phase="desktop")
         subscription(app)

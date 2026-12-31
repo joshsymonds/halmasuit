@@ -1,5 +1,6 @@
 """Local deterministic media and a private Wayland display for installed Studio."""
 
+import configparser
 import contextlib
 import os
 import shutil
@@ -13,6 +14,25 @@ SHADER = """void mainImage(out vec4 color, in vec2 fragCoord) {
     color = vec4(fragCoord.xy / iResolution.xy, 0.25, 1.0);
 }
 """
+
+
+def desktop_command(binary, env):
+    # Keep the package prefix intact. In a symlinkJoin the launcher and
+    # desktop file resolve to different store outputs.
+    entry = binary.parent.parent / "share/applications/org.halmasuit.Studio.desktop"
+    desktop = configparser.ConfigParser(interpolation=None)
+    desktop.optionxform = str
+    with entry.open(encoding="utf-8") as source:
+        desktop.read_file(source)
+    fields = desktop["Desktop Entry"]
+    assert fields["Type"] == "Application", entry
+    assert fields["Exec"] == "halmasuit-studio open %f", (entry, fields["Exec"])
+    # A desktop launch without a selected file drops the standalone %f.
+    command = fields["Exec"].split()[:-1]
+    env["PATH"] = os.pathsep.join((str(binary.parent), env["PATH"]))
+    found = shutil.which(command[0], path=env["PATH"])
+    assert found and binary.samefile(found), (binary, found)
+    return command
 
 
 def wait(description, probe, timeout=20):
