@@ -252,7 +252,7 @@ fn turn(draft: &mut Value, cmd: &Value) -> io::Result<Value> {
     if phase == "boot" || cmd.get("ms").is_none() {
         return Err(io::Error::other("select an incoming turn and duration"));
     }
-    let edit = if cmd["ms"].is_null() {
+    let edit = if cmd["ms"].is_null() || cmd["ms"] == "native" {
         json!({"op":"reset","phase":phase,"key":"stage"})
     } else {
         let phases = &draft["controls"]["hexrain"]["phases"];
@@ -1078,7 +1078,7 @@ fn retimed_cues_validate_round_trip_and_undo() -> io::Result<()> {
 fn retimed_blend_begins_at_new_boundary() -> io::Result<()> {
     let phases =
         json!([{"type":"solid"},{"type":"solid","start_ms":4000,"effect":"crossfade","ms":800}]);
-    let visible = |ms| super::scene::contributing(&phases, ms, 800);
+    let visible = |ms| super::scene::contributing(&json!({"phases":phases}), ms, 800);
     assert!(visible(3999.)?.eq([0]));
     assert!(visible(4400.)?.eq([0, 1]));
     assert!(visible(4800.)?.eq([1]));

@@ -256,12 +256,23 @@ fn insert_target(targets: &mut Value, event: &str, target: Value, key: &str) -> 
     Ok(())
 }
 
-fn track(manifest: &Manifest, edits: &Edits, key: &str, stage: bool) -> io::Result<Value> {
+fn track(
+    manifest: &Manifest,
+    edits: &Edits,
+    key: &str,
+    stage: bool,
+    native: bool,
+) -> io::Result<Value> {
     let control = manifest.control(key)?;
     let initial = edits.base.get(key).unwrap_or(&control.default);
     let mut targets = json!({});
     for (phase, event) in PHASES.into_iter().zip(EVENTS) {
         let ramp = edits.phases.get(phase).and_then(|p| p.get(key));
+        // The native history leaves Boot running for an unbound disk
+        // prompt. Unlock reuses the Desktop target for each unbound key.
+        if native && ramp.is_none() && matches!(phase, "luks" | "unlock") {
+            continue;
+        }
         let target = if let Some(r) = ramp {
             if r.easing != "linear" {
                 return Err(io::Error::other(format!(
@@ -358,7 +369,13 @@ fn custom(draft: &Value, id: &str, source: &str) -> io::Result<Value> {
                     "{key}: only float uniforms support event tracks"
                 )));
             }
-            track(&manifest, &edits, key, false)?
+            track(
+                &manifest,
+                &edits,
+                key,
+                false,
+                super::journey::inherits(draft),
+            )?
         } else {
             let value = edits.base.get(key).unwrap_or(&c.default);
             let data = match ty {
@@ -475,7 +492,13 @@ fn hexrain(draft: &Value) -> io::Result<Plan> {
             )));
         }
     }
-    let stage = track(&manifest, &edits, "stage", true)?;
+    let stage = track(
+        &manifest,
+        &edits,
+        "stage",
+        true,
+        super::journey::inherits(draft),
+    )?;
     // Native Boot travels one stage every three seconds. After it
     // reaches 1, a delayed ramp to 1 cannot change the trajectory.
     let initial = stage["initial"]
@@ -484,7 +507,8 @@ fn hexrain(draft: &Value) -> io::Result<Plan> {
     let native_end_ms = super::story::turn_ms(initial, 1., false)?;
     // LuksPromptShown is an event, not a visual Phase. Without an explicit
     // target Motion::cue leaves Boot running, while Studio turns back to 1.
-    if let Some(boot) = edits.phases.get("boot").and_then(|p| p.get("stage"))
+    if !super::journey::inherits(draft)
+        && let Some(boot) = edits.phases.get("boot").and_then(|p| p.get("stage"))
         && !edits
             .phases
             .get("luks")

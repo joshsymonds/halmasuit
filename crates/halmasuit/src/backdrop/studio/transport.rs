@@ -234,7 +234,7 @@ mod tests {
         ]);
         for clock in arrivals(4975., 120, 3, 5000.)? {
             assert_eq!(clock.status()["phase"], "greeter");
-            assert!(scene::contributing(&phases, clock.ms, 800)?.eq([2]));
+            assert!(scene::contributing(&json!({"phases":phases}), clock.ms, 800)?.eq([2]));
             assert_eq!(clock.ms.to_bits(), 5000_f64.to_bits());
         }
         Ok(())
