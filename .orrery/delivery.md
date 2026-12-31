@@ -56,8 +56,16 @@ systemctl show halmasuit -p MainPID -p ActiveState -p ExecMainStartTimestamp
 pid=$(systemctl show halmasuit -p MainPID --value)
 sudo readlink "/proc/$pid/exe"
 pgrep -a -u "$USER" -x niri
+systemctl --user show halmasuit-niri.service dms.service graphical-session.target \
+  -p ActiveState -p MainPID -p ExecMainStartTimestampMonotonic -p InvocationID \
+  -p FragmentPath -p DropInPaths -p BindsTo -p PartOf
 systemctl --failed
 ```
+
+Use `loginctl show-session "$sid" -p Leader -p Active -p Type -p Seat` for
+the recorded login. Record the leader's start time and the running Niri
+executable via `/proc/<MainPID>/exe`. Confirm the same login, processes,
+user service invocations and responsive desktop survive the switch.
 
 Build locally and compare against the active closure. Save the previous
 system path and generation as rollback anchors.
@@ -74,11 +82,36 @@ nix-store -qR "$next" | grep -Fx "$studio"
 sudo "$next/bin/switch-to-configuration" dry-activate
 ```
 
-Inspect planned stops/restarts, generated service paths, initrd assets
-and competing Home Manager actions. The compositor package update is
-intended. Hold for unrelated changes or any risk of losing the existing
-session, seat or graphics stack. Confirm `restartIfChanged = false` in
-nix/module.nix is still effective. Keep an independent SSH connection.
+**Check the user manager separately, even if dry-activate lists no user
+actions.** The system plan can exit before the per-user pass. As the
+desktop user, compare both generated trees and check which definitions
+actually win. Review diff exit 1 as changes. Stop on read errors.
+
+```sh
+unit=halmasuit-niri.service
+systemctl --user cat "$unit" graphical-session.target dms.service
+systemctl --user list-dependencies --reverse "$unit"
+diff -ru --no-dereference "$old/etc/systemd/user/" "$next/etc/systemd/user/"
+diff -u "$old/etc/systemd/user/$unit" "$next/etc/systemd/user/$unit"
+```
+
+Follow changed links and compare contents, including drop-ins, dependency
+links and Home Manager's active and proposed units and activation actions.
+Check the target's pinned nixpkgs
+`pkgs/by-name/sw/switch-to-configuration-ng/src/main.rs` (`do_user_switch`,
+`collect_unit_changes`, `handle_modified_unit`). A new absolute readiness
+helper in `ExecStart` alone can trigger stop/start. Stopping Niri releases
+the session wrapper's `systemctl --user --wait` and tears down the desktop.
+For the NixOS-managed service require `X-RestartIfChanged=false` in the
+incoming `[Service]`, no overriding reload policy, and intact readiness for
+the next login. `X-StopIfChanged=false` still allows a restart. Check that
+the system renderer's own restart protection in `nix/module.nix` also holds.
+
+**Block activation** on any risk of session teardown, including removal,
+masking, a change of unit owner, a dependency stop or a Home Manager
+restart that could disrupt Niri, the shell, seat or graphics stack. Hold
+if the effective actions are uncertain. Resolve unrelated changes and
+review initrd assets. Keep an independent SSH connection.
 Only after reconciling the plan use Gnomon's update command or equivalent
 `sudo nixos-rebuild switch --flake .#gnomon` at exactly CFG. Never restart
 halmasuit, log out the user, or reboot to prove the new version.
@@ -111,7 +144,9 @@ halmasuit, log out the user, or reboot to prove the new version.
   retry. A failed activation can still change the boot default or user files.
   Preserve logs, old generations and SSH access. Stop on mismatches and
   notify the Director through Orrery. Review the saved generation's
-  dry-activate plan and any Home Manager recovery separately with the owner
+  dry-activate plan, repeat the user-unit comparison in the rollback
+  direction (the older unit may lack protection), and review any Home
+  Manager recovery separately with the owner
   before rollback. Do not repeat pushes or switch blindly.
 
 ---
