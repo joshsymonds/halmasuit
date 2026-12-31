@@ -19,6 +19,32 @@ fn run(ctx: &Context, ui: &mut Ui, events: Vec<Event>) -> Vec<Value> {
 }
 
 #[test]
+fn reopening_a_project_preserves_window_artwork() {
+    let ctx = Context::default();
+    ctx.set_fonts(super::super::fonts::load().unwrap());
+    let mut ui = Ui::default();
+    let draw = |ui: &mut Ui| {
+        ctx.run_ui(RawInput::default(), |root| {
+            let _ = ui.show(root, &[], &json!({"phase":"boot","ms":0}));
+        })
+        .textures_delta
+    };
+    let art = draw(&mut ui)
+        .set
+        .into_iter()
+        .map(|(id, _)| id)
+        .filter(|id| *id != TextureId::default())
+        .collect::<Vec<_>>();
+    assert!(!art.is_empty());
+    for _ in 0..3 {
+        ui.reset_document();
+        let delta = draw(&mut ui);
+        assert!(delta.free.iter().all(|id| !art.contains(id)));
+        assert!(delta.set.iter().all(|(id, _)| *id == TextureId::default()));
+    }
+}
+
+#[test]
 fn scaled_scrubbing_and_shortcuts() {
     for scale in [1., 2.] {
         let ctx = Context::default();

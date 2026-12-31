@@ -393,6 +393,19 @@ def shader_recovery(app, shader):
     assert app.rendered()["dirty"]
     assert app.parity() == original
 
+    # The last good local source stays usable while its file is missing.
+    # A different cue must not inherit this watch's diagnostic.
+    missing = shader.with_suffix(".away")
+    shader.rename(missing)
+    try:
+        app.until("local shader disappeared", lambda s: s["reload_error"])
+        app.call("cue", phase="lock")
+        assert not app.rendered()["reload_error"]
+    finally:
+        missing.rename(shader)
+    app.call("seek", ms=9500)
+    assert app.rendered()["source_text"] == SHADER
+
 
 def project(app, shader, image, video):
     app.call("cue", phase="desktop")
@@ -607,6 +620,15 @@ def export(app):
     (folder / "controls.json").write_text(manifest)
     assert app.cli("describe", shader)["controls"]["speed"]["default"] == 1.29
     app.call("import", type="shader", path=shader, phase="all")
+    app.call("seek", ms=10000)
+    app.call("set", key="stripes", value=9, phase="desktop", duration_ms=0)
+    sweep = app.job("sweep", key="stripes", min=4, max=6, phase="desktop", frames=1, warmup=0)
+    assert sweep["job"]["phase"] == "desktop"
+    for point, value in enumerate((4, 5, 6)):
+        app.call("replay", point=point, index=0)
+        replay = app.rendered()
+        assert replay["sampled"][replay["active"]]["stripes"] == value
+    app.call("reset", key="stripes", phase="desktop")
     edited = shader.read_text().replace("0.6 + 0.4", "0.7 + 0.3")
     app.call("source", text=edited)
     app.call("set", key="speed", phase="lock", value=0,
