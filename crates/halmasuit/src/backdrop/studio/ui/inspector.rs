@@ -706,13 +706,13 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn lock_preset_preserves_the_native_turn() -> std::io::Result<()> {
-        use super::super::super::{document::Document, project, story};
-        let mut status = Document::open(None)?.inspect(4);
+    fn stage_editor<'a>(
+        status: &'a Value,
+        phase: &'a str,
+    ) -> impl Fn(Vec<e::Event>) -> (e::FullOutput, Vec<Value>) + 'a {
         let ctx = e::Context::default();
         ctx.set_fonts(super::super::super::fonts::load().unwrap());
-        let draw = |events| {
+        move |events| {
             let mut commands = vec![];
             let output = ctx.run_ui(
                 e::RawInput {
@@ -722,22 +722,106 @@ mod tests {
                 |ui| {
                     parameter(
                         ui,
-                        &status,
+                        status,
                         "stage",
                         &status["manifest"]["controls"]["stage"],
-                        Some("lock"),
+                        Some(phase),
                         &mut commands,
                     );
                 },
             );
             (output, commands)
-        };
+        }
+    }
+
+    #[test]
+    fn unlock_editor_inherits_desktop_until_overridden() -> std::io::Result<()> {
+        use super::super::super::{document::Document, transport::Clock};
+        let mut doc = Document::simulator(None)?;
+        doc.edit(
+            3,
+            &json!({"op":"set","phase":"desktop","key":"stage","value":2.5,
+            "duration_ms":0,"delay_ms":0,"easing":"linear"}),
+        )?;
+        let mut clock = Clock::default();
+        clock.sync(doc.draft());
+        clock.seek(22_000.);
+        doc.follow(&clock);
+        let status = doc.inspect(clock.index());
+        assert_eq!(status["values"]["stage"], 2.5);
+        let draw = stage_editor(&status, "unlock");
+        let (frame, idle) = draw(vec![]);
+        assert!(idle.is_empty());
+        text_center(&frame, "float  ·  default 3  ·  2.5 ");
+        let (_, commands) = draw(click_at(text_center(&frame, "Inherited +")));
+        assert_eq!(commands.len(), 1);
+        doc.edit(5, &commands[0])?;
+        let phases = &doc.draft()["controls"]["hexrain"]["phases"];
+        assert_eq!(phases["unlock"]["stage"], phases["desktop"]["stage"]);
+        Ok(())
+    }
+
+    #[test]
+    fn unlock_ramp_edit_preserves_inherited_value_delay_and_easing() -> std::io::Result<()> {
+        use super::super::super::document::Document;
+        let mut doc = Document::simulator(None)?;
+        let desktop = json!({"op":"set","phase":"desktop","key":"stage","value":2.5,
+            "duration_ms":700,"delay_ms":125,"easing":"smoothstep"});
+        doc.edit(3, &desktop)?;
+        // The parameter scope can differ from the current playback cue.
+        let mut status = doc.inspect(2);
+        status["revision"] = json!(8);
+        let draw = stage_editor(&status, "unlock");
+        let (frame, _) = draw(vec![]);
+        assert!(draw(click_at(text_center(&frame, "Ramp "))).1.is_empty());
+        let (_, commands) = draw(vec![e::Event::Text("900".into())]);
+        assert_eq!(
+            commands,
+            [
+                json!({"op":"set","revision":8,"phase":"unlock","key":"stage",
+            "value":2.5,"duration_ms":900,"delay_ms":125,"easing":"smoothstep"})
+            ]
+        );
+        doc.edit(2, &commands[0])?;
+        doc.edit(
+            3,
+            &json!({"op":"set","phase":"desktop","key":"stage","value":1.5}),
+        )?;
+        let explicit = doc.inspect(5);
+        let draw = stage_editor(&explicit, "unlock");
+        let (frame, _) = draw(vec![]);
+        text_center(&frame, "900");
+        text_center(&frame, "float  ·  default 3  ·  2.5 ");
+        let (_, reset) = draw(click_at(text_center(&frame, "Reset")));
+        assert_eq!(reset.len(), 1);
+        doc.edit(5, &reset[0])?;
+        let reset = doc.inspect(5);
+        let (frame, _) = stage_editor(&reset, "unlock")(vec![]);
+        text_center(&frame, "float  ·  default 3  ·  1.5 ");
+        text_center(&frame, "Inherited +");
+
+        let mut imported = Document::open(None)?;
+        imported.edit(3, &desktop)?;
+        let legacy = imported.inspect(5);
+        let (frame, _) = stage_editor(&legacy, "unlock")(vec![]);
+        text_center(&frame, "float  ·  default 3  ·  3 ");
+        text_center(&frame, "Preset +");
+        text_center(&frame, "linear");
+        Ok(())
+    }
+
+    #[test]
+    fn lock_preset_preserves_the_native_turn() -> std::io::Result<()> {
+        use super::super::super::{document::Document, project, story};
+        let mut status = Document::open(None)?.inspect(4);
+        let draw = stage_editor(&status, "lock");
         let (frame, idle) = draw(vec![]);
         assert_eq!(idle, Vec::<Value>::new());
         text_center(&frame, "Ramp ");
         text_center(&frame, "3000");
         text_center(&frame, "linear");
         let (_, commands) = draw(click_at(text_center(&frame, "Preset +")));
+        drop(draw);
         assert_eq!(commands.len(), 1);
         let manifest = serde_json::from_value(status["manifest"].clone())?;
         let sample = |status: &Value| {
