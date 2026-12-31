@@ -410,8 +410,14 @@ fn parameter(
 ) {
     let edits = &s["draft"]["controls"][string(&s["active"])];
     let base = &edits["base"][key];
-    let target = &edits["phases"][phase.unwrap_or_default()][key];
-    let preset = &spec["phaseDefaults"][phase.unwrap_or_default()];
+    // Scope is independent of the playhead. Read native Resume from Desktop
+    // per key, but always write and reset the selected Unlock override.
+    let scope = phase.unwrap_or_default();
+    let authored = &edits["phases"][scope][key];
+    let inherit_desktop = scope == "unlock" && s["imported_resume"] == false && authored.is_null();
+    let source = if inherit_desktop { "desktop" } else { scope };
+    let target = &edits["phases"][source][key];
+    let preset = &spec["phaseDefaults"][source];
     let value = [&target["value"], preset, base, &spec["default"]]
         .into_iter()
         .find(|v| !v.is_null())
@@ -435,7 +441,7 @@ fn parameter(
         return;
     }
     let overridden = if phase.is_some() {
-        !target.is_null()
+        !authored.is_null()
     } else {
         !base.is_null()
     };
@@ -454,11 +460,13 @@ fn parameter(
                 out.push(reset);
             }
         } else if ui
-            .button(if base.is_null() || !preset.is_null() {
-                "Preset +"
-            } else {
-                "Inherited +"
-            })
+            .button(
+                if inherit_desktop || (!base.is_null() && preset.is_null()) {
+                    "Inherited +"
+                } else {
+                    "Preset +"
+                },
+            )
             .clicked()
         {
             changed = true;
@@ -478,7 +486,14 @@ fn parameter(
     ));
     if let Some(cue) = phase {
         let transition = &s["manifest"]["transition"];
-        let timing = if overridden {
+        let timing = if !target.is_null() {
+            // A first partial edit creates a new target. Seed its other
+            // fields before edit_timing replaces the one that changed.
+            if inherit_desktop {
+                for field in ["duration_ms", "delay_ms", "easing"] {
+                    event[field] = target[field].clone();
+                }
+            }
             target
         } else if spec["binding"] == "track.stage" {
             let Some(duration) = native_turn_ms(s, edits, cue, value) else {
