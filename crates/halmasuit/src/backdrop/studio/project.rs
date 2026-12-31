@@ -247,12 +247,12 @@ pub(super) fn persist(path: &Path, draft: &Value, original: Option<&[u8]>) -> io
 
 fn load_shader(asset: &mut Value, path: &Path) -> io::Result<()> {
     let text = fs::read_to_string(path)?;
-    // main.glsl owns the directory manifest by convention. A sibling with
-    // no custom uniforms can stand alone. Never detach an existing manifest
-    // on reload just because the new source lost its declarations.
+    // main.glsl is the explicit manifest entry point. Other files opt in
+    // by declaring uniforms. A bound shader stays bound across reloads,
+    // even when an edit removes all of its declarations.
     let standalone = asset["manifest"].is_null()
         && path.file_name().is_some_and(|name| name != "main.glsl")
-        && path.with_file_name("main.glsl").is_file()
+        && path.with_file_name("controls.json").is_file()
         && declarations(&text).is_empty();
     let manifest = if standalone {
         Value::Null

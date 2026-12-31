@@ -219,8 +219,17 @@ fn shader_asset_hexrain_requires_pass_specific_text() -> io::Result<()> {
 
 #[test]
 fn standalone_shader_beside_custom_example() -> io::Result<()> {
+    standalone_beside("main.glsl")
+}
+
+#[test]
+fn standalone_shader_beside_renamed_example() -> io::Result<()> {
+    standalone_beside("stripes.glsl")
+}
+
+fn standalone_beside(name: &str) -> io::Result<()> {
     let dir = tempfile::tempdir()?;
-    let main = dir.path().join("main.glsl");
+    let main = dir.path().join(name);
     let plain = dir.path().join("plain.glsl");
     let source = "void mainImage(out vec4 c, in vec2 p) { c = vec4(1.0); }";
     fs::write(&main, custom_example("glsl"))?;
@@ -234,7 +243,9 @@ fn standalone_shader_beside_custom_example() -> io::Result<()> {
     assert!(draft["assets"][&id]["manifest"].is_null());
     assert_eq!(describe(&draft, "file-1")?["id"], "stripes");
     fs::write(&main, source)?;
-    assert!(Project::open(Some(&main)).is_err());
+    if name == "main.glsl" {
+        assert!(Project::open(Some(&main)).is_err());
+    }
     assert!(reload(&mut draft, "file-1").is_err());
     Ok(())
 }

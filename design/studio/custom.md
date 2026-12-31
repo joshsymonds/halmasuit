@@ -1,10 +1,15 @@
 # Custom shader controls
 
-Save the following as `main.glsl` in its own directory. Open the GLSL file
+Save the following as `main.glsl` or `stripes.glsl`. Open the GLSL file
 directly in Studio. A plain shader can use the built-in clock and resolution
 without a manifest. For this example, also save the JSON below as
 `controls.json` in the same directory so the inspector can supply the stripe
 count, speed and color.
+
+Studio checks the adjacent manifest for `main.glsl` and for shaders that
+declare uniforms. A separate `plain.glsl` with no uniform declarations can
+share that directory. Once a shader has controls, removing its declarations
+on reload reports a binding error and keeps the last valid source.
 
 ```glsl
 uniform int uStripes;
