@@ -15,7 +15,9 @@ let
   failImport = pkgs.writeShellScript "fail-niri-import" ''
     export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
     runtime=$(${pkgs.coreutils}/bin/mktemp -d) || exit 1
-    trap '${pkgs.coreutils}/bin/rmdir "$runtime"' EXIT
+    trap '${pkgs.coreutils}/bin/rm -rf "$runtime"' EXIT
+    # systemctl connects directly to the manager's private socket.
+    ${pkgs.coreutils}/bin/ln -s "$XDG_RUNTIME_DIR/systemd" "$runtime/systemd" || exit 1
     export XDG_RUNTIME_DIR="$runtime"
     case "$1" in
       systemd) function ${pkgs.systemd}/bin/systemctl { return 42; } ;;
