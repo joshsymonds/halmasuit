@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; img-src 'self'; style-src 'self' 'unsafe-inline'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Halmasuit Studio · Lifecycle prototype</title>
+  <link rel="stylesheet" href="studio.css">
+  <script defer src="journey.js"></script>
+  <script defer src="studio.js"></script>
+</head>
+<body>
+  <header>
+    <div class="brand"><img src="../artwork/wordmark.svg" alt="Halmasuit">Studio</div>
+    <nav aria-label="Workspace">
+      <button id="sim" aria-pressed="true"><i data-icon="Desktop"></i>Simulator</button>
+      <button id="edit" aria-pressed="false"><svg viewBox="0 0 20 20" aria-hidden="true"><rect x="2" y="2" width="6" height="5" rx="1"/><rect x="12" y="13" width="6" height="5" rx="1"/><path d="M5 7v6q0 3 3 3h4M8 4h4q3 0 3 3v6"/></svg>Lifecycle</button>
+    </nav>
+    <div class="tools">
+      <button id="undo" title="Undo" disabled><i data-icon="undo"></i></button>
+      <button id="redo" title="Redo" disabled><i data-icon="redo"></i></button>
+      <button id="open" title="Reopen local save"><i data-icon="folder"></i><span>Reopen</span></button>
+      <button id="save" title="Save locally"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 2h11l4 4v12H2V2zM6 2v6h7V2M6 18v-6h8v6"/></svg><span>Save</span></button>
+    </div>
+  </header>
+  <main>
+    <section class="panel workspace">
+      <div class="bar">
+        <strong id="title"></strong>
+        <button id="chrome" aria-pressed="true"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M1 10Q10-3 19 10Q10 23 1 10Z"/><circle cx="10" cy="10" r="3"/></svg><span>Hide chrome</span></button>
+        <button id="focus" title="Focus preview (F)"><i data-icon="full"></i></button>
+        <button id="inspector" title="Toggle inspector"><i data-icon="inspector"></i></button>
+      </div>
+      <div id="canvas">
+        <div id="screen">
+          <div id="scene"></div>
+          <div id="overlay"></div>
+        </div>
+      </div>
+      <div id="map" hidden></div>
+    </section>
+    <aside>
+      <section class="panel" id="actions"></section>
+      <section class="panel" id="events">
+        <div class="bar"><strong>Event log</strong><small class="rec">Auto-record</small></div>
+        <div id="log"></div>
+        <form id="retime">
+          <label>Event time <input id="eventTime" aria-label="Event time in milliseconds" type="number" min="0" step="1" required> ms</label>
+          <button>Retime</button>
+        </form>
+      </section>
+      <section class="panel" id="properties" hidden></section>
+    </aside>
+  </main>
+  <section class="panel" id="timeline">
+    <div class="bar transport">
+      <button id="collapse" aria-expanded="true">Timeline <b>⌄</b></button>
+      <div class="playback">
+        <button id="start" title="Go to start"><i data-icon="prev"></i></button>
+        <button id="back" title="Back one frame (←)"><i data-icon="back"></i></button>
+        <button id="play" title="Play (Space)"><i data-icon="play"></i></button>
+        <button id="forward" title="Forward one frame (→)"><i data-icon="forward"></i></button>
+        <button id="end" title="Go to end"><i data-icon="next"></i></button>
+      </div>
+      <label class="clock"><input id="seek" aria-label="Seek to minutes and seconds" title="Seek to mm:ss.mmm or seconds" autocomplete="off"><span id="length"></span></label>
+      <span class="legend">Transition</span>
+      <div class="paths">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="5" cy="4" r="2"/><circle cx="5" cy="16" r="2"/><circle cx="15" cy="4" r="2"/><path d="M5 6v8m0 0c0-6 10-1 10-8"/></svg>
+        <select id="path" aria-label="Journey"></select>
+        <button id="new" title="Start a new recording from Boot">+ New</button>
+      </div>
+    </div>
+    <div id="tracks">
+      <div id="rail">
+        <div id="ruler"></div>
+        <div id="bands"></div>
+        <div id="markers"></div>
+        <div id="head"></div>
+        <input id="scrub" aria-label="Timeline in milliseconds" type="range" min="0" step="1">
+      </div>
+    </div>
+  </section>
+  <footer>
+    <span class="local">Offline prototype</span>
+    <span id="status" role="status"></span>
+    <span class="hint">Space &nbsp; Play / pause &nbsp; · &nbsp; ← → &nbsp; Step &nbsp; · &nbsp; F &nbsp; Focus</span>
+  </footer>
+</body>
+</html>
