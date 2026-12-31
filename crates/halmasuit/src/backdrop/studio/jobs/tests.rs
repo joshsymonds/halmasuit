@@ -1,6 +1,25 @@
 use super::*;
 
 #[test]
+fn native_jobs_keep_dwell_after_the_recording_ends() -> io::Result<()> {
+    let mut draft = json!({"journeys":{}});
+    let mut status = json!({"scenario":"Fork 1","end_ms":25500,"ms":25495,
+        "width":640,"height":360,"heads":1,"hz":100});
+    let profile = Snapshot::new(&draft, &status, &json!({"op":"profile","frames":3}))?;
+    status["ms"] = json!(30250);
+    let capture = Snapshot::new(&draft, &status, &json!({"op":"capture"}))?;
+    draft["journeys"] = Value::Null;
+    assert_eq!(profile.draft["journeys"], json!({}));
+    status["scenario"] = json!("Main");
+    assert_eq!(profile.state["scenario"], "Fork 1");
+    assert_eq!(profile.state["end_ms"], 25500);
+    assert_eq!(json!(profile.ms(2)), 25515.);
+    assert_eq!(json!(capture.ms(0)), 30250.);
+    assert!(Snapshot::new(&json!({}), &status, &json!({"op":"capture"})).is_err());
+    Ok(())
+}
+
+#[test]
 fn sweep_range_is_bounded_and_includes_decimal_endpoint() -> io::Result<()> {
     let manifest = serde_json::from_str(super::super::MANIFEST)?;
     let range = |cmd: &Value| range(&manifest, "speed", cmd);
@@ -16,18 +35,21 @@ fn sweep_range_is_bounded_and_includes_decimal_endpoint() -> io::Result<()> {
 fn replay_uses_original_source_layout_clock_and_nondefault_sweep_value() -> io::Result<()> {
     let mut draft = json!({"nativeTurns":false,"assets":{"local":{"text":"unsaved"}},
         "controls":{"hexrain":{"base":{},"phases":{}}}});
-    let mut status = json!({"revision":17,"ms":8500,"width":640,"height":360,
+    let mut status = json!({"scenario":"Main","end_ms":24000,"revision":17,"ms":8500,"width":640,"height":360,
         "heads":2,"hz":120,"active":"hexrain","asset_id":"hexrain"});
     let cmd = json!({"op":"sweep","key":"frontSunCount","min":4,"max":6,
         "step":1,"frames":4,"warmup":0});
     let snapshot = Snapshot::new(&draft, &status, &cmd)?;
     draft["assets"]["local"]["text"] = json!("changed");
     status["heads"] = json!(1);
+    status["scenario"] = json!("Fork 1");
     let (point, state) = snapshot.replay(1, 3)?;
     assert_eq!(point["controls"]["hexrain"]["base"]["frontSunCount"], 5);
     assert_eq!(point["assets"]["local"]["text"], "unsaved");
     assert_eq!(point["nativeTurns"], false);
     assert_eq!(state["heads"], 2);
+    assert_eq!(state["scenario"], "Main");
+    assert_eq!(state["end_ms"], 24000);
     assert_eq!(state["ms"], 8525.);
     assert!(snapshot.replay(3, 0).is_err());
     assert!(snapshot.replay(0, 4).is_err());

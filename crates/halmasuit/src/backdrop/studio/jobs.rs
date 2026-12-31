@@ -61,9 +61,13 @@ impl Jobs {
             }
             _ => return Err(io::Error::other("unknown Studio job")),
         };
-        let header = json!({"op":op,"revision":status["revision"],"frame":status["frame"],
+        let mut header = json!({"op":op,"revision":status["revision"],"frame":status["frame"],
             "ms":status["ms"],"layout":{"width":status["width"],"height":status["height"],
             "heads":status["heads"],"hz":status["hz"]}});
+        if let Some(run) = &snapshot {
+            header["scenario"] = run.state["scenario"].clone();
+            header["end_ms"] = run.state["end_ms"].clone();
+        }
         let cmd = cmd.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = cancel.clone();
@@ -509,6 +513,7 @@ struct Snapshot {
     layout: [u32; 3],
     hz: u16,
     start: f64,
+    limit: f64,
     frames: u16,
     warmup: u16,
     key: Option<String>,
@@ -565,10 +570,18 @@ impl Snapshot {
         // Do not retain previous reports, duplicated source or editor history.
         let mut state = json!({});
         for key in [
-            "revision", "frame", "active", "width", "height", "heads", "hz", "ms",
+            "revision", "frame", "active", "width", "height", "heads", "hz", "ms", "scenario",
+            "end_ms",
         ] {
             state[key] = status[key].clone();
         }
+        // The native end marks a playback boundary. A job can start or
+        // continue in the last visit for an arbitrary dwell.
+        let limit = if draft.get("journeys").is_some() {
+            f64::MAX
+        } else {
+            super::story::DEFAULT.start(super::PHASES.len())
+        };
         // Reserve descriptors at request time. The preparation phase
         // only copies layers that contribute to the requested frames.
         for index in 0..super::PHASES.len() {
@@ -591,9 +604,10 @@ impl Snapshot {
                 dimension("heads")?,
             ],
             hz: u16::try_from(dimension("hz")?).map_err(io::Error::other)?,
+            limit,
             start: status["ms"]
                 .as_f64()
-                .filter(|n| (0.0..=24000.).contains(n))
+                .filter(|n| (0.0..=limit).contains(n))
                 .ok_or_else(|| io::Error::other("invalid storyboard time"))?,
             frames: if cmd["op"] == "capture" { 1 } else { frames },
             warmup: count("warmup", 8, 0)?,
@@ -611,11 +625,7 @@ impl Snapshot {
             .ok_or_else(|| io::Error::other("invalid canvas width"))?;
         let mut used = std::collections::BTreeSet::new();
         for i in indices {
-            used.extend(scene::contributing(
-                &self.draft["phases"],
-                self.ms(i),
-                canvas,
-            )?);
+            used.extend(scene::contributing(&self.draft, self.ms(i), canvas)?);
         }
         used.into_iter()
             .flat_map(|i| scene::input_paths(&self.draft, i))
@@ -641,7 +651,7 @@ impl Snapshot {
     }
 
     fn ms(&self, index: u16) -> f64 {
-        (self.start + 1000. * f64::from(index) / f64::from(self.hz)).min(24000.)
+        (self.start + 1000. * f64::from(index) / f64::from(self.hz)).min(self.limit)
     }
 
     fn point(&self, point: usize) -> io::Result<Value> {
