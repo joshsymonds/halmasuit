@@ -1,5 +1,6 @@
 //! Edit a portable Studio draft without a graphics context or a running seat.
 mod app;
+mod audition;
 mod bench;
 mod commands;
 mod completion;
