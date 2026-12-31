@@ -1,6 +1,6 @@
 //! Scene owns the renderer, so studio_gl::measure's borrowed-renderer
 //! callback cannot call Scene::draw. Keep both barriers on this worker.
-use super::{Scene, Timing, Value, io};
+use super::{History, Scene, Timing, Value, io};
 use crate::studio_gl::{identity, preview_renderer, timing};
 use smithay::backend::renderer::gles::ffi;
 use std::time::Instant;
@@ -38,7 +38,13 @@ impl Offline {
         unsafe_code,
         reason = "offline GLES query with a completion barrier on the scene context"
     )]
-    pub fn sample(&mut self, draft: &Value, ms: f64, layout: [u32; 3]) -> io::Result<Timing> {
+    pub fn sample(
+        &mut self,
+        draft: &Value,
+        ms: f64,
+        layout: [u32; 3],
+        history: &History,
+    ) -> io::Result<Timing> {
         let bits = self.bits;
         let mut query = 0;
         let mut disjoint = 0;
@@ -62,7 +68,7 @@ impl Offline {
             })
             .map_err(io::Error::other)?;
         let submit_start = Instant::now();
-        let draw = self.scene.draw(draft, ms, layout, true);
+        let draw = self.scene.draw(draft, ms, layout, true, history);
         let submit_ns = submit_start.elapsed().as_nanos();
         // SAFETY: Same scene context and single query. Always close the
         // query, including on a failed exact seek or shader compilation.

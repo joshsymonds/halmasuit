@@ -448,3 +448,51 @@ fn live_preparation_yields_and_shares_only_with_its_own_generation() -> io::Resu
     assert_ne!(live.pin(&path)?, held.pin(&path)?);
     Ok(())
 }
+
+#[test]
+fn cancelled_planning_stops_before_missing_media() -> io::Result<()> {
+    let mut snapshot = Snapshot::new(
+        &json!({"phases":[{"type":"image","source":"missing"}],
+            "assets":{"missing":{"path":"missing.png"}}}),
+        &json!({"ms":0,"width":640,"height":360,"heads":1,"hz":100}),
+        &json!({"op":"profile","frames":3}),
+    )?;
+    let error = snapshot.track_media(&AtomicBool::new(true)).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+    Ok(())
+}
+
+#[test]
+fn replay_reuses_history_from_media_planning() -> io::Result<()> {
+    let mut draft = json!({});
+    journey::start(&mut draft);
+    let mut snapshot = Snapshot::new(
+        &draft,
+        &json!({"ms":0,"width":640,"height":360,"heads":1,"hz":100}),
+        &json!({"op":"profile","frames":3}),
+    )?;
+    snapshot.track_media(&AtomicBool::new(false))?;
+    // Any second attempt to parse the journey would fail.
+    snapshot.draft["journeys"] = json!({});
+    snapshot.selected(2)?;
+    Ok(())
+}
+
+#[test]
+fn planning_observes_cancellation_between_samples() -> io::Result<()> {
+    let snapshot = Snapshot::new(
+        &json!({}),
+        &json!({"ms":0,"width":640,"height":360,"heads":1,"hz":100}),
+        &json!({"op":"profile","frames":65535}),
+    )?;
+    let cancel = AtomicBool::new(false);
+    let mut indices = (0..snapshot.frames).inspect(|&i| {
+        if i == 1 {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    });
+    let error = snapshot.paths(&mut indices, &cancel).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+    assert_eq!(indices.next(), Some(2));
+    Ok(())
+}
