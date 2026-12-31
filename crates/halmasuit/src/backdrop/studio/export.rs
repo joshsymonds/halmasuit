@@ -547,7 +547,11 @@ fn media(draft: &Value, rows: &[&Value], kind: &str, id: &str) -> io::Result<Pla
         }
         previous = Some(clip);
     }
-    if rows[3]["source"] != rows[5]["source"] {
+    // Both holds omit the shared event, even when Lock changed the running clip.
+    let both_hold = [3, 5]
+        .into_iter()
+        .all(|i| draft["phases"][i]["type"] == "hold");
+    if !both_hold && rows[3]["source"] != rows[5]["source"] {
         return Err(io::Error::other("Desktop and Unlock share a video event"));
     }
     cues.as_object_mut()

@@ -269,3 +269,37 @@ fn held_video_keeps_playing_without_restarting_at_shared_events() -> io::Result<
     assert!(diagnostics(&draft).join(" ").contains("Unlock"));
     Ok(())
 }
+
+#[test]
+fn desktop_and_unlock_can_hold_different_running_videos() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let mut draft = project("video", "opening");
+    let still = temp.path().join("still");
+    fs::write(&still, "fallback")?;
+    draft["assets"]["still"] = json!({"type":"image","path":still});
+    for key in ["opening", "locked"] {
+        let path = temp.path().join(key);
+        fs::write(&path, key)?;
+        draft["assets"][key] = json!({"type":"video","path":path,"loop":true,"fallback":"still"});
+    }
+    for index in [1, 2, 3, 5, 6] {
+        draft["phases"][index]["type"] = json!("hold");
+    }
+    draft["phases"][4]["source"] = json!("locked");
+    draft["phases"][4]["effect"] = json!("cut");
+    let dir = temp.path().join("export");
+    write(&draft, &dir)?;
+    let config: Value = serde_json::from_slice(&fs::read(dir.join("wallpaper.json"))?)?;
+    assert_eq!(config["source"], "clip-0.mp4");
+    assert_eq!(
+        config["cues"],
+        json!({"halmasuit.visual.locked":{"source":"clip-1.mp4","loop":true,"delay_ms":0}})
+    );
+
+    // Explicitly selecting each running clip still requests conflicting sources.
+    draft["phases"][3]["type"] = json!("video");
+    draft["phases"][5]["type"] = json!("video");
+    draft["phases"][5]["source"] = json!("locked");
+    assert!(diagnostics(&draft).join(" ").contains("Unlock"));
+    Ok(())
+}
