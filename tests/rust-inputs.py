@@ -24,6 +24,7 @@ def keys(root, vm):
     if not vm:
         # The Studio launcher uses the backdrop binary and its vendor tree.
         fields.append('(if name == "halmasuit-studio" then creator.cargoDeps.drvPath else cargoDeps.drvPath)')
+        fields.append('(builtins.hashString "sha256" (if name == "halmasuit-studio" then creator.src else src).lockFileContents)')
     expression = """p: builtins.listToAttrs (map (name: {
         inherit name;
         value = with p.${name}; [ %s ];
@@ -47,9 +48,9 @@ def check(root, vm):
         changed = keys(root, vm)
         file.write_bytes(before)
         expected = gates if vm else packages
-        for index, field in enumerate(("drv", "out") if vm else ("drv", "out", "vendor")):
+        for index, field in enumerate(("drv", "out") if vm else ("drv", "out", "vendor", "lock")):
             actual = {k for k in original if original[k][index] != changed[k][index]}
-            want = expected if field != "vendor" or vendor else set()
+            want = expected if field in ("drv", "out") or vendor else set()
             if actual != want:
                 raise AssertionError(f"{path} changed {field} for {actual}, expected {want}")
 
@@ -68,6 +69,19 @@ def check(root, vm):
         # Evaluation only. Flip a hex digit without fetching a fake pin.
         alternate = (b"1" if checksum.startswith(b"0") else b"0") + checksum[1:]
         edit("Cargo.lock", alternate, creators, set(), vendor=True, replace=checksum)
+
+    # Simulate the creator stack converging on production's calloop.
+    # Cargo then drops the version qualifier even on unchanged broker edges.
+    production, = (pkg for pkg in packages if pkg["name"] == "halmasuit")
+    retained, = (edge for edge in production["dependencies"] if edge.startswith("calloop "))
+    blocks = lock.split(b"[[package]]")
+    unified = blocks[0]
+    for block in blocks[1:]:
+        pkg = tomllib.loads(block.decode())
+        if pkg["name"] != "calloop" or f'calloop {pkg["version"]}' == retained:
+            unified += b"[[package]]" + block
+    unified = re.sub(rb'"calloop [^"]+"', b'"calloop"', unified)
+    edit("Cargo.lock", unified, creators, set(), vendor=True, replace=lock)
 
     # Change just the version requirement, even if the dependency was
     # reordered or written as an inline table. Keep the locked pin valid.

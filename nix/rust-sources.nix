@@ -143,7 +143,19 @@ let
       !(patch ? path) || builtins.elem patch.path selected
     )) (manifest.patch or {});
   });
-  lockFileContents = renderLock closure;
+  # Resolve edges against the full lock first. Cargo's spelling depends on
+  # which other versions and sources survive in this particular workspace.
+  byName = builtins.groupBy (pkg: pkg.name) closure;
+  versionKey = pkg: "${pkg.name} ${pkg.version}";
+  byVersion = builtins.groupBy versionKey closure;
+  qualify = edge:
+    let pkg = locked.${edge};
+    in if builtins.length byName.${pkg.name} == 1 then pkg.name
+       else if builtins.length byVersion.${versionKey pkg} == 1 then versionKey pkg
+       else edge; # Preserve Cargo's source discriminator.
+  lockFileContents = renderLock (map (pkg: pkg // lib.optionalAttrs (pkg ? dependencies) {
+    dependencies = map qualify pkg.dependencies;
+  }) closure);
 
   # Keep the entire selected trees, including build scripts, prompt.png,
   # FFmpeg bindings and GLSL. The compositor and broker disable Cargo
