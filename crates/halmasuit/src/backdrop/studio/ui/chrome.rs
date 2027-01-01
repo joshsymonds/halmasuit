@@ -80,15 +80,6 @@ impl Art {
         );
     }
 
-    pub(super) fn wordmark(&self, painter: &e::Painter, rect: Rect) {
-        painter.image(
-            self.logo.id(),
-            rect,
-            Rect::from_min_max(Pos2::ZERO, e::pos2(1., 1.)),
-            Color::WHITE,
-        );
-    }
-
     fn glyph(&self, uv: Rect, size: f32, color: Color) -> e::Image<'static> {
         e::Image::new((self.icons.id(), vec2(size, size)))
             .uv(uv)

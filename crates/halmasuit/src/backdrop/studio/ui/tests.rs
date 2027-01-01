@@ -606,11 +606,15 @@ fn simulator_clicks_and_chrome() {
             "Hide chrome",
             "Session locked",
             "Attempt 2 failed · Try again",
-            "Files",
-            "Notes",
             "Lifecycle",
         ] {
             assert!(visible(&output, label), "{size:?} missing {label}");
+        }
+        for label in ["Files", "Notes"] {
+            assert!(
+                !visible(&output, label),
+                "{size:?} leaked {label} under lock"
+            );
         }
         assert!(!ctx.egui_wants_keyboard_input());
         assert_eq!(
@@ -651,7 +655,7 @@ fn simulator_clicks_and_chrome() {
 }
 
 #[test]
-fn simulator_replays_same_desktop_and_clears_shutdown_at_the_turn_end() {
+fn simulator_shows_only_the_current_phase_chrome_when_scrubbing() {
     let ctx = Context::default();
     ctx.set_fonts(super::super::fonts::load().unwrap());
     let mut ui = Ui::default();
@@ -667,43 +671,58 @@ fn simulator_replays_same_desktop_and_clears_shutdown_at_the_turn_end() {
         )
     };
     let mut doc = super::super::document::Document::simulator(None).unwrap();
-    for (ms, action) in [(20000, "logout"), (21000, "login")] {
+    for (ms, action) in [(20000, "logout"), (21000, "login"), (23000, "shutdown")] {
         doc.edit(0, &json!({"op":"record","ms":ms,"action":action}))
             .unwrap();
     }
     let mut clock = super::super::transport::Clock::default();
     clock.sync(doc.draft());
-    for (ms, session, locked) in [
-        (9000., 1, false),
-        (14000., 1, true),
-        (18500., 1, false),
-        (21000., 2, false),
+    for (ms, phase) in [
+        (0., "boot"),
+        (2999., "boot"),
+        (3000., "luks"),
+        (5000., "greeter"),
+        (9000., "desktop"),
+        (14000., "lock"),
+        (18500., "unlock"),
+        (20000., "greeter"),
+        (21000., "desktop"),
+        (23000., "shutdown"),
+        (24799., "shutdown"),
+        (24800., "shutdown"),
+        (22999., "desktop"),
+        (18500., "unlock"),
+        (14000., "lock"),
+        (13999., "desktop"),
     ] {
         clock.seek(ms);
         let mut status = clock.status();
         super::super::journey::describe(doc.draft(), &mut status);
+        assert_eq!(status["phase"], phase, "{ms}");
         let output = draw(&status);
-        let label = format!("Desktop {session}");
-        assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, e::Shape::Text(t)
-            if t.galley.text().contains(&label) && shape.clip_rect.contains_rect(t.visual_bounding_rect()))));
-        assert_eq!(visible(&output, "Session locked"), locked);
-    }
-    let mut s = simulated_status();
-    s["phase"] = json!("shutdown");
-    s["state"] = json!("shutdown");
-    s["actions"] = json!([]);
-    s["events"][1] = json!({"ms":23000,"action":"shutdown","phase":"shutdown"});
-    for end in [24800, 24000] {
-        s["transitions"][1] = json!([[23000, end]]);
-        if end == 24000 {
-            s["draft"]["controls"]["hexrain"]["phases"]["shutdown"]["stage"] =
-                json!({"duration_ms":1000});
+        let prompt = matches!(phase, "luks" | "greeter" | "lock");
+        let desktop = phase == "desktop";
+        for (label, expected) in [
+            ("Hide chrome", prompt || desktop),
+            ("SIMULATED PROMPT", prompt),
+            ("Studio guest", phase == "greeter"),
+            ("Session locked", phase == "lock"),
+            ("Files", desktop),
+            ("Notes", desktop),
+            ("Simulation · Starting", false),
+            ("Simulation · Shutting down", false),
+        ] {
+            assert_eq!(
+                visible(&output, label),
+                expected,
+                "{phase} at {ms}: {label}"
+            );
         }
-        for ms in [end - 1, end, 25500, end - 1] {
-            s["ms"] = json!(ms);
-            let output = draw(&s);
-            assert_eq!(visible(&output, "Simulation · Shutting down"), ms < end);
-            assert!(!visible(&output, "Files"));
+        if matches!(phase, "desktop" | "lock" | "unlock") {
+            let session = if ms < 21000. { 1 } else { 2 };
+            let label = format!("Desktop {session}");
+            assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, e::Shape::Text(t)
+                if t.galley.text().contains(&label) && shape.clip_rect.contains_rect(t.visual_bounding_rect()))));
         }
     }
 }
@@ -730,6 +749,21 @@ fn simulator_respects_imported_chrome_per_visit() {
             .extend(clock.status().as_object().unwrap().clone());
         s
     };
+    for phase in ["boot", "desktop", "unlock", "shutdown"] {
+        doc.edit(0, &json!({"op":"chrome","phase":phase,"mode":"on"}))
+            .unwrap();
+    }
+    assert!(visible(&draw(&snapshot(&doc, 10000.)), "Files"));
+    for ms in [0., 16000., 19500.] {
+        let output = draw(&snapshot(&doc, ms));
+        for label in [
+            "Files",
+            "Simulation · Starting",
+            "Simulation · Shutting down",
+        ] {
+            assert!(!visible(&output, label), "{ms}: {label}");
+        }
+    }
     for (phase, mode) in [("greeter", "on"), ("lock", "on"), ("greeter", "off")] {
         doc.edit(2, &json!({"op":"chrome","phase":phase,"mode":mode}))
             .unwrap();
@@ -775,7 +809,7 @@ fn simulator_respects_imported_chrome_per_visit() {
     }
     let mut s = snapshot(&doc, 15500.);
     s["chrome_visible"] = json!(false);
-    assert!(!visible(&draw(&s), "Files"));
+    assert!(!visible(&draw(&s), "Session locked"));
 }
 
 #[test]
@@ -811,6 +845,11 @@ fn simulator_exposes_phase_controls_only_for_imported_cues() {
             json!({"op":"audition","retry":true})
         ]
     );
+    for phase in ["boot", "unlock", "shutdown"] {
+        s["phase"] = json!(phase);
+        assert!(!visible(&draw(&s, vec![]).0, "+ Add chrome"), "{phase}");
+    }
+    s["phase"] = json!("lock");
     s["legacy_cue"] = json!(false);
     assert!(!visible(&draw(&s, vec![]).0, "+ Add chrome"));
 }

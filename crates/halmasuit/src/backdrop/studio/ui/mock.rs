@@ -13,8 +13,15 @@ fn legacy_cue(s: &Value) -> bool {
         .unwrap_or_else(|| !s["events"].is_array())
 }
 
+pub(super) fn supports_chrome(s: &Value) -> bool {
+    matches!(
+        s["phase"].as_str(),
+        Some("luks" | "greeter" | "desktop" | "lock")
+    )
+}
+
 pub(super) fn controls(ui: &mut e::Ui, s: &Value, out: &mut Vec<Value>) {
-    if !legacy_cue(s) {
+    if !legacy_cue(s) || !supports_chrome(s) {
         return;
     }
     let i = index(s);
@@ -217,7 +224,8 @@ fn legacy_retry(s: &Value, ms: f64, at: usize) -> Option<f64> {
 pub(super) fn paint(ui: &e::Ui, art: &Art, rect: Rect, s: &Value) {
     let i = index(s);
     let legacy = legacy_cue(s);
-    if s["chrome_visible"] == false
+    if !supports_chrome(s)
+        || s["chrome_visible"] == false
         || !rect.is_positive()
         || (legacy && !s["draft"]["phases"][i]["chrome"].is_string())
     {
@@ -228,71 +236,33 @@ pub(super) fn paint(ui: &e::Ui, art: &Art, rect: Rect, s: &Value) {
         center: rect.center(),
         scale: (rect.width() / 800.).min(rect.height() / 448.).min(1.45),
     };
+    let phase = PHASES[i];
+    if phase == "desktop" {
+        let session = s["session"].as_u64().unwrap_or(1);
+        canvas.desktop((!legacy).then_some(session));
+        return;
+    }
     let ms = s["ms"].as_f64().unwrap_or_default();
     let at = s["event_index"]
         .as_u64()
         .and_then(|n| usize::try_from(n).ok())
         .unwrap_or_default();
-    let session = s["session"].as_u64().unwrap_or(1);
-    let phase = PHASES[i];
-    if matches!(phase, "desktop" | "unlock" | "lock") {
-        canvas.desktop((!legacy).then_some(session));
-        if phase == "lock" {
-            canvas.p.rect_filled(rect, 0., Color::from_black_alpha(120));
-        }
+    let failures = s["failures"].as_u64().unwrap_or_default();
+    let since = if failures > 0 {
+        Some(ms - s["events"][at]["ms"].as_f64().unwrap_or(ms))
+    } else if legacy {
+        legacy_retry(s, ms, at)
+    } else {
+        None
+    };
+    let elapsed = since.map(<f32 as e::emath::Numeric>::from_f64);
+    if let Some(time) = elapsed {
+        let pulse = (1. - time / 750.).clamp(0., 1.);
+        canvas
+            .p
+            .rect_filled(rect, 0., ERROR.gamma_multiply(0.17 * pulse * pulse));
     }
-    match phase {
-        "luks" | "greeter" | "lock" => {
-            let failures = s["failures"].as_u64().unwrap_or_default();
-            let since = if failures > 0 {
-                Some(ms - s["events"][at]["ms"].as_f64().unwrap_or(ms))
-            } else if legacy {
-                legacy_retry(s, ms, at)
-            } else {
-                None
-            };
-            let elapsed = since.map(<f32 as e::emath::Numeric>::from_f64);
-            if let Some(time) = elapsed {
-                let pulse = (1. - time / 750.).clamp(0., 1.);
-                canvas
-                    .p
-                    .rect_filled(rect, 0., ERROR.gamma_multiply(0.17 * pulse * pulse));
-            }
-            canvas.prompt(ui, art, phase, elapsed, failures);
-        }
-        "boot" | "shutdown" => {
-            if phase == "shutdown" {
-                let start = s["events"][at]["ms"]
-                    .as_f64()
-                    .unwrap_or_else(|| Schedule::read(&s["draft"]["phases"]).start(i));
-                let stage = &s["draft"]["controls"]["hexrain"]["phases"]["shutdown"]["stage"];
-                let end = start
-                    + stage["delay_ms"].as_f64().unwrap_or_default()
-                    + stage["duration_ms"].as_f64().unwrap_or_else(|| {
-                        crate::wallpaper::hexrain::CLOSE_DURATION.as_secs_f64() * 1000.
-                    });
-                if ms >= end {
-                    return;
-                }
-            }
-            canvas.panel(0., 0., 248., 130., 16., FIELD.gamma_multiply(0.95));
-            art.wordmark(
-                &canvas.p,
-                Rect::from_center_size(canvas.at(0., -14.), vec2(176., 32.) * canvas.scale),
-            );
-            canvas.text(
-                27.,
-                12.,
-                GOLD,
-                if phase == "boot" {
-                    "Simulation · Starting"
-                } else {
-                    "Simulation · Shutting down"
-                },
-            );
-        }
-        _ => {}
-    }
+    canvas.prompt(ui, art, phase, elapsed, failures);
 }
 
 pub(super) fn title(s: &Value) -> &'static str {
@@ -340,7 +310,7 @@ pub(super) fn actions(ui: &mut e::Ui, art: &Art, s: &Value, out: &mut Vec<Value>
             "greeter" => "Waiting for sign-in".to_owned(),
             "desktop" => format!("New session · Desktop {desktop}"),
             "unlock" => format!("Resumed session · Desktop {desktop}"),
-            "lock" => format!("Desktop {desktop} underneath"),
+            "lock" => format!("Desktop {desktop} locked"),
             "shutdown" => "End of session".to_owned(),
             _ => "Starting the system".to_owned(),
         };

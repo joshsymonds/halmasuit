@@ -33,11 +33,14 @@ Home Manager module receiving inputs and pkgs.
 
 **Simulator** opens on Main at 8.500 s. Choose **Simulate failure** and
 then **Sign in**. The retry stays on the same prompt. The first action
-creates Fork 1 and keeps Main's original future. **Lock** covers your
-simulated desktop and **Unlock** reveals it again. Sign out to reach
-Greeter. These are local pictures and actions. Prompts cannot accept
-text. **Hide chrome** removes all simulated overlays. They never enter
-backdrop captures, timing or export.
+creates Fork 1 and keeps Main's original future. **Lock** replaces the
+desktop windows with a lock prompt. **Unlock** resumes the same session.
+Sign out to reach Greeter.
+
+Only LUKS, Greeter, Desktop and Lock show simulated chrome. Boot, Unlock
+and Shutdown show the backdrop alone. **Hide chrome** hides the prompts
+and windows throughout the journey. Prompts cannot accept text. These
+overlays never enter backdrop captures, timing or export.
 
 **Timeline** expands or collapses in either view. Drag the ruler, select
 a retry marker, or enter seconds or mm:ss.mmm in the clock. Hatching

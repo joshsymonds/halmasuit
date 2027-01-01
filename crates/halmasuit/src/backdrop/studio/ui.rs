@@ -674,9 +674,12 @@ impl Ui {
 }
 
 fn chrome_button(ui: &mut e::Ui, s: &Value, out: &mut Vec<Value>) {
+    if !mock::supports_chrome(s) {
+        return;
+    }
     let hidden = s["chrome_visible"] == false;
     if ui.button(RichText::new(if hidden {"Show chrome"} else {"Hide chrome"}).color(TEAL))
-        .on_hover_text("Toggle simulated overlays on all screens and phases. Excluded from captures and exports.")
+        .on_hover_text("Toggle simulated prompts and desktop windows across the journey. Excluded from captures and exports.")
         .clicked(){
         out.push(json!({"op":"toggle_chrome","value":hidden}));
     }
